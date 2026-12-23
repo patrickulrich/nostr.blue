@@ -36,6 +36,7 @@ pub mod events;
 pub mod explore;
 pub mod groups;
 pub mod hashtag;
+pub mod highlight_new;
 pub mod highlights;
 pub mod home;
 mod list_detail;
@@ -43,7 +44,6 @@ mod lists;
 pub mod music;
 #[cfg(feature = "nests")]
 pub mod nests;
-#[cfg(feature = "chess")]
 pub mod games;
 pub mod nips;
 pub mod note_new;
@@ -69,6 +69,7 @@ pub mod search;
 pub mod settings;
 #[cfg(feature = "marketplace")]
 pub mod shop;
+pub mod sites;
 pub mod terms;
 pub mod topics;
 pub mod trending;
@@ -106,10 +107,13 @@ use citations::{CitationsHome};
 use code::{
     CodeBounties, CodeDiscussionNew, CodeExplore, CodeGlobalIssues, CodeGlobalPulls, CodeHome, CodeImport, CodeIssueNew, CodeNew, CodeNotifications, CodePages, CodePullNew, CodeRepoArchitecture, CodeRepoBlame, CodeRepoBlob, CodeRepoCommit, CodeRepoCommits, CodeRepoCompare, CodeRepoDiscussions, CodeRepoEditFile, CodeRepoInsights, CodeRepoIssues, CodeRepoNewFile, CodeRepoPages, CodeRepoProjects, CodeRepoPulls, CodeRepoReleases, CodeRepoSettings, CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings, CodeSnippetNew, CodeSnippets, CodeStars,
 };
-use community::{Communities, CommunityNew};
+#[cfg(feature = "code_hosting")]
+use crate::components::viewers::CodeProfileViewer as CodeUserProfile;
+use community::{Communities, CommunityNew, CommunityPostDetail};
+use games::{GameDetail, GameSubmit, GamesHub};
 #[cfg(feature = "chess")]
-use games::{ChessGameDetail, ChessGameNew, ChessHome, ChessPgnViewer, GamesHub};
-use groups::{GroupDetail, Groups};
+use games::{ChessGameDetail, ChessGameNew, ChessHome};
+use groups::{GroupDetail, GroupNew, Groups};
 use cookies::Cookies;
 use csae::Csae;
 use dms::DMs;
@@ -117,10 +121,11 @@ use dvm::DVM;
 use events::{Calendar, CalendarEventDetail, CalendarEventNew, Events};
 use explore::Explore;
 use hashtag::Hashtag;
+use highlight_new::HighlightNew;
 use highlights::Highlights;
 use home::Home;
 use list_detail::ListDetail;
-use lists::Lists;
+use lists::{Lists, ListsQuietFollows};
 use music::{
     MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard, MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum, MusicRssArtist, MusicSearch, MusicTrackDetail, MusicTrackNew, MusicTracks,
 };
@@ -132,7 +137,8 @@ use notifications::Notifications;
 #[cfg(feature = "mostro")]
 use mostro::{
     MostroAdminDisputeDetail, MostroAdminDisputes, MostroAdminSolvers, MostroCreateOrder,
-    MostroHome, MostroMyTrades, MostroNotifications, MostroOrderDetail, MostroTradeDetail,
+    MostroHome, MostroMyTrades, MostroNodeInfo, MostroNotifications, MostroOrderDetail,
+    MostroTradeDetail,
 };
 use packs::{PackNew, PacksHome};
 use photo_new::PhotoNew;
@@ -140,25 +146,37 @@ use photos::{Photos};
 use story_new::StoryNew;
 use pin::{PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
 #[cfg(feature = "podcasts")]
-use podcast::{PodcastHome, PodcastRssEpisodeDetail, PodcastRssFeedDetail, PodcastTrending};
+use podcast::{
+    PodcastEpisodeNew, PodcastHome, PodcastRssEpisodeDetail, PodcastRssFeedDetail, PodcastTrending,
+};
 use polls::{PollNew, Polls};
 use publish_queue::PublishQueue;
 use workouts::{WorkoutDetail, WorkoutNew, WorkoutsHome as Workouts};
 use privacy::Privacy;
 use radio::{RadioHome, RadioStationNew};
-use recipes::{RecipeChef, RecipeFork, RecipeNew, RecipesAll, RecipesByTag, RecipesHome};
+use recipes::{
+    RecipeChef, RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag,
+    RecipesHome,
+};
 use relay_detail::RelayDetail;
 use relay_explorer::RelayExplorer;
 use search::Search;
-use settings::{Settings, SettingsBlocklist, SettingsDownloads, SettingsMuted, SettingsRelays};
+use settings::{
+    Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist,
+    SettingsDownloads, SettingsMuted, SettingsNotifications, SettingsPayments, SettingsPrivacy,
+    SettingsRelays, SettingsSafety, SettingsSystem, SettingsTrust,
+};
 #[cfg(feature = "ai_chat")]
 use settings::SettingsAi;
 #[cfg(feature = "mostro")]
 use settings::SettingsMostro;
 #[cfg(feature = "marketplace")]
 use shop::{
-    ShopCart, ShopCheckout, ShopCollectionNew, ShopHome, ShopMerchant, ShopMerchantOrders, ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew,
+    ShopCart, ShopCheckout, ShopCollectionNew, ShopCollections, ShopEventDetail, ShopEvents,
+    ShopHome, ShopLegacy, ShopLegacyStall, ShopMerchant, ShopMerchantOrders, ShopMerchants,
+    ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew, ShopStorefront,
 };
+use sites::{SiteBrowser, SiteNew, SitesHome};
 use terms::Terms;
 use topics::{TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail, TopicSearch, TopicsBrowse, TopicsHome, TopicsPopular};
 use trending::Trending;
@@ -173,14 +191,18 @@ use welcome::Welcome;
 use wiki::{WikiDetail, WikiHome, WikiNew, WikiSlug};
 use zapgoals::{ZapGoalsHome, ZapGoalsNew};
 #[cfg(feature = "places")]
-use places::{PlacesHome, PlacesMap};
+use places::{OsmPlace, PlaceGuide, PlacesHome, PlacesMap};
 #[cfg(feature = "places")]
 use deflock::DeflockHome;
 
+mod app_directory;
 mod layout;
 mod route_enum;
-mod sidebar;
+pub(crate) mod sidebar;
 mod watchers;
 
 pub use layout::Layout;
 pub use route_enum::{Route, Section};
+pub(crate) use sidebar::CurrentUserAvatar;
+#[cfg(feature = "code_hosting")]
+pub(crate) use sidebar::MobileMenuAvatarTrigger;

@@ -80,8 +80,21 @@ pub fn RecipeFork(naddr: String) -> Element {
                     Err("Original recipe not found".to_string())
                 }
             } else if let Some(ref orig) = original {
-                recipe_store::fork_recipe(orig, &form_data.title, &content, form_data.tags.clone())
-                    .await
+                let soundtrack = (!form_data.soundtrack_coord.trim().is_empty())
+                    .then(|| form_data.soundtrack_coord.trim().to_string());
+                recipe_store::publish_recipe_with_extras(
+                    &form_data.title,
+                    summary,
+                    &form_data.image_urls,
+                    &content,
+                    form_data.tags.clone(),
+                    recipe_store::RecipePublishExtras {
+                        soundtrack_coord: soundtrack,
+                        forked_from: Some((orig.a_tag.clone(), orig.event.pubkey.to_hex())),
+                        ..Default::default()
+                    },
+                )
+                .await
             } else {
                 Err("Original recipe not found".to_string())
             };

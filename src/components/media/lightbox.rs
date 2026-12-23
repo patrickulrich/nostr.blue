@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus_core::use_drop;
 #[cfg(feature = "web")]
-use gloo_events::EventListener;
+use crate::platform::dom::EventListener;
 
 // Viewport size + readiness are intentionally `GlobalSignal`s (not
 // component-local `use_signal`): the lightbox is unmounted/remounted when the
@@ -109,6 +109,7 @@ pub fn MediaLightbox() -> Element {
     let mut image_intrinsic_size = use_signal(|| (1200.0f64, 800.0f64));
     let mut active_image_src = use_signal(String::new);
     let mut failover_idx = use_signal(|| 0usize);
+    let mut report_feedback = use_signal(|| None::<String>);
     #[cfg(feature = "web")]
     let mut viewport_resize_listeners = use_signal(|| None::<(EventListener, EventListener)>);
     #[cfg(feature = "web")]
@@ -125,6 +126,7 @@ pub fn MediaLightbox() -> Element {
             image_intrinsic_size.set((1200.0, 800.0));
             active_image_src.set(String::new());
             failover_idx.set(0);
+            report_feedback.set(None);
         },
     ));
 
@@ -275,6 +277,59 @@ pub fn MediaLightbox() -> Element {
                         _ => {}
                     }
                 },
+                {
+                    let blossom_sha = current_image
+                        .sha256
+                        .clone()
+                        .or_else(|| {
+                            media::active_media::extract_blossom_sha256_and_ext(&current_image.url)
+                                .map(|(h, _)| h)
+                        });
+                    let origin = url::Url::parse(&current_image.url)
+                        .ok()
+                        .map(|u| u.origin().ascii_serialization())
+                        .filter(|o| o.starts_with("https://") || o.starts_with("http://"));
+                    if let Some(sha) = blossom_sha
+                        && crate::stores::auth_store::is_authenticated()
+                    {
+                        rsx! {
+                            div { class: "absolute left-0 top-0 z-10 flex items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "rounded-full bg-black/60 px-3 py-1.5 text-xs font-medium text-white/90 hover:bg-black/80 transition cursor-pointer",
+                                    onclick: move |evt: MouseEvent| {
+                                        evt.stop_propagation();
+                                        let sha = sha.clone();
+                                        let targets: Vec<String> = origin.clone().into_iter().collect();
+                                        report_feedback.set(Some("Reporting…".to_string()));
+                                        spawn(async move {
+                                            match media::blossom_store::report_blob_dual(
+                                                &sha,
+                                                nostr::nips::nip56::Report::Other,
+                                                "Reported from media lightbox",
+                                                &targets,
+                                                None,
+                                                None,
+                                            )
+                                            .await
+                                            {
+                                                Ok(_) => report_feedback.set(Some("Reported (BUD-09)".to_string())),
+                                                Err(e) => report_feedback.set(Some(format!("Report failed: {e}"))),
+                                            }
+                                        });
+                                    },
+                                    if let Some(msg) = report_feedback.read().as_ref() {
+                                        "{msg}"
+                                    } else {
+                                        "Report Blob"
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
                 button {
                     class: "absolute right-0 top-0 z-10 rounded-full bg-black/60 px-3 py-2 text-xl text-white hover:bg-black/80 transition",
                     onclick: move |evt: MouseEvent| {

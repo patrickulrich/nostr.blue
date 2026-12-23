@@ -1,6 +1,9 @@
-use crate::components::{ClientInitializing, LoadMoreNotice, ZapGoalCard, ZapModal};
+use crate::components::{
+    ClientInitializing, LoadMoreNotice, NewItemsNotice, ZapGoalCard, ZapModal,
+};
 use crate::hooks::{
-    calculate_multi_hash, use_paginated_feed, use_unsaved_changes, FeedPage, Paint,
+    calculate_multi_hash, use_new_feed_items_typed, use_paginated_feed, use_unsaved_changes,
+    FeedPage, LiveSubscriptionFilter, Paint,
 };
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, get_client};
@@ -150,7 +153,11 @@ pub fn ZapGoalsHome() -> Element {
                     Vec::new()
                 };
                 let (page, message) = fetch_feed_page(current, until).await?;
-                let next = page.iter().map(|goal| goal.created_at).min();
+                let next = page
+                    .iter()
+                    .map(|goal| goal.created_at)
+                    .min()
+                    .map(|ts| ts.saturating_sub(1));
                 let more = page.len() >= PAGE_SIZE;
                 goals.extend(page);
                 zap_goals_store::dedupe_goals(&mut goals);
@@ -163,6 +170,20 @@ pub fn ZapGoalsHome() -> Element {
             }
         },
         |progress: &ZapGoalProgress| progress.goal.event_id.clone(),
+    );
+    let new_items = use_new_feed_items_typed(
+        &feed,
+        Some(LiveSubscriptionFilter::Global(
+            nostr::filter::Filter::new().kind(nostr::event::Kind::from(9041)),
+        )),
+        current_feed,
+        |progress: &ZapGoalProgress| progress.goal.event_id.clone(),
+        |event: &nostr::event::Event| event.id.to_hex(),
+        move |event: &nostr::event::Event| {
+            event.kind == nostr::event::Kind::from(9041)
+                && (*feed_type.peek() == ZapGoalsFeedType::Global
+                    || nostr_client::is_following_cached(&event.pubkey.to_hex()))
+        },
     );
     let refresh = feed.refresh;
     let retry_load_more = feed.retry_load_more;
@@ -276,13 +297,6 @@ pub fn ZapGoalsHome() -> Element {
                                     ],
                                     on_select: move |next: ZapGoalsFeedType| feed_type.set(next),
                                 }
-                                if *crate::stores::nostr_client::HAS_SIGNER.read() {
-                                    Link {
-                                        to: Route::ZapGoalsNew {},
-                                        class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90",
-                                        "New Zap Goal"
-                                    }
-                                }
                             }
                         }
                         div { class: "mt-3",
@@ -298,6 +312,13 @@ pub fn ZapGoalsHome() -> Element {
                 }
 
                 div { class: "mx-auto max-w-5xl px-4 py-6",
+                    NewItemsNotice {
+                        count: *new_items.count.read(),
+                        singular: "zap goal",
+                        plural: "zap goals",
+                        sticky_top_class: None,
+                        on_show: move |_| new_items.show.call(()),
+                    }
                     if let Some(error) = error_message.read().as_ref() {
                         div { class: "mb-4 rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive",
                             "{error}"
@@ -598,71 +619,64 @@ pub fn ZapGoalsNew() -> Element {
         });
     };
 
-    if !signed_in {
-        return rsx! {
-            div { class: "mx-auto max-w-3xl px-4 py-16",
-                div { class: "rounded-2xl border border-border bg-card p-8 text-center",
-                    h1 { class: "text-2xl font-bold text-foreground", "New Zap Goal" }
-                    p { class: "mt-3 text-sm text-muted-foreground",
-                        "Sign in with your Nostr account to publish a goal."
-                    }
-                    Link {
-                        to: Route::Settings {},
-                        class: "mt-6 inline-flex rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90",
-                        "Open Settings"
-                    }
-                }
-            }
-        };
-    }
-
-    if !client_initialized {
-        return rsx! { ClientInitializing {} };
-    }
+    let can_publish = !*publishing.read()
+        && amount_sats.read().trim().parse::<u64>().is_ok_and(|v| v > 0)
+        && !content.read().trim().is_empty()
+        && signed_in
+        && client_initialized;
 
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 border-b border-border bg-background/90 backdrop-blur-sm",
-                div { class: "mx-auto flex max-w-4xl items-center justify-between gap-3 px-4 py-3",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::ZapGoalsHome {},
-                            class: "rounded-lg px-3 py-2 text-sm transition hover:bg-accent",
-                            "Back"
-                        }
-                        h1 { class: "text-xl font-bold text-foreground", "New Zap Goal" }
-                    }
-                    button {
-                        class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50",
-                        disabled: *publishing.read(),
-                        onclick: handle_publish,
-                        if *publishing.read() { "Publishing..." } else { "Publish" }
-                    }
-                }
-            }
+        crate::components::ComposerShell {
+            action: Some(crate::stores::create_menu_store::CreateAction::ZapGoal),
+            title: "New Zap Goal".to_string(),
+            subtitle: Some("NIP-75 · Kind 9041 · Crowdfunding target".to_string()),
+            width: crate::components::ComposerWidth::Standard,
+            back_route: Some(Route::ZapGoalsHome {}),
+            submit_label: "Publish Goal".to_string(),
+            submitting_label: "Publishing…".to_string(),
+            can_submit: can_publish,
+            is_submitting: *publishing.read(),
+            on_submit: handle_publish,
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
 
-            div { class: "mx-auto max-w-4xl space-y-6 px-4 py-6",
-                if let Some(error) = error_message.read().as_ref() {
-                    div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive",
-                        "{error}"
-                    }
-                }
-
-                div { class: "grid gap-6 md:grid-cols-2",
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium text-foreground", "Target amount (sats)" }
-                        input {
-                            class: "w-full rounded-xl border border-border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            r#type: "number",
-                            min: "1",
-                            value: "{amount_sats}",
-                            oninput: move |evt| amount_sats.set(evt.value()),
+            crate::components::ComposerCard {
+                title: Some("Funding Goal".to_string()),
+                div { class: "grid gap-4 md:grid-cols-2",
+                    crate::components::ComposerField {
+                        label: "Target amount (sats)".to_string(),
+                        required: true,
+                        div { class: "space-y-2",
+                            input {
+                                class: "w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                r#type: "number",
+                                min: "1",
+                                value: "{amount_sats}",
+                                oninput: move |evt| amount_sats.set(evt.value()),
+                            }
+                            div { class: "flex flex-wrap gap-1.5",
+                                for (sats, lbl) in [
+                                    (21_000u64, "21k"),
+                                    (100_000, "100k"),
+                                    (500_000, "500k"),
+                                    (1_000_000, "1M"),
+                                ] {
+                                    button {
+                                        key: "zg-preset-{sats}",
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 rounded-full text-xs font-medium bg-muted hover:bg-accent border border-border/70 text-foreground transition cursor-pointer",
+                                        onclick: move |_| amount_sats.set(sats.to_string()),
+                                        "{lbl} sats"
+                                    }
+                                }
+                            }
                         }
                     }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium text-foreground", "Summary" }
+                    crate::components::ComposerField {
+                        label: "Summary".to_string(),
                         input {
-                            class: "w-full rounded-xl border border-border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                             r#type: "text",
                             placeholder: "Monthly development goal",
                             value: "{summary}",
@@ -670,32 +684,35 @@ pub fn ZapGoalsNew() -> Element {
                         }
                     }
                 }
-
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium text-foreground", "Description" }
+                crate::components::ComposerField {
+                    label: "Description".to_string(),
+                    required: true,
                     textarea {
-                        class: "min-h-44 w-full rounded-xl border border-border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        class: "min-h-40 w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                         placeholder: "Explain what this goal funds and why it matters.",
                         value: "{content}",
                         oninput: move |evt| content.set(evt.value()),
                     }
                 }
+            }
 
-                div { class: "grid gap-6 md:grid-cols-2",
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium text-foreground", "Image URL" }
+            crate::components::ComposerCard {
+                title: Some("Media, Links & Deadline".to_string()),
+                div { class: "grid gap-4 md:grid-cols-2",
+                    crate::components::ComposerField {
+                        label: "Image URL".to_string(),
                         input {
-                            class: "w-full rounded-xl border border-border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                             r#type: "url",
                             placeholder: "https://example.com/goal.png",
                             value: "{image}",
                             oninput: move |evt| image.set(evt.value()),
                         }
                     }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium text-foreground", "Related URL" }
+                    crate::components::ComposerField {
+                        label: "Related URL".to_string(),
                         input {
-                            class: "w-full rounded-xl border border-border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                             r#type: "url",
                             placeholder: "https://github.com/...",
                             value: "{goal_url}",
@@ -703,28 +720,25 @@ pub fn ZapGoalsNew() -> Element {
                         }
                     }
                 }
-
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium text-foreground", "Close at (optional)" }
+                crate::components::ComposerField {
+                    label: "Close at (optional)".to_string(),
                     input {
-                        class: "w-full rounded-xl border border-border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        class: "w-full rounded-xl border border-border bg-background px-3.5 py-2.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                         r#type: "datetime-local",
                         value: "{closed_at}",
                         oninput: move |evt| closed_at.set(evt.value()),
                     }
                 }
+            }
 
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium text-foreground", "Relay list" }
-                    textarea {
-                        class: "min-h-36 w-full rounded-xl border border-border bg-background px-4 py-3 font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        placeholder: "One relay per line",
-                        value: "{relays_text}",
-                        oninput: move |evt| relays_text.set(evt.value()),
-                    }
-                    p { class: "text-xs text-muted-foreground",
-                        "These relays are stored in the goal event and reused when people zap it."
-                    }
+            crate::components::ComposerCard {
+                title: Some("NIP-75 Zap Tally Relays".to_string()),
+                description: Some("Stored in the goal event and queried to aggregate zap receipts.".to_string()),
+                textarea {
+                    class: "min-h-32 w-full rounded-xl border border-border bg-background px-3.5 py-2.5 font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                    placeholder: "One relay per line (wss://…)",
+                    value: "{relays_text}",
+                    oninput: move |evt| relays_text.set(evt.value()),
                 }
             }
         }

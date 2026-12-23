@@ -1,205 +1,163 @@
 //! Zap Distribution Component
 //!
-//! Modal for splitting zap payments across repository contributors
-//! based on configured zap_splits weights.
+//! Modal for splitting zap payments across repository contributors based on
+//! configured NIP-57 `zap` split weights. Uses reactive `PROFILE_REGISTRY`,
+//! redistributes shares across recipients with Lightning addresses, includes
+//! the repository `a` coordinate + relay hints on Kind `9734` zap requests,
+//! and supports both NWC payment and copyable BOLT11 invoice fallback.
 use crate::components::code::NostrUserPicker;
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{Modal, UserAvatar};
 use crate::services::payments::lnurl;
 use crate::stores::nostr_client;
 use crate::stores::nwc_store;
-use crate::stores::profiles::PROFILE_CACHE;
-use crate::stores::relay;
+use crate::stores::profiles::{get_cached_profile_tracked, queue_profile_request};
+use crate::utils::format::format_npub_short;
 use crate::utils::relay::configured_write_relay_urls;
-use crate::utils::truncate_pubkey;
-use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use futures::future::{select, Either};
-use nostr_sdk::prelude::{EventId, PublicKey, RelayUrl};
-use std::collections::HashSet;
-use crate::components::Modal;
-use crate::components::modal::DialogTitle;
-use crate::components::modal::ModalSize;
+use nostr_sdk::prelude::{Coordinate, EventId, PublicKey, RelayUrl, Tag};
+use std::collections::{HashMap, HashSet};
 
-/// A single recipient in the zap distribution
 #[derive(Clone, Debug)]
 struct ZapRecipient {
     pubkey: String,
     weight: u64,
-    /// Calculated amount in sats
     amount: u64,
-    /// Payment status
+    has_lightning: bool,
     status: PaymentStatus,
+    manual_invoice: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum PaymentStatus {
     Pending,
     Sending,
+    InvoiceReady,
     Success,
     Failed(String),
     Timeout(String),
 }
 
-#[derive(Clone)]
-struct PersistedSendState {
-    split_signature: Vec<(String, u64)>,
-    pubkeys: Vec<String>,
-    total: u64,
-    amounts: std::collections::HashMap<String, u64>,
+fn clean_lightning(value: Option<String>) -> Option<String> {
+    value.and_then(|v| {
+        let t = v.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    })
 }
 
-fn selected_pubkeys_with_lightning(
-    pubkeys: &[String],
-) -> Vec<(String, Option<String>, Option<String>)> {
-    fn clean_lightning_value(value: Option<String>) -> Option<String> {
-        value.and_then(|value| {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        })
-    }
-
-    let profiles = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    pubkeys
-        .iter()
-        .filter_map(|pubkey| {
-            let profile = profiles.peek(pubkey).cloned();
-            let lud16 = clean_lightning_value(profile.as_ref().and_then(|p| p.lud16.clone()));
-            let lud06 = clean_lightning_value(profile.as_ref().and_then(|p| p.lud06.clone()));
-            if lud16.is_none() && lud06.is_none() {
-                None
-            } else {
-                Some((pubkey.clone(), lud16, lud06))
-            }
-        })
-        .collect()
+/// Reactive Lightning address lookup (tracks `PROFILE_REGISTRY`).
+fn recipient_lightning_tracked(pubkey: &str) -> (Option<String>, Option<String>) {
+    let profile = get_cached_profile_tracked(pubkey);
+    let lud16 = clean_lightning(profile.as_ref().and_then(|p| p.lud16.clone()));
+    let lud06 = clean_lightning(profile.as_ref().and_then(|p| p.lud06.clone()));
+    (lud16, lud06)
 }
 
-fn set_persisted_send_state_if_changed(
-    mut persisted_send_pubkeys: Signal<Vec<String>>,
-    mut persisted_send_total: Signal<u64>,
-    mut persisted_sendable_amounts: Signal<std::collections::HashMap<String, u64>>,
-    mut persisted_send_split_signature: Signal<Vec<(String, u64)>>,
-    next_state: PersistedSendState,
-) {
-    if *persisted_send_split_signature.peek() != next_state.split_signature {
-        persisted_send_split_signature.set(next_state.split_signature);
-    }
-    if *persisted_send_total.peek() != next_state.total {
-        persisted_send_total.set(next_state.total);
-    }
-    if persisted_send_pubkeys.peek().as_slice() != next_state.pubkeys.as_slice() {
-        persisted_send_pubkeys.set(next_state.pubkeys);
-    }
-    if *persisted_sendable_amounts.peek() != next_state.amounts {
-        persisted_sendable_amounts.set(next_state.amounts);
-    }
-}
-
-fn clear_persisted_send_state_if_needed(
-    mut persisted_send_pubkeys: Signal<Vec<String>>,
-    mut persisted_send_total: Signal<u64>,
-    mut persisted_sendable_amounts: Signal<std::collections::HashMap<String, u64>>,
-    mut persisted_send_split_signature: Signal<Vec<(String, u64)>>,
-) {
-    if !persisted_send_split_signature.peek().is_empty() {
-        persisted_send_split_signature.set(Vec::new());
-    }
-    if !persisted_send_pubkeys.peek().is_empty() {
-        persisted_send_pubkeys.set(Vec::new());
-    }
-    if *persisted_send_total.peek() != 0 {
-        persisted_send_total.set(0);
-    }
-    if !persisted_sendable_amounts.peek().is_empty() {
-        persisted_sendable_amounts.set(std::collections::HashMap::new());
-    }
-}
-
-/// Request a zap invoice for one recipient.
-///
-/// Returns the bolt11 string together with the JSON of the signed zap
-/// request it must be bound to, so the pay site can verify the invoice
-/// against the recipient's split and that request right before paying.
 async fn create_repo_zap_invoice(
     recipient_pubkey: &str,
     lud16: Option<&str>,
     lud06: Option<&str>,
     amount_sats: u64,
     repo_event_id: &str,
+    repo_coordinate: Option<&str>,
+    repo_relays: &[String],
 ) -> Result<(String, String), String> {
-    let recipient_pubkey = PublicKey::parse(recipient_pubkey)
-        .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
-    let repo_event_id =
-        EventId::parse(repo_event_id).map_err(|e| format!("Invalid repository event ID: {}", e))?;
+    let recipient_pk = PublicKey::parse(recipient_pubkey)
+        .map_err(|e| format!("Invalid recipient pubkey: {e}"))?;
+    let event_id =
+        EventId::parse(repo_event_id).map_err(|e| format!("Invalid repository event ID: {e}"))?;
 
     let (pay_info, amount_msats) = lnurl::prepare_zap(lud16, lud06, amount_sats)
         .await
-        .map_err(|e| format!("Failed to prepare zap: {}", e))?;
+        .map_err(|e| format!("Failed to prepare zap: {e}"))?;
 
     let _client = nostr_client::get_client().ok_or("Nostr client not available".to_string())?;
-    let relays = configured_write_relay_urls();
+    let mut relays = configured_write_relay_urls();
+    for r in repo_relays {
+        if let Some(norm) = crate::services::git_hosting::relay_routing::normalize_relay_url(r)
+            && let Ok(parsed) = RelayUrl::parse(&norm)
+            && !relays.iter().any(|existing| existing == &parsed)
+        {
+            relays.push(parsed);
+        }
+    }
     if relays.is_empty() {
         return Err("No relays available".to_string());
     }
 
-    let builder = lnurl::create_zap_request_unsigned(
-        recipient_pubkey,
+    let mut builder = lnurl::create_zap_request_unsigned(
+        recipient_pk,
         relays,
         amount_msats,
         None,
-        Some(repo_event_id),
+        Some(event_id),
         None,
         &[],
     );
+    if let Some(coord_str) = repo_coordinate
+        && let Ok(coord) = Coordinate::parse(coord_str)
+    {
+        builder = builder.tag(Tag::coordinate(coord, None));
+    }
+
     let zap_request = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
-        .map_err(|e| format!("Failed to sign zap request: {}", e))?;
+        .map_err(|e| format!("Failed to sign zap request: {e}"))?;
 
     let lnurl_param = if lud16.is_some() { None } else { lud06 };
     let invoice =
         lnurl::request_zap_invoice(&pay_info.callback, amount_msats, &zap_request, lnurl_param)
             .await
-            .map_err(|e| format!("Failed to get zap invoice: {}", e))?;
+            .map_err(|e| format!("Failed to get zap invoice: {e}"))?;
 
     Ok((invoice.pr, zap_request.as_json()))
 }
 
+/// Allocate `amount` across ONLY the eligible pubkeys (those with Lightning
+/// addresses) using largest-remainder rounding so zero sats are lost to
+/// ineligible recipients.
 fn compute_allocations(
-    weight_map: &std::collections::HashMap<String, u64>,
+    weight_map: &HashMap<String, u64>,
     pubkeys: &[String],
+    eligible_set: &HashSet<String>,
     amount: u64,
-) -> Vec<(String, u64, u64)> {
-    let weights: Vec<u64> = pubkeys
-        .iter()
-        .map(|pk| weight_map.get(pk).copied().unwrap_or(1))
-        .collect();
-    let total_weight: u64 = weights.iter().sum();
-    if total_weight == 0 || pubkeys.is_empty() {
-        return pubkeys.iter().map(|pk| (pk.clone(), 0, 0)).collect();
-    }
-    let mut floors: Vec<u64> = weights
-        .iter()
-        .map(|w| ((amount as u128) * (*w as u128) / (total_weight as u128)) as u64)
-        .collect();
-    let allocated: u64 = floors.iter().sum();
-    let remainder = amount.saturating_sub(allocated) as usize;
-    let mut remainders: Vec<(usize, u128)> = weights
+) -> Vec<(String, u64, u64, bool)> {
+    let eligible_indices: Vec<usize> = pubkeys
         .iter()
         .enumerate()
-        .map(|(i, w)| (i, (amount as u128) * (*w as u128) % (total_weight as u128)))
+        .filter(|(_, pk)| eligible_set.contains(*pk))
+        .map(|(i, _)| i)
         .collect();
-    remainders.sort_by_key(|b| std::cmp::Reverse(b.1));
-    for &(i, _) in remainders.iter().take(remainder) {
-        floors[i] += 1;
+    let weights: Vec<u64> = pubkeys
+        .iter()
+        .map(|pk| weight_map.get(pk).copied().unwrap_or(1).max(1))
+        .collect();
+    let eligible_weight: u64 = eligible_indices.iter().map(|&i| weights[i]).sum();
+
+    let mut amounts = vec![0u64; pubkeys.len()];
+    if eligible_weight > 0 && !eligible_indices.is_empty() {
+        let mut allocated = 0u64;
+        let mut remainders: Vec<(usize, u128)> = Vec::with_capacity(eligible_indices.len());
+        for &i in &eligible_indices {
+            let num = (amount as u128) * (weights[i] as u128);
+            let floor = (num / (eligible_weight as u128)) as u64;
+            amounts[i] = floor;
+            allocated += floor;
+            remainders.push((i, num % (eligible_weight as u128)));
+        }
+        let remainder = amount.saturating_sub(allocated) as usize;
+        remainders.sort_by_key(|b| std::cmp::Reverse(b.1));
+        for &(i, _) in remainders.iter().take(remainder) {
+            amounts[i] += 1;
+        }
     }
+
     pubkeys
         .iter()
         .enumerate()
-        .map(|(i, pk)| (pk.clone(), weights[i], floors[i]))
+        .map(|(i, pk)| (pk.clone(), weights[i], amounts[i], eligible_set.contains(pk)))
         .collect()
 }
 
@@ -210,6 +168,12 @@ pub fn ZapDistribution(
     zap_splits: Vec<(String, String, u32)>,
     /// Repository event ID for NIP-57 zap receipt tags
     repo_event_id: String,
+    /// Optional repository NIP-34 coordinate (`30617:<pk>:<d>`) for `a` tag
+    #[props(default)]
+    repo_coordinate: Option<String>,
+    /// Optional repository relays for NIP-57 receipt routing
+    #[props(default)]
+    repo_relays: Vec<String>,
     /// Close callback
     on_close: EventHandler<()>,
 ) -> Element {
@@ -222,15 +186,11 @@ pub fn ZapDistribution(
     let mut send_progress = use_signal(|| 0usize);
     let mut send_total = use_signal(|| 0usize);
     let mut timed_out_pubkeys = use_signal(HashSet::<String>::new);
-    let mut persisted_send_pubkeys = use_signal(Vec::<String>::new);
-    let mut persisted_send_total = use_signal(|| 0u64);
-    let mut persisted_sendable_amounts = use_signal(std::collections::HashMap::<String, u64>::new);
-    let mut persisted_send_split_signature = use_signal(Vec::<(String, u64)>::new);
 
     // Deduplicate zap_splits by pubkey, summing weights for duplicates
     let deduped_splits = use_memo(use_reactive((&zap_splits,), |(splits,)| {
         let mut deduped = Vec::<(String, u64)>::new();
-        let mut indices = std::collections::HashMap::<String, usize>::new();
+        let mut indices = HashMap::<String, usize>::new();
         for (pk, _, w) in splits {
             if let Some(idx) = indices.get(&pk).copied() {
                 deduped[idx].1 = deduped[idx].1.saturating_add(w as u64);
@@ -241,65 +201,22 @@ pub fn ZapDistribution(
         }
         deduped
     }));
-    let initial_defaults = deduped_splits
+
+    let initial_defaults: Vec<String> = deduped_splits
         .read()
         .iter()
         .map(|(pk, _)| pk.clone())
-        .collect::<Vec<String>>();
+        .collect();
+    let selected_pubkeys = use_signal(|| initial_defaults);
 
-    // Manage selected pubkeys for the user picker
-    let mut selected_pubkeys = use_signal(|| initial_defaults.clone());
-    let mut last_auto_synced_defaults = use_signal(|| initial_defaults.clone());
-    // Merge auto-synced defaults into `selected_pubkeys` while preserving user edits.
-    // If `selected_pubkeys` still matches `last_auto_synced_defaults`, replace it with
-    // `deduped_splits`. Otherwise preserve user removals and additions, then merge in any
-    // new defaults. The early return when `is_sending` is true avoids races with send-time
-    // state updates.
+    // Queue reactive profile fetches for all selected recipients
     use_effect(move || {
-        if *is_sending.read() {
-            return;
-        }
-        let new_defaults = deduped_splits
-            .read()
-            .iter()
-            .map(|(pk, _)| pk.clone())
-            .collect::<Vec<String>>();
-        let previous_defaults = last_auto_synced_defaults.read().clone();
-        let current_selection = selected_pubkeys.read().clone();
-        let merged = if current_selection == previous_defaults {
-            new_defaults.clone()
-        } else {
-            let user_removed = previous_defaults
-                .iter()
-                .filter(|pk| !current_selection.contains(pk))
-                .cloned()
-                .collect::<Vec<_>>();
-            let user_added = current_selection
-                .iter()
-                .filter(|pk| !previous_defaults.contains(pk))
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut merged = new_defaults
-                .iter()
-                .filter(|pk| !user_removed.contains(pk))
-                .cloned()
-                .collect::<Vec<_>>();
-            for pk in user_added {
-                if !merged.contains(&pk) {
-                    merged.push(pk);
-                }
-            }
-            merged
-        };
-        if previous_defaults != new_defaults {
-            last_auto_synced_defaults.set(new_defaults);
-        }
-        if current_selection != merged {
-            selected_pubkeys.set(merged);
+        for pk in selected_pubkeys.read().iter() {
+            queue_profile_request(pk.clone());
         }
     });
 
-    // Recalculate when amount or selection changes
+    // Reactively recalculate allocations when amount, selection, OR loaded profiles change
     use_effect(move || {
         if *is_sending.read() {
             return;
@@ -307,79 +224,44 @@ pub fn ZapDistribution(
         let amount = *total_amount.read();
         let pubkeys = selected_pubkeys.read().clone();
         let split_signature = deduped_splits.read().clone();
-        let weight_map: std::collections::HashMap<String, u64> =
-            split_signature.iter().cloned().collect();
-        let allocations = compute_allocations(&weight_map, &pubkeys, amount);
-        if *persisted_send_split_signature.peek() != split_signature {
-            clear_persisted_send_state_if_needed(
-                persisted_send_pubkeys,
-                persisted_send_total,
-                persisted_sendable_amounts,
-                persisted_send_split_signature,
-            );
+        let weight_map: HashMap<String, u64> = split_signature.into_iter().collect();
+
+        let mut eligible_set = HashSet::new();
+        for pk in &pubkeys {
+            let (lud16, lud06) = recipient_lightning_tracked(pk);
+            if lud16.is_some() || lud06.is_some() {
+                eligible_set.insert(pk.clone());
+            }
         }
-        let should_use_persisted_amounts = !persisted_sendable_amounts.peek().is_empty()
-            && *persisted_send_total.peek() == amount
-            && *persisted_send_split_signature.peek() == split_signature
-            && persisted_send_pubkeys.peek().as_slice() == pubkeys.as_slice();
-        let persisted_amounts = if should_use_persisted_amounts {
-            let persisted_snapshot = persisted_sendable_amounts.peek().clone();
-            let persisted_amounts = pubkeys
-                .iter()
-                .map(|pubkey| {
-                    (
-                        pubkey.clone(),
-                        persisted_snapshot.get(pubkey).copied().unwrap_or(0),
-                    )
-                })
-                .collect::<std::collections::HashMap<_, _>>();
-            set_persisted_send_state_if_changed(
-                persisted_send_pubkeys,
-                persisted_send_total,
-                persisted_sendable_amounts,
-                persisted_send_split_signature,
-                PersistedSendState {
-                    split_signature: split_signature.clone(),
-                    pubkeys: pubkeys.clone(),
-                    total: amount,
-                    amounts: persisted_amounts.clone(),
-                },
-            );
-            persisted_amounts
-        } else {
-            clear_persisted_send_state_if_needed(
-                persisted_send_pubkeys,
-                persisted_send_total,
-                persisted_sendable_amounts,
-                persisted_send_split_signature,
-            );
-            std::collections::HashMap::new()
-        };
+
+        let allocations = compute_allocations(&weight_map, &pubkeys, &eligible_set, amount);
         let current = recipients.peek().clone();
         recipients.set(
             allocations
                 .into_iter()
-                .map(|(pk, weight, amt)| {
-                    let amount = persisted_amounts.get(&pk).copied().unwrap_or(amt);
-                    let status = if let Some(existing) = current.iter().find(|r| r.pubkey == pk) {
-                        let should_preserve_timeout = timed_out_pubkeys.peek().contains(&pk)
+                .map(|(pk, weight, amt, has_lightning)| {
+                    let (status, manual_invoice) = if let Some(existing) =
+                        current.iter().find(|r| r.pubkey == pk)
+                    {
+                        let keep_timeout = timed_out_pubkeys.peek().contains(&pk)
                             && matches!(existing.status, PaymentStatus::Timeout(_));
-                        if should_preserve_timeout
-                            || (existing.status != PaymentStatus::Pending
-                                && existing.amount == amount)
+                        if keep_timeout
+                            || (existing.status != PaymentStatus::Pending && existing.amount == amt)
                         {
-                            existing.status.clone()
+                            (existing.status.clone(), existing.manual_invoice.clone())
                         } else {
-                            PaymentStatus::Pending
+                            (PaymentStatus::Pending, None)
                         }
                     } else {
-                        PaymentStatus::Pending
+                        (PaymentStatus::Pending, None)
                     };
                     ZapRecipient {
                         pubkey: pk,
                         weight,
-                        amount,
+                        amount: amt,
+                        has_lightning,
                         status,
+                        manual_invoice,
                     }
                 })
                 .collect(),
@@ -387,118 +269,62 @@ pub fn ZapDistribution(
     });
 
     let preset_amounts = [100u64, 500, 1000, 5000, 10000, 50000];
+    let nwc_connected = nwc_store::NWC_CLIENT.read().is_some();
 
+    let repo_coord_for_send = repo_coordinate.clone();
+    let repo_relays_for_send = repo_relays.clone();
     let handle_send = move |_| {
         if *is_sending.peek() {
             return;
         }
         let recips = recipients.read().clone();
         let timed_out = timed_out_pubkeys.peek().clone();
-        let eligible_base: Vec<ZapRecipient> = recips
+        let sendable: Vec<(ZapRecipient, Option<String>, Option<String>)> = recips
             .into_iter()
             .filter(|r| {
-                r.amount > 0
+                r.has_lightning
+                    && r.amount > 0
                     && r.status != PaymentStatus::Success
                     && !matches!(r.status, PaymentStatus::Timeout(_))
                     && !timed_out.contains(&r.pubkey)
             })
+            .filter_map(|r| {
+                let (lud16, lud06) = recipient_lightning_tracked(&r.pubkey);
+                if lud16.is_none() && lud06.is_none() {
+                    None
+                } else {
+                    Some((r, lud16, lud06))
+                }
+            })
             .collect();
-        if eligible_base.is_empty() {
+
+        if sendable.is_empty() {
             toast.warning(
-                "No recipients eligible for sending".to_string(),
+                "No recipients with Lightning addresses are eligible".to_string(),
                 ToastOptions::new(),
             );
             return;
         }
-        let eligible_lightning_map = selected_pubkeys_with_lightning(
-            &eligible_base
-                .iter()
-                .map(|recip| recip.pubkey.clone())
-                .collect::<Vec<_>>(),
-        )
-        .into_iter()
-        .map(|(pubkey, lud16, lud06)| (pubkey, (lud16, lud06)))
-        .collect::<std::collections::HashMap<_, _>>();
-        let modal_pubkeys = eligible_base
-            .iter()
-            .map(|recip| recip.pubkey.clone())
-            .collect::<Vec<_>>();
-        let amount_map = eligible_base
-            .iter()
-            .map(|recip| (recip.pubkey.clone(), recip.amount))
-            .collect::<std::collections::HashMap<_, _>>();
-        let eligible_with_lightning = eligible_base
-            .into_iter()
-            .filter_map(|recip| {
-                eligible_lightning_map
-                    .get(&recip.pubkey)
-                    .cloned()
-                    .map(|(lud16, lud06)| (recip, lud16, lud06))
-            })
-            .collect::<Vec<_>>();
-        if eligible_with_lightning.is_empty() {
-            toast.warning(
-                "No recipients with Lightning addresses were eligible for sending".to_string(),
-                ToastOptions::new(),
-            );
-            return;
-        }
-        let sendable_pubkeys = eligible_with_lightning
-            .iter()
-            .map(|(recip, _, _)| recip.pubkey.clone())
-            .collect::<Vec<_>>();
-        let sendable: Vec<(ZapRecipient, Option<String>, Option<String>)> = eligible_with_lightning
-            .into_iter()
-            .filter_map(|(mut recip, lud16, lud06)| {
-                let amount = amount_map.get(&recip.pubkey).copied().unwrap_or(0);
-                if amount == 0 {
-                    return None;
-                }
-                recip.amount = amount;
-                Some((recip, lud16, lud06))
-            })
-            .collect();
-        {
-            let full_amount_map = sendable_pubkeys
-                .iter()
-                .map(|pubkey| (pubkey.clone(), amount_map.get(pubkey).copied().unwrap_or(0)))
-                .collect::<std::collections::HashMap<_, _>>();
-            set_persisted_send_state_if_changed(
-                persisted_send_pubkeys,
-                persisted_send_total,
-                persisted_sendable_amounts,
-                persisted_send_split_signature,
-                PersistedSendState {
-                    split_signature: deduped_splits.read().clone(),
-                    pubkeys: modal_pubkeys,
-                    total: *total_amount.read(),
-                    amounts: full_amount_map.clone(),
-                },
-            );
-            let mut current = recipients.write();
-            for recip in current.iter_mut() {
-                if let Some(amount) = full_amount_map.get(&recip.pubkey).copied() {
-                    recip.amount = amount;
-                }
-            }
-        }
+
         is_sending.set(true);
         send_progress.set(0);
         send_total.set(sendable.len());
         let repo_event_id = repo_event_id.clone();
+        let repo_coord = repo_coord_for_send.clone();
+        let repo_relays = repo_relays_for_send.clone();
+        let use_nwc = nwc_store::is_connected();
+
         spawn(async move {
             let mut success_count = 0usize;
             let mut fail_count = 0usize;
             for (i, (recip, lud16, lud06)) in sendable.iter().enumerate() {
                 send_progress.set(i + 1);
-                // Update status to sending
                 {
-                    let mut recips = recipients.write();
-                    if let Some(r) = recips.iter_mut().find(|r| r.pubkey == recip.pubkey) {
+                    let mut list = recipients.write();
+                    if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey) {
                         r.status = PaymentStatus::Sending;
                     }
                 }
-                // Race invoice fetch against a 30s timeout
                 let invoice_result = match select(
                     Box::pin(create_repo_zap_invoice(
                         &recip.pubkey,
@@ -506,13 +332,15 @@ pub fn ZapDistribution(
                         lud06.as_deref(),
                         recip.amount,
                         &repo_event_id,
+                        repo_coord.as_deref(),
+                        &repo_relays,
                     )),
                     Box::pin(crate::platform::timer::sleep_ms(30_000)),
                 )
                 .await
                 {
                     Either::Left((Ok(inv), _)) => Ok(inv),
-                    Either::Left((Err(e), _)) => Err(PaymentStatus::Failed(e.to_string())),
+                    Either::Left((Err(e), _)) => Err(PaymentStatus::Failed(e)),
                     Either::Right(_) => {
                         timed_out_pubkeys.write().insert(recip.pubkey.clone());
                         Err(PaymentStatus::Timeout(
@@ -522,10 +350,6 @@ pub fn ZapDistribution(
                 };
                 match invoice_result {
                     Ok((invoice, zap_request_json)) => {
-                        // The invoice came from the recipient's LNURL server:
-                        // pay only if it is mainnet, unexpired, for exactly
-                        // this recipient's split, and bound to the zap
-                        // request we signed.
                         let check = recip
                             .amount
                             .checked_mul(1000)
@@ -541,17 +365,23 @@ pub fn ZapDistribution(
                                 .map(|_| ())
                             });
                         if let Err(e) = check {
-                            log::warn!("Refusing to pay invoice for {}: {}", recip.pubkey, e);
                             fail_count += 1;
-                            let mut recips = recipients.write();
-                            if let Some(r) = recips.iter_mut().find(|r| r.pubkey == recip.pubkey) {
-                                r.status = PaymentStatus::Failed(format!("Refusing to pay: {}", e));
+                            let mut list = recipients.write();
+                            if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey) {
+                                r.status = PaymentStatus::Failed(format!("Refusing to pay: {e}"));
                             }
                             continue;
                         }
-                        // Race verified payment against a 30s timeout; on timeout,
-                        // still verify via `lookup_invoice` so a settled payment is
-                        // promoted to Success and an ambiguous one blocks retry.
+                        if !use_nwc {
+                            // Manual invoice fallback when NWC is not connected
+                            success_count += 1;
+                            let mut list = recipients.write();
+                            if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey) {
+                                r.manual_invoice = Some(invoice);
+                                r.status = PaymentStatus::InvoiceReady;
+                            }
+                            continue;
+                        }
                         let outcome = match select(
                             Box::pin(nwc_store::pay_invoice_verified(invoice.clone())),
                             Box::pin(crate::platform::timer::sleep_ms(30_000)),
@@ -570,18 +400,16 @@ pub fn ZapDistribution(
                         match outcome {
                             nwc_store::NwcPayOutcome::Paid { .. } => {
                                 success_count += 1;
-                                let mut recips = recipients.write();
-                                if let Some(r) =
-                                    recips.iter_mut().find(|r| r.pubkey == recip.pubkey)
+                                let mut list = recipients.write();
+                                if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
                                 {
                                     r.status = PaymentStatus::Success;
                                 }
                             }
                             nwc_store::NwcPayOutcome::Ambiguous(msg) => {
                                 fail_count += 1;
-                                let mut recips = recipients.write();
-                                if let Some(r) =
-                                    recips.iter_mut().find(|r| r.pubkey == recip.pubkey)
+                                let mut list = recipients.write();
+                                if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
                                 {
                                     r.status = PaymentStatus::Timeout(msg);
                                 }
@@ -589,9 +417,8 @@ pub fn ZapDistribution(
                             }
                             nwc_store::NwcPayOutcome::Failed(e) => {
                                 fail_count += 1;
-                                let mut recips = recipients.write();
-                                if let Some(r) =
-                                    recips.iter_mut().find(|r| r.pubkey == recip.pubkey)
+                                let mut list = recipients.write();
+                                if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey)
                                 {
                                     r.status = PaymentStatus::Failed(e);
                                 }
@@ -600,29 +427,36 @@ pub fn ZapDistribution(
                     }
                     Err(status) => {
                         fail_count += 1;
-                        let mut recips = recipients.write();
-                        if let Some(r) = recips.iter_mut().find(|r| r.pubkey == recip.pubkey) {
+                        let mut list = recipients.write();
+                        if let Some(r) = list.iter_mut().find(|r| r.pubkey == recip.pubkey) {
                             r.status = status;
                         }
                     }
                 }
             }
             is_sending.set(false);
-            if fail_count == 0 {
+            if !use_nwc {
+                if success_count > 0 {
+                    toast.success(
+                        format!("Generated {success_count} Lightning invoice(s) — copy to pay"),
+                        ToastOptions::new(),
+                    );
+                }
+            } else if fail_count == 0 {
                 toast.success(
-                    format!("Zapped {} recipients!", success_count),
+                    format!("Zapped {success_count} recipients!"),
                     ToastOptions::new(),
                 );
             } else {
                 toast.warning(
-                    format!("{} sent, {} failed", success_count, fail_count),
+                    format!("{success_count} sent, {fail_count} failed"),
                     ToastOptions::new(),
                 );
             }
         });
     };
 
-    let nwc_connected = nwc_store::NWC_CLIENT.read().is_some();
+    let any_eligible = recipients.read().iter().any(|r| r.has_lightning);
 
     rsx! {
         Modal {
@@ -632,14 +466,9 @@ pub fn ZapDistribution(
             on_close: Some(EventHandler::new(move |_| {
                 if !*is_sending.peek() {
                     timed_out_pubkeys.set(HashSet::new());
-                    persisted_send_pubkeys.set(Vec::new());
-                    persisted_send_total.set(0);
-                    persisted_sendable_amounts.set(std::collections::HashMap::new());
-                    persisted_send_split_signature.set(Vec::new());
                     on_close.call(());
                 }
             })),
-            // Header
             div { class: "p-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-lg font-semibold", "Distribute Zaps" }
                 button {
@@ -650,10 +479,6 @@ pub fn ZapDistribution(
                     onclick: move |_| {
                         if !*is_sending.peek() {
                             timed_out_pubkeys.set(HashSet::new());
-                            persisted_send_pubkeys.set(Vec::new());
-                            persisted_send_total.set(0);
-                            persisted_sendable_amounts.set(std::collections::HashMap::new());
-                            persisted_send_split_signature.set(Vec::new());
                             on_close.call(());
                         }
                     },
@@ -662,10 +487,9 @@ pub fn ZapDistribution(
             }
 
             div { class: "p-4 space-y-4",
-                // NWC connection warning
                 if !nwc_connected {
-                    div { class: "p-3 rounded-lg bg-orange-500/10 border border-orange-500/20 text-sm text-orange-500",
-                        "Connect a Nostr Wallet (NWC) in Settings to send zaps."
+                    div { class: "p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-sm text-amber-700 dark:text-amber-400",
+                        "No NWC wallet connected — generating BOLT11 invoices you can copy and pay with any Lightning wallet."
                     }
                 }
 
@@ -707,9 +531,10 @@ pub fn ZapDistribution(
                             let val = e.value();
                             custom_amount.set(val.clone());
                             if let Ok(n) = val.parse::<u64>()
-                                && n > 0 {
-                                    total_amount.set(n);
-                                }
+                                && n > 0
+                            {
+                                total_amount.set(n);
+                            }
                         },
                     }
                 }
@@ -720,70 +545,76 @@ pub fn ZapDistribution(
                     div { class: "space-y-2",
                         for recip in recipients.read().iter() {
                             {
-                                let status_class = match &recip.status {
-                                    PaymentStatus::Pending => "",
-                                    PaymentStatus::Sending => "opacity-70",
-                                    PaymentStatus::Success => "",
-                                    PaymentStatus::Failed(_) => "",
-                                    PaymentStatus::Timeout(_) => "",
-                                };
-                                let profile = crate::stores::profiles::get_cached_profile_tracked(&recip.pubkey);
+                                let profile = get_cached_profile_tracked(&recip.pubkey);
                                 let display_name = profile
                                     .as_ref()
                                     .and_then(|p| p.resolved_name())
-                                    .unwrap_or_else(|| truncate_pubkey(&recip.pubkey));
-                                let has_lightning = selected_pubkeys_with_lightning(
-                                        std::slice::from_ref(&recip.pubkey),
-                                    )
-                                    .into_iter()
-                                    .next()
-                                    .is_some();
+                                    .unwrap_or_else(|| format_npub_short(&recip.pubkey));
                                 let pic = profile.as_ref().and_then(|p| p.picture.clone());
+                                let invoice_opt = recip.manual_invoice.clone();
                                 rsx! {
                                     div {
                                         key: "{recip.pubkey}",
-                                        class: "flex items-center gap-3 p-2 bg-muted rounded-lg {status_class}",
-                                        // Avatar
-                                        if let Some(ref pic_url) = pic.as_ref().filter(|u| is_valid_http_url(u)) {
-                                            img {
-                                                src: "{pic_url}",
-                                                class: "w-8 h-8 rounded-full shrink-0",
-                                                alt: "{display_name}",
-                                                loading: "lazy",
+                                        class: "p-2.5 bg-muted rounded-lg space-y-2",
+                                        div { class: "flex items-center gap-3",
+                                            UserAvatar {
+                                                picture: pic,
+                                                name: display_name.clone(),
+                                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                                author_pubkey: Some(recip.pubkey.clone()),
                                             }
-                                        } else {
-                                            div { class: "w-8 h-8 rounded-full bg-accent flex items-center justify-center text-xs font-bold shrink-0",
-                                                {truncate_pubkey(&recip.pubkey)}
-                                            }
-                                        }
-                                        // Name + weight
-                                        div { class: "flex-1 min-w-0",
-                                            div { class: "text-sm font-medium truncate", "{display_name}" }
-                                            div { class: "text-xs text-muted-foreground",
-                                                if has_lightning {
-                                                    "Weight: {recip.weight} · {recip.amount} sats"
-                                                } else {
-                                                    "No Lightning address"
+                                            div { class: "flex-1 min-w-0",
+                                                div { class: "text-sm font-medium truncate", "{display_name}" }
+                                                div { class: "text-xs text-muted-foreground",
+                                                    if recip.has_lightning {
+                                                        "Weight: {recip.weight} · {recip.amount} sats"
+                                                    } else {
+                                                        "No Lightning address (share redistributed)"
+                                                    }
                                                 }
                                             }
+                                            match &recip.status {
+                                                PaymentStatus::Pending => rsx! {
+                                                    span { class: "text-xs text-muted-foreground font-mono", "{recip.amount} sats" }
+                                                },
+                                                PaymentStatus::Sending => rsx! {
+                                                    span { class: "text-xs text-amber-600 dark:text-amber-400 animate-pulse", "Working..." }
+                                                },
+                                                PaymentStatus::InvoiceReady => rsx! {
+                                                    span { class: "text-xs text-primary font-medium", "Invoice ready" }
+                                                },
+                                                PaymentStatus::Success => rsx! {
+                                                    crate::components::icons::CheckIcon { class: "w-5 h-5 text-emerald-500".to_string() }
+                                                },
+                                                PaymentStatus::Failed(msg) => rsx! {
+                                                    span { class: "text-xs text-destructive", title: "{msg}", "Failed" }
+                                                },
+                                                PaymentStatus::Timeout(msg) => rsx! {
+                                                    span { class: "text-xs text-amber-600 dark:text-amber-400", title: "{msg}", "Timed out" }
+                                                },
+                                            }
                                         }
-                                        // Status indicator
-                                        match &recip.status {
-                                            PaymentStatus::Pending => rsx! {
-                                                span { class: "text-xs text-muted-foreground", "{recip.amount} sats" }
-                                            },
-                                            PaymentStatus::Sending => rsx! {
-                                                span { class: "text-xs text-yellow-500 animate-pulse", "Sending..." }
-                                            },
-                                            PaymentStatus::Success => rsx! {
-                                                crate::components::icons::CheckIcon { class: "w-5 h-5 text-green-500".to_string() }
-                                            },
-                                            PaymentStatus::Failed(msg) => rsx! {
-                                                span { class: "text-xs text-destructive", title: "{msg}", "Failed" }
-                                            },
-                                            PaymentStatus::Timeout(msg) => rsx! {
-                                                span { class: "text-xs text-orange-500", title: "{msg}", "Timed out" }
-                                            },
+                                        if let Some(inv) = invoice_opt {
+                                            div { class: "flex items-center gap-2 bg-background rounded p-2 border border-border",
+                                                code { class: "text-xs font-mono truncate flex-1", "{inv}" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2 py-1 text-xs bg-primary text-primary-foreground rounded hover:opacity-90 shrink-0",
+                                                    onclick: {
+                                                        let inv_copy = inv.clone();
+                                                        move |_| {
+                                                            let t = toast;
+                                                            let s = inv_copy.clone();
+                                                            spawn(async move {
+                                                                if crate::platform::clipboard::copy_to_clipboard(&s).await.is_ok() {
+                                                                    t.success("Invoice copied".to_string(), ToastOptions::new());
+                                                                }
+                                                            });
+                                                        }
+                                                    },
+                                                    "Copy"
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -800,8 +631,6 @@ pub fn ZapDistribution(
                         placeholder: "Search or paste npub...".to_string(),
                         max_selections: 0,
                         disabled: *is_sending.read(),
-                        // NostrUserPicker mutates `selected_pubkeys` signal directly;
-                        // the use_effect above reacts to changes. on_change is a no-op placeholder.
                         on_change: move |_new: Vec<String>| {},
                     }
                 }
@@ -811,20 +640,24 @@ pub fn ZapDistribution(
                     button {
                         class: "w-full py-2.5 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
                         r#type: "button",
-                        disabled: !nwc_connected || *is_sending.read() || recipients.read().is_empty(),
+                        disabled: !any_eligible || *is_sending.read() || recipients.read().is_empty(),
                         onclick: handle_send,
                         if *is_sending.read() {
-                            "Sending {send_progress}/{send_total}..."
-                        } else {
+                            if nwc_connected {
+                                "Sending {send_progress}/{send_total}..."
+                            } else {
+                                "Preparing {send_progress}/{send_total}..."
+                            }
+                        } else if nwc_connected {
                             "Zap {total_amount} sats"
+                        } else {
+                            "Generate Invoices ({total_amount} sats)"
                         }
                     }
                 }
-                if !selected_pubkeys.read().is_empty()
-                    && selected_pubkeys_with_lightning(&selected_pubkeys.read()).is_empty()
-                {
+                if !selected_pubkeys.read().is_empty() && !any_eligible {
                     p { class: "text-xs text-muted-foreground",
-                        "No selected recipients have Lightning addresses."
+                        "No selected recipients have Lightning addresses yet."
                     }
                 }
             }

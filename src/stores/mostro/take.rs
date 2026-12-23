@@ -15,7 +15,9 @@ use nostr::nips::nip19::ToBech32;
 use nostr::prelude::*;
 use uuid::Uuid;
 
-use super::client::{ensure_node_relays_connected, resolve_effective_pow, send_mostro_message};
+use super::client::{
+    ensure_node_relays_connected, resolve_effective_pow_for_action, send_mostro_message,
+};
 use super::flow;
 use super::helpers::parse_node_pubkey;
 use super::keys;
@@ -91,35 +93,6 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
             req.order.order_id
         ));
     }
-    if let Some(ref inv) = req.buyer_invoice
-        && let Err(e) = flow::validate_invoice(inv) {
-            return Err(format!("Invalid buyer invoice: {e}"));
-        }
-
-    // Bug #5 fix: if YADIO_RATES is empty (cold start / offline), attempt a
-    // sync refresh before checking. If still empty after refresh, warn but
-    // proceed — the daemon will reject if truly unsupported. Previously
-    // the check was skipped entirely when YADIO_RATES was empty, allowing
-    // potentially-unsupported-currency takes through silently.
-    if crate::services::payments::yadio::YADIO_RATES().is_empty() {
-        log::info!("mostro: YADIO_RATES empty at take time, refreshing...");
-        let _ = crate::services::payments::yadio::fetch_yadio_rates().await;
-    }
-    if !crate::services::payments::yadio::is_currency_supported(&req.order.currency)
-        && !crate::services::payments::yadio::YADIO_RATES().is_empty()
-    {
-        return Err(format!(
-            "Currency {} is not supported by the exchange rate source. \
-             The daemon may reject this order.",
-            req.order.currency
-        ));
-    } else if crate::services::payments::yadio::YADIO_RATES().is_empty() {
-        log::warn!(
-            "mostro: YADIO_RATES still empty after refresh; skipping \
-             currency check for {}",
-            req.order.currency
-        );
-    }
 
     let node = node_config::try_get()
         .ok_or_else(|| "Mostro node not configured. Visit /settings/mostro to pick a daemon.".to_string())?;
@@ -137,6 +110,110 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         }
         None => node,
     };
+
+    // Pre-flight daemon protocol & maintenance guards BEFORE allocating a trade index.
+    if node.is_legacy_v1() {
+        return Err(
+            "This daemon only supports legacy protocol v1 (NIP-59). Switch to a protocol v2 daemon."
+                .to_string(),
+        );
+    }
+    if node.maintenance_mode {
+        return Err(
+            "This daemon is currently in maintenance mode and is not accepting new takes."
+                .to_string(),
+        );
+    }
+
+    // Estimate expected sats (fixed-price or range/market with premium) BEFORE
+    // validating the buyer's optional invoice and allocating a trade index.
+    // Matches `mostro/src/util.rs:83-90`: positive premium reduces sats (`1 - prem/100`).
+    let premium_factor = 1.0 - req.order.premium.unwrap_or(0.0) / 100.0;
+    let fiat_for_quote = req.fiat_amount_override.or(match req.order.fiat_amount {
+        crate::utils::nip69::FiatAmount::Fixed(v) if v > 0.0 => Some(v),
+        _ => None,
+    });
+    let sats_from_override = req
+        .fiat_amount_override
+        .and_then(|f| {
+            crate::services::btc_price::get_btc_price(&req.order.currency).map(|btc_price| {
+                let raw = (f / btc_price) * 100_000_000.0 * premium_factor;
+                if raw.is_finite() && raw > 0.0 {
+                    Some((raw.round() as u64).min(i64::MAX as u64) as i64)
+                } else {
+                    None
+                }
+            })?
+        });
+    let expected_sats_for_validation: Option<u64> = if let Some(s) = sats_from_override
+        && s > 0
+    {
+        Some(s as u64)
+    } else if req.order.amount_sats > 0 {
+        Some(req.order.amount_sats)
+    } else {
+        fiat_for_quote.and_then(|f| {
+            crate::services::btc_price::get_btc_price(&req.order.currency).and_then(|btc_price| {
+                let raw = (f / btc_price) * 100_000_000.0 * premium_factor;
+                if raw.is_finite() && raw > 0.0 {
+                    Some(raw.round() as u64)
+                } else {
+                    None
+                }
+            })
+        })
+    };
+
+    let is_cashu_order = req.order.layer == crate::utils::nip69::Layer::Cashu
+        || req.order.cashu_mint_url.is_some()
+        || node.is_cashu_escrow();
+    let effective_buyer_invoice = if is_cashu_order {
+        None
+    } else {
+        req.buyer_invoice.clone()
+    };
+    if let Some(ref inv) = effective_buyer_invoice
+        && let Err(e) = flow::validate_invoice_with_amount(inv, expected_sats_for_validation)
+    {
+        return Err(format!("Invalid buyer invoice: {e}"));
+    }
+
+    // Currency check: fixed-price orders (amount_sats > 0) do not depend on
+    // Yadio at all; for market-price orders accept any currency backed by
+    // fresh daemon MOSTRO_RATES, daemon fiat_currencies_accepted, or Yadio.
+    let is_fixed_price = req.order.amount_sats > 0 && req.fiat_amount_override.is_none();
+    let daemon_accepts_currency = !node.fiat_currencies_accepted.is_empty()
+        && node
+            .fiat_currencies_accepted
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&req.order.currency));
+    let has_any_price_quote =
+        crate::services::btc_price::get_btc_price(&req.order.currency).is_some();
+    if !is_fixed_price && !daemon_accepts_currency && !has_any_price_quote {
+        if crate::services::payments::yadio::YADIO_RATES().is_empty() {
+            let _ = crate::services::payments::yadio::fetch_yadio_rates().await;
+        }
+        if !crate::services::payments::yadio::is_currency_supported(&req.order.currency)
+            && !crate::services::payments::yadio::YADIO_RATES().is_empty()
+            && crate::services::btc_price::get_btc_price(&req.order.currency).is_none()
+        {
+            return Err(format!(
+                "Currency {} is not supported by the active daemon or available exchange rate feeds.",
+                req.order.currency
+            ));
+        }
+    }
+
+    // Record passively so if the daemon responds with `CantDo::InvalidTradeIndex`,
+    // `use_mostro_session` activates a 1-click retry after `LastTradeIndex` syncs.
+    super::pending_retry::record_attempt(
+        super::pending_retry::PendingRetryIntent::TakeOrder {
+            order: Box::new(req.order.clone()),
+            fiat_amount_override: req.fiat_amount_override,
+            buyer_invoice: req.buyer_invoice.clone(),
+        },
+        node.pubkey.clone(),
+    );
 
     // 2. Resolve order_id and enforce self-take guard BEFORE allocating a
     // monotonic trade index so rejected takes never burn an index.
@@ -162,50 +239,44 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         return Err("You can't take your own order.".to_string());
     }
 
-    // 3. Atomically allocate trade keys under the trade-index lock.
+    // 3. Atomically allocate trade keys & snapshot privacy_mode under the lock.
     keys::init();
-    let k = keys::try_get().ok_or_else(|| "Mostro keys not initialized".to_string())?;
-    let (trade_keys, trade_index) = keys::allocate_next_protocol_trade_keys()
-        .map_err(|e| format!("failed to derive trade key: {e}"))?;
+    let (trade_keys, trade_index_u32, is_privacy_trade) =
+        keys::allocate_next_protocol_trade_keys_with_mode()
+            .map_err(|e| format!("failed to derive trade key: {e}"))?;
+    let trade_index = Some(trade_index_u32);
     let trade_pubkey = trade_keys.public_key().to_hex();
+    let wire_trade_index = trade_index_u32;
 
     // 4. Build the wire message
     let kind_str = req.order.order_type.as_str();
 
-    let sats_from_override = req
-        .fiat_amount_override
-        .and_then(|f| crate::services::btc_price::fiat_to_sats(f, &req.order.currency))
-        .map(|s| s.min(i64::MAX as u64) as i64);
-
     // The PaymentRequest's third field is the **fiat amount** for range
     // orders (partial take), or `None` to let the daemon compute sats.
-    // We must NOT pass sats here — see `mostro-cli/src/cli/take_order.rs:22-43`
-    // for the reference: it sends `None` unless the user passed a fiat
-    // amount for a range-order partial take.
-    let range_fiat_amount = req.fiat_amount_override.map(|f| f as i64);
+    let range_fiat_amount = req.fiat_amount_override.map(|f| f.round() as i64);
 
     let (message, sent_action) = match req.order.order_type {
         crate::utils::nip69::OrderType::Sell => {
             let m = flow::take_sell(
-                &k,
+                is_privacy_trade,
                 order_uuid,
-                k.trade_index.saturating_sub(1),
-                req.buyer_invoice.clone(),
+                wire_trade_index,
+                effective_buyer_invoice,
                 range_fiat_amount,
             );
             (m, Action::TakeSell)
         }
         crate::utils::nip69::OrderType::Buy => {
             let m = flow::take_buy(
-                &k,
+                is_privacy_trade,
                 order_uuid,
-                k.trade_index.saturating_sub(1),
+                wire_trade_index,
                 range_fiat_amount,
             );
             (m, Action::TakeBuy)
         }
     };
-    drop(k);
+    let sent_request_id = message.get_inner_message_kind().request_id;
 
     // 5. Persist a new trade record
     let role = TradeRole::Taker;
@@ -242,9 +313,16 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         req.order.payment_methods.clone(),
         trade_index,
     );
-    // Stash the trade pubkey we used on the record so we can derive the
-    // SharedKey for chat later.
+    // Stash the trade pubkey, request_id, and privacy flag on the record.
     trade.my_trade_pubkey = Some(trade_pubkey.clone());
+    trade.last_request_id = sent_request_id;
+    trade.privacy_mode = is_privacy_trade;
+    trade.daemon_pubkey = node.pubkey.clone();
+    trade.cashu_mint_url = req
+        .order
+        .cashu_mint_url
+        .clone()
+        .or_else(|| if is_cashu_order { node.all_cashu_mint_urls().into_iter().next() } else { None });
     if let crate::utils::nip69::FiatAmount::Range { min, max } = &req.order.fiat_amount {
         trade.min_fiat = Some(*min);
         trade.max_fiat = Some(*max);
@@ -258,22 +336,23 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
             role: TradeRole::Taker,
             kind: kind_str.to_string(),
             trade_index,
+            privacy_mode: is_privacy_trade,
             my_trade_pubkey: Some(trade_pubkey.clone()),
             daemon_pubkey: node.pubkey.clone(),
             created_at: crate::platform::timestamp::now_secs() as i64,
-            confirmed: true,
+            confirmed: false,
         },
     );
     let _ = trade_store::publish().await;
 
-    // 6. Ensure relays + wrap + send
+    // 6. Ensure relays + wrap + send (in Full Privacy mode, identity == trade_keys!)
     let identity_keys = {
         let k2 = keys::try_get().ok_or_else(|| "Mostro keys vanished mid-flight".to_string())?;
-        k2.identity_keys.clone()
+        k2.signing_identity_keys(&trade_keys, is_privacy_trade).clone()
     };
     ensure_node_relays_connected().await;
     let node_pubkey = parse_node_pubkey(&node.pubkey)?;
-    let pow = resolve_effective_pow(&node, node_pubkey).await;
+    let pow = resolve_effective_pow_for_action(&node, node_pubkey, &sent_action).await;
     if let Err(e) = send_mostro_message(
         &message,
         &identity_keys,
@@ -285,6 +364,7 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     .await
     {
         trade_store::remove(&stable_id);
+        crate::stores::mostro::creation_ledger::remove_by_order_id(&stable_id);
         let _ = trade_store::publish().await;
         return Err(e);
     }
@@ -319,7 +399,10 @@ async fn auto_config_from_source(
 ) -> Option<(MostroNodeConfig, bool)> {
     let source_str = order.source.as_deref()?;
     let parsed = parse_source_tag(source_str)?;
-    let is_same = parsed.mostro_pubkey.to_hex() == current.pubkey;
+    let is_same = parsed
+        .mostro_pubkey
+        .to_hex()
+        .eq_ignore_ascii_case(&current.pubkey);
     if is_same {
         return Some((current.clone(), false));
     }
@@ -366,7 +449,11 @@ pub fn check_source_tag_daemon_switch(
         Some(p) => p,
         None => return Ok(None),
     };
-    if parsed.mostro_pubkey.to_hex() == current.pubkey {
+    if parsed
+        .mostro_pubkey
+        .to_hex()
+        .eq_ignore_ascii_case(&current.pubkey)
+    {
         return Ok(None);
     }
     let new_cfg = MostroNodeConfig::new(
@@ -412,6 +499,9 @@ mod tests {
             bond: None,
             expires_at: None,
             expiration: None,
+            published_at: None,
+            cashu_mint_url: None,
+            instance_name: None,
         }
     }
 

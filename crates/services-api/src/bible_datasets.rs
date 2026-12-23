@@ -417,6 +417,43 @@ pub fn active_verse_for_time(timings: &[f64], current_time_secs: f64) -> Option<
     }
 }
 
+/// Given chapter verse start times in chapter verse order (`timings[i]` matches
+/// `verse_numbers[i]`) and the audio player's current playback position in seconds,
+/// return the active verse number. Falls back to 1-based indexing if `verse_numbers`
+/// is empty or shorter than `timings`.
+pub fn active_verse_for_time_with_numbers(
+    timings: &[f64],
+    verse_numbers: &[u32],
+    current_time_secs: f64,
+) -> Option<u32> {
+    if timings.is_empty() || current_time_secs < 0.0 {
+        return None;
+    }
+    let started = timings.partition_point(|&start| start <= current_time_secs + 0.05);
+    if started == 0 {
+        return None;
+    }
+    let idx = started - 1;
+    verse_numbers.get(idx).copied().or(Some(started as u32))
+}
+
+/// Resolve the audio start timestamp (seconds) for a specific verse number using
+/// the chapter's actual ordered verse numbers (handling chapters with omitted verses).
+pub fn start_time_for_verse(
+    timings: &[f64],
+    verse_numbers: &[u32],
+    verse_num: u32,
+) -> Option<f64> {
+    if let Some(pos) = verse_numbers.iter().position(|&v| v == verse_num)
+        && let Some(&start) = timings.get(pos)
+    {
+        return Some(start);
+    }
+    verse_num
+        .checked_sub(1)
+        .and_then(|idx| timings.get(idx as usize).copied())
+}
+
 // ── Berean Interlinear (`bsb-interlinear`) ─────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -922,6 +959,18 @@ mod tests {
         assert_eq!(active_verse_for_time(&timings, 5.19), Some(2));
         assert_eq!(active_verse_for_time(&timings, 9.0), Some(2));
         assert_eq!(active_verse_for_time(&timings, 20.0), Some(4));
+    }
+
+    #[test]
+    fn chapter_verse_order_handles_omitted_verses() {
+        // E.g. Acts 8 omits verse 37 in some critical-text translations: verses [36, 38, 39]
+        let timings = vec![10.0, 20.0, 30.0];
+        let verse_numbers = vec![36, 38, 39];
+        assert_eq!(active_verse_for_time_with_numbers(&timings, &verse_numbers, 12.0), Some(36));
+        assert_eq!(active_verse_for_time_with_numbers(&timings, &verse_numbers, 22.0), Some(38));
+        assert_eq!(active_verse_for_time_with_numbers(&timings, &verse_numbers, 35.0), Some(39));
+        assert_eq!(start_time_for_verse(&timings, &verse_numbers, 38), Some(20.0));
+        assert_eq!(start_time_for_verse(&timings, &verse_numbers, 39), Some(30.0));
     }
 
     #[test]

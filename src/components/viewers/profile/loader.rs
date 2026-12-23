@@ -1,13 +1,26 @@
-use super::types::{LoadOutcome, MediaSubTab, ProfileTab, ZapSubTab, dedupe_articles_by_address};
-use crate::stores::{edit_cache, nostr_client};
+use super::types::{
+    dedupe_articles_by_address, LoadOutcome, MediaSubTab, ProfilePacksData, ProfileRelaysData,
+    ProfileTab, ZapSubTab,
+};
+use crate::platform::timestamp::now_secs;
+use crate::stores::stories_store::{self, StoryGroup, StoryPost};
+use crate::stores::{auth_store, edit_cache, nostr_client, packs_store, profiles};
 use crate::utils::article_meta::get_published_at;
+use crate::utils::stories as story_wire;
 use crate::utils::video_kinds::{horizontal_kinds, vertical_kinds};
+use nostr::event::{Event as NostrEvent, EventId};
 use nostr_sdk::prelude::*;
-use nostr::event::Event as NostrEvent;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-/// Build a filter for the given tab type
+const MUTUAL_KINDS: [Kind; 4] = [
+    Kind::TextNote,
+    Kind::Comment,
+    Kind::LongFormTextNote,
+    Kind::Custom(9802), // NIP-84 Highlight
+];
+
+/// Build a filter for the given tab type.
 pub fn build_tab_filter(
     public_key: PublicKey,
     tab: &ProfileTab,
@@ -17,15 +30,34 @@ pub fn build_tab_filter(
     let mut filter = match tab {
         ProfileTab::Posts => Filter::new()
             .author(public_key)
-            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Custom(crate::stores::nostr_client::edits::KIND_NOTE_EDIT)])
+            .kinds(vec![
+                Kind::TextNote,
+                Kind::Repost,
+                Kind::GenericRepost,
+                Kind::Comment,
+                Kind::Custom(crate::stores::nostr_client::edits::KIND_NOTE_EDIT),
+            ])
             .limit(limit),
         ProfileTab::Replies => Filter::new()
             .author(public_key)
-            .kind(Kind::TextNote)
+            .kinds(vec![Kind::TextNote, Kind::Comment])
+            .limit(limit),
+        ProfileTab::Mutual => Filter::new()
+            .author(public_key)
+            .kinds(MUTUAL_KINDS.to_vec())
             .limit(limit),
         ProfileTab::Articles => Filter::new()
             .author(public_key)
             .kind(Kind::LongFormTextNote)
+            .limit(limit),
+        ProfileTab::Events => Filter::new()
+            .author(public_key)
+            .kinds(vec![
+                Kind::Custom(nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT),
+                Kind::Custom(nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT),
+                Kind::Custom(nostrblue_protocol::nip52::KIND_CALENDAR),
+                Kind::Custom(nostrblue_protocol::nip52::KIND_AVAILABILITY_TEMPLATE),
+            ])
             .limit(limit),
         ProfileTab::Media(MediaSubTab::Photos) => Filter::new()
             .author(public_key)
@@ -51,35 +83,95 @@ pub fn build_tab_filter(
             .kind(Kind::ZapReceipt)
             .custom_tag(SingleLetterTag::from_char('P').unwrap(), public_key)
             .limit(limit),
+        ProfileTab::Sites => Filter::new()
+            .author(public_key)
+            .kinds(
+                nostrblue_protocol::nsite::DISCOVERABLE_SITE_KINDS
+                    .iter()
+                    .copied()
+                    .map(Kind::from)
+                    .collect::<Vec<_>>(),
+            )
+            .limit(limit),
+        ProfileTab::Packs => Filter::new()
+            .author(public_key)
+            .kinds(vec![
+                Kind::Custom(packs_store::STARTER_PACK_KIND),
+                Kind::FollowSet,
+            ])
+            .limit(limit),
+        ProfileTab::Relays => Filter::new()
+            .author(public_key)
+            .kinds(vec![
+                Kind::RelayList,
+                Kind::InboxRelays,
+                Kind::Custom(crate::stores::media::blossom_store::KIND_USER_BLOSSOM_SERVERS),
+            ])
+            .limit(limit),
     };
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
     }
     filter
 }
-/// Filter and process events based on tab type
+
+/// Returns `true` when an event belongs on the Profile `Posts` tab:
+/// - NIP-18 reposts (`kind 6` and `kind 16`)
+/// - `kind 1` notes that are NOT NIP-10 thread replies (quotes and mentions stay!)
+/// - `kind 1111` NIP-73 topic root posts (not comment replies)
+pub(crate) fn is_profile_post(event: &NostrEvent) -> bool {
+    if crate::utils::repost::is_repost(event) {
+        return true;
+    }
+    match event.kind {
+        Kind::TextNote => !crate::utils::event::is_thread_reply(event),
+        Kind::Comment => {
+            crate::stores::topic_store::is_topic_post(event)
+                && !crate::utils::event::is_thread_reply(event)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when an event belongs on the Profile `Replies` tab:
+/// - `kind 1` NIP-10 thread replies
+/// - `kind 1111` comments / thread replies (excluding standalone NIP-73 topic roots)
+pub(crate) fn is_profile_reply(event: &NostrEvent) -> bool {
+    if crate::utils::repost::is_repost(event) {
+        return false;
+    }
+    match event.kind {
+        Kind::TextNote => crate::utils::event::is_thread_reply(event),
+        Kind::Comment => {
+            !(crate::stores::topic_store::is_topic_post(event)
+                && !crate::utils::event::is_thread_reply(event))
+        }
+        _ => false,
+    }
+}
+
+/// Filter and process events based on tab type.
 pub fn process_tab_events(events: Vec<NostrEvent>, tab: &ProfileTab) -> Vec<NostrEvent> {
     match tab {
         ProfileTab::Posts => {
             let edit_kind = Kind::Custom(crate::stores::nostr_client::edits::KIND_NOTE_EDIT);
-            let (edits, display): (Vec<_>, Vec<_>) = events.into_iter().partition(|e| e.kind == edit_kind);
+            let (edits, display): (Vec<_>, Vec<_>) =
+                events.into_iter().partition(|e| e.kind == edit_kind);
             if !edits.is_empty() {
-                let event_map: HashMap<String, NostrEvent> = display.iter().map(|e| (e.id.to_hex(), e.clone())).collect();
+                let event_map: HashMap<String, NostrEvent> = display
+                    .iter()
+                    .map(|e| (e.id.to_hex(), e.clone()))
+                    .collect();
                 edit_cache::apply_edits_to_event_map(&edits, &event_map);
             }
-            display.into_iter().filter(|e| {
-                if e.kind == Kind::Repost {
-                    return true;
-                }
-                e.tags.event_ids().next().is_none()
-            }).collect()
+            display.into_iter().filter(is_profile_post).collect()
         }
-        ProfileTab::Replies => events
-            .into_iter()
-            .filter(|e| e.kind != Kind::Repost && e.tags.event_ids().next().is_some())
-            .collect(),
-        ProfileTab::Articles => dedupe_articles_by_address(events),
-        // Stories live in the rail, never in these grids.
+        ProfileTab::Replies => events.into_iter().filter(is_profile_reply).collect(),
+        ProfileTab::Articles | ProfileTab::Events | ProfileTab::Sites => {
+            dedupe_articles_by_address(events)
+        }
+        // Active 24h stories render in the Living Hero Avatar + Photos Story
+        // Frames strip, never duplicated inside the permanent photo/vert grids.
         ProfileTab::Media(MediaSubTab::Photos) | ProfileTab::Media(MediaSubTab::Verts) => {
             let mut events = events;
             crate::utils::stories::without_stories(&mut events);
@@ -89,6 +181,41 @@ pub fn process_tab_events(events: Vec<NostrEvent>, tab: &ProfileTab) -> Vec<Nost
         _ => events,
     }
 }
+
+/// Merge a Likes page into existing Likes while strictly preserving newest-like-first
+/// ordering (`reaction_times`) instead of overwriting with `event.created_at`.
+pub(crate) fn merge_likes_preserving_order(
+    existing_events: &[NostrEvent],
+    existing_times: &HashMap<EventId, u64>,
+    incoming_events: Vec<NostrEvent>,
+    incoming_times: HashMap<EventId, u64>,
+) -> (Vec<NostrEvent>, HashMap<EventId, u64>, usize) {
+    let mut times = existing_times.clone();
+    for (id, ts) in incoming_times {
+        times
+            .entry(id)
+            .and_modify(|cur| *cur = (*cur).max(ts))
+            .or_insert(ts);
+    }
+    let mut seen: HashSet<EventId> = existing_events.iter().map(|e| e.id).collect();
+    let mut merged = existing_events.to_vec();
+    let mut appended = 0usize;
+    for ev in incoming_events {
+        if seen.insert(ev.id) {
+            merged.push(ev);
+            appended += 1;
+        }
+    }
+    merged.sort_by(|a, b| {
+        let ta = times.get(&a.id).copied().unwrap_or(0);
+        let tb = times.get(&b.id).copied().unwrap_or(0);
+        tb.cmp(&ta)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (merged, times, appended)
+}
+
 pub async fn load_tab_events_db(
     pubkey: &str,
     tab: &ProfileTab,
@@ -99,36 +226,62 @@ pub async fn load_tab_events_db(
     if matches!(tab, ProfileTab::Likes) {
         return load_likes_db(public_key, until).await;
     }
+    if matches!(tab, ProfileTab::Mutual) {
+        let Some(viewer_pk) = auth_store::get_pubkey()
+            .and_then(|s| crate::utils::nips::nip19::parse_pubkey(&s))
+        else {
+            return Ok(LoadOutcome {
+                events: Vec::new(),
+                reaction_times: HashMap::new(),
+                oldest_cursor: None,
+                relay_count: 0,
+                reached_end: Some(true),
+            });
+        };
+        return load_mutual_interactions_db(viewer_pk, public_key, until).await;
+    }
+    if matches!(tab, ProfileTab::Packs | ProfileTab::Relays) {
+        return Ok(LoadOutcome {
+            events: Vec::new(),
+            reaction_times: HashMap::new(),
+            oldest_cursor: None,
+            relay_count: 0,
+            reached_end: Some(true),
+        });
+    }
     let filter = build_tab_filter(public_key, tab, until, 100);
     let events = nostr_client::fetch_profile_events_db(filter).await?;
-    // The cursor follows the raw tail, so a page whose stories were all
-    // filtered out below still advances.
-    let oldest_cursor = events.last().map(|e| e.created_at.as_secs());
+    // The cursor follows the raw tail's `created_at` (minus 1 for exclusive
+    // NIP-01 `until`), so stories/edits filtered or sorted by `published_at`
+    // below never corrupt backward pagination.
+    let oldest_cursor = events
+        .iter()
+        .map(|e| e.created_at.as_secs())
+        .min()
+        .map(|ts| ts.saturating_sub(1));
     let mut processed = process_tab_events(events, tab);
+    if matches!(tab, ProfileTab::Events) {
+        crate::stores::calendar_store::cache_calendar_events(&processed);
+    }
     if matches!(tab, ProfileTab::Articles) {
         processed.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
     } else {
         processed.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     }
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_ids = HashSet::new();
     processed.retain(|e| seen_ids.insert(e.id));
-    let oldest_cursor = if matches!(tab, ProfileTab::Articles) {
-        processed.last().map(get_published_at)
-    } else {
-        oldest_cursor
-    };
     log::info!("DB Phase: loaded {} {:?} events", processed.len(), tab);
     Ok(LoadOutcome {
         events: processed,
+        reaction_times: HashMap::new(),
         oldest_cursor,
         relay_count: 0,
         reached_end: None,
     })
 }
+
 /// One page of what a profile liked, newest like first: its reactions, then
-/// the events they point at. `fetch_reactions` reads the profile's own
-/// reactions; `fetch_liked` reads the events by id — the two may go to
-/// different relays.
+/// the events they point at.
 async fn load_likes<FR, FF, FutR, FutF>(
     public_key: PublicKey,
     until: Option<u64>,
@@ -153,6 +306,7 @@ where
     let relay_count = reactions.len();
     let empty = |relay_count| LoadOutcome {
         events: Vec::new(),
+        reaction_times: HashMap::new(),
         oldest_cursor: None,
         relay_count,
         reached_end: None,
@@ -160,32 +314,40 @@ where
     if reactions.is_empty() {
         return Ok(empty(0));
     }
-    // When each liked event was liked.
-    let mut reaction_times: HashMap<String, u64> = HashMap::new();
+    // When each liked event was liked (keep newest reaction per target).
+    let mut reaction_times: HashMap<EventId, u64> = HashMap::new();
     for reaction in &reactions {
+        let ts = reaction.created_at.as_secs();
         for event_id in reaction.tags.event_ids() {
-            reaction_times.insert(event_id.to_hex(), reaction.created_at.as_secs());
+            reaction_times
+                .entry(event_id)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
         }
     }
     if reaction_times.is_empty() {
         log::info!("No event IDs found in reactions");
         return Ok(empty(relay_count));
     }
-    let liked_ids: Vec<EventId> = reactions
-        .iter()
-        .flat_map(|reaction| reaction.tags.event_ids())
-        .collect();
-    let liked = fetch_liked(Filter::new().ids(liked_ids).limit(500)).await?;
-    let mut events = liked;
+    let liked_ids: Vec<EventId> = reaction_times.keys().copied().collect();
+    let mut events = fetch_liked(Filter::new().ids(liked_ids).limit(500)).await?;
     // Newest like first.
-    let liked_at = |event: &NostrEvent| reaction_times.get(&event.id.to_hex()).copied().unwrap_or(0);
-    events.sort_by_key(|event| std::cmp::Reverse(liked_at(event)));
+    events.sort_by(|a, b| {
+        let ta = reaction_times.get(&a.id).copied().unwrap_or(0);
+        let tb = reaction_times.get(&b.id).copied().unwrap_or(0);
+        tb.cmp(&ta)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     log::info!("Loaded {} liked events", events.len());
-    let oldest_cursor = events
-        .last()
-        .and_then(|event| reaction_times.get(&event.id.to_hex()).copied());
+    let oldest_cursor = reactions
+        .iter()
+        .map(|r| r.created_at.as_secs())
+        .min()
+        .map(|ts| ts.saturating_sub(1));
     Ok(LoadOutcome {
         events,
+        reaction_times,
         oldest_cursor,
         relay_count,
         reached_end: None,
@@ -197,13 +359,16 @@ pub async fn load_likes_db(
     public_key: PublicKey,
     until: Option<u64>,
 ) -> std::result::Result<LoadOutcome, String> {
-    load_likes(public_key, until, nostr_client::fetch_profile_events_db, nostr_client::fetch_profile_events_db)
-        .await
+    load_likes(
+        public_key,
+        until,
+        nostr_client::fetch_profile_events_db,
+        nostr_client::fetch_profile_events_db,
+    )
+    .await
 }
 
-/// A profile's likes from the relays: the reactions from the profile's own
-/// relays, the liked events from the connected pool and — for the ones it
-/// does not hold — from wherever the author is read.
+/// A profile's likes from the relays.
 pub async fn load_likes_relays(
     public_key: PublicKey,
     until: Option<u64>,
@@ -216,11 +381,15 @@ pub async fn load_likes_relays(
         |filter| async move {
             const WINDOW: Duration = Duration::from_secs(10);
             let wanted: Vec<EventId> = filter.ids.iter().flatten().copied().collect();
-            let mut found = nostr_client::fetch_events_from_connected_relays(filter.clone(), WINDOW).await?;
-            let mut have: std::collections::HashSet<EventId> = found.iter().map(|event| event.id).collect();
+            let mut found =
+                nostr_client::fetch_events_from_connected_relays(filter.clone(), WINDOW).await?;
+            let mut have: HashSet<EventId> = found.iter().map(|event| event.id).collect();
             let missing: Vec<EventId> = wanted.into_iter().filter(|id| !have.contains(id)).collect();
             if !missing.is_empty() {
-                log::info!("Fetching {} missing liked events via gossip fallback", missing.len());
+                log::info!(
+                    "Fetching {} missing liked events via gossip fallback",
+                    missing.len()
+                );
                 let gossip = Filter::new().ids(missing).limit(100);
                 match nostr_client::fetch_profile_events_from_relays(gossip, WINDOW).await {
                     Ok(events) => {
@@ -237,6 +406,279 @@ pub async fn load_likes_relays(
     .await
 }
 
+fn mutual_interaction_filters(
+    viewer_pk: PublicKey,
+    profile_pk: PublicKey,
+    until: Option<u64>,
+    limit: usize,
+) -> (Filter, Filter) {
+    let mut from_viewer = Filter::new()
+        .author(viewer_pk)
+        .pubkey(profile_pk)
+        .kinds(MUTUAL_KINDS.to_vec())
+        .limit(limit);
+    let mut from_profile = Filter::new()
+        .author(profile_pk)
+        .pubkey(viewer_pk)
+        .kinds(MUTUAL_KINDS.to_vec())
+        .limit(limit);
+    if let Some(until_ts) = until {
+        let ts = Timestamp::from(until_ts);
+        from_viewer = from_viewer.until(ts);
+        from_profile = from_profile.until(ts);
+    }
+    (from_viewer, from_profile)
+}
+
+/// 2-way mutual interactions from the local SDK database.
+pub async fn load_mutual_interactions_db(
+    viewer_pk: PublicKey,
+    profile_pk: PublicKey,
+    until: Option<u64>,
+) -> std::result::Result<LoadOutcome, String> {
+    let (from_viewer, from_profile) = mutual_interaction_filters(viewer_pk, profile_pk, until, 50);
+    let (r1, r2) = futures::future::join(
+        nostr_client::fetch_profile_events_db(from_viewer),
+        nostr_client::fetch_profile_events_db(from_profile),
+    )
+    .await;
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for ev in r1.unwrap_or_default().into_iter().chain(r2.unwrap_or_default()) {
+        if seen.insert(ev.id) {
+            merged.push(ev);
+        }
+    }
+    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    let oldest_cursor = merged
+        .last()
+        .map(|e| e.created_at.as_secs().saturating_sub(1));
+    Ok(LoadOutcome {
+        events: merged,
+        reaction_times: HashMap::new(),
+        oldest_cursor,
+        relay_count: 0,
+        reached_end: None,
+    })
+}
+
+/// 2-way mutual interactions from relays: viewer's posts tagging profile +
+/// profile's posts tagging viewer, deduplicated and chronologically merged.
+pub async fn load_mutual_interactions_relays(
+    viewer_pk: PublicKey,
+    profile_pk: PublicKey,
+    until: Option<u64>,
+) -> std::result::Result<LoadOutcome, String> {
+    const LEG_LIMIT: usize = 50;
+    let viewer_hex = viewer_pk.to_hex();
+    let profile_hex = profile_pk.to_hex();
+    let (from_viewer, from_profile) =
+        mutual_interaction_filters(viewer_pk, profile_pk, until, LEG_LIMIT);
+    let (r1, r2) = futures::future::join(
+        nostr_client::fetch_profile_events_targeted(
+            &viewer_hex,
+            from_viewer,
+            Duration::from_secs(10),
+        ),
+        nostr_client::fetch_profile_events_targeted(
+            &profile_hex,
+            from_profile,
+            Duration::from_secs(10),
+        ),
+    )
+    .await;
+    let v_events = r1.unwrap_or_default();
+    let p_events = r2.unwrap_or_default();
+    let leg_max = v_events.len().max(p_events.len());
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    for ev in v_events.into_iter().chain(p_events) {
+        if seen.insert(ev.id) {
+            merged.push(ev);
+        }
+    }
+    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    let oldest_cursor = merged
+        .last()
+        .map(|e| e.created_at.as_secs().saturating_sub(1));
+    Ok(LoadOutcome {
+        events: merged,
+        reaction_times: HashMap::new(),
+        oldest_cursor,
+        relay_count: leg_max,
+        reached_end: Some(leg_max < LEG_LIMIT),
+    })
+}
+
+/// Single shared 24h author-stories fetch powering both the Living Hero Avatar
+/// `StoryRing` and the Media → Photos Story Frames strip.
+pub async fn load_profile_active_stories(profile_pk: PublicKey) -> Option<StoryGroup> {
+    let profile_hex = profile_pk.to_hex();
+    let now = now_secs();
+    let since = now.saturating_sub(story_wire::STORY_WINDOW_SECS);
+    let labels: Vec<String> = story_wire::STORY_LABELS
+        .iter()
+        .map(|l| (*l).to_string())
+        .collect();
+    let filter = Filter::new()
+        .author(profile_pk)
+        .kinds([
+            Kind::Custom(story_wire::KIND_PICTURE),
+            Kind::Custom(story_wire::KIND_SHORT_VIDEO),
+        ])
+        .custom_tags(SingleLetterTag::UPPERCASE_L, labels)
+        .since(Timestamp::from(since))
+        .limit(30);
+
+    let (db_events, relay_events) = futures::future::join(
+        nostr_client::fetch_profile_events_db(filter.clone()),
+        nostr_client::fetch_profile_events_targeted(&profile_hex, filter, Duration::from_secs(6)),
+    )
+    .await;
+
+    let mut posts: Vec<StoryPost> = Vec::new();
+    for ev in db_events
+        .unwrap_or_default()
+        .into_iter()
+        .chain(relay_events.unwrap_or_default())
+    {
+        if let Some(post) = StoryPost::parse(&ev)
+            && post.author == profile_hex
+            && !post.is_expired(now)
+        {
+            posts.push(post);
+        }
+    }
+
+    // Include any already-decrypted active Close Friends stories from this author.
+    for priv_story in crate::stores::close_friends_store::snapshot_active_private_stories() {
+        if priv_story.author == profile_hex {
+            let post = StoryPost::from_private_rumor(&priv_story);
+            if !post.is_expired(now) {
+                posts.push(post);
+            }
+        }
+    }
+
+    stories_store::group_stories(posts)
+        .into_iter()
+        .find(|g| g.author == profile_hex && !g.stories.is_empty())
+}
+
+/// Fetch an author's published NIP-65 read/write relays (`10002`), NIP-17 DM
+/// inbox relays (`10050`), and BUD-03 Blossom media servers (`10063`).
+pub async fn load_profile_relays(profile_pk: PublicKey) -> ProfileRelaysData {
+    let Some(client) = nostr_client::get_client() else {
+        return ProfileRelaysData {
+            loaded: true,
+            ..Default::default()
+        };
+    };
+    let (relay_meta, blossom_urls) = futures::future::join(
+        crate::stores::relay::nip65::fetch_relay_list(profile_pk, client),
+        crate::stores::media::blossom_uri::fetch_author_servers(&profile_pk),
+    )
+    .await;
+
+    let mut read = Vec::new();
+    let mut write = Vec::new();
+    let mut dm = Vec::new();
+    if let Ok(meta) = relay_meta {
+        for cfg in meta.relays {
+            if cfg.read && !read.contains(&cfg.url) {
+                read.push(cfg.url.clone());
+            }
+            if cfg.write && !write.contains(&cfg.url) {
+                write.push(cfg.url.clone());
+            }
+        }
+        for url in meta.dm_relays {
+            if !dm.contains(&url) {
+                dm.push(url);
+            }
+        }
+    }
+    let mut blossom = Vec::new();
+    for url in blossom_urls {
+        let s = url.to_string();
+        if !blossom.contains(&s) {
+            blossom.push(s);
+        }
+    }
+    ProfileRelaysData {
+        read,
+        write,
+        dm,
+        blossom,
+        loaded: true,
+    }
+}
+
+/// Returns `true` if a Kind-30000 People List event has at least one public `p` tag.
+pub(crate) fn is_public_people_list(event: &NostrEvent) -> bool {
+    event.kind == Kind::FollowSet
+        && event.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.first().map(|v| v.as_str()) == Some("p")
+                && s.get(1).and_then(|pk| PublicKey::from_hex(pk).ok()).is_some()
+        })
+}
+
+/// Fetch an author's Kind-39089 Follow Packs and public Kind-30000 People Lists.
+pub async fn load_profile_packs_and_lists(profile_pk: PublicKey) -> ProfilePacksData {
+    let hex = profile_pk.to_hex();
+    let lists_filter = Filter::new()
+        .author(profile_pk)
+        .kind(Kind::FollowSet)
+        .limit(30);
+
+    let (packs_res, lists_res) = futures::future::join(
+        packs_store::fetch_packs_by_author(&hex, 30),
+        nostr_client::fetch_profile_events_targeted(&hex, lists_filter, Duration::from_secs(8)),
+    )
+    .await;
+
+    let packs = packs_res.unwrap_or_default();
+    let mut lists = dedupe_articles_by_address(
+        lists_res
+            .unwrap_or_default()
+            .into_iter()
+            .filter(is_public_people_list)
+            .collect(),
+    );
+    lists.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+
+    // Prefetch first 5 member profiles of every pack and public list so avatar
+    // stacks hydrate smoothly.
+    let mut prefetch = HashSet::new();
+    for pack in &packs {
+        for m in pack.members.iter().take(5) {
+            prefetch.insert(m.pubkey.clone());
+        }
+    }
+    for list in &lists {
+        for tag in list.tags.iter().filter(|t| {
+            t.as_slice().first().map(|v| v.as_str()) == Some("p")
+        }).take(5) {
+            if let Some(pk) = tag.as_slice().get(1) {
+                prefetch.insert(pk.clone());
+            }
+        }
+    }
+    if !prefetch.is_empty() {
+        let pks: Vec<String> = prefetch.into_iter().collect();
+        crate::platform::spawn::spawn_forever_catch_unwind("profile_packs_prefetch", async move {
+            profiles::prefetch_profiles(pks).await;
+        });
+    }
+
+    ProfilePacksData {
+        packs,
+        lists,
+        loaded: true,
+    }
+}
+
 pub async fn load_tab_events(
     pubkey: &str,
     tab: &ProfileTab,
@@ -244,45 +686,101 @@ pub async fn load_tab_events(
 ) -> std::result::Result<LoadOutcome, String> {
     let public_key = crate::utils::nips::nip19::parse_pubkey(pubkey)
         .ok_or_else(|| format!("Invalid public key: {}", pubkey))?;
+    let hex_pk = public_key.to_hex();
     const TARGET_COUNT: usize = 50;
     match tab {
         ProfileTab::Posts | ProfileTab::Replies => {
-            load_notes_page(public_key, pubkey, tab, until).await
+            load_notes_page(public_key, &hex_pk, tab, until).await
+        }
+        ProfileTab::Mutual => {
+            let Some(viewer_pk) = auth_store::get_pubkey()
+                .and_then(|s| crate::utils::nips::nip19::parse_pubkey(&s))
+            else {
+                return Ok(LoadOutcome {
+                    events: Vec::new(),
+                    reaction_times: HashMap::new(),
+                    oldest_cursor: None,
+                    relay_count: 0,
+                    reached_end: Some(true),
+                });
+            };
+            load_mutual_interactions_relays(viewer_pk, public_key, until).await
         }
         ProfileTab::Articles => {
             let filter = build_tab_filter(public_key, tab, until, TARGET_COUNT);
-            let events =
-                nostr_client::fetch_profile_events_targeted(pubkey, filter, Duration::from_secs(10))
-                    .await
-                    .map_err(|e| format!("Failed to fetch events: {}", e))?;
+            let events = nostr_client::fetch_profile_events_targeted(
+                &hex_pk,
+                filter,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| format!("Failed to fetch events: {}", e))?;
             let relay_count = events.len();
+            // NIP-01 `until` filters on `created_at`, never `published_at`.
+            let oldest_cursor = events
+                .iter()
+                .map(|e| e.created_at.as_secs())
+                .min()
+                .map(|ts| ts.saturating_sub(1));
             let mut deduplicated = dedupe_articles_by_address(events);
             deduplicated.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
             log::info!("Loaded {} articles (after dedup)", deduplicated.len());
-            let oldest_cursor = deduplicated.last().map(get_published_at);
             Ok(LoadOutcome {
                 events: deduplicated,
+                reaction_times: HashMap::new(),
                 oldest_cursor,
                 relay_count,
-                reached_end: None,
+                reached_end: Some(relay_count < TARGET_COUNT),
+            })
+        }
+        ProfileTab::Events => {
+            let filter = build_tab_filter(public_key, tab, until, TARGET_COUNT);
+            let events = nostr_client::fetch_profile_events_targeted(
+                &hex_pk,
+                filter,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| format!("Failed to fetch events: {}", e))?;
+            let relay_count = events.len();
+            let oldest_cursor = events
+                .iter()
+                .map(|e| e.created_at.as_secs())
+                .min()
+                .map(|ts| ts.saturating_sub(1));
+            let mut deduplicated = dedupe_articles_by_address(events);
+            crate::stores::calendar_store::cache_calendar_events(&deduplicated);
+            deduplicated.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            Ok(LoadOutcome {
+                events: deduplicated,
+                reaction_times: HashMap::new(),
+                oldest_cursor,
+                relay_count,
+                reached_end: Some(relay_count < TARGET_COUNT),
             })
         }
         ProfileTab::Media(MediaSubTab::Photos) => {
             let filter = build_tab_filter(public_key, tab, until, TARGET_COUNT);
-            let events =
-                nostr_client::fetch_profile_events_targeted(pubkey, filter, Duration::from_secs(10))
-                    .await
-                    .map_err(|e| format!("Failed to fetch events: {}", e))?;
+            let events = nostr_client::fetch_profile_events_targeted(
+                &hex_pk,
+                filter,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| format!("Failed to fetch events: {}", e))?;
             // Cursor and end verdict from the raw page; stories out of the grid.
             let relay_count = events.len();
             let mut event_vec: Vec<NostrEvent> = events.into_iter().collect();
             event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            let oldest_cursor = event_vec.last().map(|e| e.created_at.as_secs());
+            let oldest_cursor = event_vec
+                .last()
+                .map(|e| e.created_at.as_secs().saturating_sub(1));
             let reached_end = event_vec.len() < TARGET_COUNT;
             crate::utils::stories::without_stories(&mut event_vec);
             log::info!("Loaded {} photos", event_vec.len());
             Ok(LoadOutcome {
                 events: event_vec,
+                reaction_times: HashMap::new(),
                 oldest_cursor,
                 relay_count,
                 reached_end: Some(reached_end),
@@ -290,67 +788,97 @@ pub async fn load_tab_events(
         }
         ProfileTab::Media(sub @ (MediaSubTab::Videos | MediaSubTab::Verts)) => {
             let filter = build_tab_filter(public_key, tab, until, TARGET_COUNT);
-            let mut events = fetch_media_video_events_merged(pubkey, filter)
+            let mut events = fetch_media_video_events_merged(&hex_pk, filter)
                 .await
                 .map_err(|e| format!("Failed to fetch events: {}", e))?;
             let relay_count = events.len();
-            let oldest_cursor = events.last().map(|e| e.created_at.as_secs());
-            // Verts' end verdict is the raw page's; stories leave the page
-            // after it (and never were among videos, which are kind 21 and
-            // 34235). Videos keep the progress rule.
+            let oldest_cursor = events
+                .last()
+                .map(|e| e.created_at.as_secs().saturating_sub(1));
             let reached_end = match sub {
                 MediaSubTab::Verts => Some(events.len() < TARGET_COUNT),
                 MediaSubTab::Videos | MediaSubTab::Photos => None,
             };
             crate::utils::stories::without_stories(&mut events);
-            match sub {
-                MediaSubTab::Verts => log::info!("Loaded {} verts", events.len()),
-                MediaSubTab::Videos | MediaSubTab::Photos => log::info!("Loaded {} videos", events.len()),
-            }
             Ok(LoadOutcome {
                 events,
+                reaction_times: HashMap::new(),
                 oldest_cursor,
                 relay_count,
                 reached_end,
             })
         }
         ProfileTab::Likes => load_likes_relays(public_key, until).await,
-        ProfileTab::Zaps(_) => {
-            let hex_pk = public_key.to_hex();
+        ProfileTab::Zaps(sub) => {
             let filter = build_tab_filter(public_key, tab, until, TARGET_COUNT);
-            let events = nostr_client::fetch_profile_events_targeted(
-                &hex_pk, filter, Duration::from_secs(10),
+            let purpose = match sub {
+                ZapSubTab::Received => crate::stores::relay::coverage::RelayPurpose::Read,
+                ZapSubTab::Sent => crate::stores::relay::coverage::RelayPurpose::Write,
+            };
+            let events = nostr_client::fetch_profile_events_targeted_for(
+                &hex_pk,
+                purpose,
+                filter,
+                Duration::from_secs(10),
             )
-                .await
-                .map_err(|e| format!("Failed to fetch zaps: {}", e))?;
+            .await
+            .map_err(|e| format!("Failed to fetch zaps: {}", e))?;
             let relay_count = events.len();
             let mut event_vec: Vec<NostrEvent> = events.into_iter().collect();
             event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
             log::info!("Loaded {} zaps", event_vec.len());
-            let oldest_cursor = event_vec.last().map(|e| e.created_at.as_secs());
+            let oldest_cursor = event_vec
+                .last()
+                .map(|e| e.created_at.as_secs().saturating_sub(1));
             Ok(LoadOutcome {
                 events: event_vec,
+                reaction_times: HashMap::new(),
                 oldest_cursor,
                 relay_count,
                 reached_end: None,
             })
         }
+        ProfileTab::Sites => {
+            let filter = build_tab_filter(public_key, tab, until, TARGET_COUNT);
+            let events = nostr_client::fetch_profile_events_targeted(
+                &hex_pk,
+                filter,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| format!("Failed to fetch sites: {}", e))?;
+            let relay_count = events.len();
+            let oldest_cursor = events
+                .iter()
+                .map(|e| e.created_at.as_secs())
+                .min()
+                .map(|ts| ts.saturating_sub(1));
+            let mut deduped = dedupe_articles_by_address(events);
+            deduped.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            Ok(LoadOutcome {
+                events: deduped,
+                reaction_times: HashMap::new(),
+                oldest_cursor,
+                relay_count,
+                reached_end: Some(relay_count < TARGET_COUNT),
+            })
+        }
+        ProfileTab::Packs | ProfileTab::Relays => Ok(LoadOutcome {
+            events: Vec::new(),
+            reaction_times: HashMap::new(),
+            oldest_cursor: None,
+            relay_count: 0,
+            reached_end: Some(true),
+        }),
     }
 }
 
-/// One page of a profile's notes: its posts — reposts kept, replies left out,
-/// edits applied — or its replies alone, as `tab` says. Read from the author's
-/// relays in pages of 100 until `TARGET_COUNT` usable ones are gathered. A
-/// page that leaves the target short sweeps the connected pool once: the
-/// targeted fetch covers only the author's resolved write relays, a set
-/// small enough that relay churn can shrink it to one, and a short page is
-/// a relay's own cap, not the end. The sweep fires only on a real shortfall —
-/// a complete but short page ends pagination either way, so sweeping the
-/// whole pool for it would be pool-wide pressure for nothing, on every
-/// load-more, since most authors return fewer than 100 events per window.
+/// One page of a profile's notes: its posts (reposts + non-reply notes + topic
+/// roots, with NIP-41 edits applied) or its replies (`kind 1` replies + `kind
+/// 1111` comments).
 async fn load_notes_page(
     public_key: PublicKey,
-    pubkey: &str,
+    hex_pk: &str,
     tab: &ProfileTab,
     until: Option<u64>,
 ) -> std::result::Result<LoadOutcome, String> {
@@ -363,15 +891,14 @@ async fn load_notes_page(
     let mut broadened = false;
     while page.len() < TARGET_COUNT && total_fetched < MAX_FETCH_LIMIT {
         let filter = build_tab_filter(public_key, tab, current_until, 100);
-        let mut events = nostr_client::fetch_profile_events_targeted(pubkey, filter.clone(), Duration::from_secs(10))
-            .await
-            .map_err(|e| format!("Failed to fetch events: {}", e))?;
+        let mut events = nostr_client::fetch_profile_events_targeted(
+            hex_pk,
+            filter.clone(),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| format!("Failed to fetch events: {}", e))?;
         let mut events_len = events.len();
-        // Raw length overestimates usable events (the filter below drops
-        // replies from posts and roots from replies), so a page that passes
-        // this gate can still leave the loop short — the next iteration
-        // re-evaluates with the accumulated count and sweeps if the shortfall
-        // is real.
         if page.len() + events_len < TARGET_COUNT && !broadened {
             broadened = true;
             log::info!(
@@ -380,18 +907,15 @@ async fn load_notes_page(
                 events_len,
                 TARGET_COUNT
             );
-            match nostr_client::fetch_events_from_connected_relays_background(filter, Duration::from_secs(10))
-                .await
+            match nostr_client::fetch_events_from_connected_relays_background(
+                filter,
+                Duration::from_secs(10),
+            )
+            .await
             {
                 Ok(pool_events) if !pool_events.is_empty() => {
-                    log::info!(
-                        "Broaden pass merged {} pool events into the short {tab:?} page",
-                        pool_events.len()
-                    );
                     events.extend(pool_events);
-                    // Two fetch results merged: dedup by id and re-establish
-                    // descending order — the page floor below reads `.last()`.
-                    let mut seen = std::collections::HashSet::new();
+                    let mut seen = HashSet::new();
                     events.retain(|e| seen.insert(e.id));
                     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
                     events_len = events.len();
@@ -408,7 +932,11 @@ async fn load_notes_page(
         let oldest_event_ts = events.last().map(|e| e.created_at.as_secs());
         page.extend(process_tab_events(events, tab));
         if let Some(ts) = oldest_event_ts {
-            current_until = Some(ts - 1);
+            if ts == 0 {
+                hit_end = true;
+                break;
+            }
+            current_until = Some(ts.saturating_sub(1));
         }
         if events_len < 100 {
             hit_end = true;
@@ -416,7 +944,7 @@ async fn load_notes_page(
         }
     }
     page.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_ids = HashSet::new();
     page.retain(|e| seen_ids.insert(e.id));
     log::info!(
         "Loaded {} {tab:?} events (fetched {} total events, hit_end={})",
@@ -424,9 +952,12 @@ async fn load_notes_page(
         total_fetched,
         hit_end
     );
-    let oldest_cursor = page.last().map(|e| e.created_at.as_secs());
+    let oldest_cursor = page
+        .last()
+        .map(|e| e.created_at.as_secs().saturating_sub(1));
     Ok(LoadOutcome {
         events: page,
+        reaction_times: HashMap::new(),
         oldest_cursor,
         relay_count: if hit_end { 0 } else { total_fetched },
         reached_end: None,
@@ -434,25 +965,16 @@ async fn load_notes_page(
 }
 
 /// Fetch Media video-tab events (Videos/Verts) merging the author's NIP-65
-/// write relays with the divine specialty relay (#362).
-///
-/// Both sources run concurrently so the page completes within the NIP-65
-/// fetch's 10s window regardless of divine's reachability (5s bounded connect
-/// race). The divine REQ fires even when the bounded connect wait times out —
-/// REQs to still-connecting pool members queue inside the SDK and flush on
-/// connect. Results are dedupe-merged by event id and sorted newest-first.
+/// write relays with the specialty video relay.
 async fn fetch_media_video_events_merged(
-    pubkey: &str,
+    hex_pk: &str,
     filter: Filter,
 ) -> std::result::Result<Vec<NostrEvent>, String> {
     use futures::future::join;
 
-    let np65_fut = nostr_client::fetch_profile_events_targeted(
-        pubkey,
-        filter.clone(),
-        Duration::from_secs(10),
-    );
-    let divine_fut = async {
+    let np65_fut =
+        nostr_client::fetch_profile_events_targeted(hex_pk, filter.clone(), Duration::from_secs(10));
+    let video_fut = async {
         let client = nostr_client::get_client().ok_or("Client not initialized")?;
         crate::stores::relay::ensure_video_relay_connected_bounded(&client, Duration::from_secs(5))
             .await;
@@ -465,26 +987,147 @@ async fn fetch_media_video_events_merged(
         .await
     };
 
-    let (np65_res, divine_res) = join(np65_fut, divine_fut).await;
+    let (np65_res, video_res) = join(np65_fut, video_fut).await;
 
-    let mut merged: Vec<NostrEvent> = np65_res?;
-    let mut seen: std::collections::HashSet<EventId> = merged.iter().map(|e| e.id).collect();
-    match divine_res {
-        Ok(divine) => {
-            for event in divine {
+    let mut merged: Vec<NostrEvent> = Vec::new();
+    let mut seen: HashSet<EventId> = HashSet::new();
+    let mut first_err: Option<String> = None;
+    let mut any_ok = false;
+
+    match np65_res {
+        Ok(events) => {
+            any_ok = true;
+            for event in events {
                 if seen.insert(event.id) {
                     merged.push(event);
                 }
             }
         }
-        Err(e) => log::warn!("Divine relay fetch failed (continuing with NIP-65 results): {}", e),
+        Err(e) => {
+            log::warn!("NIP-65 video relay fetch failed: {}", e);
+            first_err = Some(e);
+        }
+    }
+    match video_res {
+        Ok(video_events) => {
+            any_ok = true;
+            for event in video_events {
+                if seen.insert(event.id) {
+                    merged.push(event);
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("Video specialty relay fetch failed: {}", e);
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    if !any_ok {
+        return Err(first_err.unwrap_or_else(|| "Video relay fetches failed".to_string()));
     }
     merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     Ok(merged)
 }
 
-/// Batch prefetch author metadata for all events
+/// Batch prefetch author metadata for all events.
 pub async fn prefetch_author_metadata(events: &[NostrEvent]) {
     use crate::utils::profile_prefetch;
     profile_prefetch::prefetch_event_authors(events).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+
+    #[test]
+    fn posts_vs_replies_keeps_quotes_mentions_generic_reposts_and_topic_roots() {
+        let keys = Keys::generate();
+        let target = EventBuilder::new(Kind::TextNote, "quoted note")
+            .finalize(&keys)
+            .unwrap();
+
+        // Quote/mention with marked `mention` `e` tag stays in Posts, not Replies.
+        let mention_note = EventBuilder::new(Kind::TextNote, "check this out")
+            .tag(Tag::parse(["e", &target.id.to_hex(), "", "mention"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_profile_post(&mention_note));
+        assert!(!is_profile_reply(&mention_note));
+
+        // NIP-18 `q` quote tag stays in Posts.
+        let quote_note = EventBuilder::new(Kind::TextNote, "quoting")
+            .tag(Tag::parse(["q", &target.id.to_hex()]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_profile_post(&quote_note));
+        assert!(!is_profile_reply(&quote_note));
+
+        // Real NIP-10 reply goes to Replies, not Posts.
+        let reply_note = EventBuilder::new(Kind::TextNote, "replied")
+            .tag(Tag::parse(["e", &target.id.to_hex(), "", "reply"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_profile_post(&reply_note));
+        assert!(is_profile_reply(&reply_note));
+
+        // Kind-16 generic repost stays in Posts.
+        let generic_repost = EventBuilder::new(Kind::GenericRepost, "")
+            .tag(Tag::event(target.id))
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_profile_post(&generic_repost));
+        assert!(!is_profile_reply(&generic_repost));
+
+        // Kind-1111 NIP-73 topic root stays in Posts; Kind-1111 comment reply goes to Replies.
+        let topic_root = EventBuilder::new(Kind::Comment, "topic start")
+            .tag(Tag::parse(["I", "#nostr"]).unwrap())
+            .tag(Tag::parse(["K", "#"]).unwrap())
+            .tag(Tag::parse(["i", "#nostr"]).unwrap())
+            .tag(Tag::parse(["k", "#"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_profile_post(&topic_root));
+        assert!(!is_profile_reply(&topic_root));
+
+        let comment_reply = EventBuilder::new(Kind::Comment, "comment on post")
+            .tag(Tag::parse(["E", &target.id.to_hex()]).unwrap())
+            .tag(Tag::parse(["e", &target.id.to_hex()]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_profile_post(&comment_reply));
+        assert!(is_profile_reply(&comment_reply));
+    }
+
+    #[test]
+    fn merge_likes_preserves_reaction_timestamp_order() {
+        let keys = Keys::generate();
+        let old_note_liked_recently = EventBuilder::new(Kind::TextNote, "old note")
+            .custom_created_at(Timestamp::from(1000))
+            .finalize(&keys)
+            .unwrap();
+        let new_note_liked_earlier = EventBuilder::new(Kind::TextNote, "new note")
+            .custom_created_at(Timestamp::from(9000))
+            .finalize(&keys)
+            .unwrap();
+
+        let existing = vec![new_note_liked_earlier.clone()];
+        let mut existing_times = HashMap::new();
+        existing_times.insert(new_note_liked_earlier.id, 20_000);
+
+        let mut incoming_times = HashMap::new();
+        incoming_times.insert(old_note_liked_recently.id, 30_000);
+
+        let (merged, _times, appended) = merge_likes_preserving_order(
+            &existing,
+            &existing_times,
+            vec![old_note_liked_recently.clone()],
+            incoming_times,
+        );
+        assert_eq!(appended, 1);
+        assert_eq!(merged[0].id, old_note_liked_recently.id);
+        assert_eq!(merged[1].id, new_note_liked_earlier.id);
+    }
 }

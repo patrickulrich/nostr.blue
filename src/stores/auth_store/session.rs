@@ -614,10 +614,11 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
     let npub = pk
         .to_bech32()
         .map_err(|e| format!("Failed to encode npub: {e}"))?;
-    let label = account
-        .display_name
-        .clone()
-        .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&account.pubkey_hex));
+    let label = crate::stores::profiles::get_profile(&account.pubkey_hex)
+        .as_ref()
+        .and_then(crate::stores::profiles::display_name_or_name)
+        .or_else(|| account.display_name.clone())
+        .unwrap_or_else(|| crate::utils::format::format_npub_short(&account.pubkey_hex));
 
     match account.method {
         RosterLoginMethod::ReadOnly => {

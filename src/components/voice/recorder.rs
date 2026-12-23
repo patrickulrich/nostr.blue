@@ -1,587 +1,743 @@
+//! Cross-platform Voice Recorder with live microphone visualizer and built-in
+//! client-side WSOLA Voice Privacy Anonymizer (`Original`, `Deep`, `High`,
+//! `Neutral`). Works identically across Web WASM, Linux Desktop (WebKitGTK),
+//! and Android WebView via `dioxus::document::eval`.
+use super::waveform::VoiceWaveform;
+use crate::components::icons::{
+    CheckCircleIcon, MicrophoneIcon, PauseIcon, PlayIcon, RefreshIcon, ShieldIcon, TrashIcon,
+};
+use crate::hooks::use_stale_guard;
+use crate::stores::voice_messages_store;
+use crate::utils::format::format_bytes;
+use base64::Engine as _;
 use dioxus::prelude::*;
-use js_sys::Reflect;
-use uuid::Uuid;
-use wasm_bindgen::prelude::*;
+use serde::Deserialize;
+
 const MAX_DURATION_SECONDS: f64 = 60.0;
-#[derive(Clone, PartialEq)]
-enum RecorderState {
-    Idle,
-    Recording,
-    Stopped { duration: f64 },
-    Error { message: String },
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePrivacyPreset {
+    Original,
+    Deep,
+    High,
+    Neutral,
 }
-/// Stop the JS recorder, wait for its final result, then transition
-/// `state` and (on success) create the preview blob URL.
-///
-/// The single stop path for BOTH the Stop button and the max-duration
-/// auto-stop. The auto-stop used to only evaluate `stopRecording`: the UI
-/// stayed in `Recording`, no `getResult` poll ran and the blob was never
-/// collected — the recording was lost at the 60 s mark.
-async fn stop_and_collect(
-    recorder_id: String,
-    duration: f64,
-    mut state: Signal<RecorderState>,
-    mut blob_url_cache: Signal<Option<String>>,
-    is_mounted: Signal<bool>,
-) {
-    let stop_script = format!(
-        "window.voiceRecorderManager.stopRecording('{}')",
-        recorder_id,
-    );
-    match js_sys::eval(&stop_script) {
-        Ok(_) => {
-            log::info!("Stop recording requested");
-            let mut attempts = 0;
-            const MAX_ATTEMPTS: u32 = 50;
-            loop {
-                crate::platform::timer::sleep_ms(200).await;
-                if !*is_mounted.peek() {
-                    return;
-                }
-                attempts += 1;
-                if attempts > MAX_ATTEMPTS {
-                    log::error!("Timeout waiting for recording result");
-                    state.set(RecorderState::Error {
-                        message: "Timeout waiting for recording".to_string(),
-                    });
-                    break;
-                }
-                let get_result_script = format!(
-                    "window.voiceRecorderManager.getResult('{}')",
-                    recorder_id,
-                );
-                if let Ok(result) = js_sys::eval(&get_result_script)
-                    && !result.is_null() && !result.is_undefined()
-                        && let Ok(success) = Reflect::get(&result, &JsValue::from_str("success")) {
-                            if success.as_bool().unwrap_or(false) {
-                                if !*is_mounted.peek() {
-                                    return;
-                                }
-                                let dur = if let Ok(dur_val) =
-                                    Reflect::get(&result, &JsValue::from_str("duration"))
-                                {
-                                    dur_val.as_f64().unwrap_or(duration)
-                                } else {
-                                    duration
-                                };
-                                log::info!("Recording completed: {}s", dur);
-                                state.set(RecorderState::Stopped { duration: dur });
-                                let create_blob_script = format!(
-                                    r#"
-                                    (function() {{
-                                        const result = window.voiceRecorderManager.getResult('{}');
-                                        if (result && result.bytes) {{
-                                            const blob = new Blob([result.bytes], {{ type: result.mimeType || 'audio/webm' }});
-                                            const url = URL.createObjectURL(blob);
-                                            console.log('[VoiceRecorder] Created blob URL for preview:', url);
-                                            return url;
-                                        }}
-                                        console.warn('[VoiceRecorder] No result or bytes available for preview');
-                                        return null;
-                                    }})()
-                                    "#,
-                                    recorder_id,
-                                );
-                                if let Ok(url_val) = js_sys::eval(&create_blob_script)
-                                    && let Some(url) = url_val.as_string() {
-                                        if !*is_mounted.peek() {
-                                            let _ = js_sys::eval(&format!(
-                                                "URL.revokeObjectURL('{}')",
-                                                url
-                                            ));
-                                            return;
-                                        }
-                                        // A manual Stop racing the 60 s mark
-                                        // can run this path twice; never leak
-                                        // the previous preview URL.
-                                        if let Some(previous) = (*blob_url_cache.peek()).clone() {
-                                            let _ = js_sys::eval(&format!(
-                                                "URL.revokeObjectURL('{}')",
-                                                previous
-                                            ));
-                                        }
-                                        blob_url_cache.set(Some(url));
-                                    }
-                                break;
-                            } else if let Ok(error) =
-                                Reflect::get(&result, &JsValue::from_str("error"))
-                            {
-                                let error_msg = error
-                                    .as_string()
-                                    .unwrap_or_else(|| "Unknown error".to_string());
-                                log::error!("Recording error: {}", error_msg);
-                                state.set(RecorderState::Error { message: error_msg });
-                                break;
-                            }
-                        }
-            }
+
+impl VoicePrivacyPreset {
+    const ALL: &'static [VoicePrivacyPreset] = &[
+        VoicePrivacyPreset::Original,
+        VoicePrivacyPreset::Deep,
+        VoicePrivacyPreset::High,
+        VoicePrivacyPreset::Neutral,
+    ];
+
+    fn as_js(self) -> &'static str {
+        match self {
+            VoicePrivacyPreset::Original => "original",
+            VoicePrivacyPreset::Deep => "deep",
+            VoicePrivacyPreset::High => "high",
+            VoicePrivacyPreset::Neutral => "neutral",
         }
-        Err(e) => {
-            log::error!("Failed to stop recording: {:?}", e);
-            state.set(RecorderState::Error {
-                message: format!("Failed to stop recording: {:?}", e),
-            });
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            VoicePrivacyPreset::Original => "Original",
+            VoicePrivacyPreset::Deep => "Deep",
+            VoicePrivacyPreset::High => "High",
+            VoicePrivacyPreset::Neutral => "Neutral",
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq)]
+enum RecorderState {
+    Idle,
+    Recording,
+    Processing,
+    Ready {
+        duration: f64,
+        size_bytes: usize,
+        mime_type: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct JsStartStop {
+    success: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsRecorderStatus {
+    #[serde(default)]
+    ready: bool,
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    waveform: Vec<u8>,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+    #[serde(default, rename = "sizeBytes")]
+    size_bytes: usize,
+    #[serde(default, rename = "previewUrl")]
+    preview_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsBase64Export {
+    success: bool,
+    #[serde(default)]
+    base64: String,
+    #[serde(default)]
+    duration: f64,
+    #[serde(default)]
+    waveform: Vec<u8>,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Ensure `/voice-recorder.js` is loaded in the active browser/WebView across
+/// Web, Desktop, and Android without bundling JS into the WASM binary.
+async fn ensure_voice_recorder_js() -> Result<(), String> {
+    #[cfg(feature = "web")]
+    {
+        crate::platform::dom::ensure_script_loaded("/voice-recorder.js").await
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let script = r#"
+            return (async () => {
+                if (typeof window.voiceRecorderManager !== 'undefined') return true;
+                window.__nbScripts = window.__nbScripts || new Map();
+                let p = window.__nbScripts.get('/voice-recorder.js');
+                if (!p) {
+                    p = new Promise((resolve, reject) => {
+                        const s = document.createElement('script');
+                        s.src = '/voice-recorder.js';
+                        s.async = true;
+                        s.onload = () => resolve(true);
+                        s.onerror = () => {
+                            window.__nbScripts.delete('/voice-recorder.js');
+                            s.remove();
+                            reject(new Error('Failed to load /voice-recorder.js'));
+                        };
+                        (document.head || document.documentElement).appendChild(s);
+                    });
+                    window.__nbScripts.set('/voice-recorder.js', p);
+                }
+                await p;
+                return typeof window.voiceRecorderManager !== 'undefined';
+            })();
+        "#;
+        let ready = document::eval(script)
+            .await
+            .map_err(|e| format!("Failed to load voice recorder runtime: {e:?}"))?
+            .as_bool()
+            .unwrap_or(false);
+        if ready {
+            Ok(())
+        } else {
+            Err("Voice recorder runtime failed to initialize".to_string())
+        }
+    }
+}
+
+fn js_str(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+async fn js_cleanup(recorder_id: &str) {
+    let id_lit = js_str(recorder_id);
+    let script = format!(
+        "if (window.voiceRecorderManager) {{ window.voiceRecorderManager.cleanup({id_lit}); }}"
+    );
+    let _ = document::eval(&script).await;
+}
+
 #[component]
 pub fn VoiceRecorder(
     on_recording_complete: EventHandler<(Vec<u8>, f64, Vec<u8>, String)>,
 ) -> Element {
+    let recorder_id = use_hook(|| format!("voice-rec-{}", uuid::Uuid::new_v4()));
+    let preview_audio_id = use_hook(|| format!("voice-preview-{}", uuid::Uuid::new_v4()));
+
     let mut state = use_signal(|| RecorderState::Idle);
-    let mut current_time = use_signal(|| 0.0);
-    let mut is_mounted = use_signal(|| true);
-    let mut is_playing_preview = use_signal(|| false);
-    let mut blob_url_cache = use_signal(|| None::<String>);
-    let recorder_id = use_signal(|| Uuid::new_v4().to_string());
-    // Preload voice-recorder.js lazily when the recorder component mounts.
+    let mut current_time = use_signal(|| 0.0f64);
+    let mut live_levels = use_signal(|| vec![16u8; 32]);
+    let mut preview_url = use_signal(String::new);
+    let mut preview_waveform = use_signal(Vec::<u8>::new);
+    let mut preview_playing = use_signal(|| false);
+    let mut preview_time = use_signal(|| 0.0f64);
+    let mut preview_duration = use_signal(|| 0.0f64);
+    let mut active_preset = use_signal(|| VoicePrivacyPreset::Original);
+    let mut applying_preset = use_signal(|| false);
+    let mut exporting = use_signal(|| false);
+    let session_guard = use_stale_guard();
+
+    // Lazy preload voice-recorder.js on mount.
     use_effect(move || {
         spawn(async move {
-            if let Err(e) = crate::platform::dom::ensure_script_loaded("/voice-recorder.js").await {
-                log::warn!("Failed to preload voice-recorder.js: {}", e);
+            if let Err(e) = ensure_voice_recorder_js().await {
+                log::warn!("Voice recorder preload skipped: {e}");
             }
         });
     });
+
+    // Clean up MediaRecorder tracks and preview Blob URLs safely on unmount.
+    let drop_id = recorder_id.clone();
     use_drop(move || {
-        is_mounted.set(false);
-        if let Some(ref url) = *blob_url_cache.peek() {
-            let _ = js_sys::eval(&format!("URL.revokeObjectURL('{}')", url));
-        }
-        let cleanup_script = format!(
-            "if (window.voiceRecorderManager) {{ window.voiceRecorderManager.cleanup('{}'); }}",
-            recorder_id.read()
-        );
-        let _ = js_sys::eval(&cleanup_script);
+        let id = drop_id.clone();
+        crate::platform::spawn::spawn_forever_catch_unwind("voice_recorder_unmount", async move {
+            js_cleanup(&id).await;
+        });
     });
-    let start_recording_handler = {
-        let recorder_id = recorder_id.read().clone();
-        move |_| {
-            let recorder_id = recorder_id.clone();
-            log::info!(
-                "Start recording button clicked, recorder_id: {}",
-                recorder_id
+
+    let rec_id_for_stop = recorder_id.clone();
+    let stop_recording = use_callback(move |_: ()| {
+        if !matches!(*state.peek(), RecorderState::Recording) {
+            return;
+        }
+        let stamp = session_guard.current();
+        let rec_id = rec_id_for_stop.clone();
+        state.set(RecorderState::Processing);
+        spawn(async move {
+            let id_lit = js_str(&rec_id);
+            let stop_js = format!(
+                "return window.voiceRecorderManager ? window.voiceRecorderManager.stopRecording({id_lit}) : {{success:false,error:'Not ready'}};"
             );
-            state.set(RecorderState::Recording);
-            log::debug!("State set to Recording");
-            spawn(async move {
-                if let Err(e) = crate::platform::dom::ensure_script_loaded("/voice-recorder.js").await {
-                    log::error!("Failed to load voice-recorder.js: {}", e);
-                    state.set(RecorderState::Error {
-                        message: format!("Failed to load voice recorder: {}", e),
-                    });
+            let _ = document::eval(&stop_js).await;
+
+            // Poll until MediaRecorder `onstop` finishes decoding waveform (~50–400 ms).
+            for _ in 0..80 {
+                crate::platform::timer::sleep_ms(60).await;
+                if session_guard.is_stale(stamp) {
                     return;
                 }
-                let start_script = format!(
-                    r#"
-                    (async function() {{
-                        if (!window.voiceRecorderManager) {{
-                            return {{ success: false, error: 'Voice recorder not initialized' }};
-                        }}
-                        return await window.voiceRecorderManager.startRecording('{}');
-                    }})()
-                    "#,
-                    recorder_id,
+                let poll_js = format!(
+                    "return window.voiceRecorderManager ? window.voiceRecorderManager.getStatus({id_lit}) : {{ready:false}};"
                 );
-                match js_sys::eval(&start_script) {
-                    Ok(promise_val) => {
-                        let promise = js_sys::Promise::from(promise_val);
-                        match wasm_bindgen_futures::JsFuture::from(promise).await {
-                            Ok(result) => {
-                                if let Ok(success) =
-                                    Reflect::get(&result, &JsValue::from_str("success"))
-                                    && !success.as_bool().unwrap_or(false)
-                                        && let Ok(error) =
-                                            Reflect::get(&result, &JsValue::from_str("error"))
-                                        {
-                                            let error_msg = error
-                                                .as_string()
-                                                .unwrap_or_else(|| "Unknown error".to_string());
-                                            log::error!("Failed to start recording: {}", error_msg);
-                                            state.set(RecorderState::Error { message: error_msg });
-                                            return;
-                                        }
-                                log::info!("Recording started successfully");
-                                let monitor_recorder_id = recorder_id.clone();
-                                let mut monitor_current_time = current_time;
-                                let monitor_state = state;
-                                let monitor_blob_url_cache = blob_url_cache;
-                                let monitor_is_mounted = is_mounted;
-                                spawn(async move {
-                                    let started_at =
-                                        crate::platform::timestamp::now_millis() as f64;
-                                    log::info!("Monitoring loop started at: {}", started_at);
-                                    let mut last_logged_second: i32 = -1;
-                                    loop {
-                                        crate::platform::timer::sleep_ms(100).await;
-                                        if !*monitor_is_mounted.read() {
-                                            log::debug!(
-                                                "Component unmounted, stopping monitoring loop"
-                                            );
-                                            break;
-                                        }
-                                        let current_state = monitor_state.read().clone();
-                                        if let RecorderState::Recording = current_state {
-                                            let elapsed = (crate::platform::timestamp::now_millis()
-                                                as f64
-                                                - started_at)
-                                                / 1000.0;
-                                            monitor_current_time.set(elapsed);
-                                            let current_second = elapsed as i32;
-                                            if current_second != last_logged_second {
-                                                log::debug!("Recording time: {}s", current_second);
-                                                last_logged_second = current_second;
-                                            }
-                                            if elapsed >= MAX_DURATION_SECONDS {
-                                                log::info!(
-                                                    "Max duration reached, stopping recording"
-                                                );
-                                                // Same path as the Stop button:
-                                                // request the stop, wait for the
-                                                // result, transition the state
-                                                // and collect the preview blob.
-                                                stop_and_collect(
-                                                    monitor_recorder_id.clone(),
-                                                    elapsed,
-                                                    monitor_state,
-                                                    monitor_blob_url_cache,
-                                                    is_mounted,
-                                                )
-                                                .await;
-                                                break;
-                                            }
-                                        } else {
-                                            break;
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                log::error!("Failed to start recording: {:?}", e);
-                                state.set(RecorderState::Error {
-                                    message: format!("Failed to start recording: {:?}", e),
-                                });
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to eval start script: {:?}", e);
+                if let Ok(val) = document::eval(&poll_js).await
+                    && let Ok(status) = serde_json::from_value::<JsRecorderStatus>(val)
+                    && status.ready
+                {
+                    if status.success {
+                        preview_url.set(status.preview_url);
+                        preview_waveform.set(status.waveform);
+                        preview_duration.set(status.duration);
+                        preview_time.set(0.0);
+                        preview_playing.set(false);
+                        active_preset.set(VoicePrivacyPreset::Original);
+                        state.set(RecorderState::Ready {
+                            duration: status.duration,
+                            size_bytes: status.size_bytes,
+                            mime_type: status.mime_type,
+                        });
+                    } else {
                         state.set(RecorderState::Error {
-                            message: "Failed to initialize recording".to_string(),
+                            message: status
+                                .error
+                                .unwrap_or_else(|| "Recording failed".to_string()),
                         });
                     }
+                    return;
                 }
-            });
-        }
-    };
-    let stop_recording = {
-        let recorder_id = recorder_id.read().clone();
-        move |_| {
-            let recorder_id = recorder_id.clone();
-            let duration = *current_time.read();
-            spawn(async move {
-                stop_and_collect(recorder_id, duration, state, blob_url_cache, is_mounted).await;
-            });
-        }
-    };
-    let mut discard_recording = move |_| {
-        let recorder_id = recorder_id.read().clone();
-        if let Some(url) = blob_url_cache.read().clone() {
-            let revoke_script = format!("URL.revokeObjectURL('{}')", url);
-            let _ = js_sys::eval(&revoke_script);
-        }
-        blob_url_cache.set(None);
-        let cleanup_script = format!(
-            "if (window.voiceRecorderManager) {{ window.voiceRecorderManager.cleanup('{}'); }}",
-            recorder_id,
-        );
-        let _ = js_sys::eval(&cleanup_script);
-        state.set(RecorderState::Idle);
+            }
+            if !session_guard.is_stale(stamp) {
+                state.set(RecorderState::Error {
+                    message: "Timed out finalizing audio recording".to_string(),
+                });
+            }
+        });
+    });
+
+    let rec_id_for_start = recorder_id.clone();
+    let start_recording = use_callback(move |_: ()| {
+        // Pause any playing music or voice feed item before capturing mic audio.
+        crate::stores::music_player::pause_if_playing();
+        voice_messages_store::pause_voice_message();
+
+        let stamp = session_guard.bump();
+        let rec_id = rec_id_for_start.clone();
         current_time.set(0.0);
-        is_playing_preview.set(false);
-    };
-    let re_record = {
-        let mut start_recording_handler = start_recording_handler.clone();
-        move |_| {
-            discard_recording(());
-            start_recording_handler(());
-        }
-    };
-    let toggle_preview = move |_| {
-        let is_playing = *is_playing_preview.read();
-        if let RecorderState::Stopped { .. } = state.read().clone() {
-            log::info!("Toggle preview clicked, is_playing: {}", is_playing);
-            spawn(async move {
-                let audio_id = "voice-preview-audio";
-                let script = format!(
-                    r#"
-                    (function() {{
-                        let audio = document.getElementById('{}');
-                        if (!audio) {{
-                            console.error('[VoiceRecorder] Audio element not found - blob URL may not be ready');
-                            return false;
-                        }}
+        preview_playing.set(false);
+        preview_time.set(0.0);
+        active_preset.set(VoicePrivacyPreset::Original);
 
-                        console.log('[VoiceRecorder] Audio element found, src:', audio.src);
-
-                        if ({}) {{
-                            audio.play()
-                                .then(() => {{
-                                    console.log('[VoiceRecorder] Play succeeded');
-                                    window.__voice_preview_playing = true;
-                                }})
-                                .catch(e => {{
-                                    console.error('[VoiceRecorder] Play failed:', e);
-                                    window.__voice_preview_playing = false;
-                                }});
-                        }} else {{
-                            audio.pause();
-                            window.__voice_preview_playing = false;
-                        }}
-                        return true;
-                    }})();
-                    "#,
-                    audio_id, !is_playing,
-                );
-                match js_sys::eval(&script) {
-                    Ok(result) => {
-                        if result.as_bool() == Some(true) {
-                            crate::platform::timer::sleep_ms(100).await;
-                            let check_script = "window.__voice_preview_playing === true";
-                            if let Ok(playing) = js_sys::eval(check_script) {
-                                let actual_playing = playing.as_bool().unwrap_or(false);
-                                is_playing_preview.set(actual_playing);
-                                log::debug!("Preview playback state updated: {}", actual_playing);
-                            }
-                        } else {
-                            log::error!(
-                                "Preview toggle failed - audio element not found or blob URL not ready"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to execute preview toggle script: {:?}", e);
-                    }
+        spawn(async move {
+            if let Err(e) = ensure_voice_recorder_js().await {
+                if !session_guard.is_stale(stamp) {
+                    state.set(RecorderState::Error { message: e });
                 }
-            });
-        } else {
-            log::warn!("Preview clicked but state is not Stopped");
-        }
-    };
-    let use_recording = move |_| {
-        let recorder_id = recorder_id.read().clone();
-        if let RecorderState::Stopped { duration } = state.read().clone() {
-            log::info!(
-                "Use recording clicked, retrieving data for recorder: {}",
-                recorder_id
+                return;
+            }
+            let id_lit = js_str(&rec_id);
+            let start_js = format!(
+                "return await window.voiceRecorderManager.startRecording({id_lit});"
             );
-            spawn(async move {
-                let get_result_script =
-                    format!("window.voiceRecorderManager.getResult('{}')", recorder_id,);
-                match js_sys::eval(&get_result_script) {
-                    Ok(result) => {
-                        if result.is_null() || result.is_undefined() {
-                            log::error!(
-                                "getResult returned null/undefined for recorder: {}",
-                                recorder_id
-                            );
-                            return;
+            let res = document::eval(&start_js).await;
+            if session_guard.is_stale(stamp) {
+                js_cleanup(&rec_id).await;
+                return;
+            }
+            match res
+                .ok()
+                .and_then(|v| serde_json::from_value::<JsStartStop>(v).ok())
+            {
+                Some(ok) if ok.success => {
+                    state.set(RecorderState::Recording);
+                    let started_ms = crate::platform::timestamp::now_millis();
+                    // Live 30fps AnalyserNode polling + 60s max cap loop.
+                    loop {
+                        crate::platform::timer::sleep_ms(50).await;
+                        if session_guard.is_stale(stamp)
+                            || !matches!(*state.peek(), RecorderState::Recording)
+                        {
+                            break;
                         }
-                        match Reflect::get(&result, &JsValue::from_str("bytes")) {
-                            Ok(bytes_val) => match bytes_val.dyn_into::<js_sys::Uint8Array>() {
-                                Ok(bytes_array) => {
-                                    let bytes = bytes_array.to_vec();
-                                    let waveform = if let Ok(wf_val) =
-                                        Reflect::get(&result, &JsValue::from_str("waveform"))
-                                    {
-                                        js_sys::Array::from(&wf_val)
-                                            .to_vec()
-                                            .into_iter()
-                                            .map(|v| v.as_f64().unwrap_or(0.0) as u8)
-                                            .collect::<Vec<_>>()
-                                    } else {
-                                        log::warn!("Failed to extract waveform, using placeholder");
-                                        vec![0u8; 100]
-                                    };
-                                    let mime_type = if let Ok(mime_val) =
-                                        Reflect::get(&result, &JsValue::from_str("mimeType"))
-                                    {
-                                        mime_val
-                                            .as_string()
-                                            .unwrap_or_else(|| "audio/webm".to_string())
-                                    } else {
-                                        log::warn!("Failed to extract MIME type, using default");
-                                        "audio/webm".to_string()
-                                    };
-                                    log::info!(
-                                            "Recording ready: {} bytes, duration: {}s, waveform points: {}, MIME: {}",
-                                            bytes.len(), duration, waveform.len(), mime_type
-                                        );
-                                    if let Some(url) = blob_url_cache.read().clone() {
-                                        let revoke_script =
-                                            format!("URL.revokeObjectURL('{}')", url,);
-                                        let _ = js_sys::eval(&revoke_script);
-                                    }
-                                    blob_url_cache.set(None);
-                                    on_recording_complete
-                                        .call((bytes, duration, waveform, mime_type));
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to convert bytes to Uint8Array: {:?}", e);
-                                }
-                            },
-                            Err(e) => {
-                                log::error!("Failed to get bytes from result: {:?}", e);
-                            }
+                        let elapsed =
+                            (crate::platform::timestamp::now_millis().saturating_sub(started_ms))
+                                as f64
+                                / 1000.0;
+                        current_time.set(elapsed);
+                        if elapsed >= MAX_DURATION_SECONDS {
+                            stop_recording.call(());
+                            break;
                         }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to execute getResult script: {:?}", e);
+                        let lvl_js = format!(
+                            "return window.voiceRecorderManager ? window.voiceRecorderManager.getLiveLevels({id_lit}, 32) : null;"
+                        );
+                        if let Ok(val) = document::eval(&lvl_js).await
+                            && let Ok(levels) = serde_json::from_value::<Vec<u8>>(val)
+                            && !levels.is_empty()
+                        {
+                            live_levels.set(levels);
+                        }
                     }
                 }
-            });
-        } else {
-            log::warn!("Use recording clicked but state is not Stopped");
+                Some(err) => {
+                    state.set(RecorderState::Error {
+                        message: err
+                            .error
+                            .unwrap_or_else(|| "Microphone permission denied".to_string()),
+                    });
+                }
+                None => {
+                    state.set(RecorderState::Error {
+                        message: "Could not start microphone recording".to_string(),
+                    });
+                }
+            }
+        });
+    });
+
+    // Sync preview playback progress while preview is playing.
+    let audio_id_poll = preview_audio_id.clone();
+    use_effect(move || {
+        let playing = *preview_playing.read();
+        if !playing {
+            return;
         }
-    };
-    let format_time = |seconds: f64| -> String {
-        let mins = (seconds / 60.0).floor() as u32;
-        let secs = (seconds % 60.0).floor() as u32;
-        format!("{:02}:{:02}", mins, secs)
-    };
-    let remaining_time = MAX_DURATION_SECONDS - *current_time.read();
-    let progress_percent = (*current_time.read() / MAX_DURATION_SECONDS * 100.0).min(100.0);
-    let blob_url = blob_url_cache.read().clone();
-    rsx! {
-        div { class: "bg-muted/30 rounded-lg p-6 space-y-4",
-            div { class: "text-center",
-                match state.read().clone() {
-                    RecorderState::Idle => rsx! {
-                        div { class: "text-muted-foreground", "Ready to record voice message" }
-                    },
-                    RecorderState::Recording => rsx! {
-                        div { class: "space-y-2",
-                            div { class: "flex items-center justify-center gap-2 text-red-500 font-bold",
-                                div { class: "w-3 h-3 bg-red-500 rounded-full animate-pulse" }
-                                "RECORDING"
-                            }
-                            div { class: "text-2xl font-mono", "{format_time(*current_time.read())}" }
-                            div { class: "text-sm text-muted-foreground", "Time remaining: {format_time(remaining_time)}" }
-                            div { class: "w-full h-2 bg-muted rounded-full overflow-hidden",
-                                div {
-                                    class: "h-full bg-red-500 transition-all",
-                                    style: "width: {progress_percent}%",
-                                }
-                            }
+        let aid = audio_id_poll.clone();
+        spawn(async move {
+            let aid_lit = js_str(&aid);
+            while *preview_playing.peek() {
+                crate::platform::timer::sleep_ms(100).await;
+                let js = format!(
+                    "const a=document.getElementById({aid_lit});if(!a)return null;return [a.currentTime||0,a.duration||0,a.ended,a.paused];"
+                );
+                if let Ok(val) = document::eval(&js).await
+                    && let Some(arr) = val.as_array()
+                {
+                    let t = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let d = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let ended = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let paused = arr.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+                    if t.is_finite() {
+                        preview_time.set(t);
+                    }
+                    if d.is_finite() && d > 0.0 {
+                        preview_duration.set(d);
+                    }
+                    if ended || paused {
+                        if ended {
+                            preview_time.set(0.0);
                         }
-                    },
-                    RecorderState::Stopped { duration } => rsx! {
-                        div { class: "text-green-600", "Recording complete: {format_time(duration)}" }
-                    },
-                    RecorderState::Error { message } => rsx! {
-                        div { class: "text-red-500", "{message}" }
-                    },
+                        preview_playing.set(false);
+                        break;
+                    }
                 }
             }
-            div { class: "h-20 bg-muted rounded flex items-center justify-center",
-                match state.read().clone() {
-                    RecorderState::Recording => rsx! {
-                        div { class: "flex items-center gap-1",
-                            for i in 0..40 {
+        });
+    });
+
+    let audio_id_toggle = preview_audio_id.clone();
+    let toggle_preview = move |_| {
+        let aid = audio_id_toggle.clone();
+        let next_play = !*preview_playing.peek();
+        if next_play {
+            crate::stores::music_player::pause_if_playing();
+            voice_messages_store::pause_voice_message();
+        }
+        preview_playing.set(next_play);
+        spawn(async move {
+            let aid_lit = js_str(&aid);
+            let js = if next_play {
+                format!(
+                    "const a=document.getElementById({aid_lit});if(a){{a.play().catch(()=>{{}});}}"
+                )
+            } else {
+                format!("const a=document.getElementById({aid_lit});if(a){{a.pause();}}")
+            };
+            let _ = document::eval(&js).await;
+        });
+    };
+
+    let audio_id_seek = preview_audio_id.clone();
+    let handle_preview_seek = use_callback(move |frac: f64| {
+        let dur = *preview_duration.peek();
+        if dur <= 0.0 {
+            return;
+        }
+        let target = (frac.clamp(0.0, 1.0)) * dur;
+        preview_time.set(target);
+        let aid = audio_id_seek.clone();
+        spawn(async move {
+            let aid_lit = js_str(&aid);
+            let target_json = serde_json::to_string(&target).unwrap_or_else(|_| "0".to_string());
+            let js = format!(
+                "const a=document.getElementById({aid_lit});if(a && isFinite(a.duration) && a.duration>0){{a.currentTime={target_json};}}"
+            );
+            let _ = document::eval(&js).await;
+        });
+    });
+
+    let rec_id_preset = recorder_id.clone();
+    let audio_id_preset = preview_audio_id.clone();
+    let apply_privacy_preset = use_callback(move |preset: VoicePrivacyPreset| {
+        if *applying_preset.peek() || *active_preset.peek() == preset {
+            return;
+        }
+        let rec_id = rec_id_preset.clone();
+        let aid = audio_id_preset.clone();
+        let stamp = session_guard.current();
+        applying_preset.set(true);
+        preview_playing.set(false);
+        spawn(async move {
+            let aid_lit = js_str(&aid);
+            let _ = document::eval(&format!(
+                "const a=document.getElementById({aid_lit});if(a){{a.pause();a.currentTime=0;}}"
+            ))
+            .await;
+
+            let id_lit = js_str(&rec_id);
+            let preset_lit = js_str(preset.as_js());
+            let js = format!(
+                "return await window.voiceRecorderManager.applyPreset({id_lit}, {preset_lit});"
+            );
+            let res = document::eval(&js).await;
+            if session_guard.is_stale(stamp) {
+                return;
+            }
+            if let Ok(val) = res
+                && let Ok(status) = serde_json::from_value::<JsRecorderStatus>(val)
+                && status.success
+            {
+                active_preset.set(preset);
+                preview_url.set(status.preview_url);
+                preview_waveform.set(status.waveform);
+                preview_time.set(0.0);
+                preview_duration.set(status.duration);
+                state.set(RecorderState::Ready {
+                    duration: status.duration,
+                    size_bytes: status.size_bytes,
+                    mime_type: status.mime_type,
+                });
+            }
+            applying_preset.set(false);
+        });
+    });
+
+    let rec_id_discard = recorder_id.clone();
+    let discard_recording = use_callback(move |_: ()| {
+        let _ = session_guard.bump();
+        let rec_id = rec_id_discard.clone();
+        preview_playing.set(false);
+        preview_url.set(String::new());
+        preview_waveform.set(Vec::new());
+        current_time.set(0.0);
+        active_preset.set(VoicePrivacyPreset::Original);
+        state.set(RecorderState::Idle);
+        spawn(async move {
+            js_cleanup(&rec_id).await;
+        });
+    });
+
+    let rec_id_use = recorder_id.clone();
+    let use_recording = move |_| {
+        if *exporting.peek() || !matches!(*state.peek(), RecorderState::Ready { .. }) {
+            return;
+        }
+        let rec_id = rec_id_use.clone();
+        exporting.set(true);
+        spawn(async move {
+            let id_lit = js_str(&rec_id);
+            let js = format!(
+                "return window.voiceRecorderManager ? window.voiceRecorderManager.getResultBase64({id_lit}) : {{success:false,error:'Not ready'}};"
+            );
+            match document::eval(&js)
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<JsBase64Export>(v).ok())
+            {
+                Some(export) if export.success => {
+                    match base64::engine::general_purpose::STANDARD.decode(&export.base64) {
+                        Ok(bytes) => {
+                            let wf = if export.waveform.is_empty() {
+                                vec![25u8; 48]
+                            } else {
+                                export.waveform
+                            };
+                            let mime = if export.mime_type.is_empty() {
+                                "audio/webm".to_string()
+                            } else {
+                                export.mime_type
+                            };
+                            on_recording_complete.call((bytes, export.duration, wf, mime));
+                        }
+                        Err(e) => {
+                            state.set(RecorderState::Error {
+                                message: format!("Failed to decode recorded audio: {e}"),
+                            });
+                        }
+                    }
+                }
+                Some(err) => {
+                    state.set(RecorderState::Error {
+                        message: err
+                            .error
+                            .unwrap_or_else(|| "Failed to read recorded audio".to_string()),
+                    });
+                }
+                None => {
+                    state.set(RecorderState::Error {
+                        message: "Failed to export recorded audio".to_string(),
+                    });
+                }
+            }
+            exporting.set(false);
+        });
+    };
+
+    let elapsed = *current_time.read();
+    let remaining = (MAX_DURATION_SECONDS - elapsed).max(0.0);
+    let progress_pct = (elapsed / MAX_DURATION_SECONDS * 100.0).clamp(0.0, 100.0);
+    let cur_state = state.read().clone();
+    let cur_preset = *active_preset.read();
+    let cur_preview_url = preview_url.read().clone();
+    let p_dur = *preview_duration.read();
+    let p_frac = if p_dur > 0.0 {
+        (*preview_time.read() / p_dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    rsx! {
+        div { class: "rounded-2xl bg-muted/35 border border-border/70 p-4 sm:p-5 space-y-4",
+            match cur_state {
+                RecorderState::Idle => rsx! {
+                    div { class: "flex flex-col items-center justify-center py-4 space-y-3",
+                        button {
+                            r#type: "button",
+                            class: "w-16 h-16 rounded-full bg-gradient-to-br from-red-500 to-rose-600 hover:opacity-95 text-white flex items-center justify-center shadow-lg shadow-red-500/25 transition active:scale-95 cursor-pointer",
+                            aria_label: "Start recording",
+                            onclick: move |_| start_recording.call(()),
+                            MicrophoneIcon { class: "w-7 h-7".to_string() }
+                        }
+                        div { class: "text-center space-y-0.5",
+                            p { class: "text-sm font-semibold text-foreground", "Tap to record" }
+                            p { class: "text-xs text-muted-foreground", "Up to 60s · Includes on-device voice privacy filter" }
+                        }
+                    }
+                },
+                RecorderState::Recording => rsx! {
+                    div { class: "space-y-4",
+                        div { class: "flex items-center justify-between",
+                            div { class: "inline-flex items-center gap-2 text-xs font-bold text-red-500 uppercase tracking-wider",
+                                span { class: "w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" }
+                                "Recording"
+                            }
+                            div { class: "text-sm font-mono font-semibold tabular-nums text-foreground",
+                                "{voice_messages_store::format_time(elapsed)} / {voice_messages_store::format_time(MAX_DURATION_SECONDS)}"
+                            }
+                        }
+
+                        // Live microphone AnalyserNode bar visualizer
+                        div { class: "h-16 px-3 rounded-xl bg-card/70 border border-border/60 flex items-center gap-1",
+                            for (idx, lvl) in live_levels.read().iter().enumerate() {
                                 div {
-                                    key: "{i}",
-                                    class: "w-1 bg-primary rounded-full animate-pulse",
-                                    style: "height: {((i % 5) + 1) * 8}px; animation-delay: {i * 50}ms;",
+                                    key: "live-{idx}",
+                                    class: "flex-1 rounded-full bg-gradient-to-t from-blue-500 to-sky-400 transition-all duration-75",
+                                    style: "height: {(*lvl).clamp(12, 100)}%;",
                                 }
                             }
                         }
-                    },
-                    RecorderState::Stopped { .. } => {
-                        let audio_src = blob_url.as_deref().unwrap_or("");
-                        rsx! {
-                            audio {
-                                id: "voice-preview-audio",
-                                src: "{audio_src}",
-                                preload: "metadata",
-                                style: "display: none;",
+
+                        div { class: "w-full h-1.5 bg-muted rounded-full overflow-hidden",
+                            div {
+                                class: "h-full bg-red-500 transition-all duration-75",
+                                style: "width: {progress_pct:.1}%;",
                             }
-                            div { class: "text-muted-foreground",
-                                if blob_url.is_some() {
-                                    "Recording ready for preview"
-                                } else {
-                                    "Processing recording..."
+                        }
+
+                        div { class: "flex items-center justify-between",
+                            span { class: "text-xs text-muted-foreground tabular-nums",
+                                "{remaining.ceil() as u32}s left"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-foreground text-background text-xs font-bold hover:opacity-90 transition cursor-pointer",
+                                aria_label: "Stop recording",
+                                onclick: move |_| stop_recording.call(()),
+                                span { class: "w-3 h-3 rounded-xs bg-red-500" }
+                                "Stop"
+                            }
+                        }
+                    }
+                },
+                RecorderState::Processing => rsx! {
+                    div { class: "py-8 flex flex-col items-center justify-center gap-2.5 text-muted-foreground",
+                        span { class: "w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" }
+                        span { class: "text-xs font-medium", "Processing audio waveform..." }
+                    }
+                },
+                RecorderState::Error { message } => rsx! {
+                    div { class: "py-4 text-center space-y-3",
+                        p { class: "text-sm text-destructive font-medium", "{message}" }
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-blue-500 text-white text-xs font-semibold hover:bg-blue-600 transition cursor-pointer",
+                            onclick: move |_| start_recording.call(()),
+                            MicrophoneIcon { class: "w-4 h-4".to_string() }
+                            "Try Again"
+                        }
+                    }
+                },
+                RecorderState::Ready { duration, size_bytes, mime_type } => rsx! {
+                    audio {
+                        id: "{preview_audio_id}",
+                        src: "{cur_preview_url}",
+                        preload: "metadata",
+                        style: "display: none;",
+                    }
+
+                    // Preview player with scrubbable waveform
+                    div { class: "flex items-center gap-3 p-3 rounded-xl bg-card border border-border/70",
+                        button {
+                            r#type: "button",
+                            class: "w-10 h-10 rounded-full bg-blue-500 hover:bg-blue-600 text-white flex items-center justify-center shrink-0 transition cursor-pointer disabled:opacity-50",
+                            disabled: *applying_preset.read(),
+                            aria_label: if *preview_playing.read() { "Pause preview" } else { "Play preview" },
+                            onclick: toggle_preview,
+                            if *preview_playing.read() {
+                                PauseIcon { class: "w-4 h-4".to_string() }
+                            } else {
+                                PlayIcon { class: "w-4 h-4 ml-0.5".to_string() }
+                            }
+                        }
+                        div { class: "flex-1 min-w-0 space-y-1",
+                            VoiceWaveform {
+                                samples: preview_waveform.read().clone(),
+                                progress: p_frac,
+                                bar_count: 38,
+                                active: *preview_playing.read(),
+                                on_seek: Some(handle_preview_seek),
+                            }
+                            div { class: "flex items-center justify-between text-[11px] text-muted-foreground tabular-nums",
+                                span { "{voice_messages_store::format_time(*preview_time.read())} / {voice_messages_store::format_time(duration)}" }
+                                span { "{format_bytes(size_bytes)} · {mime_type}" }
+                            }
+                        }
+                    }
+
+                    // Client-side WSOLA Voice Privacy Anonymizer controls
+                    div { class: "space-y-2 pt-1",
+                        div { class: "flex items-center justify-between gap-2",
+                            div { class: "flex items-center gap-1.5 text-xs font-semibold text-foreground",
+                                ShieldIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
+                                "Voice Privacy Filter"
+                            }
+                            if *applying_preset.read() {
+                                span { class: "text-[11px] text-blue-500 font-medium animate-pulse",
+                                    "Shifting pitch locally..."
+                                }
+                            } else if cur_preset != VoicePrivacyPreset::Original {
+                                span { class: "text-[11px] text-emerald-600 dark:text-emerald-400 font-medium",
+                                    "Altered on-device"
+                                }
+                            }
+                        }
+                        div { class: "inline-flex items-center p-0.5 rounded-full bg-muted/80 border border-border/60 w-full",
+                            for preset in VoicePrivacyPreset::ALL.iter().copied() {
+                                {
+                                    let active = cur_preset == preset;
+                                    rsx! {
+                                        button {
+                                            key: "vp-{preset.as_js()}",
+                                            r#type: "button",
+                                            class: if active {
+                                                "flex-1 py-1.5 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs transition cursor-pointer"
+                                            } else {
+                                                "flex-1 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50"
+                                            },
+                                            disabled: *applying_preset.read(),
+                                            onclick: move |_| apply_privacy_preset.call(preset),
+                                            "{preset.label()}"
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    _ => rsx! {
-                        div { class: "text-muted-foreground", "Waveform will appear here" }
-                    },
-                }
-            }
-            div { class: "flex items-center justify-center gap-4",
-                match state.read().clone() {
-                    RecorderState::Idle | RecorderState::Error { .. } => rsx! {
-                        button {
-                            class: "w-16 h-16 rounded-full bg-red-500 hover:bg-red-600 text-white flex items-center justify-center transition shadow-lg",
-                            "aria-label": "Start recording",
-                            onclick: {
-                                let mut handler = start_recording_handler.clone();
-                                move |_| handler(())
-                            },
-                            svg { class: "w-8 h-8", view_box: "0 0 24 24", fill: "currentColor",
-                                "aria-hidden": "true",
-                                path { d: "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" }
-                                path { d: "M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" }
+
+                    // Action row
+                    div { class: "flex flex-wrap items-center justify-between gap-2 pt-1",
+                        div { class: "flex items-center gap-1.5",
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border hover:bg-accent text-xs font-medium transition cursor-pointer",
+                                onclick: move |_| start_recording.call(()),
+                                RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Re-record"
                             }
-                        }
-                    },
-                    RecorderState::Recording => rsx! {
-                        button {
-                            class: "w-16 h-16 rounded-full bg-gray-700 hover:bg-gray-800 text-white flex items-center justify-center transition shadow-lg",
-                            "aria-label": "Stop recording",
-                            onclick: move |_| stop_recording(()),
-                            svg { class: "w-8 h-8", view_box: "0 0 24 24", fill: "currentColor",
-                                "aria-hidden": "true",
-                                rect {
-                                    x: "6",
-                                    y: "6",
-                                    width: "12",
-                                    height: "12",
-                                    rx: "2",
-                                }
-                            }
-                        }
-                    },
-                    RecorderState::Stopped { .. } => rsx! {
-                        button {
-                            class: "px-6 py-3 bg-gray-600 hover:bg-gray-700 text-white rounded-full transition",
-                            onclick: move |_| toggle_preview(()),
-                            if *is_playing_preview.read() {
-                                "Pause"
-                            } else {
-                                "Preview"
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                onclick: move |_| discard_recording.call(()),
+                                TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Discard"
                             }
                         }
                         button {
-                            class: "px-6 py-3 bg-orange-500 hover:bg-orange-600 text-white rounded-full transition",
-                            onclick: {
-                                let mut handler = re_record.clone();
-                                move |_| handler(())
-                            },
-                            "Re-record"
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 hover:opacity-95 transition disabled:opacity-50 cursor-pointer",
+                            disabled: *applying_preset.read() || *exporting.read(),
+                            onclick: use_recording,
+                            CheckCircleIcon { class: "w-4 h-4".to_string() }
+                            if *exporting.read() { "Preparing..." } else { "Use Recording" }
                         }
-                        button {
-                            class: "px-6 py-3 bg-green-600 hover:bg-green-700 text-white rounded-full font-bold transition",
-                            onclick: move |_| use_recording(()),
-                            "Use Recording"
-                        }
-                        button {
-                            class: "px-6 py-3 bg-red-500 hover:bg-red-600 text-white rounded-full transition",
-                            onclick: move |_| discard_recording(()),
-                            "Discard"
-                        }
-                    },
-                }
+                    }
+                },
             }
         }
     }

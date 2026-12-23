@@ -1,6 +1,7 @@
 pub mod chess;
 pub mod nip06;
 pub mod nip101e;
+pub mod nip15;
 pub mod nip17_media;
 pub mod nip19;
 pub mod nip36;
@@ -11,5 +12,7 @@ pub mod nip53;
 pub mod nip54;
 pub mod nip57_private;
 pub mod nip66;
+pub mod nip72;
 pub mod nip73;
+pub mod nip99_commerce;
 pub mod zap_poll;

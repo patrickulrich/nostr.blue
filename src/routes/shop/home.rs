@@ -1,643 +1,731 @@
-//! Shop Home - Browse marketplace products (NIP-99)
-use crate::components::shop::{CategorySelector, ProductCard, ProductCardSkeleton};
-use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
-use crate::routes::Route;
-use crate::stores::nostr_client::{fetch_contacts, get_cached_pubkey, CLIENT_INITIALIZED};
-use crate::stores::profiles::{get_cached_profile, PROFILE_CACHE_VERSION};
-use crate::stores::shop_store::{
-    fetch_all_products, fetch_trusted_merchants, filter_products, get_cart_count,
-    query_products_db_cache, sort_products_with_trust, ProductSortBy, ShopFilterState,
-    TrustedMerchantsSnapshot,
+//! Editorial Marketplace Hub (`/marketplace`).
+//!
+//! Combines:
+//! - 52px frosted two-row `ShopHeader` (`WotTogglePill`, Geohash "Near Me",
+//!   inline search, slide-over `CartSheet`, overflow menu)
+//! - Marketplace Pulse bar (trust lens indicator, secondary display currency switcher)
+//! - Live & Upcoming Event Markets Spotlight rail (auto-shown when events exist)
+//! - Featured & Trusted Merchants rail (WoT & Brainstorm ranked, linking to `/marketplace/store/:npub`)
+//! - Quick category chips + dynamic faceted `FilterSheet` (`crates/ui::Sheet`)
+//! - Round-robin merchant-diverse `ProductFamilyGroup` editorial grid
+//! - Curated Collections rail
+
+use super::header::{ShopHeader, ShopHubTab};
+use crate::components::icons::{
+    CalendarDaysIcon, CloseIcon, FilterIcon, MapPinIcon, RefreshIcon, ShoppingBagIcon,
+    WalletIcon,
 };
+use crate::components::shop::{ProductCard, ProductCardSkeleton};
+use crate::components::{ResilientImage, Sheet, SheetContent, SheetSide, WotAuthorCue};
+use crate::hooks::use_stale_guard;
+use crate::routes::Route;
+use crate::services::btc_price;
+use crate::stores::social::wot_store::{self, TrustVerdict};
+use crate::stores::{nostr_client, profiles, settings_store, shop_store};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{Product, ProductFormat};
 use dioxus::prelude::*;
+use nostr::prelude::ToBech32;
 use std::collections::HashMap;
-/// Page size for client-side pagination (matches shopstr/conduit).
-const PAGE_SIZE: usize = 42;
-/// Shop browse page - displays product grid with filters
+
+const QUICK_CURRENCIES: &[&str] = &["USD", "EUR", "GBP", "CAD", "JPY", "BRL"];
+
+fn is_wot_trusted(pk: &str) -> bool {
+    if !wot_store::is_wot_active() {
+        return true;
+    }
+    let verdict = wot_store::get_trust_snapshot(pk).verdict(wot_store::configured_min_score());
+    matches!(
+        verdict,
+        TrustVerdict::SelfUser
+            | TrustVerdict::DirectFollow { .. }
+            | TrustVerdict::SecondHop { .. }
+            | TrustVerdict::Nip85Trusted { .. }
+    )
+}
+
 #[component]
 pub fn ShopHome() -> Element {
     let mut products = use_signal(Vec::<Product>::new);
+    let mut trusted_snapshot = use_signal(shop_store::TrustedMerchantsSnapshot::default);
     let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    // Client-side pagination: we load the full merged set once (DB cache + no-limit relay
-    // pull) and slice it locally, rather than relay-cursor paging which is sparse/unreliable
-    // for marketplace listings.
-    let mut visible_count = use_signal(|| PAGE_SIZE);
-    let mut has_more = use_signal(|| true);
-    let mut show_filters = use_signal(|| false);
-    let mut min_price = use_signal(|| None::<u64>);
-    let mut max_price = use_signal(|| None::<u64>);
-    let mut category_filter = use_signal(Vec::<String>::new);
-    let mut digital_only = use_signal(|| false);
-    let mut physical_only = use_signal(|| false);
-    let mut sort_by = use_signal(|| ProductSortBy::Newest);
-    let mut wot_enabled = use_signal(|| false);
-    let mut wot_contacts = use_signal(Vec::<String>::new);
-    let mut wot_loading = use_signal(|| false);
-    let mut trusted_only = use_signal(|| false);
-    let mut selected_merchant = use_signal(|| None::<String>);
-    let mut trusted_merchants = use_signal(TrustedMerchantsSnapshot::default);
-    let mut trusted_loading = use_signal(|| false);
-    let list_generation = use_stale_guard();
-    // Initial load: gate on CLIENT_INITIALIZED so a direct/deep page load waits for the
-    // client instead of erroring "Client not initialized". Browse is anonymous-capable
-    // (fetch_all_products does a best-effort wait_for_user_relays that's a no-op logged-out).
-    //
-    // Stale-while-revalidate (nests pattern, `routes/nests/home.rs`): the
-    // skeleton represents a true cold start. Effect re-runs (client rebuild,
-    // readiness flips) must never swap a populated grid for skeletons.
-    use_effect(use_reactive(
-        (&*CLIENT_INITIALIZED.read(),),
-        move |(client_initialized,)| {
-            if !client_initialized {
-                return;
-            }
-            spawn(async move {
-                let is_first_load = products.read().is_empty();
-                if is_first_load {
-                    loading.set(true);
-                }
-                error.set(None);
-                // Phase 1 — paint the local DB cache instantly. `fetch_all_products`
-                // (phase 2) merges DB + relay results but only surfaces them when the
-                // whole fetch resolves; surfacing the DB half here makes every
-                // refresh instant and the relay half purely additive.
-                match query_products_db_cache().await {
-                    Ok(cached) if !cached.is_empty() => {
-                        products.set(cached);
-                        list_generation.bump();
-                        if is_first_load {
-                            loading.set(false);
-                        }
-                    }
-                    _ => {}
-                }
-                // Phase 2 — full refresh (DB ∪ pool ∪ commerce relays). Replaces the
-                // phase-1 set wholesale; sequential awaits in this single task mean
-                // phase 1 can never overwrite it by racing ahead.
-                match fetch_all_products().await {
-                    Ok(p) => {
-                        products.set(p);
-                        list_generation.bump();
-                    }
-                    Err(e) => {
-                        // Cached (phase-1) products stay on screen.
-                        log::error!("Failed to fetch products: {}", e);
-                        if products.read().is_empty() {
-                            error.set(Some(e));
-                        }
-                    }
-                }
-                loading.set(false);
+    let mut error = use_signal(|| Option::<String>::None);
+
+    // Interactive filter & sort state
+    let mut search_query = use_signal(String::new);
+    let mut selected_category = use_signal(|| Option::<String>::None);
+    let mut selected_format = use_signal(|| Option::<ProductFormat>::None);
+    let mut selected_condition = use_signal(|| Option::<String>::None);
+    let mut in_stock_only = use_signal(|| false);
+    let mut reviewed_only = use_signal(|| false);
+    let mut min_price_input = use_signal(String::new);
+    let mut max_price_input = use_signal(String::new);
+    let mut wot_only = use_signal(|| false);
+    let mut geohash_filter = use_signal(|| Option::<(String, String)>::None);
+    let mut geohash_precision = use_signal(|| 4usize);
+    let mut sort_by = use_signal(|| shop_store::ProductSortBy::FreshDiverse);
+    let mut filter_sheet_open = use_signal(|| false);
+    let refresh_guard = use_stale_guard();
+    let load_guard = use_stale_guard();
+
+    // Hydrate FX rates, shop DB/cart, products, WoT trusted merchants, Event Markets, and Collections.
+    let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+    let nonce_val = refresh_guard.track();
+    use_effect(use_reactive((&client_ready, &nonce_val), move |(ready, _)| {
+        if !ready {
+            return;
+        }
+        let stamp = load_guard.bump();
+        loading.set(true);
+        error.set(None);
+        spawn(async move {
+            let _ = shop_store::init_shop_store().await;
+            spawn(async {
+                btc_price::ensure_prices_fresh().await;
             });
-        },
-    ));
-    // Load Brainstorm trusted merchants (background-safe: respects Tor proxy & setting).
-    use_effect(use_reactive(
-        (&*CLIENT_INITIALIZED.read(),),
-        move |(client_initialized,)| {
-            if !client_initialized
-                || !crate::services::search::brainstorm_observer::is_brainstorm_wot_enabled()
+
+            // Phase 1: Instant paint from local DB cache before network completes.
+            if let Ok(cached) = shop_store::query_products_db_cache().await
+                && !cached.is_empty()
+                && load_guard.current() == stamp
             {
+                products.set(cached);
+                loading.set(false);
+            }
+
+            // Warm Event Markets and Collections in background without blocking products.
+            spawn(async {
+                let _ = shop_store::fetch_event_markets().await;
+            });
+            spawn(async {
+                let _ = shop_store::fetch_all_collections(40).await;
+            });
+
+            let (prod_res, trust_res) = futures::join!(
+                shop_store::fetch_all_products(),
+                shop_store::fetch_trusted_merchants(None, 60, false)
+            );
+            if load_guard.current() != stamp {
                 return;
             }
-            spawn(async move {
-                trusted_loading.set(true);
-                if let Ok(snapshot) = fetch_trusted_merchants(None, 100, false).await {
-                    trusted_merchants.set(snapshot);
+            match prod_res {
+                Ok(list) => {
+                    let mut pks: Vec<String> = list.iter().map(|p| p.pubkey.clone()).collect();
+                    pks.sort();
+                    pks.dedup();
+                    let prefetch: Vec<String> = pks.into_iter().take(48).collect();
+                    spawn(async move {
+                        let _ = profiles::fetch_profiles_batch(prefetch).await;
+                    });
+                    products.set(list);
                 }
-                trusted_loading.set(false);
-            });
-        },
-    ));
-    // Active trusted sellers that have listings in the loaded catalog (ordered by GrapeRank).
-    let active_trusted_sellers = use_memo(move || {
-        let _ver = *PROFILE_CACHE_VERSION.read();
-        let snapshot = trusted_merchants.read();
-        if snapshot.ordered_pubkeys.is_empty() {
-            return Vec::<(String, usize, String, Option<String>)>::new();
-        }
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for p in products.read().iter() {
-            if p.is_visible() {
-                *counts.entry(p.pubkey.to_ascii_lowercase()).or_default() += 1;
+                Err(e) => error.set(Some(e)),
             }
+            if let Ok(snap) = trust_res {
+                trusted_snapshot.set(snap);
+            }
+            loading.set(false);
+        });
+    }));
+
+    let all_products = products.read();
+    let facets = shop_store::compute_catalog_facets(&all_products);
+
+    let filter_state = shop_store::ShopFilterState {
+        category: selected_category.read().clone(),
+        min_price_sats: min_price_input.read().trim().parse::<u64>().ok(),
+        max_price_sats: max_price_input.read().trim().parse::<u64>().ok(),
+        format: *selected_format.read(),
+        visibility: None,
+        merchant_pubkey: None,
+        collection: None,
+        search_query: {
+            let q = search_query.read().trim().to_string();
+            (!q.is_empty()).then_some(q)
+        },
+        in_stock_only: *in_stock_only.read(),
+        condition: selected_condition.read().clone(),
+        geohash_prefix: geohash_filter.read().as_ref().map(|(g, _)| g.clone()),
+        geohash_precision: *geohash_precision.read(),
+        wot_only: *wot_only.read(),
+        reviewed_only: *reviewed_only.read(),
+    };
+    let active_filter_count = filter_state.active_filter_count();
+
+    let filtered_families = {
+        let mut filtered = shop_store::filter_products_with_wot(
+            &all_products,
+            &filter_state,
+            Some(is_wot_trusted),
+        );
+        let ranks = &trusted_snapshot.read().rank_by_pubkey;
+        shop_store::sort_products_with_trust(&mut filtered, *sort_by.read(), ranks);
+        shop_store::group_products_into_families(filtered)
+    };
+
+    // Featured & Trusted Merchants Strip (top 8 merchants with imagery)
+    let featured_merchants: Vec<(String, String, usize, Vec<String>)> = {
+        let ranks = &trusted_snapshot.read().rank_by_pubkey;
+        let mut by_m: HashMap<String, Vec<&Product>> = HashMap::new();
+        for p in all_products.iter().filter(|p| p.is_visible()) {
+            if *wot_only.read() && !is_wot_trusted(&p.pubkey) {
+                continue;
+            }
+            by_m.entry(p.pubkey.clone()).or_default().push(p);
         }
-        snapshot
-            .ordered_pubkeys
-            .iter()
-            .filter_map(|pk| {
-                let count = counts.get(pk).copied().unwrap_or(0);
-                if count == 0 {
+        let mut list: Vec<(String, String, usize, Vec<String>, bool, usize)> = by_m
+            .into_iter()
+            .filter_map(|(pk, items)| {
+                let imgs: Vec<String> = items
+                    .iter()
+                    .filter_map(|p| p.images.first().map(|i| i.url.clone()))
+                    .take(3)
+                    .collect();
+                if imgs.is_empty() {
                     return None;
                 }
-                let profile = get_cached_profile(pk);
-                let name = profile
-                    .as_ref()
-                    .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| truncate_pubkey(pk));
-                let picture = profile.and_then(|p| p.picture);
-                Some((pk.clone(), count, name, picture))
+                let npub = nostr::key::PublicKey::from_hex(&pk)
+                    .ok()
+                    .and_then(|k| k.to_bech32().ok())
+                    .unwrap_or_else(|| pk.clone());
+                let rank = ranks
+                    .get(&pk.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                Some((pk.clone(), npub, items.len(), imgs, is_wot_trusted(&pk), rank))
             })
-            .take(15)
-            .collect::<Vec<_>>()
-    });
-    // Filtered + sorted view (reactive memo over products + filter signals).
-    let filtered_products = use_memo(move || {
-        let prods = products.read();
-        let cats = category_filter.read();
-        let digital = *digital_only.read();
-        let physical = *physical_only.read();
-        let filter_state = ShopFilterState {
-            min_price_sats: *min_price.read(),
-            max_price_sats: *max_price.read(),
-            category: if cats.is_empty() {
-                None
-            } else {
-                cats.first().cloned()
-            },
-            format: if digital {
-                Some(ProductFormat::Digital)
-            } else if physical {
-                Some(ProductFormat::Physical)
-            } else {
-                None
-            },
-            merchant_pubkey: selected_merchant.read().clone(),
-            ..Default::default()
-        };
-        let mut filtered = filter_products(&prods, &filter_state);
-        if *wot_enabled.read() {
-            let contacts = wot_contacts.read();
-            if !contacts.is_empty() {
-                filtered.retain(|p| contacts.contains(&p.pubkey));
-            }
-        }
-        let trusted_snapshot = trusted_merchants.read();
-        if *trusted_only.read() && !trusted_snapshot.rank_by_pubkey.is_empty() {
-            filtered.retain(|p| {
-                trusted_snapshot
-                    .rank_by_pubkey
-                    .contains_key(&p.pubkey.to_ascii_lowercase())
-            });
-        }
-        sort_products_with_trust(
-            &mut filtered,
-            *sort_by.read(),
-            &trusted_snapshot.rank_by_pubkey,
-        );
-        filtered
-    });
-    // Recompute has_more whenever the visible window or the filtered set changes.
-    use_effect(move || {
-        let vc = *visible_count.read();
-        let total = filtered_products.read().len();
-        has_more.set(vc < total);
-    });
-    // Reset the visible window when any filter/sort changes so the user sees a fresh first page.
-    use_effect(move || {
-        let _ = category_filter.read();
-        let _ = digital_only.read();
-        let _ = physical_only.read();
-        let _ = min_price.read();
-        let _ = max_price.read();
-        let _ = wot_enabled.read();
-        let _ = trusted_only.read();
-        let _ = selected_merchant.read();
-        let _ = sort_by.read();
-        visible_count.set(PAGE_SIZE);
-        list_generation.bump();
-    });
-    let has_filters = !ShopFilterState {
-        min_price_sats: *min_price.read(),
-        max_price_sats: *max_price.read(),
-        category: if category_filter.read().is_empty() {
-            None
-        } else {
-            category_filter.read().first().cloned()
-        },
-        format: if *digital_only.read() {
-            Some(ProductFormat::Digital)
-        } else if *physical_only.read() {
-            Some(ProductFormat::Physical)
-        } else {
-            None
-        },
-        merchant_pubkey: selected_merchant.read().clone(),
-        ..Default::default()
-    }
-    .is_empty()
-        || *wot_enabled.read()
-        || *trusted_only.read();
-    let cart_count = get_cart_count();
-    // Client-side "load more": just widen the visible window. No relay call.
-    // `peek` (non-subscribing) is load-bearing: this closure runs inside the
-    // infinite-scroll trigger effect's ReactiveContext, so a `.read()` here
-    // would subscribe the effect to the very signal we then write — a
-    // feedback loop that rendered the entire catalog in one burst (reproduced:
-    // 42 → 1,084 cards in <300ms from a single intersection event).
-    let load_more = move || {
-        let vc = *visible_count.peek();
-        visible_count.set(vc + PAGE_SIZE);
+            .collect();
+        list.sort_by(|a, b| {
+            b.4.cmp(&a.4)
+                .then_with(|| a.5.cmp(&b.5))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        list.into_iter()
+            .take(8)
+            .map(|(pk, npub, cnt, imgs, _, _)| (pk, npub, cnt, imgs))
+            .collect()
     };
-    let sentinel_id =
-        use_infinite_scroll_with_generation(load_more, has_more, loading, list_generation);
-    // Snapshot the visible page (owned) so no signal read-lock is held across the rsx.
-    let displayed: Vec<Product> = {
-        let fp = filtered_products.read();
-        fp.iter().take(*visible_count.read()).cloned().collect()
-    };
-    let filtered_total: usize = filtered_products.read().len();
+
+    let now = crate::platform::timestamp::now_secs();
+    let spotlight_events: Vec<shop_store::EventMarketBundle> = shop_store::EVENT_MARKETS
+        .read()
+        .iter()
+        .filter(|b| b.is_live(now) || b.is_upcoming(now))
+        .take(6)
+        .cloned()
+        .collect();
+
+    let spotlight_collections = shop_store::ALL_COLLECTIONS
+        .read()
+        .iter()
+        .filter(|c| !c.products.is_empty())
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let display_currency = settings_store::SETTINGS
+        .read()
+        .payments
+        .display_currency
+        .clone();
+    let payments_enabled = settings_store::SETTINGS.read().payments.enabled;
+    let show_discovery_rails = filter_state.is_empty();
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    h1 { class: "text-xl font-bold flex-1", "Marketplace" }
-                    button {
-                        class: if *show_filters.read() || has_filters { "relative p-2 bg-blue-500 text-white rounded-full transition" } else { "p-2 hover:bg-accent rounded-full transition" },
-                        onclick: move |_| {
-                            let current = *show_filters.read();
-                            show_filters.set(!current);
-                        },
-                        crate::components::icons::FilterIcon { class: "w-5 h-5" }
-                        if has_filters {
-                            span { class: "absolute -top-1 -right-1 w-3 h-3 bg-amber-500 rounded-full" }
-                        }
-                    }
-                    Link {
-                        to: Route::ShopCart {},
-                        class: "relative p-2 hover:bg-accent rounded-full transition",
-                        crate::components::icons::ShoppingCartIcon { class: "w-6 h-6" }
-                        if cart_count > 0 {
-                            span { class: "absolute -top-1 -right-1 bg-blue-500 text-white text-xs rounded-full w-5 h-5 flex items-center justify-center",
-                                "{cart_count}"
-                            }
-                        }
-                    }
-                }
-                div { class: "flex border-b border-border",
-                    Link {
-                        to: Route::ShopHome {},
-                        class: "flex-1 py-3 text-center font-medium border-b-2 border-blue-500 text-blue-500",
-                        "Browse"
-                    }
-                    Link {
-                        to: Route::ShopSearch {
-                            q: String::new(),
-                        },
-                        class: "flex-1 py-3 text-center text-muted-foreground hover:text-foreground transition",
-                        "Search"
-                    }
-                    Link {
-                        to: Route::ShopMerchant {},
-                        class: "flex-1 py-3 text-center text-muted-foreground hover:text-foreground transition",
-                        "My Shop"
-                    }
-                }
-                if *show_filters.read() {
-                    div { class: "px-4 py-4 border-t border-border space-y-4 bg-background",
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Sort By" }
-                            div { class: "flex gap-2 flex-wrap",
-                                for option in [
-                                    ProductSortBy::Newest,
-                                    ProductSortBy::TrustedSellers,
-                                    ProductSortBy::Oldest,
-                                    ProductSortBy::PriceLow,
-                                    ProductSortBy::PriceHigh,
-                                    ProductSortBy::Rating,
-                                    ProductSortBy::Title,
-                                ]
-                                {
-                                    button {
-                                        key: "{option.label()}",
-                                        class: if *sort_by.read() == option { "px-3 py-1 text-sm bg-blue-500 text-white rounded-full" } else { "px-3 py-1 text-sm bg-muted hover:bg-accent rounded-full transition" },
-                                        onclick: move |_| sort_by.set(option),
-                                        "{option.label()}"
-                                    }
-                                }
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Price Range (sats)" }
-                            div { class: "flex items-center gap-2",
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-3 py-2 bg-muted rounded-lg text-sm",
-                                    placeholder: "Min",
-                                    value: if let Some(v) = *min_price.read() { v.to_string() } else { String::new() },
-                                    oninput: move |e| {
-                                        min_price.set(e.value().parse().ok());
-                                    },
-                                }
-                                span { class: "text-muted-foreground", "-" }
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-3 py-2 bg-muted rounded-lg text-sm",
-                                    placeholder: "Max",
-                                    value: if let Some(v) = *max_price.read() { v.to_string() } else { String::new() },
-                                    oninput: move |e| {
-                                        max_price.set(e.value().parse().ok());
-                                    },
-                                }
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Categories" }
-                            CategorySelector {
-                                selected: category_filter.read().clone(),
-                                on_change: move |cats: Vec<String>| category_filter.set(cats),
-                                multi_select: true,
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Product Type" }
-                            div { class: "flex gap-4",
-                                label { class: "flex items-center gap-2 cursor-pointer",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "rounded",
-                                        checked: *digital_only.read(),
-                                        onchange: move |e| {
-                                            digital_only.set(e.checked());
-                                            if e.checked() {
-                                                physical_only.set(false);
-                                            }
-                                        },
-                                    }
-                                    span { class: "text-sm", "Digital only" }
-                                }
-                                label { class: "flex items-center gap-2 cursor-pointer",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "rounded",
-                                        checked: *physical_only.read(),
-                                        onchange: move |e| {
-                                            physical_only.set(e.checked());
-                                            if e.checked() {
-                                                digital_only.set(false);
-                                            }
-                                        },
-                                    }
-                                    span { class: "text-sm", "Physical only" }
-                                }
-                            }
-                        }
-                        div {
-                            label { class: "flex items-center justify-between cursor-pointer p-2 rounded-lg hover:bg-accent transition",
-                                div { class: "flex items-center gap-2",
-                                    svg {
-                                        "aria-hidden": "true",
-                                        class: "w-5 h-5 text-blue-500",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M15 19.128a9.38 9.38 0 002.625.372 9.337 9.337 0 004.121-.952 4.125 4.125 0 00-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 018.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0111.964-3.07M12 6.375a3.375 3.375 0 11-6.75 0 3.375 3.375 0 016.75 0zm8.25 2.25a2.625 2.625 0 11-5.25 0 2.625 2.625 0 015.25 0z",
-                                        }
-                                    }
-                                    div {
-                                        span { class: "text-sm font-medium", "Web of Trust" }
-                                        p { class: "text-xs text-muted-foreground",
-                                            "Only show products from people you follow"
-                                        }
-                                    }
-                                }
-                                div { class: "relative",
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "sr-only peer",
-                                        checked: *wot_enabled.read(),
-                                        onchange: move |e| {
-                                            let enabled = e.checked();
-                                            wot_enabled.set(enabled);
-                                            if enabled {
-                                                wot_loading.set(true);
-                                                spawn(async move {
-                                                    if let Ok(pubkey) = get_cached_pubkey() {
-                                                        match fetch_contacts(pubkey.to_hex()).await {
-                                                            Ok(contacts) => {
-                                                                log::info!("WoT filter: loaded {} contacts", contacts.len());
-                                                                wot_contacts.set(contacts);
-                                                            }
-                                                            Err(e) => {
-                                                                log::error!("Failed to fetch contacts for WoT: {}", e);
-                                                            }
-                                                        }
-                                                    }
-                                                    wot_loading.set(false);
-                                                });
-                                            }
-                                        },
-                                    }
-                                    div { class: "w-11 h-6 bg-muted rounded-full peer peer-checked:bg-blue-500 transition-colors" }
-                                    div { class: "absolute left-1 top-1 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5" }
-                                }
-                            }
-                            if *wot_loading.read() {
-                                p { class: "text-xs text-muted-foreground mt-1 ml-7",
-                                    "Loading your follow list..."
-                                }
-                            } else if *wot_enabled.read() && wot_contacts.read().is_empty() {
-                                p { class: "text-xs text-yellow-600 dark:text-yellow-500 mt-1 ml-7",
-                                    "You're not following anyone yet"
-                                }
-                            } else if *wot_enabled.read() {
-                                p { class: "text-xs text-muted-foreground mt-1 ml-7",
-                                    "Filtering by {wot_contacts.read().len()} followed users"
-                                }
-                            }
-                        }
-                        if has_filters {
-                            button {
-                                class: "w-full py-2 text-sm text-blue-500 hover:underline",
-                                onclick: move |_| {
-                                    min_price.set(None);
-                                    max_price.set(None);
-                                    category_filter.set(Vec::new());
-                                    digital_only.set(false);
-                                    physical_only.set(false);
-                                    wot_enabled.set(false);
-                                    trusted_only.set(false);
-                                    selected_merchant.set(None);
-                                },
-                                "Clear all filters"
-                            }
-                        }
-                    }
-                }
+        div { class: "min-h-screen bg-background pb-24",
+            ShopHeader {
+                active_tab: ShopHubTab::Discover,
+                wot_only: Some(*wot_only.read()),
+                on_toggle_wot: Some(EventHandler::new(move |_| {
+                    wot_only.with_mut(|v| *v = !*v);
+                })),
+                around_me_label: geohash_filter.read().as_ref().map(|(_, lbl)| lbl.clone()),
+                on_select_geohash: Some(EventHandler::new(move |val| {
+                    geohash_filter.set(val);
+                })),
+                initial_search: search_query.read().clone(),
+                on_search_change: Some(EventHandler::new(move |val| search_query.set(val))),
             }
-            div { class: "p-4",
-                if !*CLIENT_INITIALIZED.read() || *loading.read() {
-                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                        for i in 0..8 {
-                            ProductCardSkeleton { key: "{i}" }
+
+            div { class: "max-w-6xl mx-auto px-4 py-5 space-y-7",
+                // ── Marketplace Pulse Strip ──
+                div { class: "flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-2xl border border-border/70 bg-card/80 text-xs",
+                    div { class: "flex flex-wrap items-center gap-2 text-muted-foreground",
+                        span { class: "w-2 h-2 rounded-full bg-emerald-500 shrink-0" }
+                        span { class: "font-medium text-foreground",
+                            if *wot_only.read() {
+                                "Trusted Network (WoT)"
+                            } else {
+                                "Open Nostr Market"
+                            }
+                        }
+                        span { "·" }
+                        span { "{facets.merchant_count} merchants · {filtered_families.len()} listings" }
+                        if let Some((_, ref lbl)) = *geohash_filter.read() {
+                            span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium",
+                                MapPinIcon { class: "w-3 h-3" }
+                                "{lbl}"
+                                button {
+                                    r#type: "button",
+                                    class: "ml-0.5 hover:underline cursor-pointer",
+                                    onclick: move |_| geohash_filter.set(None),
+                                    "×"
+                                }
+                            }
                         }
                     }
-                } else if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "😢" }
-                        h2 { class: "text-xl font-semibold mb-2", "Failed to load products" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: move |_| {
+                    div { class: "flex items-center gap-2",
+                        if !payments_enabled {
+                            Link {
+                                to: Route::SettingsPayments {},
+                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium hover:bg-amber-500/20 transition",
+                                WalletIcon { class: "w-3 h-3" }
+                                "Enable Wallets"
+                            }
+                        }
+                        select {
+                            class: "px-2 py-1 rounded-lg border border-border bg-background text-xs font-medium text-foreground cursor-pointer",
+                            aria_label: "Secondary conversion currency",
+                            value: "{display_currency}",
+                            onchange: move |evt| {
+                                let c = evt.value();
                                 spawn(async move {
-                                    loading.set(true);
-                                    error.set(None);
-                                    match fetch_all_products().await {
-                                        Ok(p) => products.set(p),
-                                        Err(e) => error.set(Some(e)),
-                                    }
-                                    loading.set(false);
+                                    settings_store::set_payments_display_currency(c).await;
                                 });
                             },
-                            "Try Again"
+                            for code in QUICK_CURRENCIES {
+                                option {
+                                    key: "{code}",
+                                    value: "{code}",
+                                    selected: display_currency.eq_ignore_ascii_case(code),
+                                    "≈ {code}"
+                                }
+                            }
                         }
-                    }
-                } else if products.read().is_empty() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "🛒" }
-                        h2 { class: "text-xl font-semibold mb-2", "No Products Found" }
-                        p { class: "text-muted-foreground mb-4",
-                            "Be the first to list a product on the marketplace!"
-                        }
-                        Link {
-                            to: Route::ShopProductNew {},
-                            class: "inline-block px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-full transition font-medium",
-                            "List a Product"
-                        }
-                    }
-                } else if filtered_total == 0 {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "🔍" }
-                        h2 { class: "text-xl font-semibold mb-2", "No Matching Products" }
-                        p { class: "text-muted-foreground mb-4", "Try adjusting your filters" }
                         button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: move |_| {
-                                min_price.set(None);
-                                max_price.set(None);
-                                category_filter.set(Vec::new());
-                                digital_only.set(false);
-                                physical_only.set(false);
-                                wot_enabled.set(false);
-                                trusted_only.set(false);
-                                selected_merchant.set(None);
+                            r#type: "button",
+                            title: "Refresh catalog",
+                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| { refresh_guard.bump(); },
+                            RefreshIcon { class: "w-3.5 h-3.5" }
+                        }
+                    }
+                }
+
+                // ── Live & Upcoming Event Markets Spotlight (auto-shown when available) ──
+                if show_discovery_rails && !spotlight_events.is_empty() {
+                    section { class: "space-y-3",
+                        div { class: "flex items-center justify-between gap-2",
+                            div { class: "flex items-center gap-2",
+                                CalendarDaysIcon { class: "w-4.5 h-4.5 text-primary" }
+                                h2 { class: "text-sm font-bold text-foreground", "Happening & Upcoming Event Markets" }
+                            }
+                            Link {
+                                to: Route::ShopEvents {},
+                                class: "text-xs font-semibold text-primary hover:underline",
+                                "All Events →"
+                            }
+                        }
+                        div { class: "flex gap-3 overflow-x-auto pb-1 scrollbar-none",
+                            for bundle in spotlight_events.iter() {
+                                {
+                                    let live = bundle.is_live(now);
+                                    rsx! {
+                                        Link {
+                                            key: "ev-spot-{bundle.roster.coordinate}",
+                                            to: Route::ShopEventDetail { naddr: bundle.roster.naddr.clone() },
+                                            class: "shrink-0 w-72 rounded-2xl border border-border/80 bg-card hover:border-primary/50 p-3.5 space-y-2 transition",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: if live {
+                                                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-300"
+                                                } else {
+                                                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-primary/10 text-primary"
+                                                },
+                                                    if live { "LIVE NOW" } else { "UPCOMING" }
+                                                }
+                                                span { class: "text-[11px] text-muted-foreground",
+                                                    "{bundle.authorized_merchants.len().max(bundle.roster.merchant_pubkeys.len())} vendors"
+                                                }
+                                            }
+                                            h3 { class: "text-sm font-bold text-foreground line-clamp-1",
+                                                "{bundle.roster.title}"
+                                            }
+                                            if let Some(ref loc) = bundle.roster.location {
+                                                p { class: "text-xs text-muted-foreground inline-flex items-center gap-1 truncate",
+                                                    MapPinIcon { class: "w-3 h-3 shrink-0" }
+                                                    span { class: "truncate", "{loc}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── Featured & Trusted Merchants Rail ──
+                if show_discovery_rails && !featured_merchants.is_empty() {
+                    section { class: "space-y-3",
+                        div { class: "flex items-center justify-between gap-2",
+                            h2 { class: "text-sm font-bold text-foreground", "Featured Storefronts" }
+                            Link {
+                                to: Route::ShopMerchants {},
+                                class: "text-xs font-semibold text-primary hover:underline",
+                                "Browse All Merchants →"
+                            }
+                        }
+                        div { class: "flex gap-3 overflow-x-auto pb-1 scrollbar-none",
+                            for (pk, npub, count, imgs) in featured_merchants.iter() {
+                                {
+                                    let prof = profiles::get_profile_tracked(pk);
+                                    let name = prof
+                                        .as_ref()
+                                        .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| truncate_pubkey(pk));
+                                    let pic = prof.as_ref().and_then(|p| p.picture.clone());
+                                    rsx! {
+                                        Link {
+                                            key: "fm-{pk}",
+                                            to: Route::ShopStorefront { npub: npub.clone() },
+                                            class: "shrink-0 w-60 rounded-2xl border border-border/80 bg-card hover:border-primary/50 p-3 space-y-2.5 transition",
+                                            div { class: "flex items-center gap-2.5",
+                                                if let Some(ref p_url) = pic {
+                                                    img {
+                                                        src: "{p_url}",
+                                                        alt: "{name}",
+                                                        class: "w-9 h-9 rounded-full object-cover shrink-0 bg-muted",
+                                                        loading: "lazy",
+                                                    }
+                                                } else {
+                                                    div { class: "w-9 h-9 rounded-full bg-primary/12 text-primary font-bold text-xs flex items-center justify-center shrink-0",
+                                                        "{name.chars().next().unwrap_or('S').to_uppercase()}"
+                                                    }
+                                                }
+                                                div { class: "min-w-0 flex-1",
+                                                    div { class: "flex items-center gap-1",
+                                                        span { class: "text-xs font-bold text-foreground truncate", "{name}" }
+                                                        WotAuthorCue { author_pubkey: pk.clone() }
+                                                    }
+                                                    span { class: "text-[11px] text-muted-foreground", "{count} items" }
+                                                }
+                                            }
+                                            div { class: "grid grid-cols-3 gap-1",
+                                                for (idx, url) in imgs.iter().enumerate() {
+                                                    div {
+                                                        key: "fmi-{idx}",
+                                                        class: "aspect-square rounded-lg overflow-hidden bg-muted/50",
+                                                        ResilientImage {
+                                                            url: url.clone(),
+                                                            alt: "{name}".to_string(),
+                                                            class: "w-full h-full object-cover".to_string(),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── Category Strip + Sort + Faceted FilterSheet Trigger ──
+                div { class: "flex flex-wrap items-center justify-between gap-3",
+                    div { class: "flex items-center gap-1.5 overflow-x-auto scrollbar-none flex-1 min-w-0 py-0.5",
+                        button {
+                            r#type: "button",
+                            class: if selected_category.read().is_none() {
+                                "px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground shrink-0 cursor-pointer transition"
+                            } else {
+                                "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/70 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer transition"
                             },
-                            "Clear Filters"
+                            onclick: move |_| selected_category.set(None),
+                            "All"
+                        }
+                        for (cat, count) in facets.categories.iter().take(12) {
+                            {
+                                let c = cat.clone();
+                                let active = selected_category
+                                    .read()
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&c));
+                                rsx! {
+                                    button {
+                                        key: "cat-{c}",
+                                        r#type: "button",
+                                        class: if active {
+                                            "px-3 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground shrink-0 cursor-pointer transition"
+                                        } else {
+                                            "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/70 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer transition"
+                                        },
+                                        onclick: move |_| {
+                                            if active {
+                                                selected_category.set(None);
+                                            } else {
+                                                selected_category.set(Some(c.clone()));
+                                            }
+                                        },
+                                        "#{cat} "
+                                        span { class: "opacity-65", "({count})" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "flex items-center gap-2 shrink-0",
+                        select {
+                            class: "px-3 py-1.5 rounded-xl border border-border bg-card text-xs font-medium text-foreground cursor-pointer",
+                            aria_label: "Sort listings",
+                            onchange: move |evt| {
+                                let next = match evt.value().as_str() {
+                                    "trusted" => shop_store::ProductSortBy::TrustedSellers,
+                                    "newest" => shop_store::ProductSortBy::Newest,
+                                    "price_low" => shop_store::ProductSortBy::PriceLow,
+                                    "price_high" => shop_store::ProductSortBy::PriceHigh,
+                                    "rating" => shop_store::ProductSortBy::Rating,
+                                    _ => shop_store::ProductSortBy::FreshDiverse,
+                                };
+                                sort_by.set(next);
+                            },
+                            option { value: "fresh", selected: *sort_by.read() == shop_store::ProductSortBy::FreshDiverse, "Fresh & Diverse" }
+                            option { value: "trusted", selected: *sort_by.read() == shop_store::ProductSortBy::TrustedSellers, "Trusted Sellers (WoT)" }
+                            option { value: "newest", selected: *sort_by.read() == shop_store::ProductSortBy::Newest, "Newest" }
+                            option { value: "price_low", selected: *sort_by.read() == shop_store::ProductSortBy::PriceLow, "Price: Low → High" }
+                            option { value: "price_high", selected: *sort_by.read() == shop_store::ProductSortBy::PriceHigh, "Price: High → Low" }
+                            option { value: "rating", selected: *sort_by.read() == shop_store::ProductSortBy::Rating, "Top Rated" }
+                        }
+
+                        button {
+                            r#type: "button",
+                            class: if active_filter_count > 0 {
+                                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-primary/12 text-primary border border-primary/35 hover:bg-primary/20 transition cursor-pointer"
+                            } else {
+                                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:bg-accent transition cursor-pointer"
+                            },
+                            onclick: move |_| filter_sheet_open.set(true),
+                            FilterIcon { class: "w-3.5 h-3.5" }
+                            span { "Filters" }
+                            if active_filter_count > 0 {
+                                span { class: "px-1.5 rounded-full bg-primary text-primary-foreground text-[10px] font-bold",
+                                    "{active_filter_count}"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── Error State ──
+                if let Some(ref err) = *error.read() {
+                    div { class: "rounded-2xl border border-destructive/30 bg-destructive/10 p-4 text-xs text-destructive flex items-center justify-between gap-3",
+                        span { "Could not refresh catalog: {err}" }
+                        button {
+                            r#type: "button",
+                            class: "px-3 py-1 rounded-lg bg-destructive text-destructive-foreground font-semibold cursor-pointer",
+                            onclick: move |_| { refresh_guard.bump(); },
+                            "Retry"
+                        }
+                    }
+                }
+
+                // ── Primary Product Family Grid ──
+                if *loading.read() && filtered_families.is_empty() {
+                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                        for i in 0..8 {
+                            ProductCardSkeleton { key: "home-skel-{i}" }
+                        }
+                    }
+                } else if filtered_families.is_empty() {
+                    div { class: "rounded-2xl border border-border bg-card p-12 text-center space-y-3",
+                        ShoppingBagIcon { class: "w-10 h-10 text-muted-foreground/50 mx-auto" }
+                        h3 { class: "text-base font-semibold text-foreground", "No listings match your filters" }
+                        p { class: "text-xs text-muted-foreground max-w-sm mx-auto",
+                            "Try clearing one of your active filters, expanding your location radius, or toggling WoT off."
+                        }
+                        if active_filter_count > 0 || !search_query.read().is_empty() {
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                onclick: move |_| {
+                                    selected_category.set(None);
+                                    selected_format.set(None);
+                                    selected_condition.set(None);
+                                    in_stock_only.set(false);
+                                    reviewed_only.set(false);
+                                    min_price_input.set(String::new());
+                                    max_price_input.set(String::new());
+                                    wot_only.set(false);
+                                    geohash_filter.set(None);
+                                    search_query.set(String::new());
+                                },
+                                "Reset All Filters"
+                            }
                         }
                     }
                 } else {
-                    if crate::services::search::brainstorm_observer::is_brainstorm_wot_enabled() {
-                        div { class: "mb-4 space-y-3",
-                            div { class: "flex flex-wrap items-center justify-between gap-2",
-                                div { class: "flex flex-wrap items-center gap-2",
-                                    button {
-                                        r#type: "button",
-                                        class: if *trusted_only.read() {
-                                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-emerald-600 text-white transition"
+                    div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
+                        for family in filtered_families.iter().take(64) {
+                            ProductCard {
+                                key: "{family.family_key}",
+                                product: family.lowest_price_variant().clone(),
+                                show_merchant: true,
+                                variant_count: family.variant_count(),
+                                from_price_prefix: family.has_price_range(),
+                            }
+                        }
+                    }
+                }
+
+                // ── Curated Collections Rail ──
+                if show_discovery_rails && !spotlight_collections.is_empty() {
+                    section { class: "pt-2 space-y-3",
+                        div { class: "flex items-center justify-between gap-2",
+                            h2 { class: "text-sm font-bold text-foreground", "Curated Collections" }
+                            Link {
+                                to: Route::ShopCollections {},
+                                class: "text-xs font-semibold text-primary hover:underline",
+                                "All Collections →"
+                            }
+                        }
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4",
+                            for col in spotlight_collections.iter() {
+                                Link {
+                                    key: "home-col-{col.coordinate}",
+                                    to: Route::ShopCollection { naddr: col.naddr.clone() },
+                                    class: "rounded-2xl border border-border/80 bg-card hover:border-primary/50 overflow-hidden flex items-center gap-3 p-3 transition",
+                                    div { class: "w-16 h-16 rounded-xl bg-muted/50 overflow-hidden shrink-0 flex items-center justify-center",
+                                        if let Some(ref img) = col.image {
+                                            ResilientImage {
+                                                url: img.clone(),
+                                                alt: col.title.clone(),
+                                                class: "w-full h-full object-cover".to_string(),
+                                            }
                                         } else {
-                                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border border-border bg-card hover:bg-accent text-foreground transition"
-                                        },
-                                        onclick: move |_| {
-                                            let next = !*trusted_only.read();
-                                            trusted_only.set(next);
-                                            if next && trusted_merchants.read().ordered_pubkeys.is_empty() {
-                                                spawn(async move {
-                                                    trusted_loading.set(true);
-                                                    if let Ok(snapshot) =
-                                                        fetch_trusted_merchants(None, 100, true).await
-                                                    {
-                                                        trusted_merchants.set(snapshot);
-                                                    }
-                                                    trusted_loading.set(false);
-                                                });
-                                            }
-                                        },
-                                        "✓ Trusted Sellers"
-                                        if *trusted_loading.read() {
-                                            span { class: "animate-pulse", "…" }
+                                            ShoppingBagIcon { class: "w-6 h-6 text-muted-foreground/50" }
                                         }
                                     }
-                                    if let Some(ref merchant_pk) = *selected_merchant.read() {
-                                        {
-                                            let label = get_cached_profile(merchant_pk)
-                                                .and_then(|p| p.display_name.or(p.name))
-                                                .filter(|s| !s.trim().is_empty())
-                                                .unwrap_or_else(|| truncate_pubkey(merchant_pk));
-                                            rsx! {
-                                                button {
-                                                    r#type: "button",
-                                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-blue-500/15 text-blue-600 dark:text-blue-400 hover:bg-blue-500/25 transition",
-                                                    onclick: move |_| selected_merchant.set(None),
-                                                    "Seller: {label} ×"
-                                                }
-                                            }
-                                        }
+                                    div { class: "min-w-0 flex-1",
+                                        h3 { class: "text-sm font-semibold text-foreground truncate", "{col.title}" }
+                                        p { class: "text-xs text-muted-foreground", "{col.products.len()} items" }
                                     }
-                                }
-                                p { class: "text-sm text-muted-foreground",
-                                    "{filtered_total} products"
                                 }
                             }
-                            if !active_trusted_sellers.read().is_empty() {
-                                div { class: "space-y-1.5",
-                                    div { class: "flex items-center justify-between",
-                                        span { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
-                                            "Trusted Sellers"
-                                        }
-                                        span { class: "text-[11px] text-muted-foreground",
-                                            if trusted_merchants.read().personalized {
-                                                "Your Web of Trust"
+                        }
+                    }
+                }
+
+                // Quiet footer link to Read-Only NIP-15 Legacy Space
+                div { class: "pt-4 border-t border-border/50 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground",
+                    span { "Decentralized NIP-99 / Open Markets commerce on Nostr" }
+                    Link {
+                        to: Route::ShopLegacy {},
+                        class: "hover:text-foreground hover:underline transition",
+                        "Browse Legacy NIP-15 Stalls (Read-Only) →"
+                    }
+                }
+            }
+
+            // ── Dynamic Faceted FilterSheet ──
+            if *filter_sheet_open.read() {
+                Sheet {
+                    open: true,
+                    on_open_change: move |next: bool| {
+                        if !next {
+                            filter_sheet_open.set(false);
+                        }
+                    },
+                    SheetContent {
+                        side: SheetSide::Right,
+                        class: "bg-card h-full p-0 border-l border-border flex flex-col overflow-hidden".to_string(),
+                        style: "width: min(22rem, 100vw); gap: 0;",
+                        aria_label: "Marketplace filters",
+                        div { class: "px-4 py-3.5 border-b border-border flex items-center justify-between shrink-0",
+                            h2 { class: "text-sm font-bold text-foreground", "Filter Marketplace" }
+                            button {
+                                r#type: "button",
+                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer",
+                                onclick: move |_| filter_sheet_open.set(false),
+                                CloseIcon { class: "w-4 h-4" }
+                            }
+                        }
+                        div { class: "flex-1 overflow-y-auto p-4 space-y-5 text-xs",
+                            // Fulfillment Format
+                            div { class: "space-y-2",
+                                span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Product Format" }
+                                div { class: "grid grid-cols-3 gap-1.5",
+                                    for (fmt, label) in [
+                                        (None, "All".to_string()),
+                                        (Some(ProductFormat::Physical), format!("Physical ({})", facets.physical_count)),
+                                        (Some(ProductFormat::Digital), format!("Digital ({})", facets.digital_count)),
+                                    ] {
+                                        button {
+                                            key: "{label}",
+                                            r#type: "button",
+                                            class: if *selected_format.read() == fmt {
+                                                "py-2 px-2 rounded-xl font-semibold bg-primary text-primary-foreground cursor-pointer"
                                             } else {
-                                                "Brainstorm Web of Trust"
-                                            }
+                                                "py-2 px-2 rounded-xl font-medium border border-border bg-background hover:bg-accent cursor-pointer"
+                                            },
+                                            onclick: move |_| selected_format.set(fmt),
+                                            "{label}"
                                         }
                                     }
-                                    div { class: "flex gap-2 overflow-x-auto pb-1 scrollbar-hide",
-                                        for (pk, count, name, picture) in active_trusted_sellers.read().iter() {
+                                }
+                            }
+
+                            // Price Range (sats)
+                            div { class: "space-y-2",
+                                span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Price Range (sats)" }
+                                div { class: "grid grid-cols-2 gap-2",
+                                    input {
+                                        r#type: "number",
+                                        class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                        placeholder: "Min sats",
+                                        value: "{min_price_input}",
+                                        oninput: move |evt| min_price_input.set(evt.value()),
+                                    }
+                                    input {
+                                        r#type: "number",
+                                        class: "px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                        placeholder: "Max sats",
+                                        value: "{max_price_input}",
+                                        oninput: move |evt| max_price_input.set(evt.value()),
+                                    }
+                                }
+                            }
+
+                            // Condition Facets
+                            if !facets.conditions.is_empty() {
+                                div { class: "space-y-2",
+                                    span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Condition" }
+                                    div { class: "flex flex-wrap gap-1.5",
+                                        for (cond, cnt) in facets.conditions.iter() {
                                             {
-                                                let pk_click = pk.clone();
-                                                let is_selected = selected_merchant.read().as_deref() == Some(pk.as_str());
+                                                let c = cond.clone();
+                                                let active = selected_condition
+                                                    .read()
+                                                    .as_deref()
+                                                    .is_some_and(|s| s.eq_ignore_ascii_case(&c));
                                                 rsx! {
                                                     button {
-                                                        key: "{pk}",
+                                                        key: "cond-{c}",
                                                         r#type: "button",
-                                                        class: if is_selected {
-                                                            "shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full border border-blue-500 bg-blue-500/10 text-sm transition"
+                                                        class: if active {
+                                                            "px-2.5 py-1 rounded-full font-semibold bg-primary text-primary-foreground capitalize cursor-pointer"
                                                         } else {
-                                                            "shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full border border-border bg-card hover:border-ring text-sm transition"
+                                                            "px-2.5 py-1 rounded-full font-medium border border-border bg-background hover:bg-accent capitalize cursor-pointer"
                                                         },
                                                         onclick: move |_| {
-                                                            let currently = selected_merchant.read().clone();
-                                                            if currently.as_deref() == Some(pk_click.as_str()) {
-                                                                selected_merchant.set(None);
+                                                            if active {
+                                                                selected_condition.set(None);
                                                             } else {
-                                                                selected_merchant.set(Some(pk_click.clone()));
+                                                                selected_condition.set(Some(c.clone()));
                                                             }
                                                         },
-                                                        if let Some(pic) = picture {
-                                                            img {
-                                                                src: "{pic}",
-                                                                alt: "{name}",
-                                                                class: "w-5 h-5 rounded-full object-cover shrink-0",
-                                                                loading: "lazy",
-                                                            }
-                                                        } else {
-                                                            div { class: "w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold flex items-center justify-center shrink-0",
-                                                                {name.chars().next().unwrap_or('S').to_string()}
-                                                            }
-                                                        }
-                                                        span { class: "font-medium truncate max-w-28", "{name}" }
-                                                        span { class: "text-xs text-muted-foreground", "({count})" }
+                                                        "{cond} ({cnt})"
                                                     }
                                                 }
                                             }
@@ -645,31 +733,82 @@ pub fn ShopHome() -> Element {
                                     }
                                 }
                             }
-                        }
-                    } else {
-                        div { class: "flex items-center justify-between mb-4",
-                            p { class: "text-sm text-muted-foreground",
-                                "{filtered_total} products"
+
+                            // Geohash radius (when active)
+                            if geohash_filter.read().is_some() {
+                                div { class: "space-y-2",
+                                    span { class: "font-semibold uppercase tracking-wider text-muted-foreground", "Around Me Radius" }
+                                    div { class: "grid grid-cols-3 gap-1.5",
+                                        for (prec, lbl) in [(5usize, "~5 km"), (4usize, "~20 km"), (3usize, "~150 km")] {
+                                            button {
+                                                key: "prec-{prec}",
+                                                r#type: "button",
+                                                class: if *geohash_precision.read() == prec {
+                                                    "py-1.5 rounded-xl font-semibold bg-primary text-primary-foreground cursor-pointer"
+                                                } else {
+                                                    "py-1.5 rounded-xl font-medium border border-border bg-background cursor-pointer"
+                                                },
+                                                onclick: move |_| geohash_precision.set(prec),
+                                                "{lbl}"
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    }
-                    {
-                        let trusted_map = trusted_merchants.read().rank_by_pubkey.clone();
-                        rsx! {
-                            div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                                for product in displayed.iter() {
-                                    ProductCard {
-                                        key: "{product.naddr}",
-                                        product: product.clone(),
-                                        show_add_to_cart: true,
-                                        is_trusted_seller: trusted_map.contains_key(&product.pubkey.to_ascii_lowercase()),
+
+                            // Availability & Trust toggles
+                            div { class: "space-y-2.5 pt-2 border-t border-border/60",
+                                label { class: "flex items-center justify-between cursor-pointer",
+                                    span { class: "font-medium text-foreground", "In stock only ({facets.in_stock_count})" }
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *in_stock_only.read(),
+                                        onchange: move |evt| in_stock_only.set(evt.checked()),
+                                    }
+                                }
+                                label { class: "flex items-center justify-between cursor-pointer",
+                                    span { class: "font-medium text-foreground", "Web of Trust sellers only" }
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *wot_only.read(),
+                                        onchange: move |evt| wot_only.set(evt.checked()),
+                                    }
+                                }
+                                label { class: "flex items-center justify-between cursor-pointer",
+                                    span { class: "font-medium text-foreground", "Reviewed products only" }
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *reviewed_only.read(),
+                                        onchange: move |evt| reviewed_only.set(evt.checked()),
                                     }
                                 }
                             }
                         }
-                    }
-                    if *has_more.read() {
-                        div { id: "{sentinel_id}", class: "h-4" }
+
+                        div { class: "p-4 border-t border-border grid grid-cols-2 gap-2 shrink-0",
+                            button {
+                                r#type: "button",
+                                class: "py-2 rounded-xl text-xs font-semibold border border-border hover:bg-accent cursor-pointer",
+                                onclick: move |_| {
+                                    selected_category.set(None);
+                                    selected_format.set(None);
+                                    selected_condition.set(None);
+                                    in_stock_only.set(false);
+                                    reviewed_only.set(false);
+                                    min_price_input.set(String::new());
+                                    max_price_input.set(String::new());
+                                    wot_only.set(false);
+                                    geohash_filter.set(None);
+                                },
+                                "Clear All"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer",
+                                onclick: move |_| filter_sheet_open.set(false),
+                                "Show {filtered_families.len()} Items"
+                            }
+                        }
                     }
                 }
             }

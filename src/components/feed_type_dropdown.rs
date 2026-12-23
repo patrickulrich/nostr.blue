@@ -26,6 +26,7 @@ impl<T: Clone + PartialEq + 'static> FeedTypeOption<T> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_description(
         value: T,
         label: impl Into<String>,

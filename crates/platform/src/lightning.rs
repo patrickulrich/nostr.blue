@@ -22,16 +22,28 @@ pub async fn open_lightning_invoice(invoice: &str) -> Result<(), String> {
             .map_err(|error| format!("Failed to open Lightning wallet: {error}"))
     }
 
-    #[cfg(feature = "mobile_platform")]
+    #[cfg(all(feature = "mobile_platform", feature = "external_payment_uris"))]
     {
         let uri = format!("lightning:{invoice}");
         crate::mobile::open_lightning_uri(&uri)
+    }
+
+    #[cfg(all(feature = "mobile_platform", not(feature = "external_payment_uris")))]
+    {
+        let _ = invoice;
+        Err("External wallet app handoff is disabled in this build — copy or scan the QR code instead".to_string())
     }
 
     #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
     {
         Err("Lightning invoice opening is not supported on this platform".to_string())
     }
+}
+
+/// Whether launching external OS payment URI handlers (`lightning:`, `bitcoin:`,
+/// `cashu:`, `payto:`) is enabled in the current build.
+pub const fn external_payment_uris_enabled() -> bool {
+    cfg!(feature = "external_payment_uris")
 }
 
 /// Whether the page has a WebLN provider — a wallet extension such as Alby —

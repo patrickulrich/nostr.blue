@@ -232,7 +232,13 @@ fn tag<'a>(e: &'a Event, key: &'a str) -> Option<&'a str> {
     Some(values(e, key).next()?.get(1)?.as_str())
 }
 fn osm(e: &Event) -> Option<OsmId> {
-    values(e, "i").find_map(|s| s.get(1)?.parse().ok())
+    values(e, "i")
+        .find_map(|s| s.get(1)?.parse().ok())
+        .or_else(|| {
+            values(e, "r")
+                .find(|s| s.get(2).map(String::as_str) == Some("osm_ref"))
+                .and_then(|s| s.get(1)?.parse().ok())
+        })
 }
 fn photos(e: &Event) -> Vec<Vec<String>> {
     values(e, "imeta").map(|s| s[1..].to_vec()).collect()
@@ -417,6 +423,340 @@ impl PlaceReview {
     }
 }
 
+// ── Trip Planning, Corridor Routing, GPX/GeoJSON Export & Private Trip Companions ──
+
+/// Prefix for NIP-44 self-encrypted Trip Packing & Budget Scratchpads (`kind 30078`).
+/// The suffix is the first 16 hex chars of `SHA256(board_a_tag)` so relays cannot
+/// correlate a private scratchpad with the public Trip Board it accompanies.
+pub const TRIP_SCRATCHPAD_D_PREFIX: &str = "nostr.blue/trip-notes/";
+
+/// `d` tag for the user's NIP-44 self-encrypted Travel Scratch Map Passport (`kind 30078`).
+pub const TRAVEL_PASSPORT_D_TAG: &str = "nostr.blue/travel-passport";
+
+pub const TRIP_COMPANION_SCHEMA_VERSION: u32 = 1;
+
+/// Great-circle distance in kilometers between two [`Point`] coordinates.
+pub fn haversine_km(a: Point, b: Point) -> f64 {
+    const EARTH_RADIUS_KM: f64 = 6371.0088;
+    let d_lat = (b.lat - a.lat).to_radians();
+    let d_lon = (b.lon - a.lon).to_radians();
+    let lat1 = a.lat.to_radians();
+    let lat2 = b.lat.to_radians();
+    let h = (d_lat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (d_lon / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_KM * h.sqrt().min(1.0).asin()
+}
+
+/// Shortest approximate distance in kilometers from `p` to route segment `a -> b`.
+/// Powers "Along the Route" corridor discovery for Trip Boards.
+pub fn point_to_segment_distance_km(p: Point, a: Point, b: Point) -> f64 {
+    let mean_lat_rad = ((a.lat + b.lat) * 0.5).to_radians();
+    let cos_lat = mean_lat_rad.cos().max(0.01);
+    let ax = a.lon * cos_lat;
+    let ay = a.lat;
+    let bx = b.lon * cos_lat;
+    let by = b.lat;
+    let px = p.lon * cos_lat;
+    let py = p.lat;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= f64::EPSILON {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let proj = Point {
+        lat: a.lat + t * (b.lat - a.lat),
+        lon: a.lon + t * (b.lon - a.lon),
+    };
+    haversine_km(p, proj)
+}
+
+/// Cumulative sequential route distance in kilometers across ordered stops.
+pub fn total_route_distance_km(stops: &[Point]) -> f64 {
+    stops.windows(2).map(|w| haversine_km(w[0], w[1])).sum()
+}
+
+/// Evaluate whether a place is open at `now_secs + offset_hours` (powers the "Open At..." time slider).
+pub fn is_place_open_at_offset(rule: &str, now_secs: u64, offset_hours: i64) -> Option<bool> {
+    let target_secs = (now_secs as i64).saturating_add(offset_hours.saturating_mul(3600));
+    let dt = chrono::DateTime::from_timestamp(target_secs, 0)?.naive_utc();
+    is_place_open(rule, Some(dt))
+}
+
+/// Compute the privacy-preserving hashed `d` tag for a Trip Board's encrypted scratchpad.
+pub fn trip_scratchpad_d_tag(board_a_tag: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(board_a_tag.trim().as_bytes());
+    let digest = hasher.finalize();
+    let hex_prefix = hex::encode(&digest[..8]);
+    format!("{TRIP_SCRATCHPAD_D_PREFIX}{hex_prefix}")
+}
+
+/// Optional Sovereign Business Self-Claiming storefront coordinate (`["a", "30405:...", relay, "storefront"]`).
+pub fn extract_storefront_coordinate(event: &Event) -> Option<String> {
+    event.tags.iter().find_map(|tag| {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) == Some("a")
+            && s.get(3).map(String::as_str) == Some("storefront")
+        {
+            s.get(1).cloned()
+        } else {
+            None
+        }
+    })
+}
+
+/// Optional Sovereign Business payment method tags (`["payment", "lightning" | "onchain" | "nfc" | "cashu"]`).
+pub fn extract_payment_methods(event: &Event) -> Vec<String> {
+    event
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let s = tag.as_slice();
+            if s.first().map(String::as_str) == Some("payment") {
+                s.get(1).map(|v| v.trim().to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// Serializable stop entry for GPX / GeoJSON / Post-Trip Memory Reel exports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TripStopExport {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub note: Option<String>,
+    pub section: Option<String>,
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Export ordered Trip Board stops to valid GPX 1.1 XML (waypoints + sequential route).
+pub fn export_trip_gpx(board_title: &str, stops: &[TripStopExport]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <gpx version=\"1.1\" creator=\"nostr.blue\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
+    );
+    out.push_str(&format!(
+        "  <metadata><name>{}</name></metadata>\n",
+        xml_escape(board_title)
+    ));
+    for stop in stops {
+        out.push_str(&format!(
+            "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">\n    <name>{}</name>\n",
+            stop.lat,
+            stop.lon,
+            xml_escape(&stop.name)
+        ));
+        if let Some(ref note) = stop.note
+            && !note.trim().is_empty()
+        {
+            out.push_str(&format!("    <desc>{}</desc>\n", xml_escape(note.trim())));
+        }
+        if let Some(ref sec) = stop.section
+            && !sec.trim().is_empty()
+        {
+            out.push_str(&format!("    <type>{}</type>\n", xml_escape(sec.trim())));
+        }
+        out.push_str("  </wpt>\n");
+    }
+    if stops.len() >= 2 {
+        out.push_str(&format!(
+            "  <rte>\n    <name>{}</name>\n",
+            xml_escape(board_title)
+        ));
+        for stop in stops {
+            out.push_str(&format!(
+                "    <rtept lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name></rtept>\n",
+                stop.lat,
+                stop.lon,
+                xml_escape(&stop.name)
+            ));
+        }
+        out.push_str("  </rte>\n");
+    }
+    out.push_str("</gpx>\n");
+    out
+}
+
+/// Export ordered Trip Board stops to a GeoJSON FeatureCollection (`Point` stops + `LineString` route).
+pub fn export_trip_geojson(board_title: &str, stops: &[TripStopExport]) -> String {
+    let mut features: Vec<Value> = stops
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [s.lon, s.lat]
+                },
+                "properties": {
+                    "order": i + 1,
+                    "name": s.name,
+                    "note": s.note,
+                    "section": s.section
+                }
+            })
+        })
+        .collect();
+    if stops.len() >= 2 {
+        let coords: Vec<Value> = stops.iter().map(|s| json!([s.lon, s.lat])).collect();
+        features.push(json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": coords
+            },
+            "properties": {
+                "name": board_title,
+                "kind": "route"
+            }
+        }));
+    }
+    serde_json::to_string_pretty(&json!({
+        "type": "FeatureCollection",
+        "name": board_title,
+        "features": features
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Export ordered Trip Board stops to a clean Markdown Post-Trip Memory Reel.
+pub fn export_trip_markdown_reel(board_title: &str, stops: &[TripStopExport]) -> String {
+    let mut out = format!("# {board_title}\n\n");
+    let points: Vec<Point> = stops
+        .iter()
+        .filter_map(|s| Point::new(s.lat, s.lon))
+        .collect();
+    let total_km = total_route_distance_km(&points);
+    if !stops.is_empty() {
+        out.push_str(&format!(
+            "*{} stops · {:.1} km route*\n\n",
+            stops.len(),
+            total_km
+        ));
+    }
+    for (idx, stop) in stops.iter().enumerate() {
+        let sec = stop
+            .section
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        out.push_str(&format!("{}. **{}**{}\n", idx + 1, stop.name, sec));
+        if let Some(ref note) = stop.note
+            && !note.trim().is_empty()
+        {
+            out.push_str(&format!("   > {}\n", note.trim()));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TripPackingItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub packed: bool,
+}
+
+/// Encrypted Private Trip Packing, Visited Checkoffs & Budget Scratchpad (`kind 30078`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TripScratchpad {
+    #[serde(default = "default_trip_schema_version")]
+    pub schema_version: u32,
+    pub board: String,
+    #[serde(default)]
+    pub packing: Vec<TripPackingItem>,
+    #[serde(default)]
+    pub visited_pins: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn default_trip_schema_version() -> u32 {
+    TRIP_COMPANION_SCHEMA_VERSION
+}
+
+impl TripScratchpad {
+    pub fn new(board_a_tag: String, now_secs: u64) -> Self {
+        Self {
+            schema_version: TRIP_COMPANION_SCHEMA_VERSION,
+            board: board_a_tag,
+            packing: Vec::new(),
+            visited_pins: Vec::new(),
+            notes: String::new(),
+            updated_at: now_secs,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_read_only_future_schema(&self) -> bool {
+        self.schema_version > TRIP_COMPANION_SCHEMA_VERSION
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassportVisit {
+    pub target: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub paid_bitcoin: bool,
+    pub visited_at: u64,
+}
+
+/// Encrypted Private Travel Scratch Map Passport (`kind 30078`, `d="nostr.blue/travel-passport"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TravelPassport {
+    #[serde(default = "default_trip_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub visits: Vec<PassportVisit>,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for TravelPassport {
+    fn default() -> Self {
+        Self {
+            schema_version: TRIP_COMPANION_SCHEMA_VERSION,
+            visits: Vec::new(),
+            updated_at: 0,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +864,97 @@ mod tests {
         let reviews = PlaceReview::latest([&e, &older]);
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[&keys.public_key()].rating, 0.8);
+    }
+    #[test]
+    fn legacy_osm_ref_and_empty_tags_are_safe() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(
+            Kind::Custom(37515),
+            r#"{"type":"Point","coordinates":[-74.0,40.7]}"#,
+        )
+        .tags([
+            Tag::identifier("legacy-cafe"),
+            Tag::custom("name", ["Legacy Cafe"]),
+            Tag::custom("r", ["osm:way:456", "osm_ref"]),
+        ])
+        .finalize(&keys)
+        .unwrap();
+        let parsed = PlaceRecord::parse(&ev).expect("legacy osm_ref place");
+        assert_eq!(parsed.osm, Some("way:456".parse().unwrap()));
+    }
+
+    #[test]
+    fn trip_geometry_corridor_and_exports() {
+        let a = Point::new(40.7128, -74.0060).unwrap();
+        let b = Point::new(40.7580, -73.9855).unwrap();
+        let dist = haversine_km(a, b);
+        assert!((dist - 5.3).abs() < 0.5, "expected ~5.3 km, got {dist}");
+
+        // Midpoint should lie ~0 km from segment AB
+        let mid = Point::new((a.lat + b.lat) / 2.0, (a.lon + b.lon) / 2.0).unwrap();
+        assert!(point_to_segment_distance_km(mid, a, b) < 0.05);
+
+        let total = total_route_distance_km(&[a, mid, b]);
+        assert!((total - dist).abs() < 0.1);
+
+        let stops = vec![
+            TripStopExport {
+                name: "Coffee & Co".into(),
+                lat: a.lat,
+                lon: a.lon,
+                note: Some("Morning espresso <best>".into()),
+                section: Some("Day 1".into()),
+            },
+            TripStopExport {
+                name: "Midtown Spot".into(),
+                lat: b.lat,
+                lon: b.lon,
+                note: None,
+                section: Some("Day 1".into()),
+            },
+        ];
+        let gpx = export_trip_gpx("NYC Trip & Food", &stops);
+        assert!(gpx.contains("<gpx version=\"1.1\""));
+        assert!(gpx.contains("NYC Trip &amp; Food"));
+        assert!(gpx.contains("Coffee &amp; Co"));
+        assert!(gpx.contains("<rtept"));
+
+        let geojson = export_trip_geojson("NYC Trip", &stops);
+        assert!(geojson.contains("\"FeatureCollection\""));
+        assert!(geojson.contains("\"LineString\""));
+
+        let md = export_trip_markdown_reel("NYC Trip", &stops);
+        assert!(md.contains("# NYC Trip"));
+        assert!(md.contains("1. **Coffee & Co** (Day 1)"));
+        assert!(md.contains("Morning espresso <best>"));
+    }
+
+    #[test]
+    fn trip_scratchpad_privacy_hash_and_future_schema() {
+        let board_a = "30067:aaaa:tokyo-trip";
+        let d_tag = trip_scratchpad_d_tag(board_a);
+        assert!(d_tag.starts_with(TRIP_SCRATCHPAD_D_PREFIX));
+        assert!(!d_tag.contains("tokyo-trip"));
+        assert_eq!(d_tag, trip_scratchpad_d_tag(board_a));
+
+        let mut pad = TripScratchpad::new(board_a.into(), 123);
+        assert!(!pad.is_read_only_future_schema());
+        pad.schema_version = TRIP_COMPANION_SCHEMA_VERSION + 1;
+        assert!(pad.is_read_only_future_schema());
+
+        let at_ts = chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp() as u64;
+        assert_eq!(
+            is_place_open_at_offset("Mo-Fr 09:00-17:00", at_ts, 0),
+            Some(false)
+        );
+        assert_eq!(
+            is_place_open_at_offset("Mo-Fr 09:00-17:00", at_ts, 2),
+            Some(true)
+        );
     }
 }

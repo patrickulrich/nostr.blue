@@ -28,10 +28,8 @@ fn npub_from_filename(name: &str) -> Option<String> {
 /// The bech32 npub of the key a backup is for; it names the file on Drive.
 fn npub_for(nsec_hex: &str) -> Result<String, String> {
     let secret_key = nostr::key::SecretKey::from_hex(nsec_hex).map_err(|e| e.to_string())?;
-    nostr::key::Keys::new(secret_key)
-        .public_key()
-        .to_bech32()
-        .map_err(|e| e.to_string())
+    let Ok(npub) = nostr::key::Keys::new(secret_key).public_key().to_bech32();
+    Ok(npub)
 }
 
 fn build_bundle(

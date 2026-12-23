@@ -141,7 +141,7 @@ fn post_at(secs: u64, content: &str) -> FeedItem {
         .custom_created_at(Timestamp::from(secs))
         .finalize(&keys)
         .expect("signed test note");
-    FeedItem::OriginalPost(event)
+    FeedItem::original(event)
 }
 
 #[test]
@@ -216,4 +216,125 @@ fn merge_and_cap_drops_oldest_tail_beyond_cap() {
         .map(|i| i.sort_timestamp().as_secs())
         .collect();
     assert_eq!(ts, vec![40, 30, 20, 10]);
+}
+
+#[test]
+fn open_feed_and_wot_toggle_classification() {
+    use crate::feeds::definition::{FeedDefinition, FeedSource};
+
+    assert!(!FeedType::Following.is_open_feed());
+    assert!(!FeedType::Following.supports_wot_toggle());
+    assert!(!FeedType::FollowingWithReplies.is_open_feed());
+    assert!(FeedType::Global.is_open_feed());
+    assert!(FeedType::Global.supports_wot_toggle());
+
+    let relay_feed = FeedType::RelayFeed {
+        url: "wss://relay.example".to_string(),
+        name: "relay.example".to_string(),
+    };
+    assert!(relay_feed.is_open_feed());
+    assert!(relay_feed.supports_wot_toggle());
+
+    let relay_set = FeedType::RelaySetFeed {
+        name: "My Relays".to_string(),
+        urls: vec!["wss://r1.example".to_string()],
+    };
+    assert!(relay_set.is_open_feed());
+    assert!(relay_set.supports_wot_toggle());
+
+    let custom_global = FeedDefinition {
+        id: "g".to_string(),
+        name: "Global-ish".to_string(),
+        sources: vec![FeedSource::Global],
+        wot_only: false,
+        ..FeedDefinition::default()
+    };
+    assert!(FeedType::Custom(Box::new(custom_global.clone())).is_open_feed());
+    assert!(!FeedType::Custom(Box::new(custom_global)).supports_wot_toggle());
+
+    let custom_following = FeedDefinition {
+        id: "f".to_string(),
+        name: "Follows".to_string(),
+        sources: vec![FeedSource::Following],
+        ..FeedDefinition::default()
+    };
+    assert!(!FeedType::Custom(Box::new(custom_following)).is_open_feed());
+}
+
+#[test]
+fn accepts_own_optimistic_post_respects_feed_type_and_replies() {
+    use crate::feeds::definition::{FeedDefinition, FeedSource, HomeContentTypes};
+    use nostr::event::Tag;
+
+    let keys = Keys::generate();
+    let me_hex = keys.public_key().to_hex();
+    let home_types = HomeContentTypes::default();
+    let root_note = EventBuilder::new(Kind::TextNote, "hello world")
+        .finalize(&keys)
+        .expect("root note");
+    let reply_target = EventBuilder::new(Kind::TextNote, "parent")
+        .finalize(&keys)
+        .expect("parent note");
+    let reply_note = EventBuilder::new(Kind::TextNote, "reply text")
+        .tag(Tag::event(reply_target.id))
+        .finalize(&keys)
+        .expect("reply note");
+
+    assert!(FeedType::Following.accepts_own_optimistic_post(&root_note, home_types, &me_hex));
+    assert!(!FeedType::Following.accepts_own_optimistic_post(&reply_note, home_types, &me_hex));
+    assert!(
+        FeedType::FollowingWithReplies.accepts_own_optimistic_post(&root_note, home_types, &me_hex)
+    );
+    assert!(FeedType::FollowingWithReplies.accepts_own_optimistic_post(
+        &reply_note,
+        home_types,
+        &me_hex
+    ));
+    assert!(FeedType::Global.accepts_own_optimistic_post(&root_note, home_types, &me_hex));
+
+    let relay_feed = FeedType::RelayFeed {
+        url: "wss://relay.example".to_string(),
+        name: "relay.example".to_string(),
+    };
+    assert!(!relay_feed.accepts_own_optimistic_post(&root_note, home_types, &me_hex));
+
+    let custom_hashtag = FeedDefinition {
+        id: "h".to_string(),
+        name: "Bitcoin".to_string(),
+        sources: vec![FeedSource::Hashtags {
+            tags: vec!["bitcoin".to_string()],
+        }],
+        ..FeedDefinition::default()
+    };
+    assert!(
+        !FeedType::Custom(Box::new(custom_hashtag))
+            .accepts_own_optimistic_post(&root_note, home_types, &me_hex)
+    );
+}
+
+#[test]
+fn cache_key_versions_by_wot_and_custom_definition() {
+    use super::feed_epoch::cache_key_for_feed;
+    use crate::feeds::definition::{FeedDefinition, FeedSource, HomeContentTypes};
+
+    let ht = HomeContentTypes::default();
+    let global_off = cache_key_for_feed(&FeedType::Global, "pk1", ht, false);
+    let global_on = cache_key_for_feed(&FeedType::Global, "pk1", ht, true);
+    assert_ne!(
+        global_off, global_on,
+        "WoT toggle must partition Global cache key"
+    );
+
+    let mut def1 = FeedDefinition {
+        id: "same-id".to_string(),
+        name: "News".to_string(),
+        sources: vec![FeedSource::Global],
+        ..FeedDefinition::default()
+    };
+    let mut def2 = def1.clone();
+    def1.wot_only = false;
+    def2.wot_only = true;
+    let k1 = cache_key_for_feed(&FeedType::Custom(Box::new(def1)), "pk1", ht, false);
+    let k2 = cache_key_for_feed(&FeedType::Custom(Box::new(def2)), "pk1", ht, false);
+    assert_ne!(k1, k2, "editing custom feed rules must bust cached page");
 }

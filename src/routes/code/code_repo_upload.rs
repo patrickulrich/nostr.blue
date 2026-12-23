@@ -1,29 +1,27 @@
 //! Repository File Upload
 //!
 //! Upload files to Blossom servers for use with a repository.
-//! Supports drag-and-drop, multiple files, and any file type.
-use crate::components::icons;
+//! Uses cross-platform `use_file_picker` (Web, Desktop, Mobile) + drag-and-drop
+//! and drains uploaded files incrementally so partial failures never duplicate uploads.
+use crate::components::code::CodeRepoShell;
+use crate::components::{icons, ApiAuthRequiredState};
+use crate::hooks::use_file_picker::{use_file_picker, FileSpec, PickedFile};
+use crate::hooks::use_code_repo;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::routes::Route;
 use crate::stores::{auth_store, blossom_store};
-use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::format::display_server_url;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
-#[cfg(feature = "web")]
-use js_sys::{ArrayBuffer, Uint8Array};
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
-#[cfg(feature = "web")]
-use wasm_bindgen_futures::JsFuture;
-#[cfg(feature = "web")]
-use web_sys::{HtmlElement, HtmlInputElement};
-use crate::hooks::use_code_repo;
-use crate::components::ApiAuthRequiredState;
 
 /// Maximum file size: 50 MB
 const MAX_FILE_SIZE: usize = 50_000_000;
 
-/// A file selected for upload (name, bytes, mime type)
+const UPLOAD_FILE_SPEC: FileSpec = FileSpec {
+    accept: "*/*",
+    max_bytes: MAX_FILE_SIZE,
+};
+
 #[derive(Clone, Debug)]
 struct SelectedFile {
     id: u64,
@@ -32,164 +30,160 @@ struct SelectedFile {
     mime_type: String,
 }
 
-/// Result of a completed upload
 #[derive(Clone, Debug)]
 struct UploadResult {
-    #[expect(dead_code)]
     id: u64,
     name: String,
     url: String,
     size: usize,
 }
 
-/// Repository upload page component
 #[component]
 pub fn CodeRepoUpload(naddr: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut selected_files = use_signal(Vec::<SelectedFile>::new);
     let mut upload_results = use_signal(Vec::<UploadResult>::new);
     let mut uploading = use_signal(|| false);
+    let mut total_batch_count = use_signal(|| 0usize);
     let mut current_file_index = use_signal(|| 0usize);
     let mut error_message = use_signal(|| None::<String>);
     let mut is_dragging = use_signal(|| false);
     let mut selected_server = use_signal(blossom_store::get_primary_server);
     let upload_progress = blossom_store::UPLOAD_PROGRESS.read();
     let repo = use_code_repo(&naddr, false);
-    let mut copied_index = use_signal(|| None::<usize>);
-    let mut next_file_id = use_signal(|| 0u64);
+    let mut copied_id = use_signal(|| None::<u64>);
+    let next_file_id = use_signal(|| 0u64);
+    let picker = use_file_picker();
 
-    let input_id = "code-repo-upload-file-input";
+    // Reset queue/results when navigating between repositories
+    use_effect(use_reactive(&naddr, move |_| {
+        selected_files.set(Vec::new());
+        upload_results.set(Vec::new());
+        error_message.set(None);
+        copied_id.set(None);
+        uploading.set(false);
+        picker.clear();
+    }));
 
     let repo_result = repo.loaded;
 
-    // Auth gate
     if !auth.is_authenticated {
         return rsx! {
-ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to upload files.".to_string()),
-                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
-                back_label: "Back to Repository".to_string(),
+            CodeRepoShell {
+                naddr: naddr.clone(),
+                title: "Upload Files".to_string(),
+                title_icon: Some(rsx! { icons::UploadIcon { class: "w-4 h-4".to_string() } }),
+                ApiAuthRequiredState {
+                    description: Some("Connect with your Nostr identity to upload files.".to_string()),
+                    back_to: Some(Route::AddressViewer { address: naddr.clone() }),
+                    back_label: "Back to Repository".to_string(),
+                }
             }
         };
     }
 
-    let repo_name = match &*repo_result.read() {
-        Some(Ok(r)) => r.name.clone().unwrap_or_else(|| r.id.clone()),
-        _ => "Repository".to_string(),
+    let (repo_name, is_owner) = match &*repo_result.read() {
+        Some(Ok(r)) => (
+            r.name.clone().unwrap_or_else(|| r.id.clone()),
+            auth.pubkey
+                .as_deref()
+                .is_some_and(|pk| pk.eq_ignore_ascii_case(&r.pubkey)),
+        ),
+        _ => ("Repository".to_string(), false),
     };
 
-    // Handle file selection via input
-    let handle_file_select = move |_evt: Event<FormData>| {
-        spawn(async move {
-            error_message.set(None);
-            match read_files_from_input(input_id).await {
-                Ok(files) => {
-                    if !files.is_empty() {
-                        let mut current = selected_files.write();
-                        for mut file in files {
-                            let id = *next_file_id.peek();
-                            file.id = id;
-                            next_file_id.set(id + 1);
-                            current.push(file);
-                        }
-                    }
-                    clear_file_input(input_id);
-                }
-                Err(e) => {
-                    error_message.set(Some(format!("Failed to read files: {}", e)));
-                    clear_file_input(input_id);
-                }
-            }
+    let push_picked = move |picked: PickedFile| {
+        let mut next_file_id = next_file_id;
+        let mut selected_files = selected_files;
+        let id = *next_file_id.peek();
+        next_file_id.set(id + 1);
+        let mime_type = if picked.mime_type.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            picked.mime_type
+        };
+        selected_files.write().push(SelectedFile {
+            id,
+            name: picked.name,
+            data: picked.bytes,
+            mime_type,
         });
     };
 
-    // Handle removing a single file by its stable ID
+    let handle_file_select = move |_evt: Event<FormData>| {
+        error_message.set(None);
+        picker.take_input_multiple(UPLOAD_FILE_SPEC, move |results| {
+            let mut error_message = error_message;
+            let mut errs = Vec::new();
+            for res in results {
+                match res {
+                    Ok(file) => push_picked(file),
+                    Err(e) => errs.push(e),
+                }
+            }
+            if !errs.is_empty() {
+                error_message.set(Some(errs.join("; ")));
+            }
+            picker.clear();
+        });
+    };
+
     let mut handle_remove_file = move |file_id: u64| {
         selected_files.write().retain(|f| f.id != file_id);
     };
 
-    // Handle clearing all files
     let handle_clear_all = move |_| {
         selected_files.write().clear();
         error_message.set(None);
-        clear_file_input(input_id);
+        picker.clear();
     };
 
-    // Handle upload
     let handle_upload = move |_| {
         let files_to_upload: Vec<SelectedFile> = selected_files.read().clone();
-        if files_to_upload.is_empty() {
+        if files_to_upload.is_empty() || *uploading.peek() {
             return;
         }
         let server_url = selected_server.read().clone();
+        total_batch_count.set(files_to_upload.len());
         uploading.set(true);
         current_file_index.set(0);
         error_message.set(None);
 
         spawn(async move {
-            let mut results = upload_results.write().clone();
-            let total = files_to_upload.len();
-            let mut all_succeeded = true;
-
             for (i, file) in files_to_upload.into_iter().enumerate() {
                 current_file_index.set(i);
+                let file_id = file.id;
                 let file_size = file.data.len();
+                let file_name = file.name.clone();
+                let target_server = blossom_store::upload_target_for_selection(&server_url);
                 match blossom_store::upload_file(
                     file.data,
                     file.mime_type,
-                    Some(server_url.clone()),
+                    target_server,
                 )
                 .await
                 {
                     Ok(url) => {
-                        log::info!(
-                            "Uploaded file {}/{}: {} -> {}",
-                            i + 1,
-                            total,
-                            file.name,
-                            url
-                        );
-                        results.push(UploadResult {
-                            id: file.id,
-                            name: file.name.clone(),
+                        upload_results.write().push(UploadResult {
+                            id: file_id,
+                            name: file_name,
                             url,
                             size: file_size,
                         });
+                        // Drain immediately so partial failure doesn't re-upload completed files
+                        selected_files.write().retain(|f| f.id != file_id);
                     }
                     Err(e) => {
-                        log::error!("Failed to upload {}: {}", file.name, e);
-                        error_message.set(Some(format!("Failed to upload '{}': {}", file.name, e)));
-                        all_succeeded = false;
+                        error_message.set(Some(format!("Failed to upload '{file_name}': {e}")));
                         break;
                     }
                 }
             }
-
-            *upload_results.write() = results;
-            if all_succeeded {
-                selected_files.write().clear();
-                clear_file_input(input_id);
+            if selected_files.peek().is_empty() {
+                picker.clear();
             }
             uploading.set(false);
         });
-    };
-
-    // Handle copy URL
-    let handle_copy = move |index: usize| {
-        let results = upload_results.read();
-        if let Some(result) = results.get(index) {
-            let url = result.url.clone();
-            spawn(async move {
-                if copy_to_clipboard(&url).await.is_ok() {
-                    copied_index.set(Some(index));
-                    // Reset copied state after 2 seconds
-                    crate::platform::timer::sleep_ms(2000).await;
-                    if *copied_index.read() == Some(index) {
-                        copied_index.set(None);
-                    }
-                }
-            });
-        }
     };
 
     let files_count = selected_files.read().len();
@@ -198,58 +192,31 @@ ApiAuthRequiredState {
     let files_plural = if files_count != 1 { "s" } else { "" };
     let total_size_display = format_size(total_size);
     let current_file_display = *current_file_index.read() + 1;
+    let batch_total = (*total_batch_count.read()).max(1);
 
     rsx! {
-        div { class: "min-h-screen",
-            // Header
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::AddressViewer {
-                            address: naddr.clone(),
-                        },
-                        class: "text-muted-foreground hover:text-foreground transition",
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::UploadIcon { class: "w-5 h-5".to_string() }
-                        "Upload Files"
-                    }
-                }
-            }
+        CodeRepoShell {
+            naddr: naddr.clone(),
+            title: "Upload Files".to_string(),
+            subtitle: Some(repo_name.clone()),
+            title_icon: Some(rsx! { icons::UploadIcon { class: "w-4 h-4".to_string() } }),
+            is_owner,
+            max_width: "max-w-3xl".to_string(),
 
-            div { class: "p-4 space-y-6 max-w-3xl mx-auto",
-                // Repository context
-                if repo_result.read().is_none() {
-                    div { class: "p-4 bg-muted rounded-lg animate-pulse",
-                        div { class: "h-4 bg-muted-foreground/20 rounded w-48" }
-                    }
-                } else {
-                    div { class: "p-4 bg-muted rounded-lg",
-                        p { class: "text-sm text-muted-foreground",
-                            "Uploading files for "
-                            span { class: "font-medium text-foreground", "{repo_name}" }
-                        }
-                    }
-                }
-
-                // Error message
+            div { class: "space-y-6",
                 if let Some(error) = error_message.read().as_ref() {
-                    div { class: "p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
+                    div { class: "p-3.5 bg-destructive/10 border border-destructive/20 rounded-xl text-destructive text-sm",
                         "{error}"
                     }
                 }
 
-                // Drop zone / file selector (only show when not uploading)
+                // Drop zone / cross-platform file picker
                 if !*uploading.read() {
                     div {
-                        class: {
-                            let base = "border-2 border-dashed rounded-lg p-12 text-center transition cursor-pointer";
-                            if *is_dragging.read() {
-                                format!("{} border-primary bg-primary/5", base)
-                            } else {
-                                format!("{} border-border hover:border-muted-foreground", base)
-                            }
+                        class: if *is_dragging.read() {
+                            "border-2 border-dashed rounded-2xl p-10 text-center transition cursor-pointer border-primary bg-primary/5"
+                        } else {
+                            "border-2 border-dashed rounded-2xl p-10 text-center transition cursor-pointer border-border hover:border-primary/60 bg-card/50"
                         },
                         ondragover: move |e| {
                             e.prevent_default();
@@ -269,81 +236,68 @@ ApiAuthRequiredState {
                             if files.is_empty() {
                                 return;
                             }
-                            let mut new_files = Vec::new();
                             let mut failed_names: Vec<String> = Vec::new();
                             for file in files {
                                 let name = file.name();
-                                let mime_type = file.content_type()
+                                let mime_type = file
+                                    .content_type()
                                     .unwrap_or_else(|| "application/octet-stream".to_string());
                                 match file.read_bytes().await {
                                     Ok(bytes) => {
                                         if bytes.len() > MAX_FILE_SIZE {
                                             failed_names.push(format!(
-                                                "{} ({:.1} MB exceeds {} MB limit)",
-                                                name,
+                                                "{name} ({:.1} MB exceeds {} MB limit)",
                                                 bytes.len() as f64 / 1_000_000.0,
                                                 MAX_FILE_SIZE / 1_000_000,
                                             ));
                                         } else {
-                                            let id = *next_file_id.peek();
-                                            next_file_id.set(id + 1);
-                                            new_files.push(SelectedFile {
-                                                id,
+                                            push_picked(PickedFile {
                                                 name,
-                                                data: bytes.to_vec(),
+                                                bytes: bytes.to_vec(),
                                                 mime_type,
                                             });
                                         }
                                     }
-                                    Err(e) => {
-                                        log::warn!("Failed to read dropped file {}: {:?}", name, e);
-                                        failed_names.push(name);
-                                    }
+                                    Err(_) => failed_names.push(name),
                                 }
                             }
                             if !failed_names.is_empty() {
-                                error_message.set(Some(format!("Failed to read: {}", failed_names.join(", "))));
-                            }
-                            if !new_files.is_empty() {
-                                selected_files.write().extend(new_files);
-                                if failed_names.is_empty() {
-                                    error_message.set(None);
-                                }
+                                error_message.set(Some(format!(
+                                    "Failed to read: {}",
+                                    failed_names.join(", ")
+                                )));
+                            } else {
+                                error_message.set(None);
                             }
                         },
                         onclick: move |_| {
-                            #[cfg(feature = "web")]
-                            {
-                                // Programmatically click the hidden file input
-                                trigger_file_input(input_id);
-                            }
-                            #[cfg(not(feature = "web"))]
-                            {
-                                error_message.set(Some(
-                                    "File browsing is currently available only on web builds."
-                                        .to_string(),
-                                ));
-                            }
+                            picker.pick(UPLOAD_FILE_SPEC, move |res| {
+                                let mut error_message = error_message;
+                                match res {
+                                    Ok(file) => {
+                                        error_message.set(None);
+                                        push_picked(file);
+                                    }
+                                    Err(e) => error_message.set(Some(e)),
+                                }
+                            });
                         },
-                        div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            crate::components::icons::UploadIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+                        div { class: "w-14 h-14 mx-auto mb-3 rounded-full bg-muted flex items-center justify-center",
+                            icons::UploadIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
                         }
                         if *is_dragging.read() {
-                            h3 { class: "text-lg font-semibold mb-2 text-primary", "Drop files here" }
+                            h3 { class: "text-base font-semibold mb-1 text-primary", "Drop files here" }
                         } else {
-                            h3 { class: "text-lg font-semibold mb-2", "Drag and drop files here" }
+                            h3 { class: "text-base font-semibold mb-1", "Drag & drop files or click to browse" }
                         }
-                        p { class: "text-muted-foreground text-sm mb-4", "Or click to browse files from your computer" }
-                        p { class: "text-muted-foreground/60 text-xs", "All file types supported" }
-                        // Hidden file input
+                        p { class: "text-muted-foreground text-xs", "All file types supported · up to 50 MB each" }
                         input {
-                            id: input_id,
+                            id: "{picker.input_id()}",
                             class: "hidden",
                             r#type: "file",
                             accept: "*/*",
                             multiple: true,
                             onchange: handle_file_select,
-                            // Stop click propagation so the div onclick doesn't re-trigger
                             onclick: move |e| e.stop_propagation(),
                         }
                     }
@@ -351,21 +305,20 @@ ApiAuthRequiredState {
 
                 // Selected files list
                 if files_count > 0 && !*uploading.read() {
-                    div { class: "bg-card border border-border rounded-lg",
-                        div { class: "p-3 border-b border-border flex items-center justify-between",
+                    div { class: "rounded-2xl bg-card border border-border/60 overflow-hidden",
+                        div { class: "px-4 py-3 border-b border-border flex items-center justify-between",
                             p { class: "text-sm font-medium",
-                                "{files_count} file{files_plural} selected"
-                                span { class: "text-muted-foreground ml-2",
-                                    "({total_size_display})"
-                                }
+                                "{files_count} file{files_plural} selected "
+                                span { class: "text-muted-foreground text-xs", "({total_size_display})" }
                             }
                             button {
-                                class: "text-xs text-destructive hover:text-destructive/80 transition",
+                                r#type: "button",
+                                class: "text-xs text-destructive hover:underline cursor-pointer",
                                 onclick: handle_clear_all,
                                 "Clear all"
                             }
                         }
-                        div { class: "divide-y divide-border",
+                        div { class: "divide-y divide-border/60",
                             for file in selected_files.read().iter() {
                                 {
                                     let file_id = file.id;
@@ -375,25 +328,21 @@ ApiAuthRequiredState {
                                     let file_type = file.mime_type.clone();
                                     rsx! {
                                         div { key: "{file_id}", class: "p-3 flex items-center gap-3",
-                                            // File icon
-                                            div { class: "w-8 h-8 rounded bg-muted flex items-center justify-center shrink-0",
-                                                span { class: "text-xs text-muted-foreground font-mono",
-                                                    "{file_ext}"
-                                                }
+                                            div { class: "w-8 h-8 rounded-lg bg-muted flex items-center justify-center shrink-0",
+                                                span { class: "text-[11px] text-muted-foreground font-mono", "{file_ext}" }
                                             }
                                             div { class: "flex-1 min-w-0",
                                                 p { class: "text-sm font-medium truncate", "{file_name}" }
                                                 p { class: "text-xs text-muted-foreground",
-                                                    "{file_size_display}"
-                                                    if !file_type.is_empty() {
-                                                        " \u{00B7} {file_type}"
-                                                    }
+                                                    "{file_size_display} · {file_type}"
                                                 }
                                             }
                                             button {
-                                                class: "p-1 text-muted-foreground hover:text-destructive hover:bg-accent rounded transition",
+                                                r#type: "button",
+                                                class: "p-1.5 text-muted-foreground hover:text-destructive hover:bg-accent rounded-lg transition cursor-pointer",
+                                                aria_label: "Remove file",
                                                 onclick: move |_| handle_remove_file(file_id),
-                                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
+                                                icons::CloseIcon { class: "w-4 h-4".to_string() }
                                             }
                                         }
                                     }
@@ -401,23 +350,20 @@ ApiAuthRequiredState {
                             }
                         }
                     }
-                }
 
-                // Server selector
-                if files_count > 0 && !*uploading.read() {
-                    div { class: "space-y-2",
-                        label { class: "block text-sm font-medium", "Upload to" }
+                    // Server selector
+                    div { class: "space-y-1.5",
+                        label { class: "block text-xs font-medium text-muted-foreground", "Upload destination (Blossom)" }
                         select {
-                            class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            onchange: move |evt| {
-                                selected_server.set(evt.value());
-                            },
+                            class: "w-full px-3.5 py-2.5 bg-card border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            onchange: move |evt| selected_server.set(evt.value()),
                             {
                                 let servers = blossom_store::get_servers();
                                 let current_server = selected_server.read().clone();
                                 rsx! {
                                     for server in servers.iter() {
                                         option {
+                                            key: "{server}",
                                             value: "{server}",
                                             selected: *server == current_server,
                                             "{display_server_url(server)}"
@@ -432,30 +378,11 @@ ApiAuthRequiredState {
                 // Upload button / progress
                 if files_count > 0 || *uploading.read() {
                     if *uploading.read() {
-                        div { class: "bg-card border border-border rounded-lg p-4 space-y-3",
+                        div { class: "rounded-2xl bg-card border border-border/60 p-4 space-y-3",
                             div { class: "flex items-center gap-3",
-                                svg {
-                                    "aria-hidden": "true",
-                                    class: "w-5 h-5 animate-spin text-primary shrink-0",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    circle {
-                                        class: "opacity-25",
-                                        cx: "12",
-                                        cy: "12",
-                                        r: "10",
-                                        stroke: "currentColor",
-                                        stroke_width: "4",
-                                    }
-                                    path {
-                                        class: "opacity-75",
-                                        fill: "currentColor",
-                                        d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                    }
-                                }
+                                icons::SpinnerIcon { class: "w-5 h-5 animate-spin text-primary shrink-0".to_string() }
                                 p { class: "text-sm font-medium",
-                                    "Uploading file {current_file_display} of {files_count}..."
+                                    "Uploading file {current_file_display} of {batch_total}…"
                                 }
                             }
                             if let Some(progress) = *upload_progress {
@@ -465,58 +392,69 @@ ApiAuthRequiredState {
                                         style: "width: {progress}%",
                                     }
                                 }
-                                p { class: "text-xs text-muted-foreground text-right", "{progress:.0}%" }
+                                p { class: "text-xs text-muted-foreground text-right tabular-nums", "{progress:.0}%" }
                             }
                         }
                     } else {
                         button {
-                            class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition font-medium flex items-center justify-center gap-2",
+                            r#type: "button",
+                            class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 transition font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer",
                             onclick: handle_upload,
-                            crate::components::icons::UploadIcon { class: "w-4 h-4".to_string() }
+                            icons::UploadIcon { class: "w-4 h-4".to_string() }
                             "Upload {files_count} File{files_plural}"
                         }
                     }
                 }
 
-                // Upload results
+                // Uploaded results
                 if has_results {
-                    div { class: "space-y-3",
-                        h3 { class: "text-sm font-medium flex items-center gap-2",
-                            crate::components::icons::CheckCircleIcon { class: "w-4 h-4 text-green-400".to_string() }
+                    div { class: "space-y-2.5",
+                        h3 { class: "text-sm font-semibold flex items-center gap-2",
+                            icons::CheckCircleIcon { class: "w-4 h-4 text-emerald-500".to_string() }
                             "Uploaded Files"
                         }
-                        div { class: "bg-green-500/10 border border-green-500/20 rounded-lg divide-y divide-green-500/10",
-                            for (i, result) in upload_results.read().iter().enumerate() {
+                        div { class: "rounded-2xl bg-emerald-500/10 border border-emerald-500/20 divide-y divide-emerald-500/15",
+                            for result in upload_results.read().iter() {
                                 {
-                                    let result_name = result.name.clone();
-                                    let result_url = result.url.clone();
-                                    let result_size = result.size;
-                                    let is_copied = *copied_index.read() == Some(i);
-                                    let copy_btn_class = if is_copied {
-                                        "px-3 py-1 text-xs rounded-md transition shrink-0 bg-green-500/20 text-green-400"
-                                    } else {
-                                        "px-3 py-1 text-xs rounded-md transition shrink-0 bg-muted hover:bg-accent text-muted-foreground"
-                                    };
-                                    let size_display = format_size(result_size);
+                                    let res_id = result.id;
+                                    let res_name = result.name.clone();
+                                    let res_url = result.url.clone();
+                                    let size_display = format_size(result.size);
+                                    let is_copied = *copied_id.read() == Some(res_id);
                                     rsx! {
-                                        div { class: "p-3 space-y-2",
-                                            div { class: "flex items-center justify-between",
-                                                div {
-                                                    p { class: "text-sm font-medium text-green-400", "{result_name}" }
+                                        div { key: "{res_id}", class: "p-3.5 space-y-1.5",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                div { class: "min-w-0",
+                                                    p { class: "text-sm font-medium text-emerald-700 dark:text-emerald-300 truncate", "{res_name}" }
                                                     p { class: "text-xs text-muted-foreground", "{size_display}" }
                                                 }
                                                 button {
-                                                    class: "{copy_btn_class}",
-                                                    onclick: move |_| handle_copy(i),
-                                                    if is_copied {
-                                                        "Copied!"
+                                                    r#type: "button",
+                                                    class: if is_copied {
+                                                        "px-3 py-1 text-xs rounded-lg bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 shrink-0 cursor-pointer"
                                                     } else {
-                                                        "Copy URL"
-                                                    }
+                                                        "px-3 py-1 text-xs rounded-lg bg-card border border-border hover:bg-accent text-foreground shrink-0 cursor-pointer"
+                                                    },
+                                                    onclick: {
+                                                        let url = res_url.clone();
+                                                        move |_| {
+                                                            let url = url.clone();
+                                                            spawn(async move {
+                                                                if copy_to_clipboard(&url).await.is_ok() {
+                                                                    copied_id.set(Some(res_id));
+                                                                    crate::platform::timer::sleep_ms(2000).await;
+                                                                    if *copied_id.peek() == Some(res_id) {
+                                                                        copied_id.set(None);
+                                                                    }
+                                                                }
+                                                            });
+                                                        }
+                                                    },
+                                                    if is_copied { "Copied!" } else { "Copy URL" }
                                                 }
                                             }
                                             p { class: "text-xs text-muted-foreground font-mono break-all select-all",
-                                                "{result_url}"
+                                                "{res_url}"
                                             }
                                         }
                                     }
@@ -526,20 +464,14 @@ ApiAuthRequiredState {
                     }
                 }
 
-                // Info note about Blossom
-                div { class: "p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
-                    div { class: "flex items-start gap-3",
-                        div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-blue-500".to_string() }
-                        }
-                        div {
-                            p { class: "text-sm",
-                                span { class: "font-medium", "Blossom File Storage" }
-                                span { class: "text-muted-foreground",
-                                    " - Files are uploaded to Blossom servers and are not stored in the git repository. You can reference uploaded files using their URLs in issues, pull requests, and README files."
-                                }
-                            }
-                        }
+                // Blossom info card
+                div { class: "p-4 bg-primary/5 rounded-2xl border border-primary/15 flex items-start gap-3",
+                    div { class: "w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0",
+                        icons::InfoCircleIcon { class: "w-4 h-4".to_string() }
+                    }
+                    p { class: "text-xs sm:text-sm text-muted-foreground",
+                        span { class: "font-semibold text-foreground", "Blossom File Storage — " }
+                        "Files are uploaded to your Blossom server and can be linked directly inside issues, pull requests, releases, and README files."
                     }
                 }
             }
@@ -547,96 +479,10 @@ ApiAuthRequiredState {
     }
 }
 
-/// Read multiple files from a file input element
-#[cfg(feature = "web")]
-async fn read_files_from_input(input_id: &str) -> Result<Vec<SelectedFile>, String> {
-    let window = web_sys::window().ok_or("No window")?;
-    let document = window.document().ok_or("No document")?;
-    let input = document
-        .get_element_by_id(input_id)
-        .ok_or("Input not found")?
-        .dyn_into::<HtmlInputElement>()
-        .map_err(|_| "Not an input element")?;
-    let file_list = input.files().ok_or("No files")?;
-    let count = file_list.length();
-
-    let mut files = Vec::new();
-    for i in 0..count {
-        let file = file_list.get(i).ok_or("Failed to get file")?;
-        let name = file.name();
-        let file_size = file.size() as usize;
-        if file_size > MAX_FILE_SIZE {
-            return Err(format!(
-                "File '{}' is too large ({:.1} MB). Maximum size is {} MB.",
-                name,
-                file_size as f64 / 1_000_000.0,
-                MAX_FILE_SIZE / 1_000_000,
-            ));
-        }
-        let mime_type = file.type_();
-        let promise = file.array_buffer();
-        let array_buffer = JsFuture::from(promise)
-            .await
-            .map_err(|_| format!("Failed to read file: {}", name))?;
-        let array_buffer: ArrayBuffer =
-            array_buffer.dyn_into().map_err(|_| "Not an ArrayBuffer")?;
-        let uint8_array = Uint8Array::new(&array_buffer);
-        let bytes = uint8_array.to_vec();
-
-        // Default to application/octet-stream if browser reports empty mime type
-        let final_mime = if mime_type.is_empty() {
-            "application/octet-stream".to_string()
-        } else {
-            mime_type
-        };
-
-        files.push(SelectedFile {
-            id: 0, // Assigned by caller
-            name,
-            data: bytes,
-            mime_type: final_mime,
-        });
-    }
-
-    Ok(files)
-}
-
-#[cfg(not(feature = "web"))]
-async fn read_files_from_input(_input_id: &str) -> Result<Vec<SelectedFile>, String> {
-    Err("File reading requires the 'web' feature".to_string())
-}
-
-/// Programmatically click a file input element
-#[cfg(feature = "web")]
-fn trigger_file_input(input_id: &str) {
-    if let Some(window) = web_sys::window()
-        && let Some(document) = window.document()
-            && let Some(element) = document.get_element_by_id(input_id)
-                && let Ok(html_element) = element.dyn_into::<HtmlElement>() {
-                    html_element.click();
-                }
-}
-
-/// Clear a file input element's value
-#[cfg(feature = "web")]
-fn clear_file_input(input_id: &str) {
-    if let Some(window) = web_sys::window()
-        && let Some(document) = window.document()
-            && let Some(element) = document.get_element_by_id(input_id)
-                && let Ok(input) = element.dyn_into::<HtmlInputElement>() {
-                    input.set_value("");
-                }
-}
-
-#[cfg(not(feature = "web"))]
-fn clear_file_input(_input_id: &str) {}
-
-/// Format bytes as human-readable string
 fn format_size(bytes: usize) -> String {
     const KB: usize = 1024;
     const MB: usize = KB * 1024;
     const GB: usize = MB * 1024;
-
     if bytes >= GB {
         format!("{:.2} GB", bytes as f64 / GB as f64)
     } else if bytes >= MB {
@@ -644,22 +490,16 @@ fn format_size(bytes: usize) -> String {
     } else if bytes >= KB {
         format!("{:.1} KB", bytes as f64 / KB as f64)
     } else {
-        format!("{} B", bytes)
+        format!("{bytes} B")
     }
 }
 
-/// Get file extension for display in the file icon
 fn get_file_extension(name: &str) -> String {
     match name.rfind('.') {
         Some(pos) if pos > 0 && pos < name.len() - 1 => {
             let ext = &name[pos + 1..];
-            if ext.len() <= 4 {
-                ext.to_uppercase()
-            } else {
-                ext.chars().take(4).collect::<String>().to_uppercase()
-            }
+            ext.chars().take(4).collect::<String>().to_uppercase()
         }
         _ => "FILE".to_string(),
     }
 }
-

@@ -69,35 +69,49 @@ pub fn apply_mostro_action_from(
     };
 
     let mut toasts: Vec<MostroToast> = Vec::new();
+    enum ActionSideEffect {
+        AutoCloseByRelease(String),
+        AutoCloseByCancel(String),
+        RecordPeerReputation(mostro_core::prelude::Peer),
+        MergeOrders(Vec<mostro_core::prelude::SmallOrder>),
+    }
+    let mut side_effects: Vec<ActionSideEffect> = Vec::new();
 
     let status = match action {
         A::AddBondInvoice => {
             let is_payout = matches!(kind, P::BondPayoutRequest(_));
             if let P::BondPayoutRequest(bpr) = kind {
                 trade.bond_slashed_at = Some(bpr.slashed_at);
-                let window_days = super::super::node_config::try_get()
+                if bpr.order.amount > 0 {
+                    trade.bond_payout_amount_sats = Some(bpr.order.amount);
+                }
+                let window_days = dioxus::core::Runtime::try_current()
+                    .and_then(|_| super::super::node_config::try_get())
                     .map(|n| n.bond_payout_claim_window_days)
                     .unwrap_or(30);
                 let deadline = bpr.slashed_at + (window_days as i64 * 86400);
                 trade.bond_payout_deadline = Some(deadline);
                 trade.needs_bond_payout = true;
+                trade.bond_payout_accepted = false;
+                let amount_str = if bpr.order.amount > 0 {
+                    format!(" ({} sats)", bpr.order.amount)
+                } else {
+                    String::new()
+                };
                 toasts.push(
                     MostroToast::warning("Bond payout claim").body(format!(
-                        "Counterparty's bond was slashed. Submit an invoice to claim your share. Deadline: {}",
-                        crate::utils::format::format_relative_time_or(deadline as u64, "unknown"),
+                        "Counterparty's bond was slashed. Submit an invoice to claim your share{amount_str}. Claim window: {}.",
+                        format_future_deadline(deadline),
                     )).duration(std::time::Duration::from_secs(10)),
                 );
+            } else {
+                // Only set `needs_bond_invoice` for paying an anti-abuse bond,
+                // NOT when the daemon is asking for a winner's payout invoice.
+                trade.needs_bond_invoice = true;
             }
-            trade.needs_bond_invoice = true;
             if is_payout {
                 None
             } else {
-                // Phase 2.1 (C1, Bug #1 fix): role-aware bond status —
-                // single source of truth. Previously `trade_detail.rs`
-                // returned the generic `WaitingBond` here, causing the
-                // displayed status to differ depending on which
-                // subscription (page vs background monitor) delivered
-                // the event first.
                 match trade.role {
                     super::super::trade_store::TradeRole::Maker => Some(S::WaitingMakerBond),
                     super::super::trade_store::TradeRole::Taker => Some(S::WaitingTakerBond),
@@ -107,17 +121,22 @@ pub fn apply_mostro_action_from(
         A::AddInvoice => {
             match kind {
                 P::Order(small_order) => {
-                    // Daemon sends Order payload (both initial take-sell flow
-                    // and post-payment-retry-exhaustion). Extract the sats
-                    // amount so the buyer knows how much to invoice.
+                    // MOSTRO-078: sanity-check daemon-quoted sats against our
+                    // locally expected book amount before storing.
                     if small_order.amount > 0 {
+                        if let Some(expected_sats) = trade.sats_amount
+                            && expected_sats > 0
+                            && let Some(warning) =
+                                check_add_invoice_amount_drift(expected_sats, small_order.amount)
+                        {
+                            toasts.push(
+                                MostroToast::warning("Check payout amount")
+                                    .body(warning)
+                                    .duration(std::time::Duration::from_secs(10)),
+                            );
+                        }
                         trade.sats_amount = Some(small_order.amount);
                     }
-                    // When the trade is at PaymentFailed (retries exhausted),
-                    // keep it there for UI consistency — the TradeActionPanel
-                    // already shows an invoice input at PaymentFailed status.
-                    // Returning None skips the monotonicity guard entirely,
-                    // preserving the sats_amount mutation without rollback.
                     if trade.status == S::PaymentFailed {
                         None
                     } else {
@@ -127,6 +146,14 @@ pub fn apply_mostro_action_from(
                 P::PaymentRequest(_, bolt11, _) => {
                     trade.pending_hold_invoice = Some(bolt11.clone());
                     Some(S::WaitingBuyerInvoice)
+                }
+                P::Peer(peer) => {
+                    // `mostro/src/util.rs::notify_taker_reputation` sends `Action::AddInvoice`
+                    // carrying `Payload::Peer(Peer { pubkey: "", reputation: Some(...) })` as a
+                    // pure reputation metadata notice without changing status.
+                    record_counterparty_peer_on_trade(trade, peer);
+                    side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
+                    None
                 }
                 _ if trade.status == S::PaymentFailed => None,
                 _ => Some(S::WaitingBuyerInvoice),
@@ -146,13 +173,44 @@ pub fn apply_mostro_action_from(
             None
         }
         A::PayInvoice => {
-            if let P::PaymentRequest(_, bolt11, _) = kind {
-                trade.pending_hold_invoice = Some(bolt11.clone());
+            match kind {
+                P::PaymentRequest(maybe_order, bolt11, _) => {
+                    if let Some(order) = maybe_order {
+                        if order.amount > 0 {
+                            trade.sats_amount = Some(order.amount);
+                        }
+                        if order.fiat_amount > 0 {
+                            trade.fiat_amount = order.fiat_amount.to_string();
+                        }
+                        if !order.fiat_code.is_empty() {
+                            trade.fiat_code = order.fiat_code.clone();
+                        }
+                    }
+                    trade.pending_hold_invoice = Some(bolt11.clone());
+                    trade.is_bond_invoice = Some(false);
+                }
+                P::Peer(peer) => {
+                    // `mostro/src/util.rs::notify_taker_reputation` sends `Action::PayInvoice`
+                    // carrying `Payload::Peer(Peer { pubkey: "", reputation: Some(...) })` as a
+                    // pure reputation metadata notice (no bolt11 invoice, no status transition).
+                    record_counterparty_peer_on_trade(trade, peer);
+                    if dioxus::core::Runtime::try_current().is_some() {
+                        super::super::ratings::record_peer_reputation(peer);
+                    }
+                    return (None, toasts);
+                }
+                _ => {}
             }
             Some(S::WaitingSellerToPay)
         }
         A::PayBondInvoice => {
-            if let P::PaymentRequest(_, bolt11, _) = kind {
+            if let P::PaymentRequest(maybe_order, bolt11, _) = kind {
+                if let Some(order) = maybe_order
+                    && order.fiat_amount > 0
+                    && trade.fiat_amount.is_empty()
+                {
+                    trade.fiat_amount = order.fiat_amount.to_string();
+                }
                 trade.pending_hold_invoice = Some(bolt11.clone());
             }
             trade.is_bond_invoice = Some(true);
@@ -161,60 +219,140 @@ pub fn apply_mostro_action_from(
                 super::super::trade_store::TradeRole::Taker => Some(S::WaitingTakerBond),
             }
         }
-        A::WaitingSellerToPay => Some(S::WaitingSellerToPay),
-        A::WaitingBuyerInvoice => Some(S::WaitingBuyerInvoice),
-        A::HoldInvoicePaymentAccepted => {
-            if let P::Order(order) = kind
-                && trade.counterparty_pubkey.is_none() {
-                    let candidates = [
-                        order.buyer_trade_pubkey.as_deref(),
-                        order.seller_trade_pubkey.as_deref(),
-                    ];
-                    for pk in candidates.iter().flatten() {
-                        if my_pk_hex != *pk && !pk.is_empty() {
-                            trade.counterparty_pubkey = Some(pk.to_string());
-                            break;
+        A::WaitingSellerToPay => {
+            match kind {
+                P::Peer(peer) => {
+                    record_counterparty_peer_on_trade(trade, peer);
+                    side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
+                }
+                // `mostro/src/util.rs::show_cashu_escrow_request` emits `WaitingSellerToPay`
+                // carrying `Payload::Order(new_order)` with `amount`, `buyer_trade_pubkey`,
+                // and `cashu_mint_url` for Cashu 2-of-3 escrow locking.
+                P::Order(order) => {
+                    if order.amount > 0 {
+                        trade.sats_amount = Some(order.amount);
+                    }
+                    if order.fiat_amount > 0 {
+                        trade.fiat_amount = order.fiat_amount.to_string();
+                    }
+                    if order.cashu_mint_url.is_some() {
+                        trade.cashu_mint_url = order.cashu_mint_url.clone();
+                    }
+                    if trade.counterparty_pubkey.is_none() {
+                        let candidates = [
+                            order.buyer_trade_pubkey.as_deref(),
+                            order.seller_trade_pubkey.as_deref(),
+                        ];
+                        for pk in candidates.iter().flatten() {
+                            if !pk.is_empty() && !my_pk_hex.eq_ignore_ascii_case(pk) {
+                                trade.counterparty_pubkey = Some(pk.to_string());
+                                break;
+                            }
                         }
                     }
                 }
+                _ => {}
+            }
+            Some(S::WaitingSellerToPay)
+        }
+        A::WaitingBuyerInvoice => {
+            if let P::Peer(peer) = kind {
+                record_counterparty_peer_on_trade(trade, peer);
+                side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
+            }
+            Some(S::WaitingBuyerInvoice)
+        }
+        A::HoldInvoicePaymentAccepted => {
+            match kind {
+                P::Order(order) => {
+                    if order.amount > 0 {
+                        trade.sats_amount = Some(order.amount);
+                    }
+                    if order.fiat_amount > 0 {
+                        trade.fiat_amount = order.fiat_amount.to_string();
+                    }
+                    if trade.counterparty_pubkey.is_none() {
+                        let candidates = [
+                            order.buyer_trade_pubkey.as_deref(),
+                            order.seller_trade_pubkey.as_deref(),
+                        ];
+                        for pk in candidates.iter().flatten() {
+                            if my_pk_hex != *pk && !pk.is_empty() {
+                                trade.counterparty_pubkey = Some(pk.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                P::Peer(peer) => {
+                    record_counterparty_peer_on_trade(trade, peer);
+                    side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
+                }
+                _ => {}
+            }
+            trade.pending_hold_invoice = None;
+            trade.is_bond_invoice = None;
             Some(S::Active)
         }
         A::BuyerTookOrder => {
-            if let P::Order(order) = kind
-                && let Some(buyer_pk) = &order.buyer_trade_pubkey
-                    && trade.counterparty_pubkey.is_none() {
+            match kind {
+                P::Order(order) => {
+                    if order.amount > 0 {
+                        trade.sats_amount = Some(order.amount);
+                    }
+                    if order.fiat_amount > 0 {
+                        trade.fiat_amount = order.fiat_amount.to_string();
+                    }
+                    if let Some(buyer_pk) = &order.buyer_trade_pubkey
+                        && trade.counterparty_pubkey.is_none()
+                    {
                         trade.counterparty_pubkey = Some(buyer_pk.clone());
                     }
+                }
+                P::Peer(peer) => {
+                    record_counterparty_peer_on_trade(trade, peer);
+                    if dioxus::core::Runtime::try_current().is_some() {
+                        super::super::ratings::record_peer_reputation(peer);
+                    }
+                    return (None, toasts);
+                }
+                _ => {}
+            }
             Some(S::Active)
         }
         A::FiatSentOk => {
             if let P::Peer(peer) = kind {
-                trade.counterparty_pubkey = Some(peer.pubkey.clone());
-                // Inline reputation snapshot (dormant until mostrod
-                // populates `Peer.reputation`; keyed by the payload pubkey).
-                super::super::ratings::record_peer_reputation(peer);
+                record_counterparty_peer_on_trade(trade, peer);
+                side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
             }
             trade.fiat_was_sent = true;
             Some(S::FiatSent)
         }
         A::HoldInvoicePaymentSettled | A::Released => {
-            // C2: defense-in-depth dispute auto-close. If this trade had
-            // an open dispute, the daemon will republish the kind 38386
-            // event with status `settled` (per
-            // `docs/DISPUTE_AUTO_CLOSE_ON_USER_RESOLUTION.md`). The
-            // dispute monitor at client.rs:1699-1751 picks up the
-            // republish eventually, but we advance the local dispute
-            // store immediately to close the latency window.
+            trade.cancel_initiator = None;
             if let Some(ref did) = trade.dispute_id {
-                super::super::dispute_store::mark_auto_closed_by_release(did);
+                side_effects.push(ActionSideEffect::AutoCloseByRelease(did.clone()));
             }
             Some(S::Settled)
         }
-        A::PurchaseCompleted => Some(S::Success),
+        A::PurchaseCompleted => {
+            trade.cancel_initiator = None;
+            if let P::PayoutProof(proof) = kind {
+                trade.payout_proof = Some(super::super::trade_store::PayoutProofRecord {
+                    payment_request: proof.payment_request.clone(),
+                    preimage: proof.preimage.clone(),
+                    amount: proof.amount,
+                });
+                if proof.amount > 0 {
+                    trade.sats_amount = Some(proof.amount);
+                }
+            }
+            trade.payment_failed_reason = None;
+            Some(S::Success)
+        }
         A::Canceled | A::HoldInvoicePaymentCanceled => {
-            // C2: same defense-in-depth for cancel path.
             if let Some(ref did) = trade.dispute_id {
-                super::super::dispute_store::mark_auto_closed_by_cancel(did);
+                side_effects.push(ActionSideEffect::AutoCloseByCancel(did.clone()));
             }
             if trade.cancel_initiator.is_none() {
                 trade.cancel_initiator = Some(super::super::trade_store::CancelInitiator::Daemon);
@@ -252,10 +390,8 @@ pub fn apply_mostro_action_from(
             Some(S::CancelPending)
         }
         A::CooperativeCancelAccepted => {
-            // C2: defense-in-depth dispute auto-close on cooperative cancel
-            // completion. Mirrors the `Canceled` arm above.
             if let Some(ref did) = trade.dispute_id {
-                super::super::dispute_store::mark_auto_closed_by_cancel(did);
+                side_effects.push(ActionSideEffect::AutoCloseByCancel(did.clone()));
             }
             toasts.push(
                 MostroToast::info("Trade canceled")
@@ -281,15 +417,16 @@ pub fn apply_mostro_action_from(
             Some(S::Dispute)
         }
         A::AdminTakeDispute | A::AdminTookDispute => {
-            // Solver pubkey arrives inside `Payload::Peer.pubkey` (per
-            // mostro-core/src/message.rs:34-40 and the daemon's
-            // admin_take_dispute.rs:266-284). The gift-wrap `sender` is the
-            // daemon itself, NOT the solver — using it would derive the
-            // admin-shared-key against the wrong pubkey and the dispute chat
-            // would never decrypt. Fall back to leaving solver_pubkey unset
-            // when the Peer payload is absent (safer than a wrong key).
+            let previous_solver = trade.solver_pubkey.clone();
+            let mut took_over = false;
             if let Some(solver_pk) = super::super::helpers::extract_peer_pubkey(payload) {
-                trade.solver_pubkey = Some(solver_pk.to_hex());
+                let solver_hex = solver_pk.to_hex();
+                if let Some(ref prev) = previous_solver
+                    && !prev.eq_ignore_ascii_case(&solver_hex)
+                {
+                    took_over = true;
+                }
+                trade.solver_pubkey = Some(solver_hex);
             } else {
                 log::warn!(
                     "AdminTookDispute for trade {} missing Payload::Peer; \
@@ -298,15 +435,22 @@ pub fn apply_mostro_action_from(
                     payload
                 );
             }
-            // Solver reputation snapshot, when the daemon provides one.
             if let Some(P::Peer(peer)) = payload {
-                super::super::ratings::record_peer_reputation(peer);
+                side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
             }
-            toasts.push(
-                MostroToast::info("Solver assigned")
-                    .body("A solver has been assigned to your dispute.")
-                    .duration(std::time::Duration::from_secs(5)),
-            );
+            if took_over {
+                toasts.push(
+                    MostroToast::info("Human solver took over")
+                        .body("A human solver has taken over your dispute.")
+                        .duration(std::time::Duration::from_secs(6)),
+                );
+            } else {
+                toasts.push(
+                    MostroToast::info("Solver assigned")
+                        .body("A solver has been assigned to your dispute.")
+                        .duration(std::time::Duration::from_secs(5)),
+                );
+            }
             Some(S::Dispute)
         }
         A::AdminCanceled => {
@@ -340,23 +484,38 @@ pub fn apply_mostro_action_from(
             if let P::PaymentFailed(info) = kind {
                 trade.payment_failed_attempts = Some(info.payment_attempts);
                 trade.payment_failed_retries_interval = Some(info.payment_retries_interval);
+                trade.payment_failed_reason = info.reason.map(payment_failed_reason_code);
+                let guidance = info
+                    .reason
+                    .map(payment_failed_reason_guidance)
+                    .unwrap_or_default();
+                let body = if guidance.is_empty() {
+                    format!(
+                        "Up to {} retries, every {}s.",
+                        info.payment_attempts, info.payment_retries_interval
+                    )
+                } else {
+                    format!(
+                        "{guidance} (Up to {} retries, every {}s.)",
+                        info.payment_attempts, info.payment_retries_interval
+                    )
+                };
                 toasts.push(
                     MostroToast::error("Payment failed")
-                        .body(format!(
-                            "Up to {} retries, every {}s",
-                            info.payment_attempts, info.payment_retries_interval,
-                        ))
-                        .duration(std::time::Duration::from_secs(8)),
+                        .body(body)
+                        .duration(std::time::Duration::from_secs(10)),
                 );
             }
             Some(S::PaymentFailed)
         }
         A::BondInvoiceAccepted => {
             trade.needs_bond_invoice = false;
+            trade.needs_bond_payout = false;
+            trade.bond_payout_accepted = true;
             toasts.push(
-                MostroToast::info("Bond accepted")
-                    .body("Your bond invoice has been accepted.")
-                    .duration(std::time::Duration::from_secs(3)),
+                MostroToast::info("Bond payout accepted")
+                    .body("Your bond payout invoice has been accepted by the daemon.")
+                    .duration(std::time::Duration::from_secs(4)),
             );
             None
         }
@@ -372,11 +531,41 @@ pub fn apply_mostro_action_from(
             None
         }
         A::NewOrder => {
-            if let P::Order(order) = kind
-                && let Some(real_id) = order.id {
+            let mut republished_to_pending = false;
+            if let P::Order(order) = kind {
+                if let Some(real_id) = order.id {
                     trade.order_id = real_id.to_string();
                 }
-            None
+                // Maker book republish / post-maker-bond completion: the daemon
+                // returns the maker's order to `Pending` on the book when a
+                // prospective taker timed out or the maker's upfront bond settled.
+                if trade.role == super::super::trade_store::TradeRole::Maker
+                    && order.status == Some(mostro_core::order::Status::Pending)
+                    && matches!(
+                        trade.status,
+                        S::WaitingBond
+                            | S::WaitingMakerBond
+                            | S::WaitingTakerBond
+                            | S::WaitingBuyerInvoice
+                            | S::WaitingSellerToPay
+                    )
+                {
+                    trade.pending_hold_invoice = None;
+                    trade.is_bond_invoice = None;
+                    trade.counterparty_pubkey = None;
+                    republished_to_pending = true;
+                    toasts.push(
+                        MostroToast::info("Order back on book")
+                            .body("Your order is now active on the public order book.")
+                            .duration(std::time::Duration::from_secs(5)),
+                    );
+                }
+            }
+            if republished_to_pending {
+                Some(S::Pending)
+            } else {
+                None
+            }
         }
         // Phase 2.3 (M4): surface the daemon's refusal to the user via the
         // toast tuple. Previously the reason was silently dropped in the
@@ -393,15 +582,8 @@ pub fn apply_mostro_action_from(
             None
         }
         A::Rate => {
-            // The daemon sends `Rate` to the seller AFTER
-            // `HoldInvoicePaymentSettled` (release.rs:262-268) but never
-            // sends `PurchaseCompleted` to the seller (only to the buyer,
-            // release.rs:557-565). Without this inference, the seller's
-            // trade would be stuck at `Settled` (non-terminal) forever.
-            // The buyer also receives `Rate` (release.rs:592-600) but is
-            // already at `Success` via `PurchaseCompleted`, so the
-            // `Settled` guard makes this safe for both roles.
             if trade.status == S::Settled {
+                trade.cancel_initiator = None;
                 toasts.push(
                     MostroToast::info("Rate your counterparty")
                         .body("The trade is complete. Please rate.")
@@ -440,45 +622,44 @@ pub fn apply_mostro_action_from(
         // timeout slashes can be prevented by the user acting in time,
         // dispute slashes cannot.
         A::BondSlashed => {
+            // `Action::BondSlashed` is the forfeiture notice sent to the
+            // SLASHED user (who loses their bond and has NO claim). Only the
+            // winning counterparty receives `Action::AddBondInvoice(BondPayoutRequest)`.
             let now = crate::platform::timestamp::now_secs() as i64;
             trade.bond_slashed_at = Some(now);
-            let window_days = super::super::node_config::try_get()
-                .map(|n| n.bond_payout_claim_window_days)
-                .unwrap_or(30);
-            trade.bond_payout_deadline = Some(now + (window_days as i64 * 86400));
-            trade.needs_bond_payout = true;
-            trade.needs_bond_invoice = true;
+            trade.needs_bond_payout = false;
+            trade.needs_bond_invoice = false;
             let amount_hint = if let P::Order(slashed_order) = kind {
                 format!("{} sats", slashed_order.amount)
             } else {
                 "see trade detail".to_string()
             };
-            // Infer cause: dispute if a dispute was involved, else timeout.
             let cause_is_dispute = trade.dispute_id.is_some()
                 || matches!(trade.status, S::Dispute);
             let (title, detail) = if cause_is_dispute {
                 (
                     "Bond slashed (dispute)",
-                    "A solver decided the dispute against you.".to_string(),
+                    "A solver decided the dispute against you.",
                 )
             } else {
                 (
                     "Bond slashed (timeout)",
-                    "You missed a waiting-state deadline.".to_string(),
+                    "You missed a waiting-state deadline.",
                 )
             };
             toasts.push(
-                MostroToast::warning(title).body(format!(
-                    "{detail} Your anti-abuse bond ({amount_hint}) was \
-                     forfeited. Submit a payout invoice before the claim \
-                     window expires (in {window_days} days)."
-                )).duration(std::time::Duration::from_secs(8)),
+                MostroToast::warning(title)
+                    .body(format!(
+                        "{detail} Your anti-abuse bond ({amount_hint}) was forfeited."
+                    ))
+                    .duration(std::time::Duration::from_secs(8)),
             );
             None
         }
         A::BondPayoutCompleted => {
             trade.needs_bond_payout = false;
             trade.needs_bond_invoice = false;
+            trade.bond_payout_accepted = true;
             toasts.push(
                 MostroToast::info("Bond payout complete")
                     .body("Your bond payout has been processed.")
@@ -487,32 +668,106 @@ pub fn apply_mostro_action_from(
             None
         }
         A::TradePubkey => {
-            if let P::Peer(peer) = kind
-                && trade.counterparty_pubkey.is_none() {
+            if let P::Peer(peer) = kind {
+                if !peer.pubkey.trim().is_empty() {
                     trade.counterparty_pubkey = Some(peer.pubkey.clone());
                 }
+                record_counterparty_peer_on_trade(trade, peer);
+                side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
+            } else {
+                // Late maker key-rotation confirmation arriving via session monitor:
+                // promote any staged pending_rotation_pubkey / pending_rotation_index.
+                if let Some(rot_pk) = trade.pending_rotation_pubkey.take() {
+                    trade.my_trade_pubkey = Some(rot_pk);
+                }
+                if let Some(rot_idx) = trade.pending_rotation_index.take() {
+                    trade.trade_index = Some(rot_idx);
+                }
+                toasts.push(
+                    MostroToast::info("Trade key rotated")
+                        .body("Your maker trade pubkey was rotated on the daemon.")
+                        .duration(std::time::Duration::from_secs(4)),
+                );
+            }
             None
         }
-        // C5: handle `Action::Orders(Payload::Orders(Vec<SmallOrder>))`
-        // arriving outside the restore path. The daemon supports this as
-        // a general "query my orders" primitive (`app/orders::orders_action`),
-        // so a future "refresh my trades" button could trigger it. Routes
-        // through the same merge logic the restore pipeline uses
-        // (`restore::merge_small_orders`).
+        A::PayerDeclared => {
+            if let P::PayerDeclaration(decl) = kind {
+                trade.payer_declaration_hash = Some(decl.payment_hash.clone());
+                if trade.is_buyer() {
+                    trade.payer_declared_by_me = true;
+                    toasts.push(
+                        MostroToast::info("Payer account declared")
+                            .body("Your fiat sender commitment was recorded by Mostro.")
+                            .duration(std::time::Duration::from_secs(4)),
+                    );
+                } else {
+                    toasts.push(
+                        MostroToast::info("Buyer declared payer account")
+                            .body("Verify the buyer's fiat sender details against their committed hash before releasing.")
+                            .duration(std::time::Duration::from_secs(6)),
+                    );
+                }
+            }
+            None
+        }
+        A::PaymentHistory => {
+            if let P::PaymentHistory(hist) = kind {
+                trade.payer_history = Some(hist.clone());
+                if !hist.payment_hash.is_empty() {
+                    trade.payer_declaration_hash = Some(hist.payment_hash.clone());
+                }
+                let summary = match hist.buyer_mode {
+                    mostro_core::payer::BuyerMode::Reputation => format!(
+                        "{} prior successful trade(s) across {} distinct seller(s).",
+                        hist.successful_trades, hist.distinct_counterparties
+                    ),
+                    mostro_core::payer::BuyerMode::FullPrivacy
+                    | mostro_core::payer::BuyerMode::Unknown => {
+                        "Full Privacy buyer — cross-trade history unavailable.".to_string()
+                    }
+                };
+                toasts.push(
+                    MostroToast::info("Payer history received")
+                        .body(summary)
+                        .duration(std::time::Duration::from_secs(6)),
+                );
+            }
+            None
+        }
+        A::CashuEscrowLocked => {
+            trade.cashu_escrow_locked = Some(true);
+            toasts.push(
+                MostroToast::info("Cashu escrow locked")
+                    .body("The 2-of-3 Cashu escrow token is locked on the daemon.")
+                    .duration(std::time::Duration::from_secs(5)),
+            );
+            None
+        }
+        A::CashuPmSignature => {
+            if let P::CashuSignatures(sigs) = kind {
+                let encoded: Vec<String> = sigs
+                    .iter()
+                    .filter_map(|s| serde_json::to_string(s).ok())
+                    .collect();
+                if !encoded.is_empty() {
+                    trade.cashu_pm_signatures = encoded;
+                }
+            }
+            toasts.push(
+                MostroToast::info("Cashu signature received")
+                    .body("The daemon delivered its Cashu escrow signature so you can sweep the locked ecash.")
+                    .duration(std::time::Duration::from_secs(6)),
+            );
+            None
+        }
+        A::ReputationExported | A::ReputationImported => {
+            log::debug!("Portable reputation response {action:?} handled on account channel");
+            None
+        }
         A::Orders => {
             if let P::Orders(small_orders) = kind {
-                let count = super::super::restore::merge_small_orders(small_orders);
-                if count > 0 {
-                    log::info!("Action::Orders enriched {count} trades");
-                    // Publish in the background — fire and forget.
-                    let order_id_for_publish = trade.order_id.clone();
-                    dioxus::prelude::spawn(async move {
-                        let _ = super::super::trade_store::publish().await;
-                        log::debug!(
-                            "Published trades after Orders merge for {order_id_for_publish}"
-                        );
-                    });
-                }
+                side_effects.push(ActionSideEffect::MergeOrders(small_orders.clone()));
             }
             None
         }
@@ -529,36 +784,151 @@ pub fn apply_mostro_action_from(
         }
     };
 
-    if let Some(ref new_status) = status {
-        // Phase 2.1 (C2): consult the canonical monotonicity predicate
-        // (`is_status_transition_allowed`) rather than duplicating the
-        // guard here. The predicate has the exception list
-        // (Dispute / CancelPending / PaymentFailed / CooperativelyCanceled /
-        // CanceledByAdmin) that permits legitimate cross-rank transitions
-        // the previous local guard silently dropped — e.g., a
-        // `CooperativeCancelInitiatedByPeer` arriving while the trade is
-        // `FiatSent` (rank 3 → CancelPending rank 2), or a `Dispute`
-        // opened from `FiatSent`.
-        //
-        // Uses the pure predicate rather than `apply_status` so this code
-        // is testable without a Dioxus/wasm-bindgen timestamp context.
-        if !super::super::trade_store::is_status_transition_allowed(&trade.status, new_status) {
-            log::debug!(
-                "apply_status rejected transition {:?} → {:?} from {action:?} on trade {}",
-                trade.status,
-                new_status,
-                trade.order_id
-            );
-            // Rollback side-effect mutations from the snapshot so that
-            // rejected transitions don't leak field changes (e.g., a stale
-            // AddInvoice arriving after Success would otherwise set
-            // pending_hold_invoice on a terminal trade).
-            *trade = snapshot;
-            return (None, Vec::new());
+    if let Some(ref new_status) = status
+        && !super::super::trade_store::is_status_transition_allowed_for_role(
+            trade.role,
+            &trade.status,
+            new_status,
+        )
+    {
+        log::debug!(
+            "apply_status rejected transition {:?} → {:?} from {action:?} on trade {}",
+            trade.status,
+            new_status,
+            trade.order_id
+        );
+        *trade = snapshot;
+        return (None, Vec::new());
+    }
+
+    // Execute global store side effects ONLY AFTER the monotonicity guard passes
+    // and only when inside a Dioxus runtime (safe for headless unit tests).
+    if dioxus::core::Runtime::try_current().is_some() {
+        for effect in side_effects {
+            match effect {
+                ActionSideEffect::AutoCloseByRelease(did) => {
+                    super::super::dispute_store::mark_auto_closed_by_release(&did);
+                }
+                ActionSideEffect::AutoCloseByCancel(did) => {
+                    super::super::dispute_store::mark_auto_closed_by_cancel(&did);
+                }
+                ActionSideEffect::RecordPeerReputation(peer) => {
+                    super::super::ratings::record_peer_reputation(&peer);
+                }
+                ActionSideEffect::MergeOrders(small_orders) => {
+                    let count = super::super::restore::merge_small_orders(&small_orders);
+                    if count > 0 {
+                        log::info!("Action::Orders enriched {count} trades");
+                        let order_id_for_publish = trade.order_id.clone();
+                        dioxus::prelude::spawn(async move {
+                            let _ = super::super::trade_store::publish().await;
+                            log::debug!(
+                                "Published trades after Orders merge for {order_id_for_publish}"
+                            );
+                        });
+                    }
+                }
+            }
         }
     }
 
     (status, toasts)
+}
+
+/// Format a future Unix timestamp (seconds) as a readable countdown
+/// (e.g. `"29d 23h remaining"` or `"expired"`). Unlike `format_relative_time`,
+/// which is past-only, this handles future deadlines accurately.
+pub fn format_future_deadline(deadline_secs: i64) -> String {
+    let now = crate::platform::timestamp::now_secs() as i64;
+    let remaining = deadline_secs.saturating_sub(now);
+    if remaining <= 0 {
+        return "expired".to_string();
+    }
+    let days = remaining / 86_400;
+    let hours = (remaining % 86_400) / 3_600;
+    let mins = (remaining % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h remaining")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m remaining")
+    } else {
+        format!("{}m remaining", mins.max(1))
+    }
+}
+
+/// Record counterparty pubkey + inline reputation snapshot on `Trade` only
+/// (global `ratings` side effect is deferred past monotonicity verification).
+fn record_counterparty_peer_on_trade(
+    trade: &mut super::super::trade_store::Trade,
+    peer: &mostro_core::prelude::Peer,
+) {
+    if !peer.pubkey.is_empty() && trade.counterparty_pubkey.is_none() {
+        trade.counterparty_pubkey = Some(peer.pubkey.clone());
+    }
+    if let Some(rep) = peer.reputation.as_ref() {
+        trade.counterparty_reputation = Some(super::super::trade_store::CounterpartyReputation {
+            rating: rep.rating,
+            reviews: rep.reviews.max(0) as u32,
+            days: rep.operating_days,
+        });
+    }
+}
+
+/// MOSTRO-078: verify that a daemon-provided `AddInvoice` sats quote does not
+/// wildly diverge (>15%) from our locally expected book sats.
+pub fn check_add_invoice_amount_drift(expected_sats: i64, quoted_sats: i64) -> Option<String> {
+    if expected_sats <= 0 || quoted_sats <= 0 {
+        return None;
+    }
+    let diff = (quoted_sats - expected_sats).abs() as f64;
+    let ratio = diff / (expected_sats as f64);
+    if ratio > 0.15 {
+        Some(format!(
+            "Daemon requested an invoice for {quoted_sats} sats, which differs by {:.1}% from expected {expected_sats} sats. Double-check the exchange rate before submitting.",
+            ratio * 100.0
+        ))
+    } else {
+        None
+    }
+}
+
+/// Map `mostro-core 0.18.0` `PaymentFailedReason` to its stable kebab-case wire code.
+pub fn payment_failed_reason_code(reason: mostro_core::prelude::PaymentFailedReason) -> String {
+    match reason {
+        mostro_core::prelude::PaymentFailedReason::PayeeUnreachable => {
+            "payee-unreachable".to_string()
+        }
+        mostro_core::prelude::PaymentFailedReason::NoRoute => "no-route".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Human-readable, actionable recovery guidance for a classified payout failure reason.
+pub fn payment_failed_reason_guidance(
+    reason: mostro_core::prelude::PaymentFailedReason,
+) -> &'static str {
+    match reason {
+        mostro_core::prelude::PaymentFailedReason::PayeeUnreachable => {
+            "Your wallet appears unreachable or offline. Open your Lightning wallet and keep it active, or submit an invoice from another wallet."
+        }
+        mostro_core::prelude::PaymentFailedReason::NoRoute => {
+            "No Lightning payment route was found within the fee cap. Submit a fresh invoice from a wallet with stronger inbound liquidity."
+        }
+        _ => "",
+    }
+}
+
+/// Human-readable guidance from a stored kebab-case reason code on [`Trade`].
+pub fn payment_failed_code_guidance(code: &str) -> Option<&'static str> {
+    match code {
+        "payee-unreachable" => Some(payment_failed_reason_guidance(
+            mostro_core::prelude::PaymentFailedReason::PayeeUnreachable,
+        )),
+        "no-route" => Some(payment_failed_reason_guidance(
+            mostro_core::prelude::PaymentFailedReason::NoRoute,
+        )),
+        _ => None,
+    }
 }
 
 /// Config-resolved form of [`apply_mostro_action_from`]: the expected daemon
@@ -568,7 +938,7 @@ pub fn apply_mostro_action_from(
 /// configured, so a caller that cannot supply the key explicitly is never
 /// left applying actions from anyone. Prefer the explicit `*_from` form
 /// where the daemon key is already in scope.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, dead_code)]
 pub fn apply_mostro_action(
     trade: &mut super::super::trade_store::Trade,
     action: mostro_core::prelude::Action,

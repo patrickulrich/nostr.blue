@@ -23,6 +23,10 @@ pub struct InvoiceExpectation<'a> {
     /// For zaps: the JSON of the kind-9734 zap request event. When `Some`,
     /// the invoice must carry `sha256(this string)` as its description hash.
     pub zap_request_json: Option<&'a str>,
+    /// Allowed Lightning currencies. When `None`, defaults to mainnet Bitcoin
+    /// only (`Currency::Bitcoin`). Signet/testnet/regtest daemons pass their
+    /// advertised `lnd_networks` here.
+    pub allowed_currencies: Option<&'a [Currency]>,
 }
 
 impl<'a> InvoiceExpectation<'a> {
@@ -37,6 +41,7 @@ impl<'a> InvoiceExpectation<'a> {
                     .ok_or_else(|| format!("Amount {amount_sats} sats is too large"))?,
             ),
             zap_request_json: None,
+            allowed_currencies: None,
         })
     }
 
@@ -47,6 +52,7 @@ impl<'a> InvoiceExpectation<'a> {
         Self {
             expected_msats: Some(amount_msats),
             zap_request_json: Some(zap_request_json),
+            allowed_currencies: None,
         }
     }
 }
@@ -87,7 +93,15 @@ pub fn validate_invoice(
         .map_err(|e| format!("Invalid bolt11 invoice: {}", e))?;
 
     // 2. Currency.
-    if invoice.currency() != Currency::Bitcoin {
+    if let Some(allowed) = expected.allowed_currencies {
+        if !allowed.contains(&invoice.currency()) {
+            return Err(format!(
+                "Invoice network ({:?}) does not match expected network(s) {:?}",
+                invoice.currency(),
+                allowed
+            ));
+        }
+    } else if invoice.currency() != Currency::Bitcoin {
         return Err("Not a mainnet Bitcoin invoice".to_string());
     }
 

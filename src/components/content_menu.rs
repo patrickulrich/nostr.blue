@@ -9,12 +9,16 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use nostr::nips::nip19::ToBech32;
+use nostr::nips::nip19::{FromBech32, Nip19Coordinate, ToBech32};
+use nostrblue_protocol::attestations::AssertionRef;
 use std::time::Duration;
 /// Content type for the menu - determines labels and behavior
 #[expect(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ContentMenuType {
+    Article,
+    Product,
+    Place,
     Wiki,
     Recipe,
     Publication,
@@ -28,6 +32,9 @@ impl ContentMenuType {
     /// Get display name for this content type
     pub fn display_name(&self) -> &'static str {
         match self {
+            ContentMenuType::Article => "article",
+            ContentMenuType::Product => "product",
+            ContentMenuType::Place => "place",
             ContentMenuType::Wiki => "wiki page",
             ContentMenuType::Recipe => "recipe",
             ContentMenuType::Publication => "publication",
@@ -39,22 +46,25 @@ impl ContentMenuType {
         }
     }
     /// Convert to PinContentType for pin board integration
-    pub fn to_pin_content_type(self) -> PinContentType {
+    pub fn to_pin_content_type(self) -> Option<PinContentType> {
         match self {
-            ContentMenuType::Wiki => PinContentType::Article,
-            ContentMenuType::Recipe => PinContentType::Recipe,
-            ContentMenuType::Publication => PinContentType::Article,
-            ContentMenuType::Podcast => PinContentType::Podcast,
-            ContentMenuType::CalendarEvent => PinContentType::CalendarEvent,
-            ContentMenuType::Badge => PinContentType::Badge,
-            ContentMenuType::CodeRepo => PinContentType::CodeRepo,
-            ContentMenuType::Citation => PinContentType::Article,
+            ContentMenuType::Article => Some(PinContentType::Article),
+            ContentMenuType::Product => Some(PinContentType::Product),
+            ContentMenuType::Place => Some(PinContentType::Location),
+            ContentMenuType::Wiki => Some(PinContentType::Wiki),
+            ContentMenuType::Recipe => Some(PinContentType::Recipe),
+            ContentMenuType::Publication => Some(PinContentType::Publication),
+            ContentMenuType::Podcast => Some(PinContentType::Podcast),
+            ContentMenuType::CalendarEvent => Some(PinContentType::CalendarEvent),
+            ContentMenuType::Badge => Some(PinContentType::Badge),
+            ContentMenuType::CodeRepo => Some(PinContentType::CodeRepo),
+            ContentMenuType::Citation => Some(PinContentType::Article),
         }
     }
 }
 #[derive(Props, Clone, PartialEq)]
 pub struct ContentMenuProps {
-    /// Type of content (Wiki, Recipe, Publication, etc.)
+    /// Type of content (Article, Product, Wiki, Recipe, Publication, etc.)
     pub content_type: ContentMenuType,
     /// Public key of the content author (hex)
     pub author_pubkey: String,
@@ -66,6 +76,10 @@ pub struct ContentMenuProps {
     /// Optional title of the content (for pin board display)
     #[props(default)]
     pub title: Option<String>,
+    /// Optional explicit assertion reference for attestations; derived from
+    /// `naddr` or `event_id` when omitted.
+    #[props(default)]
+    pub assertion_ref: Option<AssertionRef>,
 }
 #[component]
 pub fn ContentMenu(props: ContentMenuProps) -> Element {
@@ -73,8 +87,13 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
     let mut show_report_modal = use_signal(|| false);
     let mut show_add_to_list_modal = use_signal(|| false);
     let mut show_pin_to_board_modal = use_signal(|| false);
+    let mut show_attest_modal = use_signal(|| false);
+    let mut show_request_attestation_modal = use_signal(|| false);
+    let mut show_inspect_proofs_modal = use_signal(|| false);
+    let mut inspect_records = use_signal(Vec::<crate::stores::social::attestation_store::AttestationRecord>::new);
     let toast = consume_toast();
     let content_type = props.content_type;
+    let pin_content_type = content_type.to_pin_content_type();
     let author_pubkey = props.author_pubkey.clone();
     let follow = use_follow_action(author_pubkey.clone());
     let author_pubkey_block = author_pubkey.clone();
@@ -91,6 +110,22 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
     } else {
         naddr.clone()
     };
+    let resolved_assertion_ref = props.assertion_ref.clone().or_else(|| {
+        if !clean_naddr.is_empty()
+            && let Ok(coord) = Nip19Coordinate::from_bech32(&clean_naddr)
+        {
+            return Some(AssertionRef::Address(format!(
+                "{}:{}:{}",
+                coord.coordinate.kind.as_u16(),
+                coord.coordinate.public_key.to_hex(),
+                coord.coordinate.identifier
+            )));
+        }
+        if !event_id_hex.is_empty() {
+            return Some(AssertionRef::EventId(event_id_hex.clone()));
+        }
+        None
+    });
     let clean_naddr_copy = clean_naddr.clone();
     let has_copyable_link = !clean_naddr.is_empty() || !event_id_hex.is_empty();
     let event_id_hex_copy = event_id_hex.clone();
@@ -123,7 +158,7 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
                             span { class: "text-sm", "Add to list" }
                         }
                     }
-                    if *HAS_SIGNER.read() {
+                    if *HAS_SIGNER.read() && pin_content_type.is_some() {
                         button {
                             class: crate::components::action_menu::MENU_ITEM_CLASS,
                             "role": "menuitem",
@@ -133,6 +168,86 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
                                 is_open.set(false);
                             },
                             span { class: "text-sm", "Pin to Board" }
+                        }
+                    }
+                    if resolved_assertion_ref.is_some() {
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: {
+                                let aref_opt = resolved_assertion_ref.clone();
+                                move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    is_open.set(false);
+                                    show_inspect_proofs_modal.set(true);
+                                    if let Some(aref) = aref_opt.clone() {
+                                        spawn(async move {
+                                            if let Ok(recs) =
+                                                crate::stores::social::attestation_store::fetch_attestations_for_ref(&aref).await
+                                            {
+                                                inspect_records.set(recs);
+                                            }
+                                        });
+                                    }
+                                }
+                            },
+                            span { class: "text-sm", "Inspect Proofs…" }
+                        }
+                    }
+                    if *HAS_SIGNER.read() && resolved_assertion_ref.is_some() {
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                show_attest_modal.set(true);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Attest…" }
+                        }
+                        button {
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
+                            onclick: move |e: MouseEvent| {
+                                e.stop_propagation();
+                                show_request_attestation_modal.set(true);
+                                is_open.set(false);
+                            },
+                            span { class: "text-sm", "Request Attestation…" }
+                        }
+                        if !event_id_hex.is_empty() {
+                            button {
+                                class: crate::components::action_menu::MENU_ITEM_CLASS,
+                                "role": "menuitem",
+                                onclick: {
+                                    let eid = event_id_hex.clone();
+                                    let toast_api = toast;
+                                    move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        is_open.set(false);
+                                        let eid = eid.clone();
+                                        spawn(async move {
+                                            match crate::stores::social::ots_store::stamp_event_with_ots(&eid, None).await {
+                                                Ok(_) => toast_api.success(
+                                                    "Timestamp submitted".to_string(),
+                                                    ToastOptions::new()
+                                                        .description("NIP-03 OpenTimestamps proof published")
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                ),
+                                                Err(err) => toast_api.error(
+                                                    "OTS stamp failed".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(err)
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                ),
+                                            }
+                                        });
+                                    }
+                                },
+                                span { class: "text-sm", "Timestamp with OTS" }
+                            }
                         }
                     }
                     if has_copyable_link {
@@ -272,15 +387,43 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
                 on_close: move |_| show_add_to_list_modal.set(false),
             }
         }
-        if *show_pin_to_board_modal.read() {
+        if *show_pin_to_board_modal.read()
+            && let Some(pin_ct) = pin_content_type
+        {
             PinToBoardModal {
                 reference: PinReference::Coordinate {
                     address: clean_naddr.clone(),
                     relay_hint: None,
                 },
-                content_type: content_type.to_pin_content_type(),
+                content_type: pin_ct,
                 title: Some(pin_title.clone()),
                 on_close: move |_| show_pin_to_board_modal.set(false),
+            }
+        }
+        if *show_attest_modal.read()
+            && let Some(ref aref) = resolved_assertion_ref
+        {
+            crate::components::attestations::AttestModal {
+                assertion_ref: aref.clone(),
+                on_close: move |_| show_attest_modal.set(false),
+            }
+        }
+        if *show_request_attestation_modal.read()
+            && let Some(ref aref) = resolved_assertion_ref
+        {
+            crate::components::attestations::RequestAttestationModal {
+                assertion_ref: aref.clone(),
+                on_close: move |_| show_request_attestation_modal.set(false),
+            }
+        }
+        if *show_inspect_proofs_modal.read()
+            && let Some(ref aref) = resolved_assertion_ref
+        {
+            crate::components::attestations::AttestationDetailModal {
+                assertion_ref: aref.clone(),
+                assertion_kind: 30023,
+                records: inspect_records.read().clone(),
+                on_close: move |_| show_inspect_proofs_modal.set(false),
             }
         }
     }

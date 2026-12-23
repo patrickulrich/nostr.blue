@@ -1,36 +1,85 @@
 //! Repository Service
 //!
-//! Handles fetching and publishing NIP-34 Git repository events (Kind 30617).
-use crate::stores::code_store::{cache_repo_events, get_cached_repo};
-use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
-use crate::utils::nip34::Repository;
-use dioxus::signals::ReadableExt;
+//! Handles fetching and publishing NIP-34 Git repository announcements (Kind 30617)
+//! and repository state events (Kind 30618).
+use crate::services::git_hosting::relay_routing::{
+    dedup_addressable_events, fetch_code_events, fetch_code_events_with_db_merge,
+    publish_code_event, repo_relays_for_coordinate, search_code_events,
+};
+use crate::stores::code_store::{
+    cache_repo_events, cache_repo_state_events, get_cached_repo, get_cached_repo_state,
+    remove_cached_repo,
+};
+use crate::stores::nostr_client::FetchProfile;
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::utils::nip34::{RepoState, Repository};
 use nostr_sdk::prelude::*;
-use std::time::Duration;
-/// Default timeout for fetching events
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Fetch a repository by its naddr coordinate
+use std::collections::HashSet;
+
+/// Fetch a repository by its naddr coordinate (checking cache, then targeted
+/// relay hints + NIP-34 discovery relays).
 pub async fn fetch_repository(naddr: &str) -> Result<Repository, String> {
     let parsed = crate::utils::nips::nip19::parse_naddr(naddr)
-        .map_err(|e| format!("Invalid naddr: {}", e))?;
+        .map_err(|e| format!("Invalid naddr: {e}"))?;
     let coord_key = format!("{}:{}:{}", parsed.kind, parsed.pubkey, parsed.identifier);
     if let Some(repo) = get_cached_repo(&coord_key) {
         return Ok(repo);
     }
-    let event = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
-        parsed.kind,
-        parsed.pubkey,
-        parsed.identifier,
-        parsed.relay_hints,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch repository: {}", e))?;
-    let event = event.ok_or_else(|| "Repository not found".to_string())?;
-    cache_repo_events(std::slice::from_ref(&event));
-    Repository::from_event(&event)
-        .ok_or_else(|| "Repository not found".to_string())
+    let pk = PublicKey::from_hex(&parsed.pubkey)
+        .map_err(|e| format!("Invalid repository pubkey: {e}"))?;
+    let filter = Filter::new()
+        .kind(Kind::GitRepoAnnouncement)
+        .author(pk)
+        .identifier(parsed.identifier.clone())
+        .limit(5);
+    let events = fetch_code_events_with_db_merge(filter, &parsed.relay_hints, FetchProfile::Std)
+        .await
+        .map_err(|e| format!("Failed to fetch repository: {e}"))?;
+    let deduped = dedup_addressable_events(events);
+    let newest = deduped
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Repository not found".to_string())?;
+    cache_repo_events(std::slice::from_ref(&newest));
+    Repository::from_event(&newest).ok_or_else(|| "Repository not found".to_string())
 }
-/// Fetch repositories by author pubkey
+
+/// Fetch NIP-34 Repository State (Kind 30618) for a repository coordinate,
+/// returning branch/tag tips and `HEAD` without needing a full git clone.
+pub async fn fetch_repo_state(
+    coordinate: &Coordinate,
+    repo_relays: &[String],
+) -> Result<Option<RepoState>, String> {
+    let coord_key = format!(
+        "{}:{}:{}",
+        Kind::GitRepoAnnouncement.as_u16(),
+        coordinate.public_key.to_hex(),
+        coordinate.identifier
+    );
+    if let Some(cached) = get_cached_repo_state(&coord_key) {
+        return Ok(Some(cached));
+    }
+    let filter = Filter::new()
+        .kind(Kind::RepoState)
+        .author(coordinate.public_key)
+        .identifier(coordinate.identifier.clone())
+        .limit(5);
+    let mut relays = repo_relays.to_vec();
+    if relays.is_empty() {
+        relays = repo_relays_for_coordinate(coordinate);
+    }
+    let events = fetch_code_events_with_db_merge(filter, &relays, FetchProfile::Ui)
+        .await
+        .map_err(|e| format!("Failed to fetch repository state: {e}"))?;
+    let deduped = dedup_addressable_events(events);
+    if let Some(newest) = deduped.into_iter().next() {
+        cache_repo_state_events(std::slice::from_ref(&newest));
+        return Ok(RepoState::from_event(&newest));
+    }
+    Ok(None)
+}
+
+/// Fetch repositories by author pubkey (deduplicated per `(pubkey, d)` and excluding tombstones).
 pub async fn fetch_user_repositories(
     pubkey: &PublicKey,
     limit: usize,
@@ -39,45 +88,130 @@ pub async fn fetch_user_repositories(
         .kind(Kind::GitRepoAnnouncement)
         .author(*pubkey)
         .limit(limit);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
         .await
-        .map_err(|e| format!("Failed to fetch repositories: {}", e))?;
-    cache_repo_events(&events);
-    Ok(events.iter().filter_map(Repository::from_event).collect())
+        .map_err(|e| format!("Failed to fetch repositories: {e}"))?;
+    let deduped = dedup_addressable_events(events);
+    cache_repo_events(&deduped);
+    Ok(deduped
+        .iter()
+        .filter_map(Repository::from_event)
+        .filter(|r| !r.deleted)
+        .collect())
 }
-/// Fetch recent/trending repositories
+
+/// Fetch recent repositories for discovery feeds (deduplicated, filtering out
+/// soft-deleted/archived repos and announcements with only unusable clone URLs).
 pub async fn fetch_recent_repositories(
     limit: usize,
     until: Option<u64>,
 ) -> Result<Vec<Repository>, String> {
-    let mut filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(limit);
+    let fetch_limit = (limit * 2).max(limit + 20);
+    let mut filter = Filter::new()
+        .kind(Kind::GitRepoAnnouncement)
+        .limit(fetch_limit);
     if let Some(ts) = until {
         filter = filter.until(Timestamp::from(ts));
     }
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Discovery)
         .await
-        .map_err(|e| format!("Failed to fetch repositories: {}", e))?;
-    cache_repo_events(&events);
-    Ok(events.iter().filter_map(Repository::from_event).collect())
+        .map_err(|e| format!("Failed to fetch repositories: {e}"))?;
+    let deduped = dedup_addressable_events(events);
+    cache_repo_events(&deduped);
+    let mut repos: Vec<Repository> = deduped
+        .iter()
+        .filter_map(Repository::from_event)
+        .filter(|r| !r.is_deleted_or_archived() && !r.has_unusable_clones_only())
+        .collect();
+    repos.truncate(limit);
+    Ok(repos)
 }
-/// Search repositories by text
-///
-/// When `query` is `None`, no `.search()` filter is applied — the relay returns
-/// all repositories up to `limit`, which is useful for filter-only queries.
+
+/// Search repositories by text (routes via NIP-50 search relays when `query` is set).
 pub async fn search_repositories(
     query: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Repository>, String> {
     let mut filter = Filter::new().kind(Kind::GitRepoAnnouncement).limit(limit);
-    if let Some(q) = query {
+    if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
         filter = filter.search(q);
     }
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = search_code_events(filter)
         .await
-        .map_err(|e| format!("Failed to search repositories: {}", e))?;
-    cache_repo_events(&events);
-    Ok(events.iter().filter_map(Repository::from_event).collect())
+        .map_err(|e| format!("Failed to search repositories: {e}"))?;
+    let deduped = dedup_addressable_events(events);
+    cache_repo_events(&deduped);
+    Ok(deduped
+        .iter()
+        .filter_map(Repository::from_event)
+        .filter(|r| !r.deleted)
+        .collect())
 }
+
+/// Helper to build standard NIP-34 repo announcement tags while tolerating SCP SSH
+/// (`git@host:org/repo.git`) and `htree://` clone URLs that `url::Url::parse` rejects.
+#[allow(clippy::too_many_arguments)]
+fn build_repo_event_builder(
+    id: &str,
+    name: Option<&str>,
+    description: Option<&str>,
+    clone_urls: &[&str],
+    web_urls: &[&str],
+    relays: &[&str],
+    maintainers: &[PublicKey],
+    extra_tags: &[Tag],
+) -> EventBuilder {
+    let mut builder = EventBuilder::new(Kind::GitRepoAnnouncement, "").tag(Tag::identifier(id));
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("name", [n]));
+    }
+    if let Some(d) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("description", [d]));
+    }
+
+    let clean_web: Vec<String> = web_urls
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !clean_web.is_empty() {
+        builder = builder.tag(Tag::custom("web", clean_web));
+    }
+
+    let clean_clone: Vec<String> = clone_urls
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !clean_clone.is_empty() {
+        builder = builder.tag(Tag::custom("clone", clean_clone));
+    }
+
+    let clean_relays: Vec<String> = relays
+        .iter()
+        .filter_map(|r| crate::services::git_hosting::relay_routing::normalize_relay_url(r))
+        .collect();
+    if !clean_relays.is_empty() {
+        builder = builder.tag(Tag::custom("relays", clean_relays));
+    }
+
+    if !maintainers.is_empty() {
+        let m_hex: Vec<String> = maintainers.iter().map(|pk| pk.to_hex()).collect();
+        builder = builder.tag(Tag::custom("maintainers", m_hex));
+    }
+
+    for tag in extra_tags {
+        builder = builder.tag(tag.clone());
+    }
+    builder = builder.tag(Tag::custom(
+        "alt",
+        [format!("Git repository announcement: {}", name.unwrap_or(id))],
+    ));
+    builder
+}
+
 /// Publish a new repository announcement
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_repository(
@@ -90,7 +224,12 @@ pub async fn publish_repository(
     maintainers: &[PublicKey],
     topics: &[&str],
 ) -> Result<EventId, String> {
-    let topic_tags: Vec<Tag> = topics.iter().map(|t| Tag::hashtag(*t)).collect();
+    let topic_tags: Vec<Tag> = topics
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .map(Tag::hashtag)
+        .collect();
     publish_repository_with_extras(
         id,
         name,
@@ -103,6 +242,7 @@ pub async fn publish_repository(
     )
     .await
 }
+
 /// Publish a repository announcement with additional custom tags (zap splits, milestones, etc.)
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_repository_with_extras(
@@ -115,56 +255,105 @@ pub async fn publish_repository_with_extras(
     maintainers: &[PublicKey],
     extra_tags: &[Tag],
 ) -> Result<EventId, String> {
-    use nostr::nips::nip34::GitRepositoryAnnouncement;
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
+    let builder = build_repo_event_builder(
+        id,
+        name,
+        description,
+        clone_urls,
+        web_urls,
+        relays,
+        maintainers,
+        extra_tags,
+    );
+    let target_relays: Vec<String> = relays.iter().map(|r| (*r).to_string()).collect();
+    let event = publish_code_event(builder, &target_relays, QueueEventType::GitHosting).await?;
+    cache_repo_events(std::slice::from_ref(&event));
+    Ok(event.id)
+}
+
+/// Tags explicitly managed by the Repository Settings form. All OTHER raw tags
+/// present on the existing `30617` event (such as `r` EUC, `e` fork, `source`,
+/// `image`, `link`, `public-read`, `public-write`, custom client tags) are
+/// preserved verbatim on save so editing settings never silently strips metadata.
+const SETTINGS_MANAGED_TAG_KINDS: &[&str] = &[
+    "d",
+    "name",
+    "description",
+    "web",
+    "clone",
+    "relays",
+    "relay",
+    "maintainers",
+    "t",
+    "zap",
+    "milestone",
+    "required-approvals",
+    "alt",
+];
+
+/// Delta-preserving repository update for Settings Save: starts from `existing.raw_tags`,
+/// strips only the managed tag kinds, and re-emits the updated fields alongside
+/// every preserved unknown/extension tag.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_repository_preserving_tags(
+    existing: &Repository,
+    name: Option<&str>,
+    description: Option<&str>,
+    clone_urls: &[&str],
+    web_urls: &[&str],
+    relays: &[&str],
+    maintainers: &[PublicKey],
+    managed_extra_tags: &[Tag],
+    public_read: Option<bool>,
+    public_write: Option<bool>,
+) -> Result<EventId, String> {
+    let mut skip_kinds: HashSet<&str> = SETTINGS_MANAGED_TAG_KINDS.iter().copied().collect();
+    if public_read.is_some() {
+        skip_kinds.insert("public-read");
     }
-    let mut repo = GitRepositoryAnnouncement {
-        id: id.to_string(),
-        name: name.map(|s| s.to_string()),
-        description: description.map(|s| s.to_string()),
-        web: vec![],
-        clone: vec![],
-        relays: vec![],
-        euc: None,
-        maintainers: maintainers.to_vec(),
-    };
-    for url in clone_urls {
-        if let Ok(u) = url::Url::parse(url) {
-            repo.clone.push(u);
+    if public_write.is_some() {
+        skip_kinds.insert("public-write");
+    }
+
+    let mut extra: Vec<Tag> = Vec::new();
+    for raw in &existing.raw_tags {
+        if let Some(kind) = raw.first()
+            && !skip_kinds.contains(kind.as_str())
+            && let Ok(parsed_tag) = Tag::parse(raw.clone())
+        {
+            extra.push(parsed_tag);
         }
     }
-    for url in web_urls {
-        if let Ok(u) = url::Url::parse(url) {
-            repo.web.push(u);
-        }
+    if let Some(pr) = public_read {
+        extra.push(Tag::custom(
+            "public-read",
+            [if pr { "true" } else { "false" }],
+        ));
     }
-    for relay in relays {
-        if let Ok(r) = RelayUrl::parse(relay) {
-            repo.relays.push(r);
-        }
+    if let Some(pw) = public_write {
+        extra.push(Tag::custom(
+            "public-write",
+            [if pw { "true" } else { "false" }],
+        ));
     }
-    let mut builder = repo.into_event_builder();
-    for tag in extra_tags {
-        builder = builder.tag(tag.clone());
-    }
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::GitHosting,
+    extra.extend(managed_extra_tags.iter().cloned());
+
+    publish_repository_with_extras(
+        &existing.id,
+        name,
+        description,
+        clone_urls,
+        web_urls,
+        relays,
+        maintainers,
+        &extra,
     )
     .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    let filter = Filter::new().id(event_id);
-    if let Ok(events) = fetch_events_aggregated(filter, Duration::from_secs(2)).await {
-        cache_repo_events(&events);
-    }
-    Ok(event_id)
 }
+
 /// Publish a forked repository announcement
 ///
-/// Creates a new repo announcement with an `e` tag referencing the original repo.
+/// Creates a new repo announcement with a standard index-3 `["e", orig_id, "", "fork"]` tag.
 pub async fn publish_fork(
     original_event_id: &str,
     id: &str,
@@ -172,76 +361,79 @@ pub async fn publish_fork(
     description: Option<&str>,
     clone_urls: &[&str],
 ) -> Result<EventId, String> {
-    use nostr::nips::nip34::GitRepositoryAnnouncement;
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let repo = GitRepositoryAnnouncement {
-        id: id.to_string(),
-        name: name.map(|s| s.to_string()),
-        description: description.map(|s| s.to_string()),
-        web: vec![],
-        clone: clone_urls
-            .iter()
-            .filter_map(|u| url::Url::parse(u).ok())
-            .collect(),
-        relays: vec![],
-        euc: None,
-        maintainers: vec![],
-    };
     let orig_id = EventId::from_hex(original_event_id)
-        .map_err(|e| format!("Invalid original event ID: {}", e))?;
-    let builder = repo
-        .into_event_builder()
-        .tag(Tag::custom('e',
-            [
-                orig_id.to_hex(),
-                String::new(),
-                String::new(),
-                "fork".to_string(),
-            ],
-        ));
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::GitHosting,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    let filter = Filter::new().id(event_id);
-    if let Ok(events) = fetch_events_aggregated(filter, Duration::from_secs(2)).await {
-        cache_repo_events(&events);
-    }
-    Ok(event_id)
+        .map_err(|e| format!("Invalid original event ID: {e}"))?;
+    let fork_tag = Tag::custom("e", [orig_id.to_hex(), String::new(), "fork".to_string()]);
+    publish_repository_with_extras(id, name, description, clone_urls, &[], &[], &[], &[fork_tag])
+        .await
 }
 
-/// Delete a repository (publish deletion event)
+/// Delete a repository: publishes BOTH a NIP-34 soft-delete tombstone replacement
+/// (`deleted=true` on the same `(30617, pubkey, d)` address so relays that ignore
+/// Kind 5 still hide it) AND a NIP-09 Kind 5 deletion request carrying `a` + `e` + `k`.
 pub async fn delete_repository(coordinate: &Coordinate) -> Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    use nostr::nips::nip09::EventDeletionRequest;
-    let request = EventDeletionRequest::new()
-        .coordinate(coordinate.clone())
-        .reason("Repository deleted");
-    let builder = request.into_event_builder();
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::GitHosting,
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
     let coord_str = format!(
         "{}:{}:{}",
         coordinate.kind.as_u16(),
         coordinate.public_key.to_hex(),
         coordinate.identifier,
     );
-    crate::stores::code_store::CODE_REPOS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop(&coord_str);
+    let cached = get_cached_repo(&coord_str);
+    let target_relays = cached
+        .as_ref()
+        .map(|r| r.relays.clone())
+        .unwrap_or_default();
+
+    // 1. Publish soft-delete tombstone replacement on the same `d` identifier.
+    let tombstone_builder = EventBuilder::new(
+        Kind::GitRepoAnnouncement,
+        r#"{"deleted":true}"#,
+    )
+    .tag(Tag::identifier(&coordinate.identifier))
+    .tag(Tag::custom("deleted", ["true"]))
+    .tag(Tag::custom("status", ["deleted"]));
+    let tombstone_event =
+        publish_code_event(tombstone_builder, &target_relays, QueueEventType::GitHosting).await?;
+
+    // 2. Publish NIP-09 Kind 5 deletion request with `a` coordinate, `e` ids, and `k = 30617`.
+    use nostr::nips::nip09::EventDeletionRequest;
+    let mut request = EventDeletionRequest::new()
+        .coordinate(coordinate.clone())
+        .id(tombstone_event.id)
+        .reason("Repository deleted");
+    if let Some(ref repo) = cached
+        && let Ok(eid) = EventId::from_hex(&repo.event_id)
+    {
+        request = request.id(eid);
+    }
+    let del_builder = request
+        .into_event_builder()
+        .tag(Tag::custom("k", [Kind::GitRepoAnnouncement.as_u16().to_string()]));
+    let _ = publish_code_event(del_builder, &target_relays, QueueEventType::GitHosting).await?;
+
+    remove_cached_repo(&coord_str);
     Ok(())
+}
+
+/// Fetch a fresh repository announcement bypassing in-memory cache (for Settings reload).
+pub async fn fetch_repository_fresh(naddr: &str) -> Result<Repository, String> {
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)
+        .map_err(|e| format!("Invalid naddr: {e}"))?;
+    let pk = PublicKey::from_hex(&parsed.pubkey)
+        .map_err(|e| format!("Invalid repository pubkey: {e}"))?;
+    let filter = Filter::new()
+        .kind(Kind::GitRepoAnnouncement)
+        .author(pk)
+        .identifier(parsed.identifier.clone())
+        .limit(5);
+    let events = fetch_code_events(filter, &parsed.relay_hints, FetchProfile::Std)
+        .await
+        .map_err(|e| format!("Failed to fetch repository: {e}"))?;
+    let deduped = dedup_addressable_events(events);
+    let newest = deduped
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Repository not found".to_string())?;
+    cache_repo_events(std::slice::from_ref(&newest));
+    Repository::from_event(&newest).ok_or_else(|| "Repository not found".to_string())
 }

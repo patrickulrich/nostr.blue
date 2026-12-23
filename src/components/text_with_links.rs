@@ -1,10 +1,10 @@
 use crate::routes::Route;
 use dioxus::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 
-static URL_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"https?://[^\s]+").expect("Failed to compile URL regex"));
+static URL_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https?://[^\s]+").expect("Failed to compile URL regex"));
 
 use crate::utils::parsing::nostr_entities::{
     clean_url_trailing_punctuation, BARE_BECH32_PATTERN, NOSTR_URI_PATTERN,

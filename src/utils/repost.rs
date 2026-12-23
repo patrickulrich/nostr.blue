@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn test_feed_item_original_post() {
         let event = create_test_event(Kind::TextNote, "Hello");
-        let item = FeedItem::OriginalPost(event.clone());
+        let item = FeedItem::original(event.clone());
         assert_eq!(item.event().id, event.id);
         assert_eq!(item.sort_timestamp(), event.created_at);
         assert!(item.repost_info().is_none());
@@ -257,11 +257,7 @@ mod tests {
         let original = create_test_event(Kind::TextNote, "Original");
         let reposter = PublicKey::from_slice(&[2u8; 32]).unwrap();
         let repost_time = Timestamp::from(1234567890);
-        let item = FeedItem::Repost {
-            original: original.clone(),
-            reposted_by: reposter,
-            repost_timestamp: repost_time,
-        };
+        let item = FeedItem::repost(original.clone(), reposter, repost_time);
         assert_eq!(item.event().id, original.id);
         assert_eq!(item.sort_timestamp(), repost_time);
         let (by, time) = item.repost_info().unwrap();

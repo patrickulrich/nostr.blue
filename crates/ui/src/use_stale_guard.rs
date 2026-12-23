@@ -48,6 +48,17 @@ impl StaleGuard {
         next
     }
 
+    /// Like [`bump`](Self::bump), returning `None` instead of panicking if the
+    /// owning scope has already been dropped (e.g. from a DOM observer callback).
+    #[allow(dead_code)]
+    pub fn try_bump(&self) -> Option<u64> {
+        let mut generation = self.generation;
+        let mut guard = generation.try_write().ok()?;
+        let next = guard.wrapping_add(1);
+        *guard = next;
+        Some(next)
+    }
+
     /// The current stamp, without invalidating existing tokens. Lets a caller
     /// capture the stamp (a pagination task, say) and later discard its
     /// results with [`is_stale`](Self::is_stale) after a later bump.

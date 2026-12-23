@@ -575,6 +575,7 @@ pub fn ThreadedComment(
                                     }
                                 }
                             }
+                            crate::components::WotAuthorCue { author_pubkey: author_pubkey_str.clone() }
                             span { class: "text-xs text-muted-foreground",
                                 "{format_relative_time_ex(event.created_at, true, true)}"
                             }

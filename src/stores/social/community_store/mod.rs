@@ -1,18 +1,20 @@
 //! Community Store
-//! Handles NIP-72 Moderated Communities - caching, filtering, and state management
+//! Handles NIP-72 Moderated Communities + Extended Community Protocol
 //!
-//! NIP-72 Event Kinds:
-//! - 34550: Community definition (addressable)
-//! - 4550: Moderator approval events
-//! - 4551: Post removal events
-//! - 1111: Posts/comments (NIP-22)
-//! - 34551: Approved members list
-//!
-//! Submodules:
-//! - `fetch` - Fetching communities, posts, members, join requests
-//! - `publish` - Creating communities, posting, approvals, membership management
-#![allow(dead_code)]
-#![allow(unused_imports)]
+//! Supported Event Kinds:
+//! - `34550`: Community definition (addressable)
+//! - `34551`: Approved members list **and** NIP-9B structured rules (safely discriminated)
+//! - `34552`: Declined members list
+//! - `34553`: Banned members list
+//! - `34554`: Pinned posts list
+//! - `34555`: Pinned groups list (read-side interop)
+//! - `4550`: Moderator post approval (with verified embedded event JSON recovery)
+//! - `4551`: Moderator post removal
+//! - `4552`: Join request
+//! - `4553`: Leave request
+//! - `4554`: Close report resolution
+//! - `1984`: Community-scoped NIP-56 report
+//! - `1111`, `1`, `11`, `6`, `16`, `20`, `21`, `22`, `30023`, `1068`: Community posts & replies
 
 mod fetch;
 mod publish;
@@ -21,29 +23,30 @@ pub use fetch::*;
 pub use publish::*;
 
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
-use crate::utils::event::{first_tag_value};
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
+pub use nostrblue_protocol::nips::nip72::{
+    coordinates_match, normalize_coordinate, validate_draft_against_rules, CommunityCloseReport,
+    CommunityDefinitionParams, CommunityRelay, CommunityRelayMarker, CommunityReport,
+    CommunityStructuredRules, Kind34551Payload, PinnedGroupRef, KIND_APPROVAL,
+    KIND_APPROVED_MEMBERS, KIND_BANNED_MEMBERS, KIND_CLOSE_REPORT, KIND_COMMUNITY_DEFINITION,
+    KIND_COMMUNITY_POST, KIND_DECLINED_MEMBERS, KIND_JOIN_REQUEST, KIND_LEAVE_REQUEST,
+    KIND_PINNED_GROUPS, KIND_PINNED_POSTS, KIND_REMOVAL, KIND_REPORT,
+    SUPPORTED_COMMUNITY_POST_KINDS,
+};
+use nostrblue_protocol::nips::nip72;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-pub const KIND_COMMUNITY_DEFINITION: u16 = 34550;
-pub const KIND_COMMUNITY_POST: u16 = 1111;
-pub const KIND_APPROVAL: u16 = 4550;
-pub const KIND_REMOVAL: u16 = 4551;
-pub const KIND_APPROVED_MEMBERS: u16 = 34551;
-pub const KIND_JOIN_REQUEST: u16 = 4552;
-pub const KIND_DECLINED_MEMBERS: u16 = 4553;
-pub const KIND_BANNED_MEMBERS: u16 = 4554;
-
-const COMMUNITY_CACHE_SIZE: usize = 100;
-const POST_CACHE_SIZE: usize = 500;
+const COMMUNITY_CACHE_SIZE: usize = 200;
+const POST_CACHE_SIZE: usize = 1000;
+const MEMBERSHIP_CACHE_SIZE: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Community {
@@ -53,13 +56,50 @@ pub struct Community {
     pub name: Option<String>,
     pub description: Option<String>,
     pub image: Option<String>,
+    pub image_dims: Option<(u32, u32)>,
     pub banner: Option<String>,
     pub rules: Option<String>,
+    pub categories: Vec<String>,
     pub moderators: Vec<String>,
+    pub relays: Vec<CommunityRelay>,
     pub a_tag: String,
     pub naddr: String,
     pub created_at: u64,
     pub event: NostrEvent,
+}
+
+impl Community {
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.d_tag)
+    }
+
+    pub fn relays_for(&self, marker: Option<CommunityRelayMarker>) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for relay in &self.relays {
+            let matches = match (marker, relay.marker) {
+                (None, _) => true,
+                (Some(want), Some(have)) => want == have,
+                (Some(_), None) => true,
+            };
+            if matches && seen.insert(relay.url.to_ascii_lowercase()) {
+                out.push(relay.url.clone());
+            }
+        }
+        out
+    }
+
+    pub fn all_relay_urls(&self) -> Vec<String> {
+        self.relays_for(None)
+    }
+
+    pub fn primary_relay_hint(&self, marker: Option<CommunityRelayMarker>) -> Option<String> {
+        self.relays_for(marker).into_iter().next()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +107,7 @@ pub struct CommunityPost {
     pub id: String,
     pub pubkey: String,
     pub content: String,
+    pub title: Option<String>,
     pub community_a_tag: String,
     pub parent_id: Option<String>,
     pub parent_pubkey: Option<String>,
@@ -75,6 +116,16 @@ pub struct CommunityPost {
     pub event: NostrEvent,
     pub approval_status: ApprovalStatus,
     pub is_top_level: bool,
+}
+
+/// Paginated response from [`fetch_community_posts_page`], preserving the raw
+/// pre-filter pagination cursor so unapproved/removed items never stall scrolling.
+#[derive(Clone, Debug)]
+pub struct CommunityPostsPage {
+    pub posts: Vec<CommunityPost>,
+    pub raw_count: usize,
+    pub oldest_raw_ts: Option<u64>,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,14 +214,12 @@ pub struct CommunityWithMembership {
 }
 
 /// Represents a post with its nested replies (for threaded display)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CommunityThread {
     pub post: CommunityPost,
     pub replies: Vec<CommunityThread>,
     pub depth: usize,
 }
-
-const MEMBERSHIP_CACHE_SIZE: usize = 200;
 
 /// Community definitions cache (keyed by a_tag)
 pub static COMMUNITIES_CACHE: LazyLock<Mutex<LruCache<String, Community>>> =
@@ -190,31 +239,50 @@ pub static APPROVALS_CACHE: LazyLock<Mutex<HashMap<CommunityPostKey, Vec<Approva
 pub static REMOVALS_CACHE: LazyLock<Mutex<HashMap<CommunityPostKey, Removal>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Approved members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
+/// Moderator-authored NIP-09 `kind 5` deletions of `4550` approval event IDs.
+pub static DELETED_APPROVALS_CACHE: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Last moderation-fetch epoch seconds per community `a_tag` (prevents re-fetching 500 approvals on every pagination scroll).
+pub(super) static MODERATION_LOADED_AT: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Approved members by community (a_tag -> Set of lowercase hex pubkeys, O(1) per-community reactive)
 pub static APPROVED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
     Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Pending join requests by community (a_tag -> Vec<JoinRequest>)
-pub static PENDING_JOIN_REQUESTS_CACHE: LazyLock<Mutex<HashMap<String, Vec<JoinRequest>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Pending join requests by community (a_tag -> Vec<JoinRequest>, O(1) per-community reactive)
+pub static PENDING_JOIN_REQUESTS_CACHE: GlobalEntityStore<String, Vec<JoinRequest>> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
 /// User's own pending join requests (a_tag -> JoinRequest, O(1) per-community reactive)
 pub static USER_PENDING_REQUESTS: GlobalEntityStore<String, JoinRequest> =
     Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Declined members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
+/// Declined members by community (a_tag -> Set of lowercase hex pubkeys, O(1) per-community reactive)
 pub static DECLINED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
     Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Banned members by community (a_tag -> Set of pubkeys, O(1) per-community reactive)
+/// Banned members by community (a_tag -> Set of lowercase hex pubkeys, O(1) per-community reactive)
 pub static BANNED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
+
+/// Pinned post IDs by community (a_tag -> ordered Vec of event IDs from kind 34554)
+pub static PINNED_POSTS_CACHE: GlobalEntityStore<String, Vec<String>> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
+
+/// Optional NIP-9B structured rules parsed from rule-bearing kind 34551 events (a_tag -> rules)
+pub static COMMUNITY_RULES_CACHE: GlobalEntityStore<String, CommunityStructuredRules> =
+    Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
+
+/// Community NIP-56 reports (`1984`) with `4554` close-report resolutions (a_tag -> Vec<CommunityReport>)
+pub static COMMUNITY_REPORTS_CACHE: GlobalEntityStore<String, Vec<CommunityReport>> =
     Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
 /// Whether community store is initialized
 pub static COMMUNITY_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Loading state
-pub static LOADING_COMMUNITIES: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static LOADING_POSTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Reset account-scoped community state (logout / account switch).
@@ -227,30 +295,44 @@ pub fn reset_account_state() {
 
 /// Get a community from cache by a_tag
 pub fn get_cached_community(a_tag: &str) -> Option<Community> {
+    let key = normalize_coordinate(a_tag).unwrap_or_else(|| a_tag.to_string());
     COMMUNITIES_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .peek(a_tag)
+        .peek(&key)
         .cloned()
 }
 
 /// Get a community from cache by naddr
 pub fn get_cached_community_by_naddr(naddr: &str) -> Option<Community> {
+    let parsed_coord = crate::utils::nips::nip19::parse_naddr(naddr)
+        .ok()
+        .map(|c| format!("{}:{}:{}", c.kind, c.pubkey, c.identifier));
     let cache = COMMUNITIES_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref coord) = parsed_coord
+        && let Some(comm) = cache.peek(coord)
+    {
+        return Some(comm.clone());
+    }
     cache
         .iter()
         .find(|(_, comm)| comm.naddr == naddr)
         .map(|(_, comm)| comm.clone())
 }
 
-/// Cache a community
+/// Cache a community (only replaces if newer or equal `created_at`)
 pub fn cache_community(community: Community) {
-    COMMUNITIES_CACHE
+    let mut cache = COMMUNITIES_CACHE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(community.a_tag.clone(), community);
+        .unwrap_or_else(|e| e.into_inner());
+    let replace = cache
+        .peek(&community.a_tag)
+        .is_none_or(|prev| community.created_at >= prev.created_at);
+    if replace {
+        cache.put(community.a_tag.clone(), community);
+    }
 }
 
 /// Cache multiple communities
@@ -259,7 +341,12 @@ pub fn cache_communities(communities: &[Community]) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     for community in communities {
-        cache.put(community.a_tag.clone(), community.clone());
+        let replace = cache
+            .peek(&community.a_tag)
+            .is_none_or(|prev| community.created_at >= prev.created_at);
+        if replace {
+            cache.put(community.a_tag.clone(), community.clone());
+        }
     }
 }
 
@@ -290,198 +377,86 @@ pub fn cache_posts(posts: &[CommunityPost]) {
     }
 }
 
-/// Get all cached communities
-pub fn get_all_cached_communities() -> Vec<Community> {
-    let cache = COMMUNITIES_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.iter().map(|(_, comm)| comm.clone()).collect()
-}
-
-/// Parse community definition (kind 34550)
+/// Parse community definition (kind 34550) via pure [`nip72::parse_community_definition`].
 pub fn parse_community_event(event: &NostrEvent) -> Option<Community> {
-    use nostr_sdk::prelude::{SingleLetterTag};
-    if event.kind.as_u16() != KIND_COMMUNITY_DEFINITION {
-        return None;
-    }
-    let d_tag = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "d")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string())?;
-    let name = first_tag_value(&event.tags, "name");
-    let description = first_tag_value(&event.tags, "description");
-    let image = first_tag_value(&event.tags, "image");
-    let banner = first_tag_value(&event.tags, "banner");
-    let rules = first_tag_value(&event.tags, "rules");
-    let moderators: Vec<String> = event
-        .tags
-        .iter()
-        .filter(|t| t.kind() == "p")
-        .filter(|t| {
-            let slice = t.as_slice();
-            slice.get(3).map(|s| s.as_str()) == Some("moderator")
-        })
-        .filter_map(|t| t.content().map(|s| s.to_string()))
-        .collect();
-    let a_tag = format!(
-        "{}:{}:{}",
-        KIND_COMMUNITY_DEFINITION,
-        event.pubkey.to_hex(),
-        d_tag,
-    );
-    let naddr = match Coordinate::new(Kind::Custom(KIND_COMMUNITY_DEFINITION), event.pubkey)
-        .identifier(&d_tag)
-        .to_bech32()
-    {
-        Ok(n) => n,
-        Err(_) => return None,
-    };
+    let def = nip72::parse_community_definition(event)?;
     Some(Community {
-        id: event.id.to_hex(),
-        pubkey: event.pubkey.to_hex(),
-        d_tag,
-        name,
-        description,
-        image,
-        banner,
-        rules,
-        moderators,
-        a_tag,
-        naddr,
-        created_at: event.created_at.as_secs(),
-        event: event.clone(),
+        id: def.id,
+        pubkey: def.pubkey,
+        d_tag: def.d_tag,
+        name: def.name,
+        description: def.description,
+        image: def.image,
+        image_dims: def.image_dims,
+        banner: def.banner,
+        rules: def.rules,
+        categories: def.categories,
+        moderators: def.moderators,
+        relays: def.relays,
+        a_tag: def.a_tag,
+        naddr: def.naddr,
+        created_at: def.created_at,
+        event: def.event,
     })
 }
 
-/// Parse community post (kind 1111 or 1)
+/// Parse community post across all supported NIP-72/NIP-22/NIP-10 kinds.
 pub fn parse_community_post(event: &NostrEvent, community_a_tag: &str) -> Option<CommunityPost> {
-    let kind = event.kind.as_u16();
-    if kind != KIND_COMMUNITY_POST && kind != 1 {
-        return None;
-    }
-    let big_a_tag = extract_uppercase_tag(&event.tags, "A");
-    let small_a_tag = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "a")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string());
-    let post_community = big_a_tag.as_ref().or(small_a_tag.as_ref());
-    if post_community != Some(&community_a_tag.to_string()) {
-        return None;
-    }
-    let is_top_level =
-        big_a_tag == small_a_tag || event.tags.iter().all(|t| t.kind() != "e");
-    let parent_id = if is_top_level {
-        None
-    } else {
-        event
-            .tags
-            .iter()
-            .find(|t| t.kind() == "e")
-            .and_then(|t| t.content())
-            .map(|s| s.to_string())
-    };
-    let parent_pubkey = if !is_top_level {
-        event
-            .tags
-            .iter()
-            .rfind(|t| t.kind() == "p")
-            .and_then(|t| t.content())
-            .map(|s| s.to_string())
-    } else {
-        None
-    };
+    let parsed = nip72::parse_community_post(event, community_a_tag)?;
     Some(CommunityPost {
-        id: event.id.to_hex(),
-        pubkey: event.pubkey.to_hex(),
-        content: event.content.clone(),
-        community_a_tag: community_a_tag.to_string(),
-        parent_id,
-        parent_pubkey,
-        kind,
-        created_at: event.created_at.as_secs(),
-        event: event.clone(),
+        id: parsed.id,
+        pubkey: parsed.pubkey,
+        content: parsed.content,
+        title: parsed.title,
+        community_a_tag: parsed.community_a_tag,
+        parent_id: parsed.parent_id,
+        parent_pubkey: parsed.parent_pubkey,
+        kind: parsed.kind,
+        created_at: parsed.created_at,
+        event: parsed.event,
         approval_status: ApprovalStatus::Pending,
-        is_top_level,
+        is_top_level: parsed.is_top_level,
     })
 }
 
 /// Parse approval event (kind 4550)
 pub fn parse_approval_event(event: &NostrEvent) -> Option<(String, Approval)> {
-    if event.kind.as_u16() != KIND_APPROVAL {
-        return None;
-    }
-    let post_id = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "e")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string())?;
+    let parsed = nip72::parse_approval(event)?;
     Some((
-        post_id,
+        parsed.post_id,
         Approval {
-            event_id: event.id.to_hex(),
-            moderator_pubkey: event.pubkey.to_hex(),
-            approved_at: event.created_at.as_secs(),
-            community_a_tag: moderation_community_a_tag(event),
+            event_id: parsed.event_id,
+            moderator_pubkey: parsed.moderator_pubkey,
+            approved_at: parsed.approved_at,
+            community_a_tag: parsed.community_a_tag,
         },
     ))
 }
 
 /// Parse removal event (kind 4551)
 pub fn parse_removal_event(event: &NostrEvent) -> Option<(String, Removal)> {
-    if event.kind.as_u16() != KIND_REMOVAL {
-        return None;
-    }
-    let post_id = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "e")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string())?;
+    let parsed = nip72::parse_removal(event)?;
     Some((
-        post_id,
+        parsed.post_id,
         Removal {
-            event_id: event.id.to_hex(),
-            moderator_pubkey: event.pubkey.to_hex(),
-            removed_at: event.created_at.as_secs(),
-            reason: if event.content.is_empty() {
-                None
-            } else {
-                Some(event.content.clone())
-            },
-            community_a_tag: moderation_community_a_tag(event),
+            event_id: parsed.event_id,
+            moderator_pubkey: parsed.moderator_pubkey,
+            removed_at: parsed.removed_at,
+            reason: parsed.reason,
+            community_a_tag: parsed.community_a_tag,
         },
     ))
 }
 
-/// `a` tag of a moderation event (kind 4550/4551): the coordinate of the
-/// community it was issued in, when the emitter included one.
-fn moderation_community_a_tag(event: &NostrEvent) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "a")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string())
-}
-
 /// Whether `moderator_pubkey` may moderate `community`: its owner or one of
-/// the moderators `p`-tagged in the definition event.
-///
-/// Case-insensitive on purpose: the definition's `pubkey` and every
-/// moderation-event author are normalised to lowercase hex by `to_hex()`,
-/// while `moderators` entries are stored verbatim as tagged, so a
-/// differently-cased `p` tag must still match.
+/// the moderators `p`-tagged in the definition event (case-insensitive).
 pub fn is_community_moderator(moderator_pubkey: &str, community: &Community) -> bool {
-    community.pubkey.eq_ignore_ascii_case(moderator_pubkey)
-        || community
-            .moderators
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(moderator_pubkey))
+    !moderator_pubkey.is_empty()
+        && (community.pubkey.eq_ignore_ascii_case(moderator_pubkey)
+            || community
+                .moderators
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(moderator_pubkey)))
 }
 
 /// Parse deduplicated valid pubkeys of the community owner and all moderators.
@@ -500,51 +475,34 @@ pub fn community_moderator_pubkeys(community: &Community) -> Vec<PublicKey> {
     out
 }
 
-/// Whether a moderation event (kind 4550/4551) is bound to `community`.
-///
-/// Per NIP-72, moderation events MUST carry an `a` tag naming the community
-/// coordinate; events omitting `a` or naming a different community are rejected.
+/// Whether a moderation event (kind 4550/4551/4554) is bound to `community`.
 pub fn moderation_event_targets_community(
     issued_in: Option<&str>,
     community: &Community,
 ) -> bool {
-    matches!(issued_in, Some(a_tag) if a_tag == community.a_tag)
+    matches!(issued_in, Some(a_tag) if coordinates_match(a_tag, &community.a_tag))
 }
 
-/// Whether a cached removal may hide a post in `community`. It must come
-/// from someone allowed to moderate this community AND name this community;
-/// anything else (a kind 4551 forged by a third party, a removal issued in a
-/// different community) is ignored.
+/// Whether a cached removal may hide a post in `community`.
 pub fn removal_applies_to_community(removal: &Removal, community: &Community) -> bool {
     is_community_moderator(&removal.moderator_pubkey, community)
         && moderation_event_targets_community(removal.community_a_tag.as_deref(), community)
 }
 
-/// Whether a cached approval counts in `community` (same rules as
-/// [`removal_applies_to_community`]).
+/// Whether a cached approval counts in `community`.
 pub fn approval_applies_to_community(approval: &Approval, community: &Community) -> bool {
     is_community_moderator(&approval.moderator_pubkey, community)
         && moderation_event_targets_community(approval.community_a_tag.as_deref(), community)
 }
 
-/// `p`-tag pubkeys of a NIP-72 members-list event (kinds 34551/34553/34554),
-/// normalised to lowercase hex. Entries that are not valid hex pubkeys are
-/// dropped.
+/// `p`-tag pubkeys of a NIP-72 members-list event (kinds 34551/34552/34553),
+/// normalised to lowercase hex. Entries that are not valid hex pubkeys are dropped.
 pub fn member_list_pubkeys(event: &NostrEvent) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.kind() == "p")
-        .filter_map(|t| t.content())
-        .filter_map(|pubkey| PublicKey::from_hex(pubkey).ok())
-        .map(|pubkey| pubkey.to_hex())
-        .collect()
+    nip72::extract_member_pubkeys(event)
 }
 
 /// The newest owner-authored members-list event in a relay response.
-/// Relays are untrusted: events signed by anyone other than `owner` are
-/// dropped, and when several relays each answer their own copy the newest
-/// `created_at` wins (these lists are replaceable events).
+#[cfg(test)]
 pub fn newest_members_list_event(
     events: Vec<NostrEvent>,
     owner: PublicKey,
@@ -555,66 +513,60 @@ pub fn newest_members_list_event(
         .max_by_key(|event| event.created_at)
 }
 
-/// Helper to extract uppercase tags (A, K, P for NIP-22)
-fn extract_uppercase_tag(tags: &Tags, tag_name: &str) -> Option<String> {
-    tags.iter()
-        .find(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(tag_name)
-        })
-        .and_then(|t| {
-            let slice = t.as_slice();
-            slice.get(1).map(|s| s.to_string())
-        })
+/// The newest moderator-or-owner-authored list event (`34551`/`34552`/`34553`/`34554`)
+/// targeting `community`.
+pub fn newest_community_list_event(
+    events: Vec<NostrEvent>,
+    community: &Community,
+) -> Option<NostrEvent> {
+    events
+        .into_iter()
+        .filter(|ev| is_community_moderator(&ev.pubkey.to_hex(), community))
+        .max_by_key(|ev| ev.created_at)
 }
 
 /// Parse join request event (kind 4552)
 pub fn parse_join_request(event: &NostrEvent) -> Option<JoinRequest> {
-    if event.kind.as_u16() != KIND_JOIN_REQUEST {
-        return None;
-    }
-    let community_a_tag = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "a")
-        .and_then(|t| t.content())
-        .map(|s| s.to_string())?;
+    let parsed = nip72::parse_join_request(event)?;
     Some(JoinRequest {
-        id: event.id.to_hex(),
-        community_a_tag,
-        user_pubkey: event.pubkey.to_hex(),
-        reason: if event.content.is_empty() {
-            None
-        } else {
-            Some(event.content.clone())
-        },
-        created_at: event.created_at.as_secs(),
-        event: Some(event.clone()),
+        id: parsed.id,
+        community_a_tag: parsed.community_a_tag,
+        user_pubkey: parsed.user_pubkey,
+        reason: parsed.reason,
+        created_at: parsed.created_at,
+        event: Some(parsed.event),
     })
 }
 
-/// Determine user's role in a community
+/// Determine user's role in a community (case-insensitive; banned members are never ApprovedMember).
 pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
-    if community.pubkey == user_pubkey {
+    let pk_lower = user_pubkey.to_ascii_lowercase();
+    if community.pubkey.eq_ignore_ascii_case(&pk_lower) {
         return UserRole::Owner;
     }
-    if community.moderators.contains(&user_pubkey.to_string()) {
+    if community
+        .moderators
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&pk_lower))
+    {
         return UserRole::Moderator;
     }
-    if dioxus_core::Runtime::try_current().is_some()
-        && let Some(members) = APPROVED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
-        && members.contains(user_pubkey)
-    {
-        return UserRole::ApprovedMember;
+    if dioxus_core::Runtime::try_current().is_some() {
+        if let Some(banned) = BANNED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+            && banned.contains(&pk_lower)
+        {
+            return UserRole::Visitor;
+        }
+        if let Some(members) = APPROVED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+            && members.contains(&pk_lower)
+        {
+            return UserRole::ApprovedMember;
+        }
     }
     UserRole::Visitor
 }
 
 /// Cache a validated NIP-72 removal for `(community.a_tag, post_id)`.
-///
-/// Untrusted or cross-community removals are dropped immediately, and among
-/// valid removals the newest `(removed_at, Reverse(event_id))` wins so an older
-/// or forged removal can never overwrite a moderator's active removal.
 pub(super) fn cache_validated_removal(
     removals_cache: &mut HashMap<(String, String), Removal>,
     community: &Community,
@@ -653,19 +605,35 @@ pub(super) fn cache_validated_approval(
     }
 }
 
-/// Check if a post should be auto-approved based on author's role
+/// Compute effective approval status for a post in `community`.
 ///
-/// Cached approvals (kind 4550) and removals (kind 4551) are relay data and
-/// therefore untrusted: a decision is only honoured when its sender may
-/// moderate this community and the event names this community (see
-/// [`removal_applies_to_community`] / [`approval_applies_to_community`]).
+/// Enforces moderator authenticity, community binding, ban lists (`34553`),
+/// and NIP-09 `kind 5` approval deletions.
 pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> ApprovalStatus {
-    let role = get_user_role(&post.pubkey, community);
+    let pk_lower = post.pubkey.to_ascii_lowercase();
+    let role = get_user_role(&pk_lower, community);
     let cache_key = (community.a_tag.clone(), post.id.clone());
+
+    // Banned non-moderator authors are never auto-approved and are hidden from approved feeds.
+    if !matches!(role, UserRole::Owner | UserRole::Moderator)
+        && dioxus_core::Runtime::try_current().is_some()
+        && BANNED_MEMBERS_CACHE
+            .resolve()
+            .peek_entry(&community.a_tag)
+            .is_some_and(|banned| banned.contains(&pk_lower))
+    {
+        return ApprovalStatus::Removed(Removal {
+            event_id: String::new(),
+            moderator_pubkey: community.pubkey.clone(),
+            removed_at: 0,
+            reason: Some("Author is banned from this community".to_string()),
+            community_a_tag: Some(community.a_tag.clone()),
+        });
+    }
+
     match role {
         UserRole::Owner => ApprovalStatus::AutoApproved(AutoApprovalReason::Owner),
         UserRole::Moderator => {
-            // Allow the community owner to explicitly remove even a moderator's post.
             let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(removal) = removals.get(&cache_key).filter(|removal| {
                 removal_applies_to_community(removal, community)
@@ -678,7 +646,6 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
             ApprovalStatus::AutoApproved(AutoApprovalReason::Moderator)
         }
         UserRole::ApprovedMember => {
-            // Explicit moderator removal always overrides ApprovedMember auto-approval.
             let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(removal) = removals
                 .get(&cache_key)
@@ -697,11 +664,18 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
                 return ApprovalStatus::Removed(removal.clone());
             }
             drop(removals);
+
+            let deleted = DELETED_APPROVALS_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let approvals = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(post_approvals) = approvals.get(&cache_key) {
                 let valid_approvals: Vec<_> = post_approvals
                     .iter()
-                    .filter(|a| approval_applies_to_community(a, community))
+                    .filter(|a| {
+                        approval_applies_to_community(a, community)
+                            && !deleted.contains(&a.event_id)
+                    })
                     .cloned()
                     .collect();
                 if !valid_approvals.is_empty() {
@@ -715,39 +689,41 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
 
 /// Check if current user can moderate (is owner or moderator)
 pub fn can_moderate(user_pubkey: &str, community: &Community) -> bool {
-    matches!(
-        get_user_role(user_pubkey, community),
-        UserRole::Owner | UserRole::Moderator
-    )
+    is_community_moderator(user_pubkey, community)
 }
 
-/// Get detailed membership status for a user in a community
-/// Checks: Owner > Moderator > Member > Banned > Declined > Pending > None
+/// Get detailed membership status for a user in a community (case-insensitive).
+/// Priority: Owner > Moderator > Banned > Member > Declined > Pending > None
 pub fn get_membership_status(user_pubkey: &str, community: &Community) -> MembershipStatus {
-    if community.pubkey == user_pubkey {
+    let pk_lower = user_pubkey.to_ascii_lowercase();
+    if community.pubkey.eq_ignore_ascii_case(&pk_lower) {
         return MembershipStatus::Owner;
     }
-    if community.moderators.contains(&user_pubkey.to_string()) {
+    if community
+        .moderators
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&pk_lower))
+    {
         return MembershipStatus::Moderator;
     }
     if dioxus_core::Runtime::try_current().is_some() {
-        if let Some(members) = APPROVED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
-            && members.contains(user_pubkey)
-        {
-            return MembershipStatus::Member;
-        }
         if let Some(banned) = BANNED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
-            && banned.contains(user_pubkey)
+            && banned.contains(&pk_lower)
         {
             return MembershipStatus::Banned { reason: None };
         }
+        if let Some(members) = APPROVED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
+            && members.contains(&pk_lower)
+        {
+            return MembershipStatus::Member;
+        }
         if let Some(declined) = DECLINED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
-            && declined.contains(user_pubkey)
+            && declined.contains(&pk_lower)
         {
             return MembershipStatus::Declined { reason: None };
         }
         if let Some(request) = USER_PENDING_REQUESTS.resolve().get_tracked(&community.a_tag)
-            && request.user_pubkey == user_pubkey
+            && request.user_pubkey.eq_ignore_ascii_case(&pk_lower)
         {
             return MembershipStatus::Pending {
                 request_id: request.id,
@@ -778,6 +754,7 @@ pub fn sort_communities_by_membership(
     user_pubkey: Option<&str>,
     pinned_a_tags: &HashSet<String>,
 ) -> Vec<CommunityWithMembership> {
+    let has_rt = dioxus_core::Runtime::try_current().is_some();
     let mut result: Vec<CommunityWithMembership> = communities
         .into_iter()
         .map(|community| {
@@ -786,11 +763,10 @@ pub fn sort_communities_by_membership(
                 .unwrap_or(MembershipStatus::None);
             let is_pinned = pinned_a_tags.contains(&community.a_tag);
             let pending_request_count = match &membership_status {
-                MembershipStatus::Owner | MembershipStatus::Moderator => {
+                MembershipStatus::Owner | MembershipStatus::Moderator if has_rt => {
                     PENDING_JOIN_REQUESTS_CACHE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&community.a_tag)
+                        .resolve()
+                        .get_tracked(&community.a_tag)
                         .map(|requests| requests.len() as u32)
                 }
                 _ => None,
@@ -824,21 +800,14 @@ pub fn sort_communities_by_membership(
         let b_priority = priority(&b.membership_status);
         match a_priority.cmp(&b_priority) {
             std::cmp::Ordering::Equal => {
-                let a_name = a.community.name.as_ref().unwrap_or(&a.community.d_tag);
-                let b_name = b.community.name.as_ref().unwrap_or(&b.community.d_tag);
-                a_name.to_lowercase().cmp(&b_name.to_lowercase())
+                let a_name = a.community.display_name().to_ascii_lowercase();
+                let b_name = b.community.display_name().to_ascii_lowercase();
+                a_name.cmp(&b_name)
             }
             other => other,
         }
     });
     result
-}
-
-/// Build filter for fetching communities (with optional limit)
-pub fn communities_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_COMMUNITY_DEFINITION))
-        .limit(limit)
 }
 
 /// Build filter for a specific community by coordinate
@@ -849,16 +818,22 @@ pub fn community_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter 
         .identifier(identifier)
 }
 
-/// Build filter for community posts (both kind 1111 and kind 1 for backwards compat)
-/// Uses uppercase A tag for NIP-22 root scope
+fn supported_post_kinds() -> Vec<Kind> {
+    SUPPORTED_COMMUNITY_POST_KINDS
+        .iter()
+        .map(|&k| Kind::from_u16(k))
+        .collect()
+}
+
+/// Build filter for community posts using uppercase `A` tag (NIP-22 root scope).
 pub fn posts_filter_by_community(
     community_a_tag: &str,
     limit: usize,
     until: Option<u64>,
 ) -> Filter {
     let mut filter = Filter::new()
-        .kinds(vec![Kind::Comment, Kind::TextNote])
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), community_a_tag)
+        .kinds(supported_post_kinds())
+        .custom_tag(SingleLetterTag::UPPERCASE_A, community_a_tag)
         .limit(limit);
     if let Some(ts) = until {
         filter = filter.until(Timestamp::from(ts));
@@ -866,16 +841,15 @@ pub fn posts_filter_by_community(
     filter
 }
 
-/// Build filter for legacy community posts that only carry lowercase `a` tags
-/// (NIP-72 kind-1 posts and older kind-1111 posts published without uppercase `A`).
+/// Build filter for community posts carrying lowercase `a` tags (NIP-72 kind-1/11/media/article posts).
 pub fn legacy_posts_filter_by_community(
     community_a_tag: &str,
     limit: usize,
     until: Option<u64>,
 ) -> Filter {
     let mut filter = Filter::new()
-        .kinds(vec![Kind::Comment, Kind::TextNote])
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), community_a_tag)
+        .kinds(supported_post_kinds())
+        .custom_tag(SingleLetterTag::LOWERCASE_A, community_a_tag)
         .limit(limit);
     if let Some(ts) = until {
         filter = filter.until(Timestamp::from(ts));
@@ -883,31 +857,20 @@ pub fn legacy_posts_filter_by_community(
     filter
 }
 
-/// Build filter for top-level posts only (where k tag is "34550")
-pub fn top_level_posts_filter(community_a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kinds(vec![Kind::Comment, Kind::TextNote])
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), community_a_tag)
-        .custom_tag(SingleLetterTag::from_char('k').unwrap(), "34550")
-        .limit(limit)
-}
-
-/// Build filter for replies to a specific post
+/// Build filter for replies to a specific post within a community.
 pub fn replies_filter(parent_event_id: &str, community_a_tag: &str, limit: usize) -> Filter {
     Filter::new()
         .kinds(vec![Kind::Comment, Kind::TextNote])
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), community_a_tag)
-        .custom_tag(SingleLetterTag::from_char('e').unwrap(), parent_event_id)
+        .custom_tag(SingleLetterTag::UPPERCASE_A, community_a_tag)
+        .custom_tag(SingleLetterTag::LOWERCASE_E, parent_event_id)
         .limit(limit)
 }
 
-/// Build filter for approval events (kind 4550), scoped strictly to community
-/// owner + moderator pubkeys so untrusted spammers cannot crowd out real
-/// moderation decisions under relay limits.
+/// Build filter for approval events (kind 4550), scoped strictly to community owner + moderators.
 pub fn approvals_filter_by_community(community: &Community, limit: usize) -> Filter {
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_APPROVAL))
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), &community.a_tag)
+        .custom_tag(SingleLetterTag::LOWERCASE_A, &community.a_tag)
         .limit(limit);
     let mods = community_moderator_pubkeys(community);
     if !mods.is_empty() {
@@ -916,12 +879,11 @@ pub fn approvals_filter_by_community(community: &Community, limit: usize) -> Fil
     filter
 }
 
-/// Build filter for removal events (kind 4551), scoped strictly to community
-/// owner + moderator pubkeys.
+/// Build filter for removal events (kind 4551), scoped strictly to community owner + moderators.
 pub fn removals_filter_by_community(community: &Community) -> Filter {
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_REMOVAL))
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), &community.a_tag);
+        .custom_tag(SingleLetterTag::LOWERCASE_A, &community.a_tag);
     let mods = community_moderator_pubkeys(community);
     if !mods.is_empty() {
         filter = filter.authors(mods);
@@ -929,80 +891,53 @@ pub fn removals_filter_by_community(community: &Community) -> Filter {
     filter
 }
 
-/// Build filter for approved members list (kind 34551)
-pub fn approved_members_filter(community_a_tag: &str) -> Filter {
-    let parts: Vec<&str> = community_a_tag.splitn(3, ':').collect();
-    if parts.len() != 3 {
-        return Filter::new()
-            .kind(Kind::Custom(KIND_APPROVED_MEMBERS))
-            .limit(0);
-    }
-    let pubkey = match PublicKey::from_hex(parts[1]) {
-        Ok(pk) => pk,
-        Err(_) => {
-            return Filter::new()
-                .kind(Kind::Custom(KIND_APPROVED_MEMBERS))
-                .limit(0)
+/// Build a reply tree rooted at `root_post_id` (preserving orphan replies attached to root).
+pub fn build_reply_tree_for_post(
+    root_post_id: &str,
+    replies: Vec<CommunityPost>,
+) -> Vec<CommunityThread> {
+    let known_ids: HashSet<String> = std::iter::once(root_post_id.to_string())
+        .chain(replies.iter().map(|p| p.id.clone()))
+        .collect();
+    let mut children_map: HashMap<String, Vec<CommunityPost>> = HashMap::new();
+    for reply in replies {
+        if reply.id == root_post_id {
+            continue;
         }
-    };
-    Filter::new()
-        .kind(Kind::Custom(KIND_APPROVED_MEMBERS))
-        .author(pubkey)
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), community_a_tag)
-        .limit(1)
-}
-
-/// Build a thread tree from flat posts list
-/// Returns only top-level posts with nested replies
-pub fn build_community_thread_tree(posts: Vec<CommunityPost>) -> Vec<CommunityThread> {
-    let mut children_map: HashMap<Option<String>, Vec<CommunityPost>> = HashMap::new();
-    for post in posts {
-        children_map
-            .entry(post.parent_id.clone())
-            .or_default()
-            .push(post);
+        let parent_key = reply
+            .parent_id
+            .as_ref()
+            .filter(|pid| known_ids.contains(*pid))
+            .cloned()
+            .unwrap_or_else(|| root_post_id.to_string());
+        children_map.entry(parent_key).or_default().push(reply);
     }
-    for posts_vec in children_map.values_mut() {
-        posts_vec.sort_by_key(|a| a.created_at);
+    for list in children_map.values_mut() {
+        list.sort_by_key(|p| p.created_at);
     }
-    fn build_tree(
-        parent_id: Option<String>,
-        map: &HashMap<Option<String>, Vec<CommunityPost>>,
+    fn build_children(
+        parent_id: &str,
+        map: &HashMap<String, Vec<CommunityPost>>,
         depth: usize,
         max_depth: usize,
     ) -> Vec<CommunityThread> {
         if depth > max_depth {
             return Vec::new();
         }
-        map.get(&parent_id)
+        map.get(parent_id)
             .map(|posts| {
                 posts
                     .iter()
                     .map(|post| CommunityThread {
                         post: post.clone(),
-                        replies: build_tree(Some(post.id.clone()), map, depth + 1, max_depth),
+                        replies: build_children(&post.id, map, depth + 1, max_depth),
                         depth,
                     })
                     .collect()
             })
             .unwrap_or_default()
     }
-    let mut tree = build_tree(None, &children_map, 0, 10);
-    tree.sort_by_key(|b| std::cmp::Reverse(b.post.created_at));
-    tree
-}
-
-/// Flatten a thread tree back to a list (for sequential rendering with depth)
-pub fn flatten_thread_tree(tree: Vec<CommunityThread>) -> Vec<(CommunityPost, usize)> {
-    let mut result = Vec::new();
-    fn flatten_recursive(threads: Vec<CommunityThread>, result: &mut Vec<(CommunityPost, usize)>) {
-        for thread in threads {
-            result.push((thread.post, thread.depth));
-            flatten_recursive(thread.replies, result);
-        }
-    }
-    flatten_recursive(tree, &mut result);
-    result
+    build_children(root_post_id, &children_map, 0, 12)
 }
 
 #[cfg(test)]
@@ -1010,7 +945,6 @@ mod tests {
     use super::*;
     use nostr::event::FinalizeEvent;
 
-    /// Sign a `kind` event carrying `tags` with `keys` (no runtime needed).
     fn signed(kind: u16, tags: Vec<Tag>, keys: &nostr::key::Keys) -> NostrEvent {
         EventBuilder::new(Kind::Custom(kind), "")
             .tags(tags)
@@ -1018,8 +952,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Community owned by `owner` whose definition `p`-tags each entry of
-    /// `moderators` verbatim as a moderator.
     fn make_community(owner: &nostr::key::Keys, moderators: &[String]) -> Community {
         let mut tags = vec![Tag::identifier("test-community")];
         for moderator in moderators {
@@ -1031,8 +963,6 @@ mod tests {
         parse_community_event(&signed(KIND_COMMUNITY_DEFINITION, tags, owner)).unwrap()
     }
 
-    /// Kind 4550/4551 moderation event by `keys` for a fixed post, optionally
-    /// naming a community in an `a` tag.
     fn moderation_event(kind: u16, keys: &nostr::key::Keys, a_tag: Option<&str>) -> NostrEvent {
         let post_id = "ab".repeat(32);
         let mut tags = vec![Tag::parse(["e", post_id.as_str()]).unwrap()];
@@ -1043,23 +973,38 @@ mod tests {
     }
 
     #[test]
+    fn canonical_kind_numbers_match_nip72_extended_spec() {
+        assert_eq!(KIND_COMMUNITY_DEFINITION, 34550);
+        assert_eq!(KIND_APPROVED_MEMBERS, 34551);
+        assert_eq!(KIND_DECLINED_MEMBERS, 34552);
+        assert_eq!(KIND_BANNED_MEMBERS, 34553);
+        assert_eq!(KIND_PINNED_POSTS, 34554);
+        assert_eq!(KIND_PINNED_GROUPS, 34555);
+        assert_eq!(KIND_APPROVAL, 4550);
+        assert_eq!(KIND_REMOVAL, 4551);
+        assert_eq!(KIND_JOIN_REQUEST, 4552);
+        assert_eq!(KIND_LEAVE_REQUEST, 4553);
+        assert_eq!(KIND_CLOSE_REPORT, 4554);
+        assert_eq!(KIND_REPORT, 1984);
+    }
+
+    #[test]
     fn parse_moderation_events_capture_sender_and_community() {
         let keys = nostr::key::Keys::generate();
-        let event = moderation_event(KIND_REMOVAL, &keys, Some("34550:abc:def"));
+        let coord = format!("34550:{}:def", keys.public_key().to_hex());
+        let event = moderation_event(KIND_REMOVAL, &keys, Some(&coord));
         let (post_id, removal) = parse_removal_event(&event).unwrap();
         assert_eq!(post_id, "ab".repeat(32));
         assert_eq!(removal.moderator_pubkey, keys.public_key().to_hex());
-        assert_eq!(removal.community_a_tag.as_deref(), Some("34550:abc:def"));
-        // Without an `a` tag the community binding is simply unknown.
+        assert_eq!(removal.community_a_tag.as_deref(), Some(coord.as_str()));
         let (_, unbound) =
             parse_removal_event(&moderation_event(KIND_REMOVAL, &keys, None)).unwrap();
         assert_eq!(unbound.community_a_tag, None);
-        // Approvals carry the same binding.
-        let event = moderation_event(KIND_APPROVAL, &keys, Some("34550:abc:def"));
+        let event = moderation_event(KIND_APPROVAL, &keys, Some(&coord));
         let (post_id, approval) = parse_approval_event(&event).unwrap();
         assert_eq!(post_id, "ab".repeat(32));
         assert_eq!(approval.moderator_pubkey, keys.public_key().to_hex());
-        assert_eq!(approval.community_a_tag.as_deref(), Some("34550:abc:def"));
+        assert_eq!(approval.community_a_tag.as_deref(), Some(coord.as_str()));
     }
 
     #[test]
@@ -1072,13 +1017,11 @@ mod tests {
             &moderator.public_key().to_hex(),
             &community
         ));
-        // Moderator entries are stored verbatim: an uppercase `p` tag still matches.
         let upper = make_community(&owner, &[moderator.public_key().to_hex().to_uppercase()]);
         assert!(is_community_moderator(
             &moderator.public_key().to_hex(),
             &upper
         ));
-        // A random pubkey is neither owner nor moderator.
         let random = nostr::key::Keys::generate();
         assert!(!is_community_moderator(&random.public_key().to_hex(), &community));
         assert!(!is_community_moderator(&random.public_key().to_hex(), &upper));
@@ -1088,12 +1031,10 @@ mod tests {
     fn forged_removal_is_ignored() {
         let owner = nostr::key::Keys::generate();
         let community = make_community(&owner, &[]);
-        // Anyone can publish a kind 4551 naming this community's post…
         let attacker = nostr::key::Keys::generate();
         let event = moderation_event(KIND_REMOVAL, &attacker, Some(&community.a_tag));
         let (_, forged) = parse_removal_event(&event).unwrap();
         assert!(!removal_applies_to_community(&forged, &community));
-        // …but only the owner's (or a moderator's) removal hides the post.
         let event = moderation_event(KIND_REMOVAL, &owner, Some(&community.a_tag));
         let (_, legit) = parse_removal_event(&event).unwrap();
         assert!(removal_applies_to_community(&legit, &community));
@@ -1103,16 +1044,14 @@ mod tests {
     fn removal_from_another_community_is_ignored() {
         let owner = nostr::key::Keys::generate();
         let viewed = make_community(&owner, &[]);
-        let other = "34550:0000000000000000000000000000000000000000000000000000000000000000:other";
-        // Legitimate sender, but the removal was issued in a different
-        // community: a cross-posted post must stay visible here.
+        let other =
+            "34550:0000000000000000000000000000000000000000000000000000000000000000:other";
         let event = moderation_event(KIND_REMOVAL, &owner, Some(other));
         let (_, foreign) = parse_removal_event(&event).unwrap();
         assert!(!removal_applies_to_community(&foreign, &viewed));
         let event = moderation_event(KIND_REMOVAL, &owner, Some(&viewed.a_tag));
         let (_, own) = parse_removal_event(&event).unwrap();
         assert!(removal_applies_to_community(&own, &viewed));
-        // Approvals are bound the same way.
         let event = moderation_event(KIND_APPROVAL, &owner, Some(other));
         let (_, foreign) = parse_approval_event(&event).unwrap();
         assert!(!approval_applies_to_community(&foreign, &viewed));
@@ -1126,15 +1065,12 @@ mod tests {
         let owner = nostr::key::Keys::generate();
         let viewed = make_community(&owner, &[]);
         let stranger = nostr::key::Keys::generate();
-        // Per NIP-72, moderation events without an `a` tag binding them to this
-        // community must be rejected even if authored by the owner.
         let event = moderation_event(KIND_REMOVAL, &owner, None);
         let (_, unbound) = parse_removal_event(&event).unwrap();
         assert!(!removal_applies_to_community(&unbound, &viewed));
         let event = moderation_event(KIND_APPROVAL, &owner, None);
         let (_, unbound_app) = parse_approval_event(&event).unwrap();
         assert!(!approval_applies_to_community(&unbound_app, &viewed));
-        // Stranger without `a` tag is also rejected.
         let event = moderation_event(KIND_REMOVAL, &stranger, None);
         let (_, forged) = parse_removal_event(&event).unwrap();
         assert!(!removal_applies_to_community(&forged, &viewed));
@@ -1154,14 +1090,12 @@ mod tests {
         let (post_id, legit) = parse_removal_event(&legit_ev).unwrap();
         cache_validated_removal(&mut cache, &comm_a, post_id.clone(), legit.clone());
 
-        // Forged removal from attacker must not overwrite the legitimate entry.
         let forged_ev = moderation_event(KIND_REMOVAL, &attacker, Some(&comm_a.a_tag));
         let (_, forged) = parse_removal_event(&forged_ev).unwrap();
         cache_validated_removal(&mut cache, &comm_a, post_id.clone(), forged);
 
         let stored = cache.get(&(comm_a.a_tag.clone(), post_id.clone())).unwrap();
         assert_eq!(stored.event_id, legit.event_id);
-        // Cross-community isolation: comm_b has no removal for the same post_id.
         assert!(!cache.contains_key(&(comm_b.a_tag.clone(), post_id)));
     }
 
@@ -1202,19 +1136,16 @@ mod tests {
         let older = list(&owner, 1_000);
         let newer = list(&owner, 2_000);
         let foreign = list(&stranger, 3_000);
-        // Newest owner-authored event wins, whatever the order.
         let picked = newest_members_list_event(
             vec![older.clone(), foreign.clone(), newer.clone()],
             owner.public_key(),
         );
         assert_eq!(picked.map(|event| event.id), Some(newer.id));
-        // A newer list by someone else is never a base.
         let picked = newest_members_list_event(
             vec![older.clone(), foreign.clone()],
             owner.public_key(),
         );
         assert_eq!(picked.map(|event| event.id), Some(older.id));
-        // Only foreign events, or nothing at all: None.
         assert!(newest_members_list_event(vec![foreign], owner.public_key()).is_none());
         assert!(newest_members_list_event(vec![], owner.public_key()).is_none());
     }

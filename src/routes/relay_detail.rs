@@ -1,7 +1,7 @@
 use crate::components::rtt_badge::RttBadge;
 use crate::components::stale_relay_hint::StaleRelayHint;
 use crate::hooks::use_relay_subscription;
-use crate::routes::Route;
+use crate::routes::{MapQuery, Route};
 use crate::stores::{nostr_client, relay};
 use crate::utils::format_bytes;
 use crate::utils::is_valid_http_url;
@@ -120,8 +120,16 @@ fn retention_rows(_info: &RelayInformationDocument) -> Vec<String> {
 
 #[component]
 pub fn RelayDetail(relay_id: String) -> Element {
+    let mut relay_id_sig = use_signal(|| relay_id.clone());
+    let mut monitor_reports = use_signal(Vec::<nip66::RelayDiscoveryData>::new);
+    use_effect(use_reactive(&relay_id, move |next| {
+        if *relay_id_sig.peek() != next {
+            relay_id_sig.set(next);
+            monitor_reports.set(Vec::new());
+        }
+    }));
     let detail = use_resource(move || {
-        let relay_id = relay_id.clone();
+        let relay_id = relay_id_sig.read().clone();
         async move {
             let relay_url = decode_relay_route_id(&relay_id)?;
             let http_url = relay_http_url(&relay_url)?;
@@ -156,19 +164,13 @@ pub fn RelayDetail(relay_id: String) -> Element {
         }
     });
 
-    let relay_url_for_monitor = use_signal(|| {
-        
-        detail.read().as_ref().and_then(|r| r.as_ref().ok()).map(|d| d.relay_url.clone()).unwrap_or_default()
-    });
-    let monitor_reports = use_signal(Vec::<nip66::RelayDiscoveryData>::new);
-
     let monitor_filter = use_memo(move || {
-        let url = relay_url_for_monitor.read().clone();
-        if url.is_empty() {
-            None
-        } else {
-            Some(nip66::discovery_filter_for_relay(&url))
-        }
+        detail
+            .read()
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .filter(|d| !d.relay_url.is_empty())
+            .map(|d| nip66::discovery_filter_for_relay(&d.relay_url))
     });
 
     {
@@ -510,6 +512,18 @@ pub fn RelayDetail(relay_id: String) -> Element {
                                                                     let label = if *neg { format!("!{val}") } else { val.clone() };
                                                                     rsx! {
                                                                         span { key: "{label}", class: "px-1.5 py-0.5 rounded bg-muted border border-border", "{label}" }
+                                                                    }
+                                                                }
+                                                            }
+                                                            for gh in &report.geohashes {
+                                                                if nostrblue_protocol::places::Bounds::decode(gh).is_some() {
+                                                                    Link {
+                                                                        key: "geo-{gh}",
+                                                                        to: Route::Maps {
+                                                                            query: MapQuery::geohash(gh).with_label(&relay_url),
+                                                                        },
+                                                                        class: "px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20 hover:bg-primary/20 transition font-mono",
+                                                                        "📍 {gh}"
                                                                     }
                                                                 }
                                                             }

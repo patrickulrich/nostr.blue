@@ -4,6 +4,7 @@
 use dioxus::prelude::*;
 
 /// The colour of a status.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PillTone {
     Neutral,
@@ -79,6 +80,7 @@ impl PillTone {
 }
 
 /// How strongly the colour is laid on.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PillLook {
     /// A pale wash with a dark word: a status on a card.
@@ -88,6 +90,7 @@ pub enum PillLook {
 }
 
 /// How the ends of the pill are cut.
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PillEnds {
     Rounded,

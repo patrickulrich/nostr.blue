@@ -73,6 +73,9 @@ android-release-credentials.txt
 vendor/ndk-context/target/
 scripts/cldr-cache/
 
-# Local design/working docs — kept out of the repo
-/docs/
+# Local design/working docs — kept out of the repo (except tracked UI design system and docs/guide)
+/docs/*
+!/docs/ui-design-system.md
+!/docs/guide/
+!/docs/guide/**
 /design_draft.md

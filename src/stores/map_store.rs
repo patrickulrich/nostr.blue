@@ -27,8 +27,80 @@ pub enum MapLayer {
     Notes,
     Shop,
     Mostro,
+    // Extension point reserved for future NIP-CC `Geocache` layer (`/geocache`).
 }
+
+/// Pluggable metadata descriptor for map overlays on `/maps` and `/places`.
+///
+/// New spatial verticals (such as future NIP-CC `/geocache` caches) register
+/// a [`MapLayer`] variant and append a [`MapLayerDescriptor`] entry here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapLayerDescriptor {
+    pub layer: MapLayer,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+}
+
+pub const MAP_LAYER_SLOTS: &[MapLayerDescriptor] = &[
+    MapLayerDescriptor {
+        layer: MapLayer::Places,
+        id: "places",
+        label: "Places",
+        description: "Nostr GeoJSON places (kind 37515) & local businesses",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::BtcMap,
+        id: "btcmap",
+        label: "Bitcoin Merchants",
+        description: "Verified circular-economy Bitcoin merchants",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Events,
+        id: "events",
+        label: "Events",
+        description: "Geotagged NIP-52 calendar meetups & dinners",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Shop,
+        id: "shop",
+        label: "Marketplace",
+        description: "Local stall listings & physical storefronts",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Deflock,
+        id: "deflock",
+        label: "Surveillance Cameras",
+        description: "Community-mapped ALPR cameras",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Radar,
+        id: "radar",
+        label: "Weather Radar",
+        description: "Live precipitation overlay",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Scripture,
+        id: "scripture",
+        label: "Scripture Sites",
+        description: "Historical & biblical geography pins",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Notes,
+        id: "notes",
+        label: "Geotagged Notes",
+        description: "Public notes & check-ins carrying geohash tags",
+    },
+    MapLayerDescriptor {
+        layer: MapLayer::Mostro,
+        id: "mostro",
+        label: "P2P Orders",
+        description: "Local peer-to-peer Bitcoin trade liquidity",
+    },
+];
+
 impl MapLayer {
+    #[allow(clippy::match_like_matches_macro)]
     pub fn available(self) -> bool {
         match self {
             Self::Places | Self::BtcMap | Self::Deflock => cfg!(feature = "places"),
@@ -39,6 +111,15 @@ impl MapLayer {
             _ => true,
         }
     }
+}
+
+/// Return all map layer slots compiled into the active feature build.
+#[allow(dead_code)]
+pub fn available_layer_slots() -> Vec<&'static MapLayerDescriptor> {
+    MAP_LAYER_SLOTS
+        .iter()
+        .filter(|slot| slot.layer.available())
+        .collect()
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

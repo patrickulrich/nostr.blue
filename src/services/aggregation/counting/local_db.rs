@@ -103,6 +103,21 @@ pub async fn fetch_local_db_counts(
         .collect();
     prime_zap_recipient_keys_filtered(&events, Some(&allowed_recipients_union)).await;
 
+    let edit_events: Vec<Event> = events
+        .iter()
+        .filter(|e| e.kind.as_u16() == 1010)
+        .cloned()
+        .collect();
+    if !edit_events.is_empty() {
+        let mut event_map_for_edits: HashMap<String, Event> = HashMap::new();
+        for id in event_ids {
+            if let Ok(Some(event)) = db.event_by_id(id).await {
+                event_map_for_edits.insert(id.to_hex(), event);
+            }
+        }
+        crate::stores::edit_cache::apply_edits_to_event_map(&edit_events, &event_map_for_edits);
+    }
+
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
         .as_ref()

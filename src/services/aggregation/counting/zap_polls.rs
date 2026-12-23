@@ -5,7 +5,8 @@ use super::MAX_RELAY_LIMIT;
 use crate::services::payments::lnurl::{self, LnurlPubkeyLookup};
 use crate::stores::nostr_client::get_client;
 use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
-use instant::{Duration, Instant};
+use std::time::Duration;
+use universal_time::Instant;
 use nostr::prelude::{Event, EventId, Filter, Kind, Timestamp};
 use nostr_sdk::client::Client;
 use std::collections::{HashMap, HashSet};
@@ -103,13 +104,18 @@ impl PendingZapPollReceipts {
         let rerun = classify_zap_poll_receipts(poll, &self.receipts, base.truncated);
         let mut seen: HashSet<EventId> = base.votes.iter().map(|v| v.receipt_id).collect();
         let mut votes = base.votes.clone();
+        let mut vote_senders = base.vote_senders.clone();
         for vote in rerun.votes {
             if seen.insert(vote.receipt_id) {
+                if let Some(sender) = rerun.vote_senders.get(&vote.receipt_id) {
+                    vote_senders.insert(vote.receipt_id, sender.clone());
+                }
                 votes.push(vote);
             }
         }
         let merged = ZapPollVoteReport {
             votes,
+            vote_senders,
             rejected: base.rejected.saturating_add(rerun.rejected),
             pending: rerun.pending,
             truncated: base.truncated,
@@ -126,6 +132,8 @@ impl PendingZapPollReceipts {
 #[derive(Clone, Default)]
 pub struct ZapPollVoteReport {
     pub votes: Vec<crate::utils::nips::zap_poll::ZapPollVote>,
+    /// Verified zap-request sender pubkey (hex) and receipt timestamp keyed by receipt event ID.
+    pub vote_senders: HashMap<EventId, (String, u64)>,
     pub rejected: usize,
     pub pending: usize,
     pub truncated: bool,
@@ -146,24 +154,32 @@ pub(super) fn classify_one_zap_poll_receipt(
     poll: &Event,
     receipt: &Event,
     votes: &mut Vec<crate::utils::nips::zap_poll::ZapPollVote>,
+    vote_senders: &mut HashMap<EventId, (String, u64)>,
     rejected: &mut usize,
     pending: &mut usize,
     pending_receipts: &mut Vec<Event>,
 ) {
     match verified_zap_to(receipt, &poll.id, &poll.pubkey) {
         Ok(verified) => {
-            let option = nip57_verify::zap_request_from_receipt(receipt)
-                .ok()
-                .and_then(|req| {
-                    crate::utils::event::tag_value(&req, "poll_option")
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                });
+            let parsed_req = nip57_verify::zap_request_from_receipt(receipt).ok();
+            let option = parsed_req.as_ref().and_then(|req| {
+                crate::utils::event::tag_value(req, "poll_option")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            });
             match option {
-                Some(option) => votes.push(crate::utils::nips::zap_poll::ZapPollVote {
-                    receipt_id: receipt.id,
-                    amount_msats: verified.amount_msats,
-                    option,
-                }),
+                Some(option) => {
+                    if let Some(req) = parsed_req.as_ref() {
+                        vote_senders.insert(
+                            receipt.id,
+                            (req.pubkey.to_hex(), receipt.created_at.as_secs()),
+                        );
+                    }
+                    votes.push(crate::utils::nips::zap_poll::ZapPollVote {
+                        receipt_id: receipt.id,
+                        amount_msats: verified.amount_msats,
+                        option,
+                    });
+                }
                 None => *rejected += 1,
             }
         }
@@ -185,6 +201,7 @@ pub(crate) fn classify_zap_poll_receipts(
     truncated: bool,
 ) -> ZapPollVoteReport {
     let mut votes = Vec::new();
+    let mut vote_senders = HashMap::new();
     let mut rejected = 0usize;
     let mut pending = 0usize;
     let mut pending_receipts = Vec::new();
@@ -193,6 +210,7 @@ pub(crate) fn classify_zap_poll_receipts(
             poll,
             receipt,
             &mut votes,
+            &mut vote_senders,
             &mut rejected,
             &mut pending,
             &mut pending_receipts,
@@ -200,6 +218,7 @@ pub(crate) fn classify_zap_poll_receipts(
     }
     ZapPollVoteReport {
         votes,
+        vote_senders,
         rejected,
         pending,
         truncated,
@@ -215,6 +234,7 @@ pub(super) async fn classify_zap_poll_receipts_yielding(
     truncated: bool,
 ) -> ZapPollVoteReport {
     let mut votes = Vec::new();
+    let mut vote_senders = HashMap::new();
     let mut rejected = 0usize;
     let mut pending = 0usize;
     let mut pending_receipts = Vec::new();
@@ -223,6 +243,7 @@ pub(super) async fn classify_zap_poll_receipts_yielding(
             poll,
             receipt,
             &mut votes,
+            &mut vote_senders,
             &mut rejected,
             &mut pending,
             &mut pending_receipts,
@@ -233,6 +254,7 @@ pub(super) async fn classify_zap_poll_receipts_yielding(
     }
     ZapPollVoteReport {
         votes,
+        vote_senders,
         rejected,
         pending,
         truncated,
@@ -271,7 +293,7 @@ pub(super) async fn fetch_paginated_zap_receipts_with_truncation(
             filter = filter.until(until_ts);
         }
 
-        let page = fetch_events_for_filter(client, filter, timeout, authors).await?;
+        let page = fetch_events_for_filter(client, filter, timeout, authors, event_ids.len() <= 5).await?;
         if page.events.is_empty() {
             break;
         }

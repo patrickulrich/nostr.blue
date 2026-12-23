@@ -1,18 +1,18 @@
 //! Nostr entities as they are written in prose: with a `nostr:` scheme, or
 //! as a bare bech32 word.
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 
 /// A `nostr:` URI: the scheme and a bech32 entity — `npub1`, `nprofile1`,
 /// `note1`, `nevent1` or `naddr1`.
-pub static NOSTR_URI_PATTERN: Lazy<Regex> = Lazy::new(|| {
+pub static NOSTR_URI_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)nostr:(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
         .expect("Failed to compile nostr URI regex")
 });
 
 /// The same entities on their own, without the scheme.
-pub static BARE_BECH32_PATTERN: Lazy<Regex> = Lazy::new(|| {
+pub static BARE_BECH32_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
         .expect("Failed to compile bare bech32 regex")
 });

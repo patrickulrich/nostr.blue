@@ -5,7 +5,7 @@
 //! - Current line highlighting during playback
 //! - Click-to-seek functionality
 //! - Language selection when multiple transcripts available
-//! - Auto-scroll to current cue (podverse-inspired)
+//! - Auto-scroll to current cue
 //! - Search/filter functionality
 use crate::components::icons;
 use crate::services::podcast_index::fetch_transcript_proxied;
@@ -80,6 +80,7 @@ pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
             }
             if let Some(transcript) = transcripts.get(*selected_lang.read()) {
                 TranscriptContent {
+                    key: "{transcript.url}",
                     transcript: transcript.clone(),
                     current_time: props.current_time,
                     on_seek: props.on_seek,
@@ -101,13 +102,41 @@ struct TranscriptContentProps {
 }
 #[component]
 fn TranscriptContent(props: TranscriptContentProps) -> Element {
-    let transcript_url = props.transcript.url.clone();
-    let transcript_type = props.transcript.transcript_type.clone();
-    let transcript_type_for_parse = transcript_type.clone();
+    let mut url_sig = use_signal(|| props.transcript.url.clone());
+    if *url_sig.peek() != props.transcript.url {
+        url_sig.set(props.transcript.url.clone());
+    }
+    let transcript_type_for_parse = props.transcript.transcript_type.clone();
     let content = use_resource(move || {
-        let url = transcript_url.clone();
-        let _ttype = transcript_type.clone();
-        async move { fetch_transcript_proxied(&url).await }
+        let url = url_sig();
+        async move {
+            #[cfg(feature = "native")]
+            {
+                let cached_id = {
+                    let state = crate::stores::downloads::store::DOWNLOADS.peek();
+                    state.items.iter().find_map(|item| {
+                        if item
+                            .track
+                            .transcripts
+                            .iter()
+                            .any(|t| t.url == url)
+                        {
+                            Some(item.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(tid) = cached_id
+                    && let Ok(Some(bundle)) =
+                        crate::stores::downloads::db::get_offline_bundle(&tid).await
+                    && let Some(text) = bundle.transcript_text
+                {
+                    return Ok(text);
+                }
+            }
+            fetch_transcript_proxied(&url).await
+        }
     });
     let content_read = content.read();
     match &*content_read {

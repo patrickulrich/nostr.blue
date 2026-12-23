@@ -72,17 +72,19 @@ async fn boosted_show_tiles(only_boosters: Option<&[String]>) -> Result<Vec<Rail
     let since = now_secs().saturating_sub(BOOST_WINDOW_DAYS * DAY);
     let rollups = boost_scan::rollup_shows(&filtered, since);
     let top: Vec<boost_scan::ShowRollup> = rollups.into_iter().take(RAIL_SIZE).collect();
-    let feeds = futures::future::join_all(
-        top.iter()
-            .map(|r| podcast_index::get_podcast_by_guid(&r.podcast_guid)),
-    )
-    .await;
+    let guids: Vec<String> = top.iter().map(|r| r.podcast_guid.clone()).collect();
+    let resolved = podcast_index::get_podcasts_batch_by_guid(&guids)
+        .await
+        .unwrap_or_default();
+    let feeds_by_guid: std::collections::HashMap<String, podcast_index::PodcastFeed> = resolved
+        .into_iter()
+        .map(|(k, f)| (k.to_lowercase(), f))
+        .collect();
     let tiles = top
         .iter()
         .enumerate()
-        .zip(feeds)
-        .filter_map(|((i, rollup), feed)| {
-            let feed = feed.ok()?;
+        .filter_map(|(i, rollup)| {
+            let feed = feeds_by_guid.get(&rollup.podcast_guid.to_lowercase())?;
             Some(RailTileData {
                 key: format!("boost-show-{}", rollup.podcast_guid),
                 title: feed.title.clone(),

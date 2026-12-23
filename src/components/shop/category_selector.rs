@@ -2,6 +2,7 @@
 use dioxus::prelude::*;
 /// Common marketplace categories
 /// Used by CategorySelector component for filtering products
+#[allow(dead_code)]
 pub const CATEGORIES: &[(&str, &str)] = &[
     ("electronics", "Electronics"),
     ("clothing", "Clothing"),

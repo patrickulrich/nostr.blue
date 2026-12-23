@@ -30,6 +30,31 @@ pub async fn sleep_ms(ms: u32) {
     }
 }
 
+/// Callback-style one-shot timer on WASM that cancels itself on drop.
+///
+/// Used by `Debouncer` where a callback timer must run without requiring an
+/// active async runtime.
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+pub struct Timeout {
+    _inner: gloo_timers::callback::Timeout,
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+impl Timeout {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this module is the timer every other module goes through"
+    )]
+    pub fn new<F>(millis: u32, callback: F) -> Self
+    where
+        F: FnOnce() + 'static,
+    {
+        Self {
+            _inner: gloo_timers::callback::Timeout::new(millis, callback),
+        }
+    }
+}
+
 /// `Send`-compatible async sleep for trait methods whose boxed futures require
 /// `+ Send` even on `wasm32` (such as `nostr_sdk::policy::AdmitPolicy`).
 #[allow(clippy::disallowed_methods, reason = "this module is the timer every other module goes through")]

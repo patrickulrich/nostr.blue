@@ -62,16 +62,17 @@ impl IndexedDbDatabase {
     pub(super) async fn count_store(&self, store_name: &str) -> Result<u32, database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let count = store
             .count()
-            .map_err(|e| Self::make_error(format!("Count error: {:?}", e)))?
             .await
-            .map_err(|e| Self::make_error(format!("Count await error: {:?}", e)))?;
+            .map_err(|e| Self::make_error(format!("Count error: {:?}", e)))?;
         Ok(count)
     }
 
@@ -84,30 +85,36 @@ impl IndexedDbDatabase {
     ) -> Result<Vec<(JsValue, JsValue)>, database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let keys: js_sys::Array = store
-            .get_all_keys()
-            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+        let keys_req = store
+            .get_all_keys::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+        let values_req = store
+            .get_all::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+        let keys = keys_req
             .await
             .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-        let values: js_sys::Array = store
-            .get_all()
-            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?
+        let values = values_req
             .await
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-        if keys.length() != values.length() {
+        if keys.len() != values.len() {
             return Err(Self::make_error(format!(
                 "Key/value count mismatch in {store_name}: {} vs {}",
-                keys.length(),
-                values.length()
+                keys.len(),
+                values.len()
             )));
         }
-        let mut pairs = Vec::with_capacity(keys.length() as usize);
-        for (key, value) in keys.iter().zip(values.iter()) {
+        let mut pairs = Vec::with_capacity(keys.len());
+        for (key, value) in keys.flatten().zip(values.flatten()) {
             if key.is_undefined() || key.is_null() {
                 return Err(Self::make_error(format!(
                     "Unexpected null/undefined key in {store_name}"
@@ -128,25 +135,27 @@ impl IndexedDbDatabase {
         let store_names: Vec<&str> = snapshot.iter().map(|(name, _)| *name).collect();
         let tx = self
             .db
-            .transaction_on_multi_with_mode(&store_names, IdbTransactionMode::Readwrite)
+            .transaction(store_names.as_slice())
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         for (store_name, pairs) in snapshot {
             let store = match tx.object_store(store_name) {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.abort();
+                    let _ = tx.abort().await;
                     return Err(Self::make_error(format!("Store error ({store_name}): {:?}", e)));
                 }
             };
             for (key, value) in pairs {
-                if let Err(e) = store.put_key_val(key, value) {
-                    let _ = tx.abort();
+                if let Err(e) = store.put(value).with_key(key).without_key_type().build() {
+                    let _ = tx.abort().await;
                     return Err(Self::make_error(format!("Put error ({store_name}): {:?}", e)));
                 }
             }
         }
-        tx.await
-            .into_result()
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }

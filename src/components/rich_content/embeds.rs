@@ -1,6 +1,6 @@
 use crate::components::icons;
-use crate::components::live::stream_card::LiveStreamCard;
-use crate::routes::Route;
+use crate::components::live::LiveStreamCoordRenderer;
+use crate::routes::{MapQuery, Route};
 use crate::services::podcast_index;
 use crate::services::wavlake::WavlakeAPI;
 use crate::stores::music_player::{self, MusicTrack};
@@ -58,19 +58,22 @@ fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
         }
     };
 
-    let (embed_url, title, subtitle) = match &embed_type {
+    let (embed_url, external_url, title, subtitle) = match &embed_type {
         TwitchEmbedType::Stream { channel } => (
             format!("https://player.twitch.tv/?channel={channel}&parent={parent_domain}"),
+            format!("https://www.twitch.tv/{channel}"),
             format!("Watch {channel} on Twitch"),
             "Click to load stream",
         ),
         TwitchEmbedType::Clip { clip_slug } => (
             format!("https://clips.twitch.tv/embed?clip={clip_slug}&parent={parent_domain}"),
+            format!("https://clips.twitch.tv/{clip_slug}"),
             "Watch Twitch Clip".to_string(),
             "Click to load clip",
         ),
         TwitchEmbedType::Vod { vod_id } => (
             format!("https://player.twitch.tv/?video={vod_id}&parent={parent_domain}"),
+            format!("https://www.twitch.tv/videos/{vod_id}"),
             "Watch Twitch VOD".to_string(),
             "Click to load video",
         ),
@@ -82,10 +85,22 @@ fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
             onclick: move |e: MouseEvent| e.stop_propagation(),
             "data-twitch-visible": "{is_visible}",
             if *is_visible.read() {
-                iframe {
-                    src: "{embed_url}",
-                    class: "w-full aspect-video",
-                    allowfullscreen: true,
+                div {
+                    iframe {
+                        src: "{embed_url}",
+                        class: "w-full aspect-video",
+                        allowfullscreen: true,
+                    }
+                    div { class: "px-3 py-1.5 bg-muted/60 border-t border-border flex items-center justify-between text-xs",
+                        span { class: "text-muted-foreground", "Twitch" }
+                        a {
+                            href: "{external_url}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "text-primary hover:underline font-medium",
+                            "Open on Twitch ↗"
+                        }
+                    }
                 }
             } else {
                 div {
@@ -125,6 +140,61 @@ pub(super) fn TwitchClipRenderer(clip_slug: String) -> Element {
 #[component]
 pub(super) fn TwitchVodRenderer(vod_id: String) -> Element {
     rsx! { TwitchEmbedRenderer { embed_type: TwitchEmbedType::Vod { vod_id } } }
+}
+
+#[component]
+pub(super) fn KickStreamRenderer(channel: String) -> Element {
+    let mut is_visible = use_signal(|| false);
+    let embed_url = format!("https://player.kick.com/{channel}");
+    let external_url = format!("https://kick.com/{channel}");
+    let url_valid = Url::parse(&embed_url)
+        .map(|u| u.scheme() == "https" && u.host_str() == Some("player.kick.com"))
+        .unwrap_or(false);
+    rsx! {
+        div {
+            class: "my-2 rounded-lg overflow-hidden border border-border",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            if *is_visible.read() && url_valid {
+                div {
+                    iframe {
+                        src: "{embed_url}",
+                        class: "w-full aspect-video",
+                        allowfullscreen: true,
+                    }
+                    div { class: "px-3 py-1.5 bg-muted/60 border-t border-border flex items-center justify-between text-xs",
+                        span { class: "text-muted-foreground", "Kick" }
+                        a {
+                            href: "{external_url}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "text-primary hover:underline font-medium",
+                            "Open on Kick ↗"
+                        }
+                    }
+                }
+            } else {
+                div {
+                    class: "w-full aspect-video bg-card flex items-center justify-center cursor-pointer",
+                    role: "button",
+                    tabindex: "0",
+                    onclick: move |_| { if url_valid { is_visible.set(true); } },
+                    onkeydown: move |evt: KeyboardEvent| {
+                        let activate = matches!(evt.key(), Key::Enter)
+                            || matches!(evt.key(), Key::Character(ref ch) if ch == " ");
+                        if activate && url_valid {
+                            evt.prevent_default();
+                            is_visible.set(true);
+                        }
+                    },
+                    div { class: "text-center",
+                        div { class: "text-emerald-500 text-4xl mb-2", "▶" }
+                        div { class: "text-lg font-medium", "Watch {channel} on Kick" }
+                        div { class: "text-sm text-muted-foreground mt-1", "Click to load stream" }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -1098,70 +1168,11 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
     }
 }
 
-/// Renders a zap.stream live event card
+/// Renders an embedded NIP-53 live stream web link via the coalesced coordinate resolver.
 #[component]
 pub(super) fn ZapStreamRenderer(naddr: String) -> Element {
-    let mut event = use_signal(|| None::<Event>);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    use_effect(move || {
-        let naddr_clone = naddr.clone();
-        spawn(async move {
-            match Nip19::from_bech32(&naddr_clone) {
-                Ok(Nip19::Coordinate(coord)) => {
-                    let relay_hints: Vec<String> =
-                        coord.relays.iter().map(|r| r.to_string()).collect();
-                    match nostr_client::fetch_event_by_coordinate_with_relays(
-                        coord.kind.as_u16(),
-                        coord.public_key.to_hex(),
-                        coord.identifier.clone(),
-                        relay_hints,
-                    )
-                    .await
-                    {
-                        Ok(Some(e)) => {
-                            event.set(Some(e));
-                        }
-                        Ok(None) => {
-                            error.set(Some("Live event not found".to_string()));
-                        }
-                        Err(e) => {
-                            error.set(Some(e));
-                        }
-                    }
-                    loading.set(false);
-                }
-                Ok(_) => {
-                    error.set(Some("Invalid naddr format".to_string()));
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(format!("Failed to parse naddr: {}", e)));
-                    loading.set(false);
-                }
-            }
-        });
-    });
     rsx! {
-        div { class: "my-2",
-            if *loading.read() {
-                div { class: "flex items-center gap-3 p-4 bg-purple-500/10 border border-purple-500/30 rounded-lg animate-pulse",
-                    div { class: "w-12 h-12 bg-purple-500/30 rounded-full" }
-                    div { class: "flex-1",
-                        div { class: "h-4 bg-purple-500/30 rounded w-32 mb-2" }
-                        div { class: "h-3 bg-purple-500/20 rounded w-24" }
-                    }
-                }
-            } else if let Some(err) = error.read().as_ref() {
-                div { class: "p-4 bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-200 rounded-lg text-sm",
-                    "{err}"
-                }
-            } else if let Some(ev) = event.read().as_ref() {
-                div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                    LiveStreamCard { event: ev.clone() }
-                }
-            }
-        }
+        LiveStreamCoordRenderer { address: naddr }
     }
 }
 
@@ -1509,8 +1520,14 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                         d as u32
                     }
                 });
+                let feed_url = ep.feed_url.clone().unwrap_or_default();
+                let canonical_id = crate::stores::downloads::identity::canonical_rss_podcast_id(
+                    &feed_url,
+                    ep.feed_id,
+                    &guid,
+                );
                 let track = MusicTrack {
-                    id: format!("pi-ep-{}", ep.id),
+                    id: canonical_id,
                     title: ep.title.clone(),
                     artist: ep.feed_title.clone().unwrap_or_else(|| {
                         pod.as_ref().map(|p| p.title.clone()).unwrap_or_default()
@@ -1524,7 +1541,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                     duration,
                     media_url,
                     source: TrackSource::RssPodcast {
-                        feed_url: ep.feed_url.clone().unwrap_or_default(),
+                        feed_url,
                         podcast_id: ep.feed_id,
                         episode_guid: guid.clone(),
                         podcast_title: ep.feed_title.clone().unwrap_or_default(),
@@ -1536,6 +1553,8 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                     value_block: None,
                     chapters_url: ep.chapters_url.clone(),
                     transcripts: Vec::new(),
+                    description: ep.description.clone(),
+                    alternate_enclosures: Vec::new(),
                 };
                 music_player::play_track(track, None, None);
             };
@@ -1643,14 +1662,20 @@ pub(super) fn BitcoinAddressRenderer(address: String) -> Element {
 /// Render geohash location reference
 #[component]
 pub(super) fn GeohashRenderer(hash: String) -> Element {
-    let geohash_url = format!("https://geohash.org/{}", hash);
+    if nostrblue_protocol::places::Bounds::decode(&hash).is_some() {
+        let query = MapQuery::geohash(&hash);
+        return rsx! {
+            Link {
+                to: Route::Maps { query },
+                class: "inline-flex items-center gap-1.5 px-2 py-1 bg-teal-100 dark:bg-teal-900/30 text-teal-800 dark:text-teal-200 rounded hover:bg-teal-200 dark:hover:bg-teal-800/40 transition text-sm",
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                icons::MapPinIcon { class: "w-3.5 h-3.5" }
+                span { "Location: {hash}" }
+            }
+        };
+    }
     rsx! {
-        a {
-            href: "{geohash_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "inline-flex items-center gap-1.5 px-2 py-1 bg-teal-100 dark:bg-teal-900/30 text-teal-800 dark:text-teal-200 rounded hover:bg-teal-200 dark:hover:bg-teal-800/40 transition text-sm",
-            onclick: move |e: MouseEvent| e.stop_propagation(),
+        span { class: "inline-flex items-center gap-1.5 px-2 py-1 bg-muted text-muted-foreground rounded text-sm",
             span { "Location: {hash}" }
         }
     }

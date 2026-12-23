@@ -1,9 +1,8 @@
-use crate::components::icons::{CheckIcon, XIcon};
+use crate::components::icons::{CheckIcon, HandIcon, XIcon};
+use crate::components::UserAvatar;
 use crate::stores::profiles;
-use crate::utils::nips::nip19_urls::profile_route_id;
+use crate::utils::format::format_npub_short;
 use crate::utils::nips::nip53::RoomPresence;
-use crate::utils::truncate_pubkey;
-use crate::routes::Route;
 use dioxus::prelude::*;
 
 #[derive(Props, Clone, PartialEq)]
@@ -29,11 +28,11 @@ pub fn SpeakerQueue(props: SpeakerQueueProps) -> Element {
     let count = hand_raised.len();
 
     rsx! {
-        div { class: "border border-border rounded-lg overflow-hidden",
-            div { class: "px-4 py-3 bg-muted/50 flex items-center justify-between",
+        div { class: "border border-border rounded-2xl overflow-hidden bg-card",
+            div { class: "px-4 py-3 bg-muted/40 flex items-center justify-between border-b border-border/60",
                 div { class: "flex items-center gap-2",
-                    crate::components::icons::HandIcon { class: "w-4 h-4 text-yellow-500".to_string() }
-                    span { class: "text-sm font-semibold",
+                    HandIcon { class: "w-4 h-4 text-amber-500".to_string() }
+                    span { class: "text-sm font-semibold text-foreground",
                         if props.is_host {
                             "Speaker Requests ({count})"
                         } else if count == 1 {
@@ -45,7 +44,7 @@ pub fn SpeakerQueue(props: SpeakerQueueProps) -> Element {
                 }
             }
             if props.is_host {
-                div { class: "divide-y divide-border",
+                div { class: "divide-y divide-border/60",
                     for participant in &hand_raised {
                         SpeakerRequestItem {
                             key: "{participant.pubkey}",
@@ -67,59 +66,51 @@ fn SpeakerRequestItem(
     on_deny: EventHandler<String>,
 ) -> Element {
     let pubkey = participant.pubkey.clone();
-    let pk_for_name = pubkey.clone();
-    let metadata = use_memo(move || profiles::get_profile(&pubkey));
-    let avatar_url = use_memo(move || {
-        metadata
-            .read()
-            .as_ref()
-            .and_then(|m| m.picture.clone())
-    });
-    let name = use_memo(move || {
-        if let Some(ref meta) = *metadata.read() {
-            meta.display_name
-                .clone()
-                .or_else(|| meta.name.clone())
-                .unwrap_or_else(|| truncate_pubkey(&pk_for_name))
-        } else {
-            truncate_pubkey(&pk_for_name)
-        }
-    });
+    let meta = profiles::get_profile_tracked(&pubkey);
+    if meta.is_none() {
+        profiles::queue_profile_request(pubkey.clone());
+    }
+    let display_name = meta
+        .as_ref()
+        .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format_npub_short(&pubkey));
+    let avatar_url = meta.and_then(|m| m.picture);
+    let npub_short = format_npub_short(&pubkey);
 
-    let pk_for_approve = participant.pubkey.clone();
-    let pk_for_deny = participant.pubkey.clone();
+    let pk_for_approve = pubkey.clone();
+    let pk_for_deny = pubkey.clone();
 
     rsx! {
-        div { class: "flex items-center justify-between px-4 py-2.5",
-            Link {
-                to: Route::AddressViewer { address: profile_route_id(&participant.pubkey) },
-                class: "flex items-center gap-2 min-w-0 flex-1",
-                if let Some(ref url) = *avatar_url.read() {
-                    img {
-                        src: "{url}",
-                        class: "w-8 h-8 rounded-full object-cover",
-                        loading: "lazy",
-                    }
-                } else {
-                    div { class: "w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center text-white text-xs font-bold" }
+        div { class: "flex items-center justify-between gap-3 px-4 py-3",
+            div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                UserAvatar {
+                    picture: avatar_url,
+                    name: display_name.clone(),
+                    class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                    author_pubkey: Some(pubkey.clone()),
                 }
-                span { class: "text-sm truncate",
-                    "{name.read()}"
+                div { class: "min-w-0",
+                    p { class: "text-sm font-medium text-foreground truncate", "{display_name}" }
+                    p { class: "text-[11px] text-muted-foreground font-mono truncate", "{npub_short}" }
                 }
             }
-            div { class: "flex items-center gap-2 shrink-0 ml-2",
+            div { class: "flex items-center gap-1.5 shrink-0",
                 button {
-                    class: "p-1.5 rounded-lg bg-green-500/20 text-green-500 hover:bg-green-500/30 transition",
-                    onclick: move |_: Event<MouseData>| {
-                        on_approve.call(pk_for_approve.clone());
-                    },
-                    CheckIcon { class: "w-4 h-4".to_string() }
+                    r#type: "button",
+                    aria_label: "Invite {display_name} to speak",
+                    title: "Invite to speak",
+                    class: "px-3 py-1.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/25 text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer",
+                    onclick: move |_| on_approve.call(pk_for_approve.clone()),
+                    CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Invite"
                 }
                 button {
-                    class: "p-1.5 rounded-lg bg-red-500/20 text-red-500 hover:bg-red-500/30 transition",
-                    onclick: move |_: Event<MouseData>| {
-                        on_deny.call(pk_for_deny.clone());
-                    },
+                    r#type: "button",
+                    aria_label: "Dismiss {display_name}",
+                    title: "Dismiss",
+                    class: "p-1.5 rounded-full bg-muted text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                    onclick: move |_| on_deny.call(pk_for_deny.clone()),
                     XIcon { class: "w-4 h-4".to_string() }
                 }
             }

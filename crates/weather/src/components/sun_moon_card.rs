@@ -1,12 +1,19 @@
-use dioxus::prelude::*;
 use chrono::Timelike;
-use crate::stores::weather_settings::WEATHER_SETTINGS;
-use nostrblue_services_api::weather::units::{moon_phase_name, moon_emoji};
-use crate::components::charts::SunArc;
+use dioxus::prelude::*;
+use nostrblue_services_api::weather::units::moon_phase_name;
+
+use crate::components::charts::{MoonPhaseSvg, SunArc};
+use crate::stores::weather_settings::{format_clock_hm, WEATHER_SETTINGS};
 
 #[component]
-pub fn SunMoonCard(sunrise: String, sunset: String, utc_offset_seconds: i32) -> Element {
-    let _settings = WEATHER_SETTINGS.read();
+pub fn SunMoonCard(
+    sunrise: String,
+    sunset: String,
+    utc_offset_seconds: i32,
+    #[props(default)] daylight_duration_secs: Option<f64>,
+    #[props(default)] yesterday_daylight_secs: Option<f64>,
+) -> Element {
+    let settings = WEATHER_SETTINGS.read();
 
     let now_secs = nostrblue_platform::timestamp::now_secs();
     let local_secs = (now_secs as i64) + (utc_offset_seconds as i64);
@@ -25,40 +32,75 @@ pub fn SunMoonCard(sunrise: String, sunset: String, utc_offset_seconds: i32) -> 
         let phase_fraction = (days_since % synodic_month) / synodic_month;
         phase_fraction * 360.0
     };
-    let moon_emo = moon_emoji(moon_phase);
     let moon_name = moon_phase_name(moon_phase);
 
-    let rise_time = format_time(rise_hours);
-    let set_time = format_time(set_hours);
+    let rise_time = format_hours(rise_hours, settings.time_format);
+    let set_time = format_hours(set_hours, settings.time_format);
+
+    let daylight_label = daylight_duration_secs
+        .filter(|d| *d > 0.0)
+        .map(|d| {
+            let total_mins = (d / 60.0).round() as u32;
+            format!("{}h {}m daylight", total_mins / 60, total_mins % 60)
+        });
+    let delta_label = match (daylight_duration_secs, yesterday_daylight_secs) {
+        (Some(t), Some(y)) if t > 0.0 && y > 0.0 => {
+            let diff_secs = (t - y).round() as i64;
+            if diff_secs.abs() >= 30 {
+                let mins = diff_secs.abs() / 60;
+                let secs = diff_secs.abs() % 60;
+                let dir = if diff_secs > 0 { "longer" } else { "shorter" };
+                if mins > 0 {
+                    Some(format!("{mins}m {secs}s {dir} than yesterday"))
+                } else {
+                    Some(format!("{secs}s {dir} than yesterday"))
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
 
     rsx! {
-        div { class: "bg-card border border-border rounded-2xl p-3 aspect-square flex flex-col overflow-hidden relative",
-            div { class: "flex items-center justify-center gap-1.5 text-sm font-medium text-foreground",
+        div { class: "bg-card border border-border rounded-2xl p-4 flex flex-col justify-between shadow-xs",
+            div { class: "flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground",
                 nostrblue_icons::SunIcon { class: "w-4 h-4".to_string() }
-                span { class: "truncate", "Sunrise & sunset" }
+                span { class: "truncate", "Sun & moon" }
             }
-            div { class: "flex-1 flex flex-col items-center justify-center min-h-0",
-                div { class: "w-full max-h-[70px] flex items-center justify-center",
+
+            div { class: "my-2 flex flex-col items-center",
+                div { class: "w-full max-w-[140px] max-h-[72px] flex items-center justify-center",
                     SunArc {
                         sunrise_hour: rise_hours,
                         sunset_hour: set_hours,
                         current_hour: current_hours,
-                        is_day: is_day,
-                        size: 100.0,
+                        is_day,
+                        size: 110.0,
                     }
                 }
-                div { class: "w-full flex flex-col items-center gap-0.5 text-sm text-foreground mt-1",
-                    div { class: "flex items-center gap-1.5",
-                        nostrblue_icons::SunriseIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                div { class: "w-full flex items-center justify-between text-xs mt-1.5 px-1",
+                    div { class: "flex items-center gap-1 text-foreground font-medium tabular-nums",
+                        nostrblue_icons::SunriseIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
                         span { "{rise_time}" }
                     }
-                    div { class: "flex items-center gap-1.5",
-                        nostrblue_icons::SunsetIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                    div { class: "flex items-center gap-1 text-foreground font-medium tabular-nums",
+                        nostrblue_icons::SunsetIcon { class: "w-3.5 h-3.5 text-orange-500".to_string() }
                         span { "{set_time}" }
                     }
                 }
-                div { class: "text-xs text-muted-foreground mt-1",
-                    "{moon_emo} {moon_name}"
+            }
+
+            div { class: "pt-2 border-t border-border/60 space-y-1",
+                if let Some(dl) = daylight_label {
+                    div { class: "text-xs font-medium text-foreground tabular-nums", "{dl}" }
+                }
+                if let Some(delta) = delta_label {
+                    div { class: "text-[11px] text-muted-foreground", "{delta}" }
+                }
+                div { class: "flex items-center gap-1.5 text-xs text-muted-foreground pt-0.5",
+                    MoonPhaseSvg { phase_degrees: moon_phase, size: 16.0 }
+                    span { class: "truncate", "{moon_name}" }
                 }
             }
         }
@@ -69,17 +111,19 @@ fn parse_iso_to_hours(iso: &str) -> f64 {
     if let Some(time_part) = iso.split('T').nth(1) {
         let parts: Vec<&str> = time_part.split(':').collect();
         if parts.len() >= 2
-            && let (Ok(h), Ok(m)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                return h + m / 60.0;
-            }
+            && let (Ok(h), Ok(m)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+        {
+            return h + m / 60.0;
+        }
     }
     12.0
 }
 
-fn format_time(hours: f64) -> String {
+fn format_hours(hours: f64, fmt: crate::stores::weather_settings::TimeFormat) -> String {
     let h = hours.floor() as u32;
     let m = ((hours - h as f64) * 60.0).round() as u32;
-    format!("{:02}:{:02}", h, m)
+    let (h, m) = if m >= 60 { (h + 1, 0) } else { (h, m) };
+    format_clock_hm(h, m, fmt)
 }
 
 fn is_daytime(sunrise: &str, sunset: &str, now: &chrono::DateTime<chrono::Utc>) -> bool {

@@ -4,7 +4,7 @@ use crate::components::topic::TopicInfoCard;
 use crate::routes::Route;
 use crate::stores::topic_store::{
     fetch_topic_metadata, get_cached_topic_metadata, get_subscribed_topic_names,
-    DISCOVERED_TOPICS, LOADING_SUBSCRIPTIONS,
+    LOADING_SUBSCRIPTIONS,
 };
 use dioxus::prelude::*;
 
@@ -146,12 +146,11 @@ pub fn TopicSidebar(#[props(default)] current_topic: Option<String>) -> Element 
             }
             // Trending topics
             {
-                let discovered = DISCOVERED_TOPICS.read();
-                let mut trending: Vec<_> = discovered.iter()
-                    .map(|(name, info)| (name.clone(), info.post_count))
-                    .collect();
-                trending.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                trending.truncate(10);
+                let trending: Vec<(String, usize)> =
+                    crate::stores::social::topic_store::snapshot_discovered_topics(10)
+                        .into_iter()
+                        .map(|info| (info.name, info.post_count))
+                        .collect();
                 if !trending.is_empty() {
                     rsx! {
                         div {

@@ -355,6 +355,11 @@ fn apply_live_event<B: PrefsBlob>(
                 }
                 blob.apply(BlobSource::LiveSubscription);
                 *slot.event_created_at.write() = Some(event_ts);
+                let cache_key = format!("{}{expected_pubkey}", slot.cache_prefix);
+                let cacheable = blob.sanitized_for_local_cache();
+                if let Ok(json) = serde_json::to_string(&cacheable) {
+                    let _ = crate::platform::storage::set(&cache_key, &json);
+                }
                 mark_applied(guard, slot.event_id, slot.load_state);
             }
             Err(e) => {

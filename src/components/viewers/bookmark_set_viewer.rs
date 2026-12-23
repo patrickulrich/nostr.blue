@@ -1,77 +1,70 @@
-//! NIP-51 named-list viewer (kinds 30000–30004). Playlist-shaped bookmark
-//! sets (kind 30003 with `t: playlist` + a-tags to kind 36787 tracks — the
-//! Plume pattern) render through the shared playlist body with playback;
-//! everything else renders a generic member list (e/a/p tags + relay URLs).
+//! NIP-51 named-list viewer (kinds 30000–30004).
+//!
+//! Playlist-shaped bookmark sets (kind 30003 with `t: playlist` + `a`-tags to
+//! kind 36787 tracks) render through the shared playlist body with playback;
+//! place guides render through `GuideBody`; general bookmark sets & curation
+//! lists hydrate `e` and `a` entries into rich native cards with optional
+//! NIP-44 private-member tabs for the owner.
 use super::ViewerShell;
+use crate::components::icons::{AlertTriangleIcon, BookmarkIcon, GlobeIcon, LockIcon};
 use crate::components::viewers::playlist_viewer::PlaylistBody;
+use crate::components::{BookmarkItemCard, NoteCardSkeleton};
+use crate::hooks::{use_author_metadata, use_stale_guard, use_viewer_event, ViewerEventRef};
 use crate::routes::Route;
-use crate::stores::{nostr_client, profiles};
+use crate::stores::{auth_store, bookmarks};
+use crate::utils::event::tag_value;
+use crate::utils::nips::nip19_urls::profile_route_id;
+use crate::utils::truncate_pubkey;
+use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use nostr::event::Event;
+use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostr_sdk::prelude::{Event, Kind};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetVisibilityTab {
+    Public,
+    Private,
+}
 
 #[component]
 pub fn BookmarkSetViewer(naddr: String) -> Element {
-    let mut event = use_signal(|| None::<Event>);
-    let mut author_name = use_signal(|| String::from("Unknown"));
-    let mut loading = use_signal(|| true);
-    let mut error_msg = use_signal(|| None::<String>);
-    use_effect(use_reactive!(|naddr| {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
-            return;
-        }
-        let naddr_clone = naddr.clone();
-        loading.set(true);
-        error_msg.set(None);
-        spawn(async move {
-            let parsed = match crate::utils::nips::nip19::parse_naddr(&naddr_clone) {
-                Ok(result) => result,
-                Err(e) => {
-                    error_msg.set(Some(e));
-                    loading.set(false);
-                    return;
-                }
-            };
-            let fetched = nostr_client::fetch_event_by_coordinate_with_relays(
-                parsed.kind,
-                parsed.pubkey.clone(),
-                parsed.identifier.clone(),
-                parsed.relay_hints.clone(),
-            )
-            .await;
-            match fetched {
-                Ok(Some(ev)) => {
-                    let pk = ev.pubkey.to_hex();
-                    if let Ok(profile) = profiles::fetch_profile(pk).await {
-                        author_name.set(profile.get_display_name());
-                    }
-                    event.set(Some(ev));
-                }
-                Ok(None) => {
-                    event.set(None);
-                }
-                Err(e) => {
-                    error_msg.set(Some(format!("Failed to load list: {}", e)));
-                }
+    let list_res = use_viewer_event(Some(ViewerEventRef::Naddr(naddr.clone())), None);
+    let ev_opt = list_res.event.read().clone();
+    let author_hex = ev_opt
+        .as_ref()
+        .map(|ev| ev.pubkey.to_hex())
+        .unwrap_or_default();
+    let author_meta = use_author_metadata(author_hex.clone());
+    let author_name = author_meta
+        .read()
+        .as_ref()
+        .and_then(crate::stores::profiles::display_name_or_name)
+        .unwrap_or_else(|| {
+            if author_hex.is_empty() {
+                "Unknown".to_string()
+            } else {
+                truncate_pubkey(&author_hex)
             }
-            loading.set(false);
         });
-    }));
-
-    let ev_opt = event.read().clone();
     let header_title = ev_opt
         .as_ref()
-        .and_then(|ev| {
-            ev.tags
-                .iter()
-                .find(|t| {
-                    let s = t.as_slice();
-                    s.first().map(|k| k == "title" || k == "name") == Some(true)
-                })
-                .and_then(|t| t.as_slice().get(1).cloned())
-        })
-        .unwrap_or_else(|| "List".to_string());
+        .and_then(|ev| tag_value(ev, "title").or_else(|| tag_value(ev, "name")))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Collection".to_string());
 
     let content = ev_opt.map(|ev| {
+        #[cfg(feature = "places")]
+        if matches!(ev.kind.as_u16(), 30003 | 30004)
+            && ev.tags.iter().any(|t| {
+                t.as_slice().first().map(String::as_str) == Some("t")
+                    && t.content() == Some("place-guide")
+            })
+        {
+            return rsx! {
+                crate::routes::places::guides::GuideBody { key: "{ev.id}", naddr: naddr.clone(), event: ev }
+            };
+        }
         // Playlist-shaped bookmark sets render (and play) like any playlist.
         if let Ok(playlist) = crate::stores::nostr_music::parse_playlist_event(&ev) {
             return rsx! {
@@ -81,137 +74,307 @@ pub fn BookmarkSetViewer(naddr: String) -> Element {
             };
         }
 
-        let kind_name = crate::utils::list_kinds::get_list_type_name(ev.kind.as_u16());
-        let title = ev
-            .tags
-            .iter()
-            .find(|t| {
-                let s = t.as_slice();
-                s.first().map(|k| k == "title" || k == "name") == Some(true)
-            })
-            .and_then(|t| t.as_slice().get(1).cloned())
-            .unwrap_or_else(|| {
-                ev.tags
-                    .iter()
-                    .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("d"))
-                    .and_then(|t| t.as_slice().get(1).cloned())
-                    .unwrap_or_else(|| "Untitled List".to_string())
-            });
-        let description = ev
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("description"))
-            .and_then(|t| t.as_slice().get(1).cloned());
-        let has_private_content = !ev.content.is_empty();
-
-        let member_rows: Vec<(String, String, String)> = ev
-            .tags
-            .iter()
-            .filter_map(|t| {
-                let s = t.as_slice();
-                match s.first().map(|v| v.as_str()) {
-                    Some("e") => s.get(1).map(|id| {
-                        (
-                            format!("e:{}", id),
-                            "Note".to_string(),
-                            id.chars().take(16).collect(),
-                        )
-                    }),
-                    Some("a") => s.get(1).map(|coord| {
-                        let label = match coord.split(':').next() {
-                            Some("30023") => "Article",
-                            Some("34139") => "Playlist",
-                            Some("36787") => "Track",
-                            _ => "Event",
-                        };
-                        (format!("a:{}", coord), label.to_string(), coord.clone())
-                    }),
-                    // Key must be unique among siblings: a constant "p"
-                    // collides for every profile member (Dioxus's keyed-diff
-                    // uniqueness assert panics in debug builds).
-                    Some("p") => s.get(1).map(|pk| {
-                        (format!("p:{}", pk), "Profile".to_string(), pk.clone())
-                    }),
-                    _ => None,
-                }
-            })
-            .collect();
-        let relay_rows: Vec<String> = ev
-            .tags
-            .iter()
-            .filter(|t| {
-                let s = t.as_slice();
-                s.first().map(|v| v.as_str()) == Some("relay")
-            })
-            .filter_map(|t| t.as_slice().get(1).cloned())
-            .collect();
-
         rsx! {
-            div { class: "p-4 space-y-6",
-                div { class: "p-6 bg-card rounded-xl border border-border",
-                    span { class: "text-xs font-medium text-muted-foreground uppercase tracking-wide",
-                        "{kind_name} List"
-                    }
-                    h1 { class: "text-2xl font-bold mt-1", "{title}" }
-                    if let Some(desc) = description {
-                        p { class: "text-muted-foreground mt-2", "{desc}" }
-                    }
-                    div { class: "flex items-center gap-4 mt-4 text-sm text-muted-foreground",
-                        span { "by {author_name}" }
-                        span { "·" }
-                        span { "{member_rows.len()} items" }
-                        if has_private_content {
-                            span {
-                                title: "Contains private members only the author can see",
-                                "· 🔒 private members"
-                            }
-                        }
-                    }
-                }
-                if member_rows.is_empty() && relay_rows.is_empty() {
-                    div { class: "text-center py-12 text-muted-foreground",
-                        p { "No public items in this list." }
-                    }
-                } else {
-                    div { class: "space-y-1",
-                        for (key , kind_label , value) in member_rows.iter() {
-                            div {
-                                key: "{key}",
-                                class: "flex items-center gap-3 p-3 border border-border rounded-lg bg-card",
-                                span { class: "text-xs px-2 py-1 bg-muted rounded-full text-muted-foreground shrink-0",
-                                    "{kind_label}"
-                                }
-                                span { class: "text-sm text-muted-foreground truncate font-mono",
-                                    "{value}"
-                                }
-                            }
-                        }
-                        for url in relay_rows.iter() {
-                            div {
-                                key: "{url}",
-                                class: "flex items-center gap-3 p-3 border border-border rounded-lg bg-card",
-                                span { class: "text-xs px-2 py-1 bg-muted rounded-full text-muted-foreground shrink-0",
-                                    "Relay"
-                                }
-                                span { class: "text-sm truncate font-mono", "{url}" }
-                            }
-                        }
-                    }
-                }
+            HydratedBookmarkSetBody {
+                key: "{ev.id}",
+                event: ev,
+                author_name: author_name.clone(),
             }
         }
     });
 
     rsx! {
         ViewerShell {
-            back_to: Route::Lists {},
-            back_label: "Lists".to_string(),
+            back_to: Route::Bookmarks {},
+            back_label: "Bookmarks".to_string(),
             title: header_title,
-            what: "list".to_string(),
-            not_found_picture: "📋".to_string(),
-            loading,
-            error: error_msg,
+            what: "collection".to_string(),
+            not_found_picture: String::new(),
+            on_retry: Some(list_res.refresh),
+            loading: list_res.loading,
+            error: list_res.error,
             content,
+        }
+    }
+}
+
+#[component]
+fn HydratedBookmarkSetBody(event: Event, author_name: String) -> Element {
+    let toast = consume_toast();
+    let mut tab = use_signal(|| SetVisibilityTab::Public);
+    let mut public_items = use_signal(Vec::<(String, Event)>::new);
+    let mut private_items = use_signal(Vec::<(String, Event)>::new);
+    let mut missing_count = use_signal(|| 0usize);
+    let mut hydrating = use_signal(|| true);
+    let hydrate_guard = use_stale_guard();
+
+    let is_owner = auth_store::get_pubkey()
+        .and_then(|pk| crate::utils::nips::nip19::normalize_pubkey(&pk).ok())
+        .is_some_and(|me| me.eq_ignore_ascii_case(&event.pubkey.to_hex()));
+    let is_bookmark_set = event.kind == Kind::BookmarkSet;
+    let d_tag = event.tags.identifier().unwrap_or_default().to_string();
+
+    let kind_name = crate::utils::list_kinds::get_list_type_name(event.kind.as_u16());
+    let title = tag_value(&event, "title")
+        .or_else(|| tag_value(&event, "name"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !d_tag.is_empty() {
+                d_tag.clone()
+            } else {
+                "Untitled Collection".to_string()
+            }
+        });
+    let description = tag_value(&event, "description").filter(|s| !s.trim().is_empty());
+    let cover_image = tag_value(&event, "image").filter(|u| is_valid_http_url(u));
+    let has_private_content = !event.content.trim().is_empty();
+
+    let public_refs: Vec<String> = event
+        .tags
+        .iter()
+        .filter(|t| matches!(t.kind(), "e" | "a"))
+        .filter_map(|t| t.content().map(str::to_string))
+        .collect();
+    let profile_rows: Vec<String> = event
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "p")
+        .filter_map(|t| t.content().map(str::to_string))
+        .collect();
+    let relay_rows: Vec<String> = event
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "relay")
+        .filter_map(|t| t.content().map(str::to_string))
+        .collect();
+
+    // Hydrate `e` and `a` references (and owner's encrypted private tags) in batches.
+    let ev_for_effect = event.clone();
+    let pub_refs_for_effect = public_refs.clone();
+    use_effect(move || {
+        let stamp = hydrate_guard.bump();
+        let ev = ev_for_effect.clone();
+        let pub_refs = pub_refs_for_effect.clone();
+        hydrating.set(true);
+        spawn(async move {
+            let mut priv_refs: Vec<String> = Vec::new();
+            if is_owner && !ev.content.trim().is_empty()
+                && let Ok(tags) = crate::utils::list_encryption::decrypt_private_tags(&ev).await
+            {
+                priv_refs = tags
+                    .iter()
+                    .filter(|t| matches!(t.kind(), "e" | "a"))
+                    .filter_map(|t| t.content().map(str::to_string))
+                    .collect();
+            }
+            let (pub_res, priv_res) = futures::future::join(
+                bookmarks::fetch_events_for_references(&pub_refs),
+                bookmarks::fetch_events_for_references(&priv_refs),
+            )
+            .await;
+            if hydrate_guard.is_stale(stamp) {
+                return;
+            }
+            let mut miss = 0usize;
+            if let Ok((resolved, missing)) = pub_res {
+                miss += missing.len();
+                public_items.set(resolved);
+            }
+            if let Ok((resolved, missing)) = priv_res {
+                miss += missing.len();
+                private_items.set(resolved);
+            }
+            missing_count.set(miss);
+            hydrating.set(false);
+        });
+    });
+
+    let d_tag_for_remove = d_tag.clone();
+    let handle_remove = use_callback(move |reference: String| {
+        let d = d_tag_for_remove.clone();
+        let toast_api = toast;
+        spawn(async move {
+            match bookmarks::remove_ref_from_bookmark_set(&d, &reference).await {
+                Ok(()) => {
+                    let mut p = public_items.peek().clone();
+                    p.retain(|(r, _)| r != &reference);
+                    public_items.set(p);
+                    let mut pr = private_items.peek().clone();
+                    pr.retain(|(r, _)| r != &reference);
+                    private_items.set(pr);
+                    toast_api.success(
+                        "Removed from collection".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                }
+                Err(e) => {
+                    toast_api.error(
+                        "Failed to remove item".to_string(),
+                        ToastOptions::new()
+                            .description(e)
+                            .duration(Duration::from_secs(3)),
+                    );
+                }
+            }
+        });
+    });
+
+    let cur_tab = *tab.read();
+    let active_items = match cur_tab {
+        SetVisibilityTab::Public => public_items.read().clone(),
+        SetVisibilityTab::Private => private_items.read().clone(),
+    };
+    let pub_count = public_items.read().len();
+    let priv_count = private_items.read().len();
+
+    rsx! {
+        div { class: "space-y-4 pb-mobile-shell sm:pb-safe-player",
+            // Collection header card
+            div { class: "p-4",
+                div { class: "rounded-2xl bg-card border border-border/60 overflow-hidden shadow-xs",
+                    if let Some(ref img) = cover_image {
+                        div { class: "h-36 w-full bg-muted overflow-hidden",
+                            img {
+                                src: "{img}",
+                                alt: "{title}",
+                                class: "w-full h-full object-cover",
+                            }
+                        }
+                    }
+                    div { class: "p-5 space-y-2.5",
+                        div { class: "flex items-center gap-2 text-xs font-medium text-muted-foreground uppercase tracking-wide",
+                            BookmarkIcon { class: "w-3.5 h-3.5 text-blue-500".to_string() }
+                            "{kind_name}"
+                        }
+                        h1 { class: "text-xl font-bold text-foreground", "{title}" }
+                        if let Some(desc) = description {
+                            p { class: "text-sm text-muted-foreground", "{desc}" }
+                        }
+                        div { class: "flex items-center flex-wrap gap-2 pt-1 text-xs text-muted-foreground",
+                            Link {
+                                to: Route::AddressViewer {
+                                    address: profile_route_id(&event.pubkey.to_hex()),
+                                },
+                                class: "font-medium text-foreground hover:text-blue-500 transition",
+                                "by {author_name}"
+                            }
+                            span { "·" }
+                            span { "{public_refs.len()} public" }
+                            if has_private_content {
+                                span { "·" }
+                                span { class: "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400",
+                                    LockIcon { class: "w-3 h-3".to_string() }
+                                    if is_owner {
+                                        "{priv_count} private"
+                                    } else {
+                                        "Includes private entries"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_owner && has_private_content {
+                div { class: "px-4",
+                    div { class: "inline-flex items-center p-0.5 rounded-full bg-muted/70 border border-border/60",
+                        button {
+                            r#type: "button",
+                            class: if cur_tab == SetVisibilityTab::Public {
+                                "px-3.5 py-1 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs transition cursor-pointer inline-flex items-center gap-1.5"
+                            } else {
+                                "px-3.5 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer inline-flex items-center gap-1.5"
+                            },
+                            onclick: move |_| tab.set(SetVisibilityTab::Public),
+                            GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Public ({pub_count})"
+                        }
+                        button {
+                            r#type: "button",
+                            class: if cur_tab == SetVisibilityTab::Private {
+                                "px-3.5 py-1 rounded-full text-xs font-semibold bg-background text-foreground shadow-2xs transition cursor-pointer inline-flex items-center gap-1.5"
+                            } else {
+                                "px-3.5 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer inline-flex items-center gap-1.5"
+                            },
+                            onclick: move |_| tab.set(SetVisibilityTab::Private),
+                            LockIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
+                            "Private ({priv_count})"
+                        }
+                    }
+                }
+            }
+
+            if *missing_count.read() > 0 {
+                div { class: "mx-4 px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center gap-2 text-xs text-muted-foreground",
+                    AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                    "{missing_count.read()} referenced item(s) could not be found on relays."
+                }
+            }
+
+            if *hydrating.read() {
+                div { class: "divide-y divide-border/70",
+                    for i in 0..3 {
+                        NoteCardSkeleton { key: "set-skel-{i}" }
+                    }
+                }
+            } else if !active_items.is_empty() {
+                div {
+                    for (reference, ev) in active_items {
+                        BookmarkItemCard {
+                            key: "{reference}",
+                            event: ev,
+                            reference,
+                            is_private: cur_tab == SetVisibilityTab::Private,
+                            show_controls: is_owner && is_bookmark_set,
+                            on_remove: (is_owner && is_bookmark_set).then_some(handle_remove),
+                        }
+                    }
+                }
+            } else if profile_rows.is_empty() && relay_rows.is_empty() {
+                div { class: "flex flex-col items-center justify-center py-14 px-6 text-center space-y-2.5",
+                    div { class: "w-12 h-12 rounded-full nb-orb-surface flex items-center justify-center text-muted-foreground",
+                        BookmarkIcon { class: "w-6 h-6".to_string() }
+                    }
+                    p { class: "text-sm text-muted-foreground",
+                        if cur_tab == SetVisibilityTab::Private {
+                            "No private items in this collection."
+                        } else {
+                            "No public items in this collection yet."
+                        }
+                    }
+                }
+            }
+
+            if cur_tab == SetVisibilityTab::Public && (!profile_rows.is_empty() || !relay_rows.is_empty()) {
+                div { class: "px-4 space-y-2",
+                    for pk in profile_rows.iter() {
+                        Link {
+                            key: "p:{pk}",
+                            to: Route::AddressViewer {
+                                address: profile_route_id(pk),
+                            },
+                            class: "flex items-center justify-between gap-3 p-3 rounded-xl border border-border/60 bg-card hover:border-blue-500/40 transition",
+                            span { class: "text-xs px-2 py-0.5 bg-muted rounded-full text-muted-foreground shrink-0",
+                                "Profile"
+                            }
+                            span { class: "text-xs text-foreground truncate font-mono flex-1",
+                                "{truncate_pubkey(pk)}"
+                            }
+                        }
+                    }
+                    for url in relay_rows.iter() {
+                        div {
+                            key: "relay:{url}",
+                            class: "flex items-center gap-3 p-3 rounded-xl border border-border/60 bg-card",
+                            span { class: "text-xs px-2 py-0.5 bg-muted rounded-full text-muted-foreground shrink-0",
+                                "Relay"
+                            }
+                            span { class: "text-xs text-muted-foreground truncate font-mono", "{url}" }
+                        }
+                    }
+                }
+            }
         }
     }
 }

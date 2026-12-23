@@ -52,6 +52,10 @@ static PROXY_DOWNLOAD_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientS
     std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
 
 #[cfg(not(target_arch = "wasm32"))]
+static PROXY_STREAM_CLIENT: std::sync::LazyLock<std::sync::RwLock<ProxyClientState>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(ProxyClientState::Direct));
+
+#[cfg(not(target_arch = "wasm32"))]
 static FULL_PROXY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -160,6 +164,9 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                 *PROXY_DOWNLOAD_CLIENT
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = ProxyClientState::Direct;
+                *PROXY_STREAM_CLIENT
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = ProxyClientState::Direct;
                 FULL_PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
                 #[cfg(feature = "mobile_platform")]
                 sync_android_okhttp_proxy(None);
@@ -167,7 +174,7 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
             }
             Some(spec) => {
                 let is_onion_only = spec.starts_with("onion://");
-                let build_res = (|| -> Result<(reqwest::Client, reqwest::Client), String> {
+                let build_res = (|| -> Result<(reqwest::Client, reqwest::Client, reqwest::Client), String> {
                     let proxy = build_proxy_for_spec(spec)?;
                     let built = reqwest::Client::builder()
                         .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
@@ -186,16 +193,31 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                         .map_err(|e| {
                             format!("Failed to build proxied download HTTP client: {e}")
                         })?;
-                    Ok((built, built_dl))
+                    let stream_proxy = build_proxy_for_spec(spec)?;
+                    let built_stream = reqwest::Client::builder()
+                        .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+                        .connect_timeout(std::time::Duration::from_secs(30))
+                        .read_timeout(std::time::Duration::from_secs(60))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .proxy(stream_proxy)
+                        .build()
+                        .map_err(|e| {
+                            format!("Failed to build proxied streaming HTTP client: {e}")
+                        })?;
+                    Ok((built, built_dl, built_stream))
                 })();
                 match build_res {
-                    Ok((built, built_dl)) => {
+                    Ok((built, built_dl, built_stream)) => {
                         *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::Proxied(built);
                         *PROXY_DOWNLOAD_CLIENT
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::Proxied(built_dl);
+                        *PROXY_STREAM_CLIENT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::Proxied(built_stream);
                         FULL_PROXY_ACTIVE
                             .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
                         #[cfg(feature = "mobile_platform")]
@@ -208,6 +230,10 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                         *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::FailedClosed(err.clone());
                         *PROXY_DOWNLOAD_CLIENT
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            ProxyClientState::FailedClosed(err.clone());
+                        *PROXY_STREAM_CLIENT
                             .write()
                             .unwrap_or_else(|e| e.into_inner()) =
                             ProxyClientState::FailedClosed(err.clone());
@@ -268,6 +294,46 @@ pub fn download_http_client() -> Result<reqwest::Client, String> {
     }) {
         Ok(client) => Ok(client.clone()),
         Err(e) => Err(format!("Download HTTP client init failed: {e}")),
+    }
+}
+
+/// Return a long-lived streaming [`reqwest::Client`] suitable for SSE streams
+/// (e.g., AI chat completions).
+///
+/// On native targets this uses 30s connect + 60s chunk-read stall timeouts
+/// with NO hard total-request ceiling, disables redirects, and honors the
+/// active SOCKS5/Tor proxy (failing closed when misconfigured). On WASM it
+/// returns the standard fetch-backed client.
+pub fn streaming_http_client() -> Result<reqwest::Client, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match &*PROXY_STREAM_CLIENT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            ProxyClientState::Proxied(proxied) => return Ok(proxied.clone()),
+            ProxyClientState::FailedClosed(reason) => {
+                return Err(format!("Proxy misconfigured — failing closed: {reason}"));
+            }
+            ProxyClientState::Direct => {}
+        }
+        static DEFAULT_STREAM: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+            std::sync::OnceLock::new();
+        match DEFAULT_STREAM.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .read_timeout(std::time::Duration::from_secs(60))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        }) {
+            Ok(client) => Ok(client.clone()),
+            Err(e) => Err(format!("Streaming HTTP client init failed: {e}")),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        http_client_cloned()
     }
 }
 

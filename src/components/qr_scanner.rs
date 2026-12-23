@@ -125,13 +125,10 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
                     let on_error = props.on_error;
                     scanning.set(true);
                     spawn(async move {
-                        let picked = rfd::FileDialog::new()
-                            .set_title("Select QR image")
-                            .add_filter(
-                                "images",
-                                &["png", "jpg", "jpeg", "webp", "gif", "bmp"],
-                            )
-                            .pick_file();
+                        let picked = crate::platform::download::pick_file_dialog(
+                            "Select QR image",
+                            Some(("images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])),
+                        );
                         let result = match picked {
                             Some(path) => std::fs::read(&path)
                                 .map_err(|e| format!("Failed to read file: {e}"))

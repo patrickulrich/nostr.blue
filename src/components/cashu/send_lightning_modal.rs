@@ -22,9 +22,9 @@ enum PaymentMode {
     Mpp,
 }
 #[component]
-pub fn CashuSendLightningModal(on_close: EventHandler<()>) -> Element {
+pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] initial_invoice: Option<String>) -> Element {
     let open = use_signal(|| true);
-    let mut invoice = use_signal(String::new);
+    let mut invoice = use_signal(|| initial_invoice.unwrap_or_default());
     let mints = get_mints();
     let mut selected_mint = use_selected_mint();
     let mut is_creating_quote = use_signal(|| false);

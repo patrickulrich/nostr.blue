@@ -18,14 +18,15 @@ pub use native::{IdbKvDb, Writing};
 #[cfg(feature = "web")]
 mod web {
     use super::IdbResult;
+    use indexed_db_futures::database::Database;
     use indexed_db_futures::prelude::*;
+    use indexed_db_futures::transaction::{Transaction, TransactionMode};
     use wasm_bindgen::JsValue;
-    use web_sys::IdbTransactionMode;
 
     /// A key–value database in IndexedDB.
     #[derive(Debug)]
     pub struct IdbKvDb {
-        db: IdbDatabase,
+        db: Database,
     }
 
     impl IdbKvDb {
@@ -42,11 +43,9 @@ mod web {
             let created: Vec<String> = stores.iter().map(|store| store.to_string()).collect();
             let dropped: Vec<String> = obsolete.iter().map(|store| store.to_string()).collect();
             let what = format!("Failed to open the IndexedDB `{name}`");
-            let mut request =
-                IdbDatabase::open_u32(name, version).map_err(|e| format!("{what}: {e:?}"))?;
-            request.set_on_upgrade_needed(Some(
-                move |event: &IdbVersionChangeEvent| -> Result<(), JsValue> {
-                    let db = event.db();
+            let db = Database::open(name)
+                .with_version(version)
+                .with_on_upgrade_needed(move |_event, db| {
                     for store in &dropped {
                         if db.object_store_names().any(|existing| existing == *store) {
                             db.delete_object_store(store)?;
@@ -54,29 +53,23 @@ mod web {
                     }
                     for store in &created {
                         if !db.object_store_names().any(|existing| existing == *store) {
-                            db.create_object_store(store)?;
+                            db.create_object_store(store).build()?;
                         }
                     }
                     Ok(())
-                },
-            ));
-            let db = request.await.map_err(|e| format!("{what}: {e:?}"))?;
+                })
+                .await
+                .map_err(|e| format!("{what}: {e:?}"))?;
             Ok(Self { db })
         }
 
         /// A transaction on `store`.
-        fn transaction(&self, store: &str, mode: IdbTransactionMode) -> IdbResult<IdbTransaction<'_>> {
+        fn transaction(&self, store: &str, mode: TransactionMode) -> IdbResult<Transaction<'_>> {
             self.db
-                .transaction_on_one_with_mode(store, mode)
+                .transaction(store)
+                .with_mode(mode)
+                .build()
                 .map_err(|e| format!("Failed to start a transaction on `{store}`: {e:?}"))
-        }
-
-        /// Finish a transaction: its error, if it had one.
-        async fn finish(transaction: IdbTransaction<'_>, store: &str) -> IdbResult<()> {
-            transaction
-                .await
-                .into_result()
-                .map_err(|e| format!("The transaction on `{store}` failed: {e:?}"))
         }
 
         /// A write transaction over `stores`, open: queue puts and deletes
@@ -85,7 +78,9 @@ mod web {
         pub fn writing(&self, stores: &[&str]) -> IdbResult<Writing<'_>> {
             let transaction = self
                 .db
-                .transaction_on_multi_with_mode(stores, IdbTransactionMode::Readwrite)
+                .transaction(stores)
+                .with_mode(TransactionMode::Readwrite)
+                .build()
                 .map_err(|e| format!("Failed to start a transaction on {}: {e:?}", stores.join(", ")))?;
             Ok(Writing { transaction })
         }
@@ -102,14 +97,13 @@ mod web {
         /// WebCrypto `CryptoKey`).
         pub async fn get_js_value(&self, store: &str, key: &str) -> IdbResult<Option<JsValue>> {
             let what = format!("Failed to read `{key}` from `{store}`");
-            let transaction = self.transaction(store, IdbTransactionMode::Readonly)?;
-            let request = transaction
+            let transaction = self.transaction(store, TransactionMode::Readonly)?;
+            let value: Option<JsValue> = transaction
                 .object_store(store)
                 .map_err(|e| format!("{what}: {e:?}"))?
-                .get(&JsValue::from_str(key))
+                .get::<JsValue, _, _>(key)
+                .await
                 .map_err(|e| format!("{what}: {e:?}"))?;
-            let value: Option<JsValue> = request.await.map_err(|e| format!("{what}: {e:?}"))?;
-            Self::finish(transaction, store).await?;
             Ok(value)
         }
 
@@ -117,18 +111,18 @@ mod web {
         /// transaction.
         pub async fn get_many(&self, store: &str, keys: &[String]) -> IdbResult<Vec<(String, Option<String>)>> {
             let what = format!("Failed to read from `{store}`");
-            let transaction = self.transaction(store, IdbTransactionMode::Readonly)?;
+            let transaction = self.transaction(store, TransactionMode::Readonly)?;
+            let object_store = transaction
+                .object_store(store)
+                .map_err(|e| format!("{what}: {e:?}"))?;
             let mut found = Vec::with_capacity(keys.len());
             for key in keys {
-                let request = transaction
-                    .object_store(store)
-                    .map_err(|e| format!("{what}: {e:?}"))?
-                    .get(&JsValue::from_str(key))
+                let value: Option<JsValue> = object_store
+                    .get::<JsValue, _, _>(key.as_str())
+                    .await
                     .map_err(|e| format!("{what}: {e:?}"))?;
-                let value: Option<JsValue> = request.await.map_err(|e| format!("{what}: {e:?}"))?;
                 found.push((key.clone(), value.and_then(|value| value.as_string())));
             }
-            Self::finish(transaction, store).await?;
             Ok(found)
         }
 
@@ -206,14 +200,13 @@ mod web {
         /// How many entries `store` holds.
         pub async fn count(&self, store: &str) -> IdbResult<u32> {
             let what = format!("Failed to count `{store}`");
-            let transaction = self.transaction(store, IdbTransactionMode::Readonly)?;
-            let request = transaction
+            let transaction = self.transaction(store, TransactionMode::Readonly)?;
+            let count = transaction
                 .object_store(store)
                 .map_err(|e| format!("{what}: {e:?}"))?
                 .count()
+                .await
                 .map_err(|e| format!("{what}: {e:?}"))?;
-            let count = request.await.map_err(|e| format!("{what}: {e:?}"))?;
-            Self::finish(transaction, store).await?;
             Ok(count)
         }
 
@@ -221,38 +214,40 @@ mod web {
         /// values stay where they are.
         pub async fn get_all_keys(&self, store: &str) -> IdbResult<Vec<String>> {
             let what = format!("Failed to list the keys of `{store}`");
-            let transaction = self.transaction(store, IdbTransactionMode::Readonly)?;
-            let request = transaction
+            let transaction = self.transaction(store, TransactionMode::Readonly)?;
+            let keys = transaction
                 .object_store(store)
                 .map_err(|e| format!("{what}: {e:?}"))?
-                .get_all_keys()
+                .get_all_keys::<JsValue>()
+                .await
                 .map_err(|e| format!("{what}: {e:?}"))?;
-            let keys: js_sys::Array = request.await.map_err(|e| format!("{what}: {e:?}"))?;
-            Self::finish(transaction, store).await?;
-            Ok(keys.iter().filter_map(|key| key.as_string()).collect())
+            Ok(keys
+                .flatten()
+                .filter_map(|key| key.as_string())
+                .collect())
         }
 
         /// Every `(key, value)` in `store`, in key order.
         pub async fn get_all(&self, store: &str) -> IdbResult<Vec<(String, String)>> {
             let what = format!("Failed to read everything in `{store}`");
-            let transaction = self.transaction(store, IdbTransactionMode::Readonly)?;
-            let keys_request = transaction
+            let transaction = self.transaction(store, TransactionMode::Readonly)?;
+            let object_store = transaction
                 .object_store(store)
-                .map_err(|e| format!("{what}: {e:?}"))?
-                .get_all_keys()
                 .map_err(|e| format!("{what}: {e:?}"))?;
-            let values_request = transaction
-                .object_store(store)
-                .map_err(|e| format!("{what}: {e:?}"))?
-                .get_all()
+            let keys_request = object_store
+                .get_all_keys::<JsValue>()
+                .build()
                 .map_err(|e| format!("{what}: {e:?}"))?;
-            let keys: js_sys::Array = keys_request.await.map_err(|e| format!("{what}: {e:?}"))?;
-            let values: js_sys::Array = values_request.await.map_err(|e| format!("{what}: {e:?}"))?;
-            Self::finish(transaction, store).await?;
+            let values_request = object_store
+                .get_all::<JsValue>()
+                .build()
+                .map_err(|e| format!("{what}: {e:?}"))?;
+            let keys = keys_request.await.map_err(|e| format!("{what}: {e:?}"))?;
+            let values = values_request.await.map_err(|e| format!("{what}: {e:?}"))?;
             // Both come in key order; a value that is not a string is skipped.
             Ok(keys
-                .iter()
-                .zip(values.iter())
+                .flatten()
+                .zip(values.flatten())
                 .filter_map(|(key, value)| Some((key.as_string()?, value.as_string()?)))
                 .collect())
         }
@@ -283,7 +278,7 @@ mod web {
     /// A write transaction over some of a database's stores, while it is
     /// open: [`IdbKvDb::writing`].
     pub struct Writing<'a> {
-        transaction: IdbTransaction<'a>,
+        transaction: Transaction<'a>,
     }
 
     impl Writing<'_> {
@@ -294,11 +289,16 @@ mod web {
 
         /// Queue a put of a structured-cloned JS value under `key`.
         pub fn put_js_value(&mut self, store: &str, key: &str, value: &JsValue) -> IdbResult<()> {
-            self.transaction
-                .object_store(store)
-                .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
-                .put_key_val(&JsValue::from_str(key), value)
-                .map_err(|e| format!("Failed to write `{key}` to `{store}`: {e:?}"))?;
+            drop(
+                self.transaction
+                    .object_store(store)
+                    .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
+                    .put(value)
+                    .with_key(key)
+                    .without_key_type()
+                    .build()
+                    .map_err(|e| format!("Failed to write `{key}` to `{store}`: {e:?}"))?,
+            );
             Ok(())
         }
 
@@ -311,29 +311,34 @@ mod web {
 
         /// Queue the removal of `key`.
         pub fn delete(&mut self, store: &str, key: &str) -> IdbResult<()> {
-            self.transaction
-                .object_store(store)
-                .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
-                .delete(&JsValue::from_str(key))
-                .map_err(|e| format!("Failed to delete `{key}` from `{store}`: {e:?}"))?;
+            drop(
+                self.transaction
+                    .object_store(store)
+                    .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
+                    .delete(key)
+                    .build()
+                    .map_err(|e| format!("Failed to delete `{key}` from `{store}`: {e:?}"))?,
+            );
             Ok(())
         }
 
         /// Queue the removal of everything in `store`.
         pub fn clear(&mut self, store: &str) -> IdbResult<()> {
-            self.transaction
-                .object_store(store)
-                .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
-                .clear()
-                .map_err(|e| format!("Failed to clear `{store}`: {e:?}"))?;
+            drop(
+                self.transaction
+                    .object_store(store)
+                    .map_err(|e| format!("Failed to reach the store `{store}`: {e:?}"))?
+                    .clear()
+                    .map_err(|e| format!("Failed to clear `{store}`: {e:?}"))?,
+            );
             Ok(())
         }
 
         /// Commit: everything queued happens, or the error says why none did.
         pub async fn commit(self, stores: &str) -> IdbResult<()> {
             self.transaction
+                .commit()
                 .await
-                .into_result()
                 .map_err(|e| format!("The transaction on {stores} failed: {e:?}"))
         }
     }

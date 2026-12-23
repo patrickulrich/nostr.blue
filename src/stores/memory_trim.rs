@@ -69,7 +69,7 @@ pub fn trim_caches(level: TrimLevel) {
             crate::stores::media::blossom_uri::clear_caches();
             #[cfg(feature = "places")]
             {
-                crate::services::places::clear_osm_cache();
+                crate::services::places_directory::clear_cache();
                 crate::stores::places_store::trim_places_caches(250);
                 crate::stores::deflock_store::trim_deflock_caches(500);
             }

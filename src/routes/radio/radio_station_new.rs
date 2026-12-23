@@ -1,7 +1,12 @@
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth,
+};
 use crate::components::icons;
+use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::auth_store;
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::nostr_client;
 use crate::utils::radio::{build_station_naddr, fetch_station_by_naddr, KIND_RADIO_STATION};
 use crate::utils::validation::is_valid_http_url;
@@ -34,14 +39,13 @@ struct StationFormData {
 #[component]
 pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
     let navigator = use_navigator();
-    let is_logged_in = auth_store::get_pubkey().is_some();
     let mut name = use_signal(String::new);
     let mut description = use_signal(String::new);
     let mut thumbnail_url = use_signal(String::new);
     let mut website = use_signal(String::new);
     let mut location = use_signal(String::new);
     let mut country_code = use_signal(String::new);
-    let mut genres = use_signal(String::new);
+    let mut genres = use_signal(Vec::<String>::new);
     let mut languages = use_signal(String::new);
     let mut streams = use_signal(|| vec![StreamEntry::default()]);
     let mut is_submitting = use_signal(|| false);
@@ -61,6 +65,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let genres_joined = genres.read().join(",");
         calculate_multi_hash(&[
             &name.read(),
             &description.read(),
@@ -68,7 +73,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             &website.read(),
             &location.read(),
             &country_code.read(),
-            &genres.read(),
+            &genres_joined,
             &languages.read(),
             &streams_repr,
         ])
@@ -107,7 +112,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                     website.set(station.website.clone().unwrap_or_default());
                     location.set(station.location.clone().unwrap_or_default());
                     country_code.set(station.country_code.clone().unwrap_or_default());
-                    genres.set(station.genres.join(", "));
+                    genres.set(station.genres.clone());
                     languages.set(station.languages.join(", "));
                     edit_d_tag.set(Some(station.d_tag.clone()));
                     let entries: Vec<StreamEntry> = station
@@ -146,24 +151,6 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             is_loading_edit.set(false);
         });
     });
-    if !is_logged_in {
-        return rsx! {
-            div { class: "min-h-screen flex items-center justify-center",
-                div { class: "text-center space-y-4",
-                    div { class: "w-16 h-16 rounded-full bg-muted flex items-center justify-center mx-auto",
-                        icons::LockIcon { class: "w-5 h-5 text-muted-foreground" }
-                    }
-                    h1 { class: "text-xl font-bold", "Authentication Required" }
-                    p { class: "text-muted-foreground", "Please log in to add a radio station" }
-                    Link {
-                        to: Route::RadioHome {},
-                        class: "inline-block mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                        "Back to Radio"
-                    }
-                }
-            }
-        };
-    }
     let mut handle_submit = move |_| {
         if *is_submitting.read()
             || *is_loading_edit.read()
@@ -178,7 +165,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
         let website_val = website.read().clone();
         let location_val = location.read().clone();
         let country_val = country_code.read().clone();
-        let genres_val = genres.read().clone();
+        let genres_val = genres.read().join(", ");
         let languages_val = languages.read().clone();
         let streams_val = streams.read().clone();
         if name_val.trim().is_empty() {
@@ -241,111 +228,111 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             }
         });
     };
+    let can_submit = !*is_submitting.read()
+        && !*is_loading_edit.read()
+        && !*edit_unauthorized.read()
+        && !(is_edit && edit_d_tag.read().is_none())
+        && !name.read().trim().is_empty()
+        && streams.read().iter().any(|s| !s.url.trim().is_empty());
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-30 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-3",
-                    Link {
-                        to: Route::RadioHome {},
-                        class: "p-2 hover:bg-muted rounded-lg transition",
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-lg font-bold", {if is_edit { "Edit Radio Station" } else { "Add Radio Station" }} }
-                }
-            }
-            div { class: "p-4 max-w-xl mx-auto",
-                if let Some(err) = error.read().as_ref() {
-                    div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                        "{err}"
-                    }
-                }
-                form {
-                    class: "space-y-6",
-                    onsubmit: move |e| {
-                        e.prevent_default();
-                        handle_submit(());
-                    },
-                    div { class: "space-y-2",
-                        label { class: "block text-sm font-medium", r#for: "name", "Station Name *" }
+        ComposerShell {
+            action: Some(CreateAction::Radio),
+            title: if is_edit {
+                "Edit Radio Station".to_string()
+            } else {
+                "Add Radio Station".to_string()
+            },
+            subtitle: Some("Kind 31237 · Internet radio stream".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::RadioHome {}),
+            submit_label: if is_edit {
+                "Save Station".to_string()
+            } else {
+                "Publish Station".to_string()
+            },
+            submitting_label: "Publishing…".to_string(),
+            can_submit,
+            is_submitting: *is_submitting.read(),
+            on_submit: move |_| handle_submit(()),
+            error: error.read().clone(),
+            on_dismiss_error: move |_| error.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            form {
+                class: "space-y-5",
+                onsubmit: move |e| {
+                    e.prevent_default();
+                    handle_submit(());
+                },
+                ComposerCard {
+                    title: Some("Station Identity".to_string()),
+                    ComposerField { label: "Station Name".to_string(), required: true,
                         input {
                             id: "name",
                             r#type: "text",
-                            class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                             placeholder: "e.g., Nostr FM",
                             value: "{name}",
                             oninput: move |e| name.set(e.value()),
                         }
                     }
-                    div { class: "space-y-2",
-                        label {
-                            class: "block text-sm font-medium",
-                            r#for: "description",
-                            "Description"
-                        }
+                    ComposerField { label: "Description".to_string(),
                         textarea {
                             id: "description",
-                            class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary min-h-[100px] resize-y",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 min-h-[100px] resize-y",
                             placeholder: "Describe your radio station...",
                             value: "{description}",
                             oninput: move |e| description.set(e.value()),
                         }
                     }
-                    div { class: "space-y-2",
-                        label {
-                            class: "block text-sm font-medium",
-                            r#for: "thumbnail",
-                            "Thumbnail URL"
-                        }
-                        input {
-                            id: "thumbnail",
-                            r#type: "url",
-                            class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            placeholder: "https://example.com/logo.png",
-                            value: "{thumbnail_url}",
-                            oninput: move |e| thumbnail_url.set(e.value()),
+                    ComposerField { label: "Station Logo / Thumbnail".to_string(),
+                        div { class: "space-y-2.5",
+                            input {
+                                id: "thumbnail",
+                                r#type: "url",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "https://example.com/logo.png or upload below",
+                                value: "{thumbnail_url}",
+                                oninput: move |e| thumbnail_url.set(e.value()),
+                            }
+                            MediaUploader {
+                                button_label: "Upload Logo to Blossom".to_string(),
+                                accept: "image/*",
+                                on_upload: move |url: String| thumbnail_url.set(url),
+                            }
                         }
                     }
-                    div { class: "space-y-2",
-                        label {
-                            class: "block text-sm font-medium",
-                            r#for: "website",
-                            "Website"
-                        }
+                    ComposerField { label: "Website".to_string(),
                         input {
                             id: "website",
                             r#type: "url",
-                            class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                             placeholder: "https://yourstation.com",
                             value: "{website}",
                             oninput: move |e| website.set(e.value()),
                         }
                     }
-                    div { class: "grid grid-cols-2 gap-4",
-                        div { class: "space-y-2",
-                            label {
-                                class: "block text-sm font-medium",
-                                r#for: "location",
-                                "Location"
-                            }
+                }
+
+                ComposerCard {
+                    title: Some("Location & Discovery".to_string()),
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-4",
+                        ComposerField { label: "Location".to_string(),
                             input {
                                 id: "location",
                                 r#type: "text",
-                                class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                                 placeholder: "e.g., New York",
                                 value: "{location}",
                                 oninput: move |e| location.set(e.value()),
                             }
                         }
-                        div { class: "space-y-2",
-                            label {
-                                class: "block text-sm font-medium",
-                                r#for: "country",
-                                "Country Code"
-                            }
+                        ComposerField { label: "Country Code".to_string(),
                             input {
                                 id: "country",
                                 r#type: "text",
-                                class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                                 placeholder: "e.g., US",
                                 maxlength: "2",
                                 value: "{country_code}",
@@ -353,58 +340,55 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                             }
                         }
                     }
-                    div { class: "space-y-2",
-                        label {
-                            class: "block text-sm font-medium",
-                            r#for: "genres",
-                            "Genres (comma-separated)"
-                        }
-                        input {
-                            id: "genres",
-                            r#type: "text",
-                            class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            placeholder: "e.g., rock, indie, alternative",
-                            value: "{genres}",
-                            oninput: move |e| genres.set(e.value()),
+                    ComposerField { label: "Genres".to_string(),
+                        ComposerTagChips {
+                            tags: genres,
+                            placeholder: "rock, indie, jazz, electronic…".to_string(),
+                            suggestions: vec![
+                                "rock".to_string(),
+                                "electronic".to_string(),
+                                "jazz".to_string(),
+                                "ambient".to_string(),
+                                "news".to_string(),
+                            ],
                         }
                     }
-                    div { class: "space-y-2",
-                        label {
-                            class: "block text-sm font-medium",
-                            r#for: "languages",
-                            "Languages (comma-separated)"
-                        }
+                    ComposerField { label: "Languages (comma-separated ISO codes)".to_string(),
                         input {
                             id: "languages",
                             r#type: "text",
-                            class: "w-full px-3 py-2 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                             placeholder: "e.g., en, es",
                             value: "{languages}",
                             oninput: move |e| languages.set(e.value()),
                         }
                     }
-                    div { class: "space-y-3",
-                        div { class: "flex items-center justify-between",
-                            label { class: "block text-sm font-medium", "Stream URLs *" }
-                            button {
-                                r#type: "button",
-                                class: "text-sm text-primary hover:underline",
-                                onclick: move |_| {
-                                    let mut current = streams.read().clone();
-                                    current.push(StreamEntry::default());
-                                    streams.set(current);
-                                },
-                                "+ Add Stream"
-                            }
+                }
+
+                ComposerCard {
+                    title: Some("Audio Streams".to_string()),
+                    description: Some("Add one or more HTTP/HTTPS stream URLs (MP3, AAC, OGG, or HLS).".to_string()),
+                    header_right: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "px-3 py-1 rounded-full text-xs font-semibold bg-blue-500/12 text-blue-500 hover:bg-blue-500/20 transition cursor-pointer",
+                            onclick: move |_| {
+                                let mut current = streams.read().clone();
+                                current.push(StreamEntry::default());
+                                streams.set(current);
+                            },
+                            "+ Add Stream"
                         }
+                    }),
+                    div { class: "space-y-3",
                         for (idx , stream) in streams.read().iter().enumerate() {
                             div {
                                 key: "{idx}",
-                                class: "p-3 bg-muted/50 rounded-lg space-y-3",
+                                class: "p-3.5 bg-muted/40 border border-border/70 rounded-xl space-y-3",
                                 div { class: "flex gap-2",
                                     input {
                                         r#type: "url",
-                                        class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                                        class: "flex-1 px-3 py-2 bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 text-sm font-mono",
                                         placeholder: "https://stream.example.com/live.mp3",
                                         value: "{stream.url}",
                                         oninput: move |e| {
@@ -415,10 +399,55 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                                             streams.set(current);
                                         },
                                     }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-2 text-xs font-medium bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 rounded-xl transition cursor-pointer disabled:opacity-40 inline-flex items-center gap-1 shrink-0",
+                                        disabled: !is_valid_http_url(stream.url.trim()),
+                                        title: "Test stream in player",
+                                        onclick: {
+                                            let test_url = stream.url.clone();
+                                            let test_name = name.read().clone();
+                                            move |_| {
+                                                let url = test_url.trim().to_string();
+                                                if !is_valid_http_url(&url) {
+                                                    return;
+                                                }
+                                                let preview_station = crate::utils::radio::RadioStation {
+                                                    event_id: String::new(),
+                                                    pubkey: String::new(),
+                                                    d_tag: format!("preview-{idx}"),
+                                                    coordinate: format!("31237:preview:stream-{idx}"),
+                                                    naddr: None,
+                                                    name: if test_name.trim().is_empty() {
+                                                        "Stream Preview".to_string()
+                                                    } else {
+                                                        format!("{} (Preview)", test_name.trim())
+                                                    },
+                                                    description: None,
+                                                    thumbnail: None,
+                                                    website: None,
+                                                    location: None,
+                                                    country_code: None,
+                                                    genres: Vec::new(),
+                                                    languages: Vec::new(),
+                                                    streams: vec![crate::utils::radio::RadioStream {
+                                                        url,
+                                                        format: crate::utils::radio::StreamFormat::Unknown,
+                                                        quality: crate::utils::radio::StreamQuality::default(),
+                                                        is_primary: true,
+                                                    }],
+                                                    created_at: crate::platform::timestamp::now_secs(),
+                                                };
+                                                crate::stores::music_player::play_radio_station(&preview_station, None);
+                                            }
+                                        },
+                                        icons::PlayIcon { class: "w-3.5 h-3.5" }
+                                        "Test"
+                                    }
                                     if streams.read().len() > 1 {
                                         button {
                                             r#type: "button",
-                                            class: "p-2 text-destructive hover:bg-destructive/10 rounded-lg transition",
+                                            class: "p-2 text-destructive hover:bg-destructive/10 rounded-xl transition cursor-pointer",
                                             onclick: move |_| {
                                                 let mut current = streams.read().clone();
                                                 current.remove(idx);
@@ -428,9 +457,9 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                                         }
                                     }
                                 }
-                                div { class: "flex gap-2 items-center",
+                                div { class: "flex flex-wrap gap-2.5 items-center",
                                     select {
-                                        class: "px-2 py-1.5 bg-background border border-border rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                        class: "px-2.5 py-1.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                                         value: "{stream.format}",
                                         onchange: move |e| {
                                             let mut current = streams.read().clone();
@@ -443,13 +472,11 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                                         option { value: "audio/mpeg", "MP3" }
                                         option { value: "audio/aac", "AAC" }
                                         option { value: "audio/ogg", "OGG" }
-                                        option { value: "application/vnd.apple.mpegurl",
-                                            "HLS"
-                                        }
+                                        option { value: "application/vnd.apple.mpegurl", "HLS" }
                                     }
                                     input {
                                         r#type: "number",
-                                        class: "w-20 px-2 py-1.5 bg-background border border-border rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                        class: "w-24 px-2.5 py-1.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                                         placeholder: "kbps",
                                         value: "{stream.bitrate}",
                                         oninput: move |e| {
@@ -460,10 +487,10 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                                             streams.set(current);
                                         },
                                     }
-                                    label { class: "flex items-center gap-1.5 text-sm cursor-pointer",
+                                    label { class: "flex items-center gap-1.5 text-sm cursor-pointer select-none",
                                         input {
                                             r#type: "checkbox",
-                                            class: "w-4 h-4",
+                                            class: "w-4 h-4 accent-blue-500",
                                             checked: stream.is_primary,
                                             onchange: move |e| {
                                                 let mut current = streams.read().clone();
@@ -481,23 +508,6 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                                     }
                                 }
                             }
-                        }
-                    }
-                    button {
-                        r#type: "submit",
-                        class: "w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed",
-                        disabled: *is_submitting.read()
-                            || *is_loading_edit.read()
-                            || *edit_unauthorized.read()
-                            || (is_edit && edit_d_tag.read().is_none()),
-                        if *is_loading_edit.read() {
-                            "Loading station..."
-                        } else if *is_submitting.read() {
-                            "Publishing..."
-                        } else if is_edit {
-                            "Save Station"
-                        } else {
-                            "Publish Station"
                         }
                     }
                 }
@@ -588,6 +598,10 @@ fn build_station_event_builder(
         tags.push(Tag::custom("location", vec![location]));
     }
     if !country_upper.is_empty() {
+        tags.push(Tag::custom(
+            "c",
+            vec![country_upper.clone(), "ISO 3166-1".to_string()],
+        ));
         tags.push(Tag::custom("country", vec![country_upper.clone()]));
         tags.push(Tag::custom("countryCode", vec![country_upper]));
     }

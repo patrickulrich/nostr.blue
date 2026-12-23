@@ -1,16 +1,21 @@
 //! Shop Checkout - Checkout flow with payment
+use crate::components::WalletRailPicker;
 use crate::routes::Route;
 use crate::services::lnurl;
+use crate::services::payments::coordinator::{
+    self, CoordinatorPayOutcome, PaymentTarget,
+};
 use crate::stores::auth_store;
 use crate::stores::nwc_store::{self, NwcPayOutcome};
 use crate::stores::profiles;
 use crate::stores::shop_store::{
-    calculate_item_total_sats, clear_cart, create_shop_order_with_proofs, fetch_shipping_options,
-    get_cart_count, set_cart_item_shipping, CART_ITEMS, CART_TOTAL_SATS,
+    calculate_item_total_sats, clear_cart, create_pay_later_order, create_shop_order_with_proofs,
+    fetch_shipping_options, get_cart_count, set_cart_item_shipping, CART_ITEMS, CART_TOTAL_SATS,
 };
 use crate::utils::format::{format_sats_with_separator, truncate_pubkey};
 use crate::utils::nip99::{CartItem, ShippingOption};
 use dioxus::prelude::*;
+use nostrblue_protocol::wallet_keys::rail_ids;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -183,12 +188,20 @@ async fn submit_paid_shop_order(
         .collect();
     let proof = all_preimages.join(",");
     let merchant_proofs = proofs_by_merchant(&payments);
+    let payment_medium = if payments
+        .iter()
+        .any(|p| p.preimage.as_deref().is_some_and(|s| s.starts_with("cashu")))
+    {
+        "cashu"
+    } else {
+        "lightning"
+    };
 
     match create_shop_order_with_proofs(
         items,
         shipping,
         None,
-        "lightning",
+        payment_medium,
         &proof,
         merchant_proofs,
     )
@@ -229,24 +242,46 @@ async fn submit_paid_shop_order(
 #[allow(clippy::too_many_arguments)]
 async fn process_merchant_payments(
     start_idx: usize,
+    chosen_rail: String,
     mut merchant_payments: Signal<Vec<MerchantPayment>>,
     mut current_merchant_idx: Signal<usize>,
     mut lightning_invoice: Signal<Option<String>>,
     mut show_invoice_qr: Signal<bool>,
     mut payment_processing: Signal<bool>,
     mut payment_error: Signal<Option<String>>,
-    order_id: Signal<Option<String>>,
-    order_warning: Signal<Option<String>>,
+    mut order_id: Signal<Option<String>>,
+    mut order_warning: Signal<Option<String>>,
     pending_order_retry: Signal<bool>,
-    step: Signal<CheckoutStep>,
+    mut step: Signal<CheckoutStep>,
     shipping_address: Signal<String>,
 ) {
     payment_processing.set(true);
     payment_error.set(None);
 
+    // Pay-Later / Request Invoice works even when a merchant has no lud16!
+    if chosen_rail == rail_ids::PAY_LATER {
+        let items: Vec<CartItem> = CART_ITEMS.read().clone();
+        let addr = shipping_address.peek().trim().to_string();
+        let shipping = (!addr.is_empty()).then_some(addr);
+        match create_pay_later_order(items, shipping, None, None).await {
+            Ok(id) => {
+                order_id.set(Some(id));
+                order_warning.set(None);
+                clear_cart();
+                step.set(CheckoutStep::Complete);
+            }
+            Err(e) => payment_error.set(Some(e)),
+        }
+        payment_processing.set(false);
+        return;
+    }
+
     let total_merchants = merchant_payments.peek().len();
     if total_merchants == 0 {
-        payment_error.set(Some("No merchants with Lightning addresses".to_string()));
+        payment_error.set(Some(
+            "No merchants with Lightning addresses. Choose Pay Later / Request Invoice instead."
+                .to_string(),
+        ));
         payment_processing.set(false);
         return;
     }
@@ -264,13 +299,52 @@ async fn process_merchant_payments(
         }
         current_merchant_idx.set(idx);
 
+        // Direct Cashu ecash (P2PK) path — settles with 0 Lightning routing fee.
+        #[cfg(feature = "cashu")]
+        if chosen_rail == rail_ids::CASHU_DIRECT {
+            let target = PaymentTarget {
+                amount_sats: current.amount_sats,
+                recipient_pubkey: Some(current.pubkey.clone()),
+                recipient_cashu_p2pk: Some(current.pubkey.clone()),
+                ..Default::default()
+            };
+            match coordinator::pay_via_rail(rail_ids::CASHU_DIRECT, &target, None).await {
+                CoordinatorPayOutcome::Paid { proof, .. } => {
+                    let mut updated = merchant_payments.peek().clone();
+                    if idx < updated.len() {
+                        updated[idx].paid = true;
+                        updated[idx].preimage = Some(proof);
+                        persist_merchant_receipt(&updated[idx]);
+                        merchant_payments.set(updated);
+                    }
+                    continue;
+                }
+                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                    payment_error.set(Some(reason));
+                    payment_processing.set(false);
+                    return;
+                }
+                CoordinatorPayOutcome::Failed { reason, .. } => {
+                    payment_error.set(Some(format!(
+                        "Direct Cashu payment to {} failed: {}",
+                        current.name, reason
+                    )));
+                    payment_processing.set(false);
+                    return;
+                }
+            }
+        }
+
         // Reuse an already-fetched invoice only if it still passes full BOLT11 validation
         // (mainnet, unexpired with safety margin, exact sat amount).
         let (invoice, payment_hash) = match current
             .invoice
             .as_deref()
-            .and_then(|inv| check_merchant_invoice(inv, current.amount_sats).ok().map(|h| (inv.to_string(), h)))
-        {
+            .and_then(|inv| {
+                check_merchant_invoice(inv, current.amount_sats)
+                    .ok()
+                    .map(|h| (inv.to_string(), h))
+            }) {
             Some(valid) => valid,
             None => {
                 log::info!(
@@ -323,7 +397,72 @@ async fn process_merchant_payments(
         }
         lightning_invoice.set(Some(invoice.clone()));
 
-        if nwc_store::is_connected() {
+        // Dispatch across user's chosen payment rail (Cashu Melt, WebLN, NWC, or QR/External).
+        #[cfg(feature = "cashu")]
+        if chosen_rail == rail_ids::CASHU_LIGHTNING {
+            let target = PaymentTarget {
+                amount_sats: current.amount_sats,
+                bolt11: Some(invoice.clone()),
+                recipient_pubkey: Some(current.pubkey.clone()),
+                ..Default::default()
+            };
+            match coordinator::pay_via_rail(rail_ids::CASHU_LIGHTNING, &target, None).await {
+                CoordinatorPayOutcome::Paid { proof, .. } => {
+                    let mut updated = merchant_payments.peek().clone();
+                    if idx < updated.len() {
+                        updated[idx].paid = true;
+                        updated[idx].preimage = Some(proof);
+                        persist_merchant_receipt(&updated[idx]);
+                        merchant_payments.set(updated);
+                    }
+                    continue;
+                }
+                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                    payment_error.set(Some(reason));
+                    show_invoice_qr.set(false);
+                    payment_processing.set(false);
+                    return;
+                }
+                CoordinatorPayOutcome::Failed { reason, .. } => {
+                    payment_error.set(Some(format!(
+                        "Cashu melt for {} failed: {}. Showing QR fallback.",
+                        current.name, reason
+                    )));
+                    show_invoice_qr.set(true);
+                    payment_processing.set(false);
+                    return;
+                }
+            }
+        }
+
+        if chosen_rail == rail_ids::WEBLN {
+            let target = PaymentTarget {
+                amount_sats: current.amount_sats,
+                bolt11: Some(invoice.clone()),
+                ..Default::default()
+            };
+            match coordinator::pay_via_rail(rail_ids::WEBLN, &target, None).await {
+                CoordinatorPayOutcome::Paid { proof, .. } => {
+                    let mut updated = merchant_payments.peek().clone();
+                    if idx < updated.len() {
+                        updated[idx].paid = true;
+                        updated[idx].preimage = Some(proof);
+                        persist_merchant_receipt(&updated[idx]);
+                        merchant_payments.set(updated);
+                    }
+                    continue;
+                }
+                CoordinatorPayOutcome::Ambiguous { reason, .. }
+                | CoordinatorPayOutcome::Failed { reason, .. } => {
+                    payment_error.set(Some(format!("WebLN declined ({reason}); showing QR fallback.")));
+                    show_invoice_qr.set(true);
+                    payment_processing.set(false);
+                    return;
+                }
+            }
+        }
+
+        if chosen_rail == rail_ids::NWC && nwc_store::is_connected() {
             match nwc_store::pay_invoice_verified(invoice.clone()).await {
                 NwcPayOutcome::Paid { preimage, .. } => {
                     log::info!("Paid merchant {}/{} via NWC", idx + 1, total_merchants);
@@ -368,11 +507,12 @@ async fn process_merchant_payments(
                     return;
                 }
             }
-        } else {
-            show_invoice_qr.set(true);
-            payment_processing.set(false);
-            return;
         }
+
+        // External QR / Copy / Wallet URI handoff
+        show_invoice_qr.set(true);
+        payment_processing.set(false);
+        return;
     }
 
     let all_paid = {
@@ -401,7 +541,8 @@ async fn process_merchant_payments(
 #[component]
 pub fn ShopCheckout() -> Element {
     let mut step = use_signal(|| CheckoutStep::Review);
-    let mut payment_method = use_signal(|| PaymentMethod::Lightning);
+    let payment_method = use_signal(|| PaymentMethod::Lightning);
+    let mut selected_rail = use_signal(|| None::<String>);
     let mut shipping_address = use_signal(String::new);
     let mut payment_processing = use_signal(|| false);
     let mut payment_error = use_signal(|| None::<String>);
@@ -418,10 +559,18 @@ pub fn ShopCheckout() -> Element {
     let mut multi_merchant_mode = use_signal(|| false);
     let mut profile_fetch_stamp = use_signal(|| 0u64);
 
+    // Ensure FX rates are hydrated on Checkout mount so fiat listings convert on every build.
+    use_effect(move || {
+        spawn(async move {
+            crate::services::btc_price::ensure_prices_fresh().await;
+        });
+    });
+
+    let _prices_tick = crate::services::btc_price::BTC_PRICES.read().len();
     let cart_items = CART_ITEMS.read();
     let total_sats = *CART_TOTAL_SATS.read();
     let item_count = get_cart_count();
-    let nwc_connected = nwc_store::is_connected();
+    let _nwc_connected = nwc_store::is_connected();
 
     // Reactively recompute merchant subtotals whenever CART_ITEMS changes
     // (including when shipping options are selected in ShippingStep), while
@@ -499,7 +648,9 @@ pub fn ShopCheckout() -> Element {
 
     let has_physical_items = cart_items
         .iter()
-        .any(|item| item.product.requires_shipping());
+        .any(|item| item.product.requires_shipping() && item.fulfillment_mode.as_deref() != Some("pickup"));
+    let has_disallowed_digital = !cfg!(feature = "direct_digital_payments")
+        && cart_items.iter().any(|item| item.product.format.is_digital());
     let total_formatted = format_sats_with_separator(total_sats);
 
     rsx! {
@@ -639,47 +790,51 @@ pub fn ShopCheckout() -> Element {
                         },
                         CheckoutStep::Payment => rsx! {
                             div { class: "space-y-6",
-                                h2 { class: "text-lg font-semibold", "Select Payment Method" }
-                                div { class: "space-y-3",
-                                    {
-                                        let lightning_available = *all_merchants_have_lightning.read() && pricing_error.read().is_none();
-                                        let merchants_missing = merchants_without_lightning.read().clone();
-                                        let is_selected = *payment_method.read() == PaymentMethod::Lightning;
-                                        rsx! {
-                                            button {
-                                                class: if is_selected { "w-full p-4 bg-card border-2 border-blue-500 rounded-lg text-left" } else if lightning_available { "w-full p-4 bg-card border border-border rounded-lg text-left hover:border-ring transition" } else { "w-full p-4 bg-card border border-border rounded-lg text-left opacity-60 cursor-not-allowed" },
-                                                disabled: !lightning_available,
-                                                onclick: move |_| {
-                                                    if lightning_available {
-                                                        payment_method.set(PaymentMethod::Lightning);
-                                                    }
-                                                },
-                                                div { class: "flex items-center gap-3",
-                                                    span { class: "text-2xl", "⚡" }
-                                                    div { class: "flex-1",
-                                                        p { class: "font-medium",
-                                                            "Pay with Lightning"
-                                                            if !lightning_available && !merchants_missing.is_empty() {
-                                                                span { class: "text-xs text-destructive ml-2", "(Not available)" }
-                                                            }
-                                                        }
-                                                        if !lightning_available && !merchants_missing.is_empty() {
-                                                            p { class: "text-sm text-amber-600",
-                                                                "Missing Lightning: {merchants_missing.join(\", \")}"
-                                                            }
-                                                        } else {
-                                                            p { class: "text-sm text-muted-foreground",
-                                                                if nwc_connected {
-                                                                    "NWC connected - auto-pay enabled"
-                                                                } else {
-                                                                    "Scan QR code to pay"
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    if is_selected {
-                                                        span { class: "text-blue-500", "✓" }
-                                                    }
+                                if has_disallowed_digital {
+                                    div { class: "rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-2 text-xs text-amber-800 dark:text-amber-300",
+                                        p { class: "font-semibold", "Digital items require direct seller coordination on this build" }
+                                        p { "Please remove digital items from your cart and use \"Message Seller\" on their listing page, or keep physical items in your cart to check out." }
+                                    }
+                                }
+                                {
+                                    let lightning_available = *all_merchants_have_lightning.read() && pricing_error.read().is_none();
+                                    let merchants_missing = merchants_without_lightning.read().clone();
+                                    let payments_snap = merchant_payments.read().clone();
+                                    let checkout_total: u64 = payments_snap.iter().map(|p| p.amount_sats).sum::<u64>().max(total_sats);
+                                    let first_merchant = payments_snap.first();
+                                    let target = PaymentTarget {
+                                        amount_sats: checkout_total,
+                                        recipient_pubkey: first_merchant.map(|m| m.pubkey.clone()),
+                                        recipient_lud16: lightning_available
+                                            .then(|| first_merchant.map(|m| m.lud16.clone()))
+                                            .flatten(),
+                                        recipient_cashu_p2pk: first_merchant
+                                            .filter(|m| {
+                                                matches!(
+                                                    crate::stores::shop_store::resolve_merchant_payment(&m.pubkey),
+                                                    crate::stores::shop_store::MerchantPaymentPreference::Ecash
+                                                )
+                                            })
+                                            .map(|m| m.pubkey.clone()),
+                                        allow_pay_later: true,
+                                        ..Default::default()
+                                    };
+                                    let rail_options = coordinator::evaluate_available_rails(&target);
+                                    let active_rail = selected_rail
+                                        .read()
+                                        .clone()
+                                        .filter(|id| rail_options.iter().any(|o| &o.rail_id == id))
+                                        .or_else(|| coordinator::default_selected_rail(&rail_options));
+                                    rsx! {
+                                        div { class: "space-y-3",
+                                            WalletRailPicker {
+                                                options: rail_options.clone(),
+                                                selected_rail: active_rail.clone(),
+                                                on_select: move |rid| selected_rail.set(Some(rid)),
+                                            }
+                                            if !lightning_available && !merchants_missing.is_empty() {
+                                                p { class: "text-xs text-amber-600 dark:text-amber-400",
+                                                    "Missing Lightning address for: {merchants_missing.join(\", \")}. You can still place a Pay Later / Request Invoice order."
                                                 }
                                             }
                                         }
@@ -767,8 +922,13 @@ pub fn ShopCheckout() -> Element {
                                                         }
                                                         show_invoice_qr.set(false);
                                                         lightning_invoice.set(None);
+                                                        let rail_for_next = selected_rail
+                                                            .peek()
+                                                            .clone()
+                                                            .unwrap_or_else(|| rail_ids::NWC.to_string());
                                                         spawn(process_merchant_payments(
                                                             idx + 1,
+                                                            rail_for_next,
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
@@ -866,8 +1026,13 @@ pub fn ShopCheckout() -> Element {
                                                     },
                                                     on_resume_payments: move |_| {
                                                         payment_error.set(None);
+                                                        let rail_for_resume = selected_rail
+                                                            .peek()
+                                                            .clone()
+                                                            .unwrap_or_else(|| rail_ids::NWC.to_string());
                                                         spawn(process_merchant_payments(
                                                             next_unpaid_idx,
+                                                            rail_for_resume,
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
@@ -894,11 +1059,10 @@ pub fn ShopCheckout() -> Element {
                                                 }
                                             }
                                         } else {
-                                            let method = *payment_method.read();
+                                            let _method = *payment_method.read();
                                             let lightning_ready = *all_merchants_have_lightning.read()
                                                 && pricing_error.read().is_none()
                                                 && !payments.is_empty();
-                                            let can_pay = method == PaymentMethod::Lightning && lightning_ready;
                                             let checkout_total: u64 = payments
                                                 .iter()
                                                 .map(|p| p.amount_sats)
@@ -908,15 +1072,48 @@ pub fn ShopCheckout() -> Element {
                                             } else {
                                                 total_formatted.clone()
                                             };
+                                            let target_eval = PaymentTarget {
+                                                amount_sats: checkout_total.max(total_sats),
+                                                recipient_lud16: lightning_ready
+                                                    .then(|| payments.first().map(|m| m.lud16.clone()))
+                                                    .flatten(),
+                                                recipient_pubkey: payments.first().map(|m| m.pubkey.clone()),
+                                                recipient_cashu_p2pk: payments
+                                                    .first()
+                                                    .filter(|m| {
+                                                        matches!(
+                                                            crate::stores::shop_store::resolve_merchant_payment(&m.pubkey),
+                                                            crate::stores::shop_store::MerchantPaymentPreference::Ecash
+                                                        )
+                                                    })
+                                                    .map(|m| m.pubkey.clone()),
+                                                allow_pay_later: true,
+                                                ..Default::default()
+                                            };
+                                            let opts_eval = coordinator::evaluate_available_rails(&target_eval);
+                                            let effective_rail = selected_rail
+                                                .read()
+                                                .clone()
+                                                .filter(|id| opts_eval.iter().any(|o| &o.rail_id == id))
+                                                .or_else(|| coordinator::default_selected_rail(&opts_eval))
+                                                .unwrap_or_else(|| rail_ids::PAY_LATER.to_string());
+                                            let is_pay_later = effective_rail == rail_ids::PAY_LATER;
+                                            let can_pay = !has_disallowed_digital
+                                                && (is_pay_later || lightning_ready || effective_rail == rail_ids::CASHU_DIRECT);
+                                            let rail_label = nostrblue_protocol::wallet_keys::find_rail_spec(&effective_rail)
+                                                .map(|s| s.short_label)
+                                                .unwrap_or("Pay Later");
+                                            let rail_for_click = effective_rail.clone();
                                             rsx! {
                                                 button {
-                                                    class: "w-full py-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50",
+                                                    class: "w-full py-4 bg-primary hover:bg-primary/90 text-primary-foreground rounded-xl font-semibold transition disabled:opacity-50 cursor-pointer",
                                                     disabled: !can_pay || processing,
                                                     onclick: move |_| {
                                                         payment_error.set(None);
                                                         order_warning.set(None);
                                                         spawn(process_merchant_payments(
                                                             0,
+                                                            rail_for_click.clone(),
                                                             merchant_payments,
                                                             current_merchant_idx,
                                                             lightning_invoice,
@@ -932,8 +1129,10 @@ pub fn ShopCheckout() -> Element {
                                                     },
                                                     if processing {
                                                         "Processing..."
+                                                    } else if is_pay_later {
+                                                        "Place Pay-Later Order ({display_total} sats)"
                                                     } else {
-                                                        "Pay ⚡{display_total} sats"
+                                                        "Pay {display_total} sats via {rail_label}"
                                                     }
                                                 }
                                             }
@@ -1659,16 +1858,25 @@ mod tests {
                 product: sample_product("merchant-a", "item1", 10_000.0, "sats"),
                 quantity: 2,
                 selected_shipping: None,
+                event_market_coord: None,
+                event_occurrence_coord: None,
+                fulfillment_mode: None,
             },
             CartItem {
                 product: sample_product("merchant-b", "item2", 0.001, "BTC"),
                 quantity: 1,
                 selected_shipping: Some(shipping_naddr),
+                event_market_coord: None,
+                event_occurrence_coord: None,
+                fulfillment_mode: None,
             },
             CartItem {
                 product: sample_product("merchant-c", "item3", 5_000.0, "sat"),
                 quantity: 3,
                 selected_shipping: None,
+                event_market_coord: None,
+                event_occurrence_coord: None,
+                fulfillment_mode: None,
             },
         ];
 
@@ -1688,6 +1896,9 @@ mod tests {
             product: sample_product("merchant-zero", "free", 0.0, "sats"),
             quantity: 1,
             selected_shipping: None,
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            fulfillment_mode: None,
         }];
         assert!(group_items_by_merchant(&zero_item).is_err());
 
@@ -1695,6 +1906,9 @@ mod tests {
             product: sample_product("merchant-ship", "p1", 1_000.0, "sats"),
             quantity: 1,
             selected_shipping: Some("30406:merchant-ship:unloaded-shipping".to_string()),
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            fulfillment_mode: None,
         }];
         assert!(group_items_by_merchant(&missing_shipping).is_err());
     }

@@ -19,7 +19,7 @@ For the `onchain` method, the wallet includes the following specific `PostMintQu
 }
 ```
 
-> **Note:** A [NUT-20][20] `pubkey` is required in this NUT and the mint **MUST NOT** issue a mint quote if one is not included.
+`pubkey` is the quote lock key ([NUT-20][20]). The mint **MUST NOT** issue a mint quote without one.
 
 The mint responds with a `PostMintQuoteOnchainResponse`:
 
@@ -49,6 +49,87 @@ Where:
 
 If `expiry` is not `null`, the wallet **SHOULD NOT** send payments to the request after `expiry`. Mints **MUST** keep monitoring transactions they detected before `expiry` until the transaction reaches the required number of confirmations or is evicted or replaced. Payments first detected by the mint after `expiry` **MUST NOT** increase `amount_paid`.
 
+### Example
+
+**Request** with curl:
+
+```bash
+curl -X POST http://localhost:3338/v1/mint/quote/onchain -d \
+'{"unit": "sat", "pubkey": "0292905560a6a511a13e383ee27e220aeffc85b7a7bc293e6935b1d3678d209812"}' \
+-H "Content-Type: application/json"
+```
+
+**Response**:
+
+```json
+{
+  "quote": "quote-mint-0004",
+  "request": "bc1q...",
+  "unit": "sat",
+  "method": "onchain",
+  "expiry": 1701704757,
+  "pubkey": "0292905560a6a511a13e383ee27e220aeffc85b7a7bc293e6935b1d3678d209812",
+  "amount_paid": 0,
+  "amount_issued": 0,
+  "updated_at": 1701704657
+}
+```
+
+Check mint quote:
+
+```bash
+curl -X GET http://localhost:3338/v1/mint/quote/onchain/quote-mint-0004
+```
+
+### Minting Tokens
+
+The quote accounting will only update to show `amount_paid` once a Bitcoin transaction has reached the minimum number of confirmations specified in the mint's settings.
+
+If the `onchain` mint method has a `min_amount` setting, each UTXO paid to the quote address is evaluated independently against `min_amount`. UTXOs with an amount less than `min_amount` **MUST NOT** increase `amount_paid` and **MUST NOT** count towards the mintable balance for the quote. Multiple UTXOs below `min_amount` **MUST NOT** be aggregated to reach `min_amount`.
+
+For the `onchain` method, the wallet includes the following specific `PostMintOnchainRequest` data:
+
+```json
+{
+  "quote": <str>,
+  "outputs": <Array[BlindedMessage]>,
+  "signature": <str>
+}
+```
+
+The wallet **MUST** include the quote's [NUT-20][20] `signature` in the mint request.
+
+Minting 4 sat of the quote with `amount_paid` 8, 3 sat having been issued already (the [partial mint vector](tests/00-tests.md#transaction-transcripts)):
+
+```bash
+curl -X POST https://mint.host:3338/v1/mint/onchain -H "Content-Type: application/json" -d \
+'{
+  "quote": "quote-mint-0004",
+  "outputs": [
+    {
+      "amount": 4,
+      "id": "022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701",
+      "B_": "b42a0bcc39598db1dca617aeea6bc367f2566636826dc961a54faae15b3b8d10afc1cb0206e70ab3b0e12c2b9478cd55"
+    }
+  ],
+  "signature": "c6709751b0d3c14fef333326f4cd9d45c7af327ea4659a7b4637e92d9a82b0f6c25a4bce9e99385f40f39ea6fe26af9ba07bfaf2c378f2f47a1eb2d474a0a7a6"
+}'
+```
+
+Response:
+
+```json
+{
+  "signatures": [
+    {
+      "id": "022546ab0a2dee9f79510f4e20a4e3d9e894a97361047c594902573a7e64f9d701",
+      "amount": 4,
+      "C_": "98a471f36a34323f96a1b5783bd98829f9fc69687a9c4f6774c23d89b8f0f2c93e8510992c7942e1980746138c90ae26"
+    }
+  ]
+}
+```
+
 ## Multiple Deposits
 
 Onchain addresses can receive multiple payments, allowing the wallet to mint multiple times for one quote. The wallet can call the check onchain endpoint, where the mint will return the `PostMintQuoteOnchainResponse` including `amount_paid` and `amount_issued`. The difference between these values represents how much the wallet can mint by calling the mint endpoint. Wallets **MAY** mint any amount up to this available difference; in particular, they can mint less than the amount mintable. Mints **MUST** accept mint requests whose total output amount is less than or equal to (`amount_paid` - `amount_issued`).
@@ -60,6 +141,20 @@ Only eligible UTXOs increase `amount_paid`. If a quote receives both eligible an
 A `confirmations` option **SHOULD** be set to indicate the minimum depth in the blockchain for a transaction to be considered confirmed.
 
 For the `onchain` mint method, `min_amount` indicates both the minimum mint operation amount and the minimum amount of an individual UTXO that the mint will credit to `amount_paid`. Wallets **SHOULD NOT** send onchain payments below `min_amount` to a quote address.
+
+### Example `MintMethodSetting`
+
+```json
+{
+  "method": "onchain",
+  "unit": <str>,
+  "min_amount": <int|null>,
+  "max_amount": <int|null>,
+  "options": {
+    "confirmations": <int>
+  }
+}
+```
 
 ## Melt Quote
 
@@ -134,6 +229,168 @@ For the `onchain` method, the wallet includes the following specific `PostMeltOn
 Where `fee_index` is the selected fee of the quote's `fee_options`. The mint **MUST** reject a melt request with a `fee_index` that was not returned in the quote. Once `selected_fee_index` is set, the mint **MUST NOT** execute the quote again with a different `fee_index` value.
 
 If the `outputs` field is included and the mint does not claim the full `selected_fee_reserve` as the actual fee, the mint will respond with a `change` field containing blind signatures for the unclaimed amount (see [NUT-08][08]). The `change` field is omitted if there are no blind signatures to return. Note that because onchain transactions may be batched or have unpredictable costs, the mint is entitled to claim the full `selected_fee_reserve` as the actual fee.
+
+```json
+{
+  "quote": <str>,
+  "amount": <int>,
+  "unit": <str_enum[UNIT]>,
+  "method": "onchain",
+  "state": <str_enum[STATE]>,
+  "expiry": <int>,
+  "request": <str>,
+  "fee_options": [
+    {
+      "fee_index": <int>,
+      "fee_reserve": <int>,
+      "estimated_blocks": <int>
+    }
+  ],
+  "selected_fee_index": <int>,
+  "outpoint": <str|null>,
+  "change": <Array[BlindSignature]> // Optional; present if outputs were included and there's change
+}
+```
+
+### Example
+
+**Melt quote request**:
+
+```bash
+curl -X POST https://mint.host:3338/v1/melt/quote/onchain -d \
+'{"request": "bc1q...", "unit": "sat", "amount": 100000}'
+```
+
+**Melt quote response**:
+
+```json
+{
+  "quote": "019e6d5a-2347-7000-83ad-72a9a83f3105",
+  "amount": 100000,
+  "unit": "sat",
+  "method": "onchain",
+  "state": "UNPAID",
+  "expiry": 1701704757,
+  "request": "bc1q...",
+  "fee_options": [
+    {
+      "fee_index": 0,
+      "fee_reserve": 5000,
+      "estimated_blocks": 1
+    },
+    {
+      "fee_index": 1,
+      "fee_reserve": 2000,
+      "estimated_blocks": 6
+    },
+    {
+      "fee_index": 2,
+      "fee_reserve": 800,
+      "estimated_blocks": 144
+    }
+  ],
+  "selected_fee_index": null,
+  "outpoint": null
+}
+```
+
+Check quote state:
+
+```bash
+curl -X GET http://localhost:3338/v1/melt/quote/onchain/019e6d5a-2347-7000-83ad-72a9a83f3105
+```
+
+**Melt request**, with blank `outputs` for change ([NUT-08][08]):
+
+```bash
+curl -X POST https://mint.host:3338/v1/melt/onchain -d \
+'{
+  "quote": "019e6d5a-2347-7000-83ad-72a9a83f3105",
+  "fee_index": 1,
+  "inputs": [...],
+  "outputs": [...]
+}'
+```
+
+**Pending melt response**:
+
+```json
+{
+  "quote": "019e6d5a-2347-7000-83ad-72a9a83f3105",
+  "amount": 100000,
+  "unit": "sat",
+  "method": "onchain",
+  "state": "PENDING",
+  "expiry": 1701704757,
+  "request": "bc1q...",
+  "fee_options": [
+    {
+      "fee_index": 0,
+      "fee_reserve": 5000,
+      "estimated_blocks": 1
+    },
+    {
+      "fee_index": 1,
+      "fee_reserve": 2000,
+      "estimated_blocks": 6
+    },
+    {
+      "fee_index": 2,
+      "fee_reserve": 800,
+      "estimated_blocks": 144
+    }
+  ],
+  "selected_fee_index": 1,
+  "outpoint": null
+}
+```
+
+The wallet selects one of the returned `fee_options` by including that option's `fee_index` value in the melt request. Once the quote is executed, quote state checks return the same response shape with `selected_fee_index` set to the selected value and `outpoint` set once the transaction has been broadcast.
+
+**Paid quote state response**:
+
+```json
+{
+  "quote": "019e6d5a-2347-7000-83ad-72a9a83f3105",
+  "amount": 100000,
+  "unit": "sat",
+  "method": "onchain",
+  "state": "PAID",
+  "expiry": 1701704757,
+  "request": "bc1q...",
+  "fee_options": [
+    {
+      "fee_index": 0,
+      "fee_reserve": 5000,
+      "estimated_blocks": 1
+    },
+    {
+      "fee_index": 1,
+      "fee_reserve": 2000,
+      "estimated_blocks": 6
+    },
+    {
+      "fee_index": 2,
+      "fee_reserve": 800,
+      "estimated_blocks": 144
+    }
+  ],
+  "selected_fee_index": 1,
+  "outpoint": "4d5e6f...:0",
+  "change": [...]
+}
+```
+
+### Example `MeltMethodSetting`
+
+```json
+{
+  "method": "onchain",
+  "unit": <str>,
+  "min_amount": <int|null>,
+  "max_amount": <int|null>
+}
+```
 
 [02]: 02.md
 [04]: 04.md

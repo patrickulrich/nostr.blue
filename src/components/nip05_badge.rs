@@ -1,14 +1,23 @@
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, XCircleIcon};
 use crate::services::nip05::{self, Nip05Status};
+use crate::utils::format::format_nip05_display;
 use dioxus::prelude::*;
+use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct Nip05BadgeProps {
     pub pubkey: String,
     pub nip05: String,
+    /// Render the formatted NIP-05 identifier (`_@domain` → `domain`) directly
+    /// beside the verification status icon. Enabled by default for profile headers.
+    #[props(default = true)]
+    pub show_address: bool,
 }
 
 #[component]
 pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
+    let toast = consume_toast();
     use_effect(use_reactive(
         (&props.pubkey, &props.nip05),
         move |(pubkey, nip05)| {
@@ -18,44 +27,44 @@ pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
         },
     ));
 
+    let display = format_nip05_display(&props.nip05);
     let s = nip05::get_nip05_status_tracked(&props.pubkey, &props.nip05);
+    let show_address = props.show_address;
+
     match s {
-        Nip05Status::Verified => rsx! {
-            span {
-                class: "inline-flex items-center gap-1 text-green-500",
-                title: "NIP-05 verified",
-                svg {
-                    "aria-hidden": "true",
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                    polyline { points: "22 4 12 14.01 9 11.01" }
+        Nip05Status::Verified => {
+            let copy_value = display.clone();
+            rsx! {
+                button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 hover:underline transition max-w-full cursor-pointer",
+                    title: "Verified NIP-05 ({display}) — click to copy",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
+                        let val = copy_value.clone();
+                        spawn(async move {
+                            if crate::platform::clipboard::copy_to_clipboard(&val).await.is_ok() {
+                                toast.success(
+                                    format!("Copied {val}"),
+                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                );
+                            }
+                        });
+                    },
+                    CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    if show_address {
+                        span { class: "text-sm font-medium truncate", "{display}" }
+                    }
                 }
             }
-        },
+        }
         Nip05Status::Impersonator => rsx! {
             span {
-                class: "inline-flex items-center gap-1 text-red-500",
-                title: "NIP-05 verification failed: pubkey mismatch",
-                svg {
-                    "aria-hidden": "true",
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line { x1: "15", y1: "9", x2: "9", y2: "15" }
-                    line { x1: "9", y1: "9", x2: "15", y2: "15" }
+                class: "inline-flex items-center gap-1 text-destructive max-w-full",
+                title: "NIP-05 verification failed: pubkey mismatch for {display}",
+                XCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                if show_address {
+                    span { class: "text-sm line-through truncate", "{display}" }
                 }
             }
         },
@@ -63,35 +72,41 @@ pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
             let pk = props.pubkey.clone();
             let nip = props.nip05.clone();
             rsx! {
-                span {
-                    class: "inline-flex items-center gap-1 text-orange-500 cursor-pointer",
-                    title: "NIP-05 verification failed. Click to retry.",
-                    onclick: move |_| {
+                button {
+                    r#type: "button",
+                    class: "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 hover:underline cursor-pointer max-w-full",
+                    title: "NIP-05 verification failed for {display}. Click to retry.",
+                    onclick: move |e: MouseEvent| {
+                        e.stop_propagation();
                         nip05::retry_nip05(&pk, &nip);
                     },
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" }
-                        line { x1: "12", y1: "9", x2: "12", y2: "13" }
-                        line { x1: "12", y1: "17", x2: "12.01", y2: "17" }
+                    AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    if show_address {
+                        span { class: "text-sm truncate", "{display}" }
                     }
                 }
             }
         }
         Nip05Status::Verifying => rsx! {
             span {
-                class: "inline-flex items-center",
-                span { class: "inline-block w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin text-muted-foreground" }
+                class: "inline-flex items-center gap-1.5 text-muted-foreground max-w-full",
+                title: "Verifying {display}…",
+                span { class: "inline-block w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin shrink-0" }
+                if show_address {
+                    span { class: "text-sm truncate", "{display}" }
+                }
             }
         },
-        Nip05Status::Unknown => rsx! {},
+        Nip05Status::Unknown => {
+            if show_address {
+                rsx! {
+                    span { class: "inline-flex items-center gap-1 text-sm text-muted-foreground truncate max-w-full",
+                        "{display}"
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
     }
 }

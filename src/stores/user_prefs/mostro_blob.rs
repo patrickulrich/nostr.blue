@@ -96,7 +96,8 @@ impl MostroPrefsBlob {
     }
 
     /// Merge `remote` into `local` for trades: union by `order_id`,
-    /// keeping the newer `updated_at` per trade.
+    /// enforcing status monotonicity (`trade_store::apply_status`) so an older
+    /// or lagging relay blob can never regress a newer local trade status.
     pub fn merge_trades(local: &[Trade], remote: &[Trade]) -> Vec<Trade> {
         use std::collections::HashMap;
         let mut by_order: HashMap<String, Trade> = HashMap::new();
@@ -110,7 +111,34 @@ impl MostroPrefsBlob {
             match by_order.get(&key) {
                 Some(existing) => {
                     if t.updated_at >= existing.updated_at {
-                        by_order.insert(key, t.clone());
+                        let transition_allowed = crate::stores::mostro::trade_store::is_status_transition_allowed_for_role(
+                            existing.role,
+                            &existing.status,
+                            &t.status,
+                        );
+                        let mut merged = t.clone();
+                        if !transition_allowed {
+                            merged.status = existing.status;
+                            if merged.terminal_at.is_none() {
+                                merged.terminal_at = existing.terminal_at;
+                            }
+                        } else if merged.status.is_terminal() && merged.terminal_at.is_none() {
+                            merged.terminal_at = existing.terminal_at;
+                        }
+                        merged.updated_at = existing.updated_at.max(t.updated_at);
+                        if merged.my_trade_pubkey.is_none() && existing.my_trade_pubkey.is_some() {
+                            merged.my_trade_pubkey = existing.my_trade_pubkey.clone();
+                        }
+                        if merged.scruple_receive_address.is_none()
+                            && existing.scruple_receive_address.is_some()
+                        {
+                            merged.scruple_receive_address =
+                                existing.scruple_receive_address.clone();
+                        }
+                        if merged.scruple_txid.is_none() && existing.scruple_txid.is_some() {
+                            merged.scruple_txid = existing.scruple_txid.clone();
+                        }
+                        by_order.insert(key, merged);
                     }
                 }
                 None => {
@@ -191,8 +219,12 @@ impl PrefsBlob for MostroPrefsBlob {
                 let role = entry.role;
                 let idx = entry.trade_index;
                 if let Some(existing) = local.iter_mut().find(|e| {
-                    (idx.is_some() && e.trade_index == idx && e.role == role)
-                        || (e.order_id == entry.order_id && e.role == role)
+                    let same_daemon = e.daemon_pubkey.is_empty()
+                        || entry.daemon_pubkey.is_empty()
+                        || e.daemon_pubkey.eq_ignore_ascii_case(&entry.daemon_pubkey);
+                    same_daemon
+                        && ((idx.is_some() && e.trade_index == idx && e.role == role)
+                            || (e.order_id == entry.order_id && e.role == role))
                 }) {
                     // Keep the confirmed/UUID'd version if either side has it.
                     if entry.confirmed && !existing.confirmed {

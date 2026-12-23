@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::stores::social::reactions_store::PreferredReaction;
 #[cfg(feature = "ai_chat")]
 use crate::stores::ui::ai_provider_store::AiProviderState;
+use crate::stores::ui::create_menu_store::CreateMenuPreferencesData;
 use crate::stores::ui::settings_store::AppSettings;
-use crate::stores::ui::sidebar_store::SidebarPreferencesData;
+use crate::stores::ui::sidebar_store::{
+    FastPassPreferencesData, SidebarItem, SidebarPreferencesData,
+};
 use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
 use crate::stores::user_prefs::save::{Queue, SaveQueue};
@@ -24,17 +27,42 @@ pub type AiCredentialsField = AiProviderState;
 #[cfg(not(feature = "ai_chat"))]
 pub type AiCredentialsField = serde_json::Value;
 
+/// Wire-compatible weather preferences payload (non-GPS saved cities + unit
+/// settings). Full builds deserialize directly into `WeatherPrefsData`; lean
+/// builds without `feature = "weather"` retain the raw JSON so cross-device
+/// preference saves never clobber saved cities.
+#[cfg(feature = "weather")]
+pub type WeatherPrefsField = nostrblue_weather::WeatherPrefsData;
+#[cfg(not(feature = "weather"))]
+pub type WeatherPrefsField = serde_json::Value;
+
+/// Wire-compatible `/code` vertical preferences (git display name, default branch,
+/// tab size, line wrap, notification toggles). Lean builds retain raw JSON so
+/// saving `UserPrefsBlob` never clobbers preferences authored on a full build.
+#[cfg(feature = "code_hosting")]
+pub type CodePrefsField = crate::stores::content::code_store::CodePrefsData;
+#[cfg(not(feature = "code_hosting"))]
+pub type CodePrefsField = serde_json::Value;
+
 /// Carries forward preference fields belonging to verticals disabled at compile
-/// time (`ai_chat` / `mostro`) so saving `UserPrefsBlob` from a lean build
-/// never erases data authored on a full build. Cleared on logout.
+/// time (`ai_chat` / `mostro` / `weather`) so saving `UserPrefsBlob` from a lean
+/// build never erases data authored on a full build. Cleared on logout.
 #[derive(Default)]
 struct PreservedDisabledFields {
     #[cfg(not(feature = "ai_chat"))]
     ai_credentials: Option<serde_json::Value>,
+    #[cfg(not(feature = "weather"))]
+    weather: Option<serde_json::Value>,
+    #[cfg(not(feature = "code_hosting"))]
+    code_prefs: Option<serde_json::Value>,
     #[cfg(not(feature = "mostro"))]
     p2p_terms_accepted: Option<u32>,
     #[cfg(not(feature = "mostro"))]
     mostro_mnemonic: Option<String>,
+    /// Sidebar items compiled out in lean / Play Store builds (e.g. `Wallet`
+    /// without `cashu`, `Mostro` without `mostro`) retained so saving from a
+    /// lean build never erases slots authored on a full build.
+    disabled_sidebar_items: Vec<SidebarItem>,
 }
 
 static PRESERVED_DISABLED_FIELDS: LazyLock<Mutex<PreservedDisabledFields>> =
@@ -77,6 +105,16 @@ pub struct UserPrefsBlob {
     /// Sidebar layout preferences (item order + page size).
     #[serde(default)]
     pub sidebar: SidebarPreferencesData,
+
+    /// Customizable Fast Pass quick-access shelf (6 or 8 buttons shown below
+    /// Search and above Media & Live in the All-Apps directory & drawer).
+    #[serde(default)]
+    pub fast_pass: FastPassPreferencesData,
+
+    /// Global `+` create launcher preferences (6 primary arc slots, curated
+    /// `More` sub-menu, and context-aware keystone toggle).
+    #[serde(default)]
+    pub create_menu: CreateMenuPreferencesData,
 
     /// Preferred quick-reaction emojis.
     #[serde(default)]
@@ -134,6 +172,32 @@ pub struct UserPrefsBlob {
     /// [`PrefsBlob::apply`] when localStorage lacks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mostro_mnemonic: Option<String>,
+
+    /// Saved weather cities (excluding device-local GPS) and unit preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather: Option<WeatherPrefsField>,
+
+    /// Code vertical preferences (git identity, default branch, viewer & notification prefs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_prefs: Option<CodePrefsField>,
+
+    /// NIP-29 Groups preferences (muted groups + By-Relay vs Flat view mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_prefs: Option<crate::stores::social::group_store::GroupsPrefsData>,
+
+    /// Personal weekly fitness goals (encrypted via NIP-44 to self).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitness_goals: Option<nostrblue_protocol::fitness_insights::FitnessGoals>,
+
+    /// Blossom upload optimization, BUD-05 trusted processor, local cache, and
+    /// `/blossom` gallery preferences (encrypted via NIP-44 to self).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blossom_prefs: Option<crate::stores::media::blossom_store::BlossomPrefsData>,
+
+    /// NIP-5A / NIP-5D pinned sites & napplets, per-site capability grants,
+    /// and offline blob cache settings (encrypted via NIP-44 to self).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsite_prefs: Option<crate::stores::nsite::NsitePrefsData>,
 }
 
 fn default_version() -> u32 {
@@ -150,6 +214,8 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("version", &self.version)
             .field("settings", &self.settings)
             .field("sidebar", &self.sidebar)
+            .field("fast_pass", &self.fast_pass)
+            .field("create_menu", &self.create_menu)
             .field("reactions_len", &self.reactions.len())
             .field("ai_credentials", &"<redacted>")
             .field("notifications_checked_at", &self.notifications_checked_at)
@@ -170,6 +236,12 @@ impl std::fmt::Debug for UserPrefsBlob {
                 "mostro_mnemonic",
                 &self.mostro_mnemonic.as_ref().map(|_| "<redacted>"),
             )
+            .field("weather_present", &self.weather.is_some())
+            .field("code_prefs_present", &self.code_prefs.is_some())
+            .field("groups_prefs_present", &self.groups_prefs.is_some())
+            .field("fitness_goals_present", &self.fitness_goals.is_some())
+            .field("blossom_prefs_present", &self.blossom_prefs.is_some())
+            .field("nsite_prefs_present", &self.nsite_prefs.is_some())
             .finish()
     }
 }
@@ -180,6 +252,8 @@ impl Default for UserPrefsBlob {
             version: default_version(),
             settings: AppSettings::default(),
             sidebar: SidebarPreferencesData::default(),
+            fast_pass: FastPassPreferencesData::default(),
+            create_menu: CreateMenuPreferencesData::default(),
             reactions: Vec::new(),
             ai_credentials: AiCredentialsField::default(),
             notifications_checked_at: 0,
@@ -191,6 +265,12 @@ impl Default for UserPrefsBlob {
             legacy_cashu_seeds: Vec::new(),
             funds_schema_version: default_funds_schema_version(),
             mostro_mnemonic: None,
+            weather: None,
+            code_prefs: None,
+            groups_prefs: None,
+            fitness_goals: None,
+            blossom_prefs: None,
+            nsite_prefs: None,
         }
     }
 }
@@ -231,6 +311,24 @@ impl UserPrefsBlob {
                 merged.legacy_cashu_seeds.push(seed.clone());
             }
         }
+        if merged.weather.is_none() {
+            merged.weather = local.weather.clone();
+        }
+        if merged.code_prefs.is_none() {
+            merged.code_prefs = local.code_prefs.clone();
+        }
+        if merged.groups_prefs.is_none() {
+            merged.groups_prefs = local.groups_prefs.clone();
+        }
+        if merged.fitness_goals.is_none() {
+            merged.fitness_goals = local.fitness_goals.clone();
+        }
+        if merged.blossom_prefs.is_none() {
+            merged.blossom_prefs = local.blossom_prefs.clone();
+        }
+        if merged.nsite_prefs.is_none() {
+            merged.nsite_prefs = local.nsite_prefs.clone();
+        }
         merged
     }
 }
@@ -246,11 +344,29 @@ impl PrefsBlob for UserPrefsBlob {
         let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
         // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
         settings.proxy_url = None;
+        let mut sidebar_items_order = crate::stores::sidebar_store::SIDEBAR_ITEMS.read().clone();
+        // Re-attach any compile-disabled sidebar items preserved from an
+        // authoritative remote blob so Play Store / lean builds never erase
+        // slots authored on a full build.
+        {
+            let preserved = PRESERVED_DISABLED_FIELDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &disabled_item in &preserved.disabled_sidebar_items {
+                if !sidebar_items_order.contains(&disabled_item) {
+                    sidebar_items_order.push(disabled_item);
+                }
+            }
+        }
         let sidebar = SidebarPreferencesData {
-            items_order: crate::stores::sidebar_store::SIDEBAR_ITEMS.read().clone(),
+            items_order: sidebar_items_order,
             items_per_page: *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.read(),
             version: SIDEBAR_SCHEMA_VERSION,
         };
+        let fast_pass = crate::stores::sidebar_store::FAST_PASS_PREFS.read().clone();
+        let create_menu = crate::stores::create_menu_store::CREATE_MENU_PREFS
+            .read()
+            .clone();
         let reactions = crate::stores::reactions_store::PREFERRED_REACTIONS.read().clone();
         let notifications_checked_at =
             *crate::stores::ui::notifications::NOTIFICATIONS_CHECKED_AT.read() as u64;
@@ -281,6 +397,8 @@ impl PrefsBlob for UserPrefsBlob {
             version: 1,
             settings,
             sidebar,
+            fast_pass,
+            create_menu,
             reactions,
             ai_credentials: snapshot_ai_state(),
             notifications_checked_at,
@@ -292,6 +410,12 @@ impl PrefsBlob for UserPrefsBlob {
             legacy_cashu_seeds,
             funds_schema_version,
             mostro_mnemonic,
+            weather: snapshot_weather_prefs(),
+            code_prefs: snapshot_code_prefs(),
+            groups_prefs: crate::stores::social::group_store::snapshot_groups_prefs(),
+            fitness_goals: crate::stores::fitness_store::snapshot_fitness_goals(),
+            blossom_prefs: crate::stores::media::blossom_store::snapshot_blossom_prefs(),
+            nsite_prefs: crate::stores::nsite::snapshot_nsite_prefs(),
         }
     }
 
@@ -322,11 +446,29 @@ impl PrefsBlob for UserPrefsBlob {
         let _ = crate::platform::storage::set("nostr_blue_settings", &settings);
         crate::stores::settings_store::apply_settings_granular(&settings);
 
-        // Sidebar.
+        // Sidebar — preserve compile-disabled variants before migration strips
+        // hidden entries from the active UI signal, and keep legacy local cache fresh.
         let sidebar = self.sidebar.clone();
+        if !matches!(source, BlobSource::Cache) {
+            let disabled: Vec<SidebarItem> = sidebar
+                .items_order
+                .iter()
+                .copied()
+                .filter(|item| !item.is_feature_enabled())
+                .collect();
+            PRESERVED_DISABLED_FIELDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disabled_sidebar_items = disabled;
+        }
         let sidebar_migrated = sidebar.migrate_to_v2();
+        crate::stores::sidebar_store::cache_sidebar(&sidebar_migrated);
         *crate::stores::sidebar_store::SIDEBAR_ITEMS.write() = sidebar_migrated.items_order;
         *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = sidebar_migrated.items_per_page;
+
+        // Fast Pass & global `+` Create Menu.
+        *crate::stores::sidebar_store::FAST_PASS_PREFS.write() = self.fast_pass.clone();
+        *crate::stores::create_menu_store::CREATE_MENU_PREFS.write() = self.create_menu.clone();
 
         // Reactions.
         if !self.reactions.is_empty() {
@@ -456,6 +598,56 @@ impl PrefsBlob for UserPrefsBlob {
                 .ai_credentials = Some(self.ai_credentials.clone());
         }
 
+        // Weather saved cities & unit preferences (device GPS stays local).
+        if let Some(ref remote_weather) = self.weather {
+            #[cfg(feature = "weather")]
+            {
+                nostrblue_weather::apply_synced_prefs(remote_weather.clone());
+            }
+            #[cfg(not(feature = "weather"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .weather = Some(remote_weather.clone());
+            }
+        }
+
+        // Code vertical preferences.
+        if let Some(ref remote_code_prefs) = self.code_prefs {
+            #[cfg(feature = "code_hosting")]
+            {
+                crate::stores::content::code_store::apply_code_prefs(remote_code_prefs.clone());
+            }
+            #[cfg(not(feature = "code_hosting"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .code_prefs = Some(remote_code_prefs.clone());
+            }
+        }
+
+        // NIP-29 Groups preferences (muted groups + By-Relay/Flat mode).
+        if let Some(ref remote_groups_prefs) = self.groups_prefs {
+            crate::stores::social::group_store::apply_groups_prefs(remote_groups_prefs);
+        }
+
+        // Personal weekly fitness goals.
+        if let Some(ref remote_fitness_goals) = self.fitness_goals {
+            crate::stores::fitness_store::apply_fitness_goals(remote_fitness_goals);
+        }
+
+        // Blossom media & gallery preferences.
+        if let Some(ref remote_blossom_prefs) = self.blossom_prefs {
+            crate::stores::media::blossom_store::apply_blossom_prefs(remote_blossom_prefs.clone());
+        }
+
+        // NIP-5A / NIP-5D pinned sites, permissions, and cache preferences.
+        if let Some(ref remote_nsite_prefs) = self.nsite_prefs {
+            crate::stores::nsite::apply_nsite_prefs(remote_nsite_prefs.clone());
+        }
+
         log::debug!(
             "apply (main): applied from {:?} (settings.theme={}, {} reactions, checked_at={})",
             source,
@@ -492,6 +684,65 @@ impl PrefsBlob for UserPrefsBlob {
     }
 }
 
+/// Resolve the active account's normalized hex pubkey for pubkey-scoped local
+/// preference caching (`nostr.blue/prefs/{pubkey}`).
+fn active_cache_pubkey() -> Option<String> {
+    let raw = crate::stores::auth_store::get_pubkey()?;
+    crate::utils::nips::nip19::normalize_pubkey(&raw)
+        .ok()
+        .or_else(|| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        })
+}
+
+/// Write a sanitized copy of `blob` into the active account's pubkey-scoped
+/// localStorage cache so reloads never flash stale sidebar/menu/settings state.
+pub fn cache_main_prefs_blob(blob: &UserPrefsBlob) {
+    let Some(pubkey) = active_cache_pubkey() else {
+        return;
+    };
+    let cache_key = format!("{}{pubkey}", MAIN_SLOT.cache_prefix);
+    let sanitized = blob.sanitized_for_local_cache();
+    if let Ok(json) = serde_json::to_string(&sanitized) {
+        let _ = crate::platform::storage::set(&cache_key, &json);
+    }
+}
+
+/// Snapshot current preference signals and write the sanitized blob to the
+/// active account's pubkey-scoped localStorage cache synchronously.
+pub fn cache_main_prefs_snapshot() {
+    if active_cache_pubkey().is_none() {
+        return;
+    }
+    let snapshot = UserPrefsBlob::snapshot();
+    cache_main_prefs_blob(&snapshot);
+}
+
+/// Synchronously hydrate main UI preferences (settings, sidebar, Fast Pass,
+/// create menu, reactions) from the active account's pubkey-scoped
+/// `UserPrefsBlob` cache right after `auth_store::init_auth()`.
+///
+/// Returns `true` when a pubkey-scoped cached blob was applied.
+pub fn init_main_prefs_from_cache() -> bool {
+    let Some(pubkey) = active_cache_pubkey() else {
+        return false;
+    };
+    let cache_key = format!("{}{pubkey}", MAIN_SLOT.cache_prefix);
+    if let Ok(cached_json) = crate::platform::storage::get::<String>(&cache_key)
+        && let Ok(blob) = serde_json::from_str::<UserPrefsBlob>(&cached_json)
+    {
+        log::info!("Hydrated main preferences from pubkey-scoped cache");
+        blob.apply(BlobSource::Cache);
+        return true;
+    }
+    false
+}
+
 /// The actual AI provider state / credentials, from the local cache.
 ///
 /// The snapshot used to write `AiProviderState::default()` here, so every
@@ -512,6 +763,34 @@ fn snapshot_ai_state() -> AiCredentialsField {
         .ai_credentials
         .clone()
         .unwrap_or_default()
+}
+
+#[cfg(feature = "weather")]
+fn snapshot_weather_prefs() -> Option<WeatherPrefsField> {
+    Some(nostrblue_weather::snapshot_syncable_prefs())
+}
+
+#[cfg(not(feature = "weather"))]
+fn snapshot_weather_prefs() -> Option<WeatherPrefsField> {
+    PRESERVED_DISABLED_FIELDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .weather
+        .clone()
+}
+
+#[cfg(feature = "code_hosting")]
+fn snapshot_code_prefs() -> Option<CodePrefsField> {
+    Some(crate::stores::content::code_store::CODE_PREFS.read().clone())
+}
+
+#[cfg(not(feature = "code_hosting"))]
+fn snapshot_code_prefs() -> Option<CodePrefsField> {
+    PRESERVED_DISABLED_FIELDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .code_prefs
+        .clone()
 }
 
 /// Pure: the cached AI state, or defaults when nothing is cached yet

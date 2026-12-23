@@ -9,6 +9,16 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   await relay.seed({ scenario: 'base' });
   await relay.seed({
     note: {
+      author: 'alice',
+      content: JSON.stringify({
+        name: 'Alice E2E',
+        about: 'Alice test account',
+      }),
+      kind: 0,
+    },
+  });
+  await relay.seed({
+    note: {
       author: 'bob',
       content: JSON.stringify({
         name: 'Bob E2E',
@@ -60,6 +70,29 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   await expect(
     page.getByText('Hello from Bob on the local E2E relay!', { exact: false }).first(),
   ).toBeVisible({ timeout: 20_000 });
+
+  // Signed-in account pill in sidebar must resolve Alice's Kind-0 name immediately
+  // without requiring the user to visit their profile first.
+  const desktopNav = page.locator('aside[aria-label="Primary navigation"]');
+  await expect(desktopNav.getByText('Alice E2E', { exact: false }).first()).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Row-2 Home Quick-Switch Rail shows Following + Replies while Global lives in the
+  // Row-1 switcher popover; switching to Global reveals the 1-tap WoT toggle.
+  await expect(page.getByRole('button', { name: 'Replies', exact: true }).first()).toBeVisible();
+  const switcherBtn = page.getByRole('button', { name: /following/i }).first();
+  await switcherBtn.click();
+  const globalItem = page.getByRole('menuitem', { name: /global/i }).first();
+  await expect(globalItem).toBeVisible({ timeout: 5_000 });
+  await globalItem.click();
+  const wotBtn = page.getByRole('button', { name: /^WoT( only)?$/i }).first();
+  await expect(wotBtn).toBeVisible({ timeout: 10_000 });
+  // Switch back to Following via the Row-2 quick-switch pill for the rest of the assertions.
+  await page.getByRole('button', { name: 'Following', exact: true }).first().click();
+  await expect(
+    page.getByText('Hello from Bob on the local E2E relay!', { exact: false }).first(),
+  ).toBeVisible({ timeout: 15_000 });
   const loadedImg = page.locator('img[src="https://cdn.nostrblue.example/pixel.png"]').first();
   await expect(loadedImg).toBeVisible({ timeout: 20_000 });
   await expect
@@ -80,24 +113,27 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   expect(overflowPx).toBeLessThanOrEqual(2);
 
   // Verify Schedule, ZapRaiser & Zap Splits panel is hidden until the toolbar icon is clicked
-  await expect(page.getByText('Goal (sats):')).toBeHidden();
-  await expect(page.getByText('Split:')).toBeHidden();
-  await page.locator('button[title="Schedule & ZapRaiser"]').first().click();
-  await expect(page.getByText('Goal (sats):')).toBeVisible();
-  await expect(page.getByText('Split:')).toBeVisible();
+  await expect(page.getByText('Zapraiser goal (sats)')).toBeHidden();
+  await expect(page.getByText('Zap Splits (NIP-57)')).toBeHidden();
+  const postOptsBtn = page.getByRole('button', { name: 'Schedule and zap options' }).first();
+  await postOptsBtn.click();
+  await expect(page.getByText('Zapraiser goal (sats)')).toBeVisible();
+  await expect(page.getByText('Zap Splits (NIP-57)')).toBeVisible();
 
   // Exercise adding and removing a multi-recipient zap split chip
-  const splitInput = page.locator('input[placeholder="Recipient npub1… or hex"]').first();
+  const splitInput = page
+    .locator('input[placeholder="Search cached name or paste npub1… / hex"]')
+    .first();
   await splitInput.fill(accounts.bob.npub);
   await page.getByRole('button', { name: '+ Add', exact: true }).first().click();
   const splitChip = page.getByText('100%', { exact: false }).first();
   await expect(splitChip).toBeVisible();
-  await splitChip.locator('button').click();
+  await splitChip.locator('button[aria-label="Remove split"]').click();
   await expect(splitChip).toBeHidden();
 
-  await page.locator('button[title="Schedule & ZapRaiser"]').first().click();
-  await expect(page.getByText('Goal (sats):')).toBeHidden();
-  await expect(page.getByText('Split:')).toBeHidden();
+  await postOptsBtn.click();
+  await expect(page.getByText('Zapraiser goal (sats)')).toBeHidden();
+  await expect(page.getByText('Zap Splits (NIP-57)')).toBeHidden();
 
   // Right-clicking a post's reaction button must open the reaction selector panel
   // visibly near the button (not clipped or offset by feed-item containment).

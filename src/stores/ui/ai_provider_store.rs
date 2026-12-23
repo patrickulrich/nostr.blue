@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::platform::storage;
-use crate::services::ppq::PPQ_CHAT_BASE_URL;
-use crate::services::routstr::ROUTSTR_BASE_URL;
+use crate::services::ppq::{PpqChatOptions, PPQ_CHAT_BASE_URL};
+use crate::services::routstr::{routstr_v1_base_url, ROUTSTR_BASE_URL};
 use crate::stores::nostr_client;
 use crate::stores::relay::{wait_for_user_relays, USER_RELAYS_APPLIED};
 use crate::stores::ui::sidebar_store::Nip78LoadState;
@@ -142,6 +142,15 @@ pub struct AiProviderState {
     pub ppq_account: Option<PpqAccountState>,
     #[serde(default)]
     pub routstr_api_key: Option<String>,
+    /// Optional custom Routstr node URL (defaults to `https://api.routstr.com`).
+    #[serde(default)]
+    pub routstr_base_url: Option<String>,
+    /// Per-request PPQ privacy, search, and auto-routing flags.
+    #[serde(default)]
+    pub ppq_options: PpqChatOptions,
+    /// User-pinned favorite model IDs per provider.
+    #[serde(default)]
+    pub pinned_models_by_provider: HashMap<String, Vec<String>>,
     /// Enable Brainstorm Web-of-Trust & Search MCP tools (`search.brainstorm.world/mcp/<npub>`
     /// + ORE trust tools via `api.brainstorm.world`).
     #[serde(default = "default_true")]
@@ -159,6 +168,9 @@ impl std::fmt::Debug for AiProviderState {
             .field("custom_providers", &self.custom_providers)
             .field("ppq_account", &self.ppq_account)
             .field("routstr_api_key", &Redacted)
+            .field("routstr_base_url", &self.routstr_base_url)
+            .field("ppq_options", &self.ppq_options)
+            .field("pinned_models_by_provider", &self.pinned_models_by_provider)
             .field("enable_brainstorm_mcp", &self.enable_brainstorm_mcp)
             .field("custom_mcp_servers", &self.custom_mcp_servers)
             .finish()
@@ -180,6 +192,9 @@ impl Default for AiProviderState {
             custom_providers: Vec::new(),
             ppq_account: None,
             routstr_api_key: None,
+            routstr_base_url: None,
+            ppq_options: PpqChatOptions::default(),
+            pinned_models_by_provider: HashMap::new(),
             enable_brainstorm_mcp: true,
             custom_mcp_servers: Vec::new(),
         }
@@ -270,10 +285,22 @@ pub fn ppq_provider(account: Option<&PpqAccountState>) -> AiProviderConfig {
 }
 
 pub fn routstr_provider(api_key: Option<&str>) -> AiProviderConfig {
+    routstr_provider_with_base(api_key, None)
+}
+
+pub fn routstr_provider_with_base(
+    api_key: Option<&str>,
+    base_url: Option<&str>,
+) -> AiProviderConfig {
+    let resolved_base = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| routstr_v1_base_url(Some(s)))
+        .unwrap_or_else(|| ROUTSTR_BASE_URL.to_string());
     AiProviderConfig {
         id: ROUTSTR_PROVIDER_ID.to_string(),
         name: "Routstr".to_string(),
-        base_url: ROUTSTR_BASE_URL.to_string(),
+        base_url: resolved_base,
         provider_kind: AiProviderKind::OpenAiCompatible,
         auth: ProviderAuth::Routstr {
             api_key: api_key
@@ -285,10 +312,59 @@ pub fn routstr_provider(api_key: Option<&str>) -> AiProviderConfig {
     }
 }
 
+/// 1-click custom provider presets offered in AI Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomProviderPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub is_anthropic: bool,
+    pub default_model_hint: &'static str,
+    pub api_key_placeholder: &'static str,
+}
+
+pub const CUSTOM_PROVIDER_PRESETS: &[CustomProviderPreset] = &[
+    CustomProviderPreset {
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        is_anthropic: false,
+        default_model_hint: "gpt-4o",
+        api_key_placeholder: "sk-...",
+    },
+    CustomProviderPreset {
+        id: "anthropic",
+        name: "Anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        is_anthropic: true,
+        default_model_hint: "claude-sonnet-4-20250514",
+        api_key_placeholder: "sk-ant-...",
+    },
+    CustomProviderPreset {
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        is_anthropic: false,
+        default_model_hint: "anthropic/claude-sonnet-4",
+        api_key_placeholder: "sk-or-...",
+    },
+    CustomProviderPreset {
+        id: "ollama",
+        name: "Ollama (Local)",
+        base_url: "http://127.0.0.1:11434/v1",
+        is_anthropic: false,
+        default_model_hint: "llama3.2",
+        api_key_placeholder: "ollama",
+    },
+];
+
 pub fn resolve_providers(state: &AiProviderState) -> Vec<AiProviderConfig> {
     let mut providers = vec![
         ppq_provider(state.ppq_account.as_ref()),
-        routstr_provider(state.routstr_api_key.as_deref()),
+        routstr_provider_with_base(
+            state.routstr_api_key.as_deref(),
+            state.routstr_base_url.as_deref(),
+        ),
     ];
     providers.extend(
         state
@@ -714,6 +790,9 @@ mod tests {
                 active_api_key_id: Some("key-1".to_string()),
             }),
             routstr_api_key: Some(SECRETS[3].to_string()),
+            routstr_base_url: None,
+            ppq_options: PpqChatOptions::default(),
+            pinned_models_by_provider: HashMap::new(),
             enable_brainstorm_mcp: true,
             custom_mcp_servers: vec![CustomMcpServer {
                 id: "my-mcp".to_string(),

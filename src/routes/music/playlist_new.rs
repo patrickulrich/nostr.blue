@@ -1,21 +1,30 @@
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth,
+};
+use crate::components::toast::show_queued_toast;
+use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
-use crate::stores::{auth_store, nostr_music};
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::nostr_client::HAS_SIGNER;
+use crate::stores::nostr_music;
 use crate::utils::slugify;
 use dioxus::prelude::*;
+use dioxus_primitives::toast::consume_toast;
+
 #[component]
 pub fn MusicPlaylistNew() -> Element {
     let navigator = navigator();
-    let is_authenticated = auth_store::is_authenticated();
+    let toast = consume_toast();
     let mut title = use_signal(String::new);
     let mut description = use_signal(String::new);
     let mut image_url = use_signal(String::new);
     let mut is_public = use_signal(|| true);
     let mut is_collaborative = use_signal(|| false);
-    let mut categories = use_signal(Vec::<String>::new);
-    let mut category_input = use_signal(String::new);
+    let categories = use_signal(Vec::<String>::new);
     let mut is_publishing = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+
     let content_hash = use_memo(move || {
         let categories_joined = categories.read().join("\n");
         calculate_multi_hash(&[
@@ -29,38 +38,14 @@ pub fn MusicPlaylistNew() -> Element {
                 "solo"
             },
             &categories_joined,
-            &category_input.read(),
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
-    if !is_authenticated {
-        return rsx! {
-            div { class: "max-w-2xl mx-auto p-6",
-                div { class: "text-center py-16",
-                    h1 { class: "text-2xl font-bold mb-4", "Sign In Required" }
-                    p { class: "text-muted-foreground mb-6",
-                        "You need to sign in to create playlists."
-                    }
-                    Link {
-                        to: Route::Home { list: String::new() },
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                        "Go Home"
-                    }
-                }
-            }
-        };
-    }
-    let mut do_add_category = move || {
-        let cat = category_input.read().trim().to_string();
-        if !cat.is_empty() && !categories.read().contains(&cat) {
-            categories.write().push(cat);
-            category_input.set(String::new());
+
+    let handle_publish = use_callback(move |_: ()| {
+        if *is_publishing.peek() {
+            return;
         }
-    };
-    let mut remove_category = move |cat: String| {
-        categories.write().retain(|c| c != &cat);
-    };
-    let handle_publish = move |_| {
         let title_val = title.read().trim().to_string();
         let description_val = description.read().trim().to_string();
         let image_url_val = image_url.read().trim().to_string();
@@ -73,6 +58,7 @@ pub fn MusicPlaylistNew() -> Element {
         }
         is_publishing.set(true);
         error_msg.set(None);
+        let toast_api = toast;
         spawn(async move {
             let description = if description_val.is_empty() {
                 None
@@ -84,7 +70,11 @@ pub fn MusicPlaylistNew() -> Element {
             } else {
                 Some(image_url_val)
             };
-            let d_tag = format!("{}-{}", slugify(&title_val), chrono::Utc::now().timestamp(),);
+            let d_tag = format!(
+                "{}-{}",
+                slugify(&title_val),
+                crate::platform::timestamp::now_secs(),
+            );
             match nostr_music::publish_playlist(
                 d_tag,
                 title_val,
@@ -98,8 +88,9 @@ pub fn MusicPlaylistNew() -> Element {
             .await
             {
                 Ok(_event_id) => {
-                    unsaved.mark_saved(*content_hash.read());
-                    navigator.push(crate::routes::Route::MusicHome {});
+                    show_queued_toast(toast_api, "Music playlist");
+                    unsaved.mark_saved(*content_hash.peek());
+                    navigator.push(Route::MusicHome {});
                 }
                 Err(e) => {
                     error_msg.set(Some(format!("Failed to create playlist: {}", e)));
@@ -107,140 +98,97 @@ pub fn MusicPlaylistNew() -> Element {
                 }
             }
         });
-    };
+    });
+
+    let can_submit =
+        !*is_publishing.read() && !title.read().trim().is_empty() && *HAS_SIGNER.read();
+
     rsx! {
-        div { class: "max-w-2xl mx-auto p-6",
-            div { class: "flex items-center gap-4 mb-8",
-                Link {
-                    to: Route::MusicHome {},
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                    crate::components::icons::ArrowLeftLineIcon { class: "w-5 h-5".to_string() }
-                }
-                h1 { class: "text-2xl font-bold", "Create Playlist" }
-            }
-            div { class: "space-y-6",
-                if let Some(err) = error_msg.read().clone() {
-                    div { class: "p-4 bg-destructive/10 border border-destructive rounded-lg text-destructive text-sm",
-                        "{err}"
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Title *" }
+        ComposerShell {
+            action: Some(CreateAction::MusicPlaylist),
+            title: "Create Playlist".to_string(),
+            subtitle: Some("Curated Nostr music playlist".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::MusicHome {}),
+            submit_label: "Create Playlist".to_string(),
+            submitting_label: "Creating…".to_string(),
+            can_submit,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_publish,
+            error: error_msg.read().clone(),
+            on_dismiss_error: move |_| error_msg.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            ComposerCard {
+                title: Some("Playlist Details".to_string()),
+                ComposerField { label: "Title".to_string(), required: true,
                     input {
                         r#type: "text",
                         placeholder: "My Awesome Playlist",
-                        class: "w-full px-4 py-3 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                         value: "{title}",
                         oninput: move |e| title.set(e.value()),
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Description" }
+                ComposerField { label: "Description".to_string(),
                     textarea {
                         placeholder: "What's this playlist about?",
                         rows: "3",
-                        class: "w-full px-4 py-3 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                        class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y",
                         value: "{description}",
                         oninput: move |e| description.set(e.value()),
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Cover Image URL" }
+                ComposerField { label: "Cover Image".to_string(),
+                    div { class: "space-y-2.5",
+                        input {
+                            r#type: "url",
+                            placeholder: "https://example.com/cover.jpg or upload below",
+                            class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            value: "{image_url}",
+                            oninput: move |e| image_url.set(e.value()),
+                        }
+                        MediaUploader {
+                            accept: "image/*",
+                            button_label: "Upload Cover to Blossom".to_string(),
+                            on_upload: move |url: String| image_url.set(url),
+                        }
+                    }
+                }
+                ComposerField { label: "Categories".to_string(),
+                    ComposerTagChips {
+                        tags: categories,
+                        placeholder: "chill, workout, synthwave…".to_string(),
+                    }
+                }
+            }
+
+            ComposerCard {
+                title: Some("Visibility & Collaboration".to_string()),
+                label { class: "flex items-center gap-3 cursor-pointer select-none",
                     input {
-                        r#type: "url",
-                        placeholder: "https://example.com/cover.jpg",
-                        class: "w-full px-4 py-3 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        value: "{image_url}",
-                        oninput: move |e| image_url.set(e.value()),
+                        r#type: "checkbox",
+                        id: "is-public",
+                        class: "w-4 h-4 rounded border-border accent-blue-500",
+                        checked: *is_public.read(),
+                        onchange: move |e| is_public.set(e.checked()),
+                    }
+                    span { class: "text-sm text-foreground", "Public playlist" }
+                }
+                label { class: "flex items-center gap-3 cursor-pointer select-none",
+                    input {
+                        r#type: "checkbox",
+                        id: "is-collaborative",
+                        class: "w-4 h-4 rounded border-border accent-blue-500",
+                        checked: *is_collaborative.read(),
+                        onchange: move |e| is_collaborative.set(e.checked()),
+                    }
+                    span { class: "text-sm text-foreground",
+                        "Allow others to add tracks (collaborative)"
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Categories" }
-                    div { class: "flex gap-2 mb-2",
-                        input {
-                            r#type: "text",
-                            placeholder: "Add a category",
-                            class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            value: "{category_input}",
-                            oninput: move |e| category_input.set(e.value()),
-                            onkeydown: move |e| {
-                                if e.key() == Key::Enter {
-                                    do_add_category();
-                                }
-                            },
-                        }
-                        button {
-                            r#type: "button",
-                            class: "px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/90 transition",
-                            onclick: move |_| do_add_category(),
-                            "Add"
-                        }
-                    }
-                    if !categories.read().is_empty() {
-                        div { class: "flex flex-wrap gap-2",
-                            for cat in categories.read().iter() {
-                                {
-                                    let cat_clone = cat.clone();
-                                    rsx! {
-                                        span {
-                                            key: "{cat}",
-                                            class: "px-3 py-1 bg-muted rounded-full text-sm flex items-center gap-2",
-                                            "{cat}"
-                                            button {
-                                                r#type: "button",
-                                                class: "hover:text-destructive transition",
-                                                onclick: move |_| remove_category(cat_clone.clone()),
-                                                "x"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "space-y-3",
-                    h3 { class: "text-sm font-medium", "Visibility" }
-                    div { class: "flex items-center gap-3",
-                        input {
-                            r#type: "checkbox",
-                            id: "is-public",
-                            class: "w-5 h-5 rounded border-border",
-                            checked: *is_public.read(),
-                            onchange: move |e| is_public.set(e.checked()),
-                        }
-                        label { r#for: "is-public", class: "text-sm", "Public playlist" }
-                    }
-                    div { class: "flex items-center gap-3",
-                        input {
-                            r#type: "checkbox",
-                            id: "is-collaborative",
-                            class: "w-5 h-5 rounded border-border",
-                            checked: *is_collaborative.read(),
-                            onchange: move |e| is_collaborative.set(e.checked()),
-                        }
-                        label { r#for: "is-collaborative", class: "text-sm",
-                            "Allow others to add tracks (collaborative)"
-                        }
-                    }
-                }
-                div { class: "p-4 bg-muted rounded-lg text-sm text-muted-foreground",
-                    p {
-                        "After creating the playlist, use the ♪+ button on any Nostr track to add it — from search results, your library, or any playlist view."
-                    }
-                }
-                div { class: "pt-4",
-                    button {
-                        r#type: "button",
-                        class: "w-full px-6 py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed",
-                        disabled: *is_publishing.read(),
-                        onclick: handle_publish,
-                        if *is_publishing.read() {
-                            "Creating..."
-                        } else {
-                            "Create Playlist"
-                        }
-                    }
+                p { class: "text-xs text-muted-foreground pt-1 leading-relaxed",
+                    "After creating the playlist, use the add-to-playlist action on any Nostr track from search results, your library, or any playlist view."
                 }
             }
         }

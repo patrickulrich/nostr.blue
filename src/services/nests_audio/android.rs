@@ -1,4 +1,4 @@
-//! Nest notification bridge (JNI, Android).
+//! Nest foreground service & notification bridge (JNI, Android).
 //!
 //! Calls go through the shared JNI bridge (`platform::android_jni`): a
 //! local-reference frame per call, no exception left pending behind a failed
@@ -30,6 +30,25 @@ fn expect_ok(result: String) -> Result<(), String> {
 
 pub fn start_nest_notification(title: &str) -> Result<(), String> {
     expect_ok(call_nest_method("startNestNotification", Some(title))?)
+}
+
+/// Start or update `NestForegroundService` with the active room title, deep-link
+/// `naddr`, and microphone publishing / mute state (upgrades to
+/// `FOREGROUND_SERVICE_TYPE_MICROPHONE | MEDIA_PLAYBACK` when publishing).
+pub fn update_nest_notification(
+    title: &str,
+    naddr: &str,
+    publishing: bool,
+    muted: bool,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "title": title,
+        "naddr": naddr,
+        "publishing": publishing,
+        "muted": muted,
+    })
+    .to_string();
+    expect_ok(call_nest_method("startNestNotification", Some(&payload))?)
 }
 
 pub fn stop_nest_notification() -> Result<(), String> {

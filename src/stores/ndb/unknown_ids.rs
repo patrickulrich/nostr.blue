@@ -16,14 +16,14 @@
 
 use super::queries;
 use nostr::event::Event;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use instant::Instant;
+use universal_time::Instant;
 
 const MIN_SEND_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_SEND_WAIT: Duration = Duration::from_secs(6);
@@ -62,7 +62,7 @@ struct Core {
 
 /// The process-wide core that `UNKNOWN_IDS` — and therefore every `Default`
 /// handle — shares.
-static GLOBAL_CORE: Lazy<Arc<Mutex<Core>>> = Lazy::new(|| Arc::new(Mutex::new(Core::default())));
+static GLOBAL_CORE: LazyLock<Arc<Mutex<Core>>> = LazyLock::new(|| Arc::new(Mutex::new(Core::default())));
 
 /// A handle onto a shared tracker core (see the module docs).
 #[derive(Clone)]
@@ -106,6 +106,10 @@ impl UnknownIds {
     }
 
     pub fn ready_to_send(&self) -> bool {
+        self.ready_to_send_at(Instant::now())
+    }
+
+    fn ready_to_send_at(&self, now: Instant) -> bool {
         let core = self.lock();
         if core.ids.is_empty() {
             return false;
@@ -114,7 +118,6 @@ impl UnknownIds {
             (None, _) => false,
             (Some(_), None) => true,
             (Some(first), Some(last)) => {
-                let now = Instant::now();
                 now.duration_since(last) >= MIN_SEND_INTERVAL
                     || now.duration_since(first) >= MAX_SEND_WAIT
             }
@@ -453,7 +456,7 @@ async fn ndb_is_known(id: UnknownId) -> bool {
     }
 }
 
-pub static UNKNOWN_IDS: Lazy<Mutex<UnknownIds>> = Lazy::new(|| Mutex::new(UnknownIds::new()));
+pub static UNKNOWN_IDS: LazyLock<Mutex<UnknownIds>> = LazyLock::new(|| Mutex::new(UnknownIds::new()));
 
 pub fn queue_event(event: Event) {
     UNKNOWN_IDS
@@ -606,16 +609,17 @@ mod tests {
         futures::executor::block_on(ids.drain_queue(|_| std::future::ready(false)));
         assert!(!ids.ready_to_send());
 
-        // Simulate continuous arrivals resetting `last_updated` to now while
+        // Simulate continuous arrivals resetting `last_updated` to `later` while
         // `first_updated` has already exceeded `MAX_SEND_WAIT`.
+        let first = Instant::now();
+        let later = first + MAX_SEND_WAIT + Duration::from_secs(1);
         {
             let mut core = ids.lock();
-            let now = Instant::now();
-            core.first_updated = Some(now - MAX_SEND_WAIT - Duration::from_secs(1));
-            core.last_updated = Some(now);
+            core.first_updated = Some(first);
+            core.last_updated = Some(later);
         }
         assert!(
-            ids.ready_to_send(),
+            ids.ready_to_send_at(later),
             "MAX_SEND_WAIT ceiling must prevent starvation when arrivals keep resetting last_updated"
         );
     }
@@ -639,11 +643,6 @@ mod tests {
         assert!(pending.note_ids.contains(&live));
 
         // After TTL expiry, the note ID becomes eligible again.
-        {
-            let mut core = ids.lock();
-            core.failed_note_ids
-                .insert(dead, now - FAILED_ID_TTL - Duration::from_secs(1));
-        }
-        assert!(!ids.is_failed_note_id(&dead, now));
+        assert!(!ids.is_failed_note_id(&dead, now + FAILED_ID_TTL + Duration::from_secs(1)));
     }
 }

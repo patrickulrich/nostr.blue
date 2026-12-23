@@ -125,8 +125,31 @@ pub fn build_blossom_failover_urls(
         .or_else(|| extracted.as_ref().map(|(h, _)| h.clone()));
     let ext_opt = extracted.and_then(|(_, ext)| ext);
 
+    let mut local_prepend: Option<String> = None;
+    if let Some(ref sha) = sha_opt
+        && crate::stores::media::blossom_store::is_local_cache_available()
+        && let Some(local_url) = crate::stores::media::blossom_store::build_local_cache_url(
+            sha,
+            ext_opt.as_deref(),
+            server_urls,
+            &[],
+        )
+    {
+        local_prepend = Some(local_url);
+    }
+
     if let Some(sha) = sha_opt {
+        // De-prioritize servers probed as Offline so healthy mirrors win immediately.
+        let mut healthy: Vec<&String> = Vec::with_capacity(server_urls.len());
+        let mut offline: Vec<&String> = Vec::new();
         for server in server_urls {
+            if crate::stores::media::blossom_store::servers::is_server_known_offline(server) {
+                offline.push(server);
+            } else {
+                healthy.push(server);
+            }
+        }
+        for server in healthy.into_iter().chain(offline) {
             let base = server.trim().trim_end_matches('/');
             if base.is_empty() {
                 continue;
@@ -141,6 +164,12 @@ pub fn build_blossom_failover_urls(
             }
             push_if_valid(format!("{normalized}/{sha}"));
         }
+    }
+
+    if let Some(local_url) = local_prepend
+        && seen.insert(local_url.clone())
+    {
+        out.insert(0, local_url);
     }
 
     out

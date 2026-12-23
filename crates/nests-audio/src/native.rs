@@ -1,11 +1,11 @@
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::ConnectionState;
+use super::{AudioDeviceInfo, ConnectionState};
 
 const SAMPLE_RATE: u32 = 48000;
 const OPUS_FRAME_SIZE: usize = 960;
@@ -358,16 +358,282 @@ impl SpscSampleRing {
     }
 }
 
+/// Current Unix epoch timestamp in milliseconds for decoded frame tracking.
+fn now_unix_ms() -> f64 {
+    universal_time::SystemTime::now()
+        .duration_since(universal_time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+/// Check if a MoQ broadcast path looks like a 64-char hex Nostr pubkey.
+fn is_hex_pubkey(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Smooth soft-limiter keeping multi-speaker sums inside `[-1.0, 1.0]` without
+/// harsh digital clipping. Linear for `|x| <= 0.85`, smooth knee above.
+fn soft_clip(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let excess = ax - 0.85;
+        let limited = 0.85 + 0.15 * (excess / (0.15 + excess));
+        limited.copysign(x).clamp(-1.0, 1.0)
+    }
+}
+
+/// Interleaved multi-channel PCM -> mono downmix into `out` (appends).
+fn downmix_to_mono(samples: &[f32], channels: usize, out: &mut Vec<f32>) {
+    if channels <= 1 {
+        out.extend_from_slice(samples);
+        return;
+    }
+    let inv = 1.0 / (channels as f32);
+    for frame in samples.chunks_exact(channels) {
+        let sum: f32 = frame.iter().copied().sum();
+        out.push(sum * inv);
+    }
+}
+
+/// Lightweight stateful linear resampler between hardware PCM rate (e.g. 44.1 kHz)
+/// and Opus's canonical 48 kHz rate. Zero external dependencies, zero allocation
+/// in steady state when writing into a preallocated buffer.
+#[derive(Debug, Clone)]
+struct LinearResampler {
+    in_rate: u32,
+    out_rate: u32,
+    /// Fractional position inside the current input buffer in `[0.0, 1.0)`
+    /// relative to the previous tail sample (`prev_sample`).
+    frac: f64,
+    prev_sample: f32,
+    has_prev: bool,
+}
+
+impl LinearResampler {
+    fn new(in_rate: u32, out_rate: u32) -> Self {
+        Self {
+            in_rate: in_rate.max(1),
+            out_rate: out_rate.max(1),
+            frac: 0.0,
+            prev_sample: 0.0,
+            has_prev: false,
+        }
+    }
+
+    fn is_identity(&self) -> bool {
+        self.in_rate == self.out_rate
+    }
+
+    /// Resample `input` (mono at `in_rate`) and append samples at `out_rate`
+    /// into `out`.
+    fn process_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        if self.is_identity() {
+            out.extend_from_slice(input);
+            self.prev_sample = *input.last().unwrap_or(&0.0);
+            self.has_prev = true;
+            return;
+        }
+        let step = (self.in_rate as f64) / (self.out_rate as f64);
+        let mut pos = self.frac;
+        let len = input.len();
+        let prev = if self.has_prev {
+            self.prev_sample
+        } else {
+            input[0]
+        };
+
+        // First segment interpolates between `prev` (at -1.0) and `input[0]` (at 0.0)
+        // when `pos < 0.0` isn't used; instead keep `pos` in `[0.0, len as f64)`
+        // where index 0 means `prev -> input[0]` transition on continuation.
+        while pos < (len as f64) {
+            let idx = pos.floor() as usize;
+            let t = (pos - (idx as f64)) as f32;
+            let s0 = if idx == 0 { prev } else { input[idx - 1] };
+            let s1 = input[idx];
+            out.push(s0 + (s1 - s0) * t);
+            pos += step;
+        }
+        self.frac = pos - (len as f64);
+        self.prev_sample = input[len - 1];
+        self.has_prev = true;
+    }
+
+    /// Compute how many input samples at `in_rate` are needed to produce
+    /// `out_frames` at `out_rate` (exact ceiling with safety margin).
+    fn input_frames_for(&self, out_frames: usize) -> usize {
+        if self.is_identity() || out_frames == 0 {
+            return out_frames;
+        }
+        let step = (self.in_rate as f64) / (self.out_rate as f64);
+        let end_pos = self.frac + step * (out_frames as f64);
+        (end_pos.ceil() as usize).max(1)
+    }
+}
+
+/// One remote speaker channel in the shared desktop output mixer.
+struct MixerChannel {
+    pubkey: String,
+    ring: Arc<SpscSampleRing>,
+    gain: Arc<AtomicU32>,
+}
+
+/// Mix all active `MixerChannel`s into a mono 48 kHz `mix_buf`, applying per-speaker
+/// gain, `master_volume`, `is_deafened`, and [`soft_clip`]. Pure and RT-safe
+/// (no allocations if `mix_buf` and `tmp_buf` are preallocated).
+fn mix_channels_48k(
+    channels: &[MixerChannel],
+    frames_48k: usize,
+    master_volume: f32,
+    is_deafened: bool,
+    mix_buf: &mut [f32],
+    tmp_buf: &mut [f32],
+) {
+    let n = frames_48k.min(mix_buf.len()).min(tmp_buf.len());
+    mix_buf[..n].fill(0.0);
+    if channels.is_empty() {
+        return;
+    }
+    let effective_master = if is_deafened || !master_volume.is_finite() {
+        0.0
+    } else {
+        master_volume.clamp(0.0, 1.5)
+    };
+    for ch in channels {
+        let got = ch.ring.drain_into(&mut tmp_buf[..n], RING_BUFFER_MAX_SAMPLES);
+        if got == 0 || effective_master <= 0.0001 {
+            continue;
+        }
+        let raw_gain = f32::from_bits(ch.gain.load(Ordering::Relaxed));
+        let gain = if raw_gain.is_finite() {
+            raw_gain.clamp(0.0, 2.0) * effective_master
+        } else {
+            effective_master
+        };
+        if gain <= 0.0001 {
+            continue;
+        }
+        for i in 0..got {
+            mix_buf[i] += tmp_buf[i] * gain;
+        }
+    }
+    if effective_master > 0.0001 {
+        for sample in &mut mix_buf[..n] {
+            *sample = soft_clip(*sample);
+        }
+    }
+}
+
+/// Select the best F32 input config supported by `device`: prefer 48 kHz mono,
+/// then 48 kHz lowest channel count, then device default F32 config.
+fn select_input_config(device: &cpal::Device) -> Result<cpal::StreamConfig, String> {
+    use cpal::traits::DeviceTrait;
+    if let Ok(configs) = device.supported_input_configs() {
+        let mut best: Option<(u8, u16, cpal::StreamConfig)> = None;
+        for range in configs {
+            if range.sample_format() != cpal::SampleFormat::F32 {
+                continue;
+            }
+            let min_sr = range.min_sample_rate().0;
+            let max_sr = range.max_sample_rate().0;
+            let (tier, rate) = if min_sr <= SAMPLE_RATE && SAMPLE_RATE <= max_sr {
+                (0u8, SAMPLE_RATE)
+            } else {
+                let nearest = if SAMPLE_RATE < min_sr { min_sr } else { max_sr };
+                (1u8, nearest)
+            };
+            let channels = range.channels();
+            let candidate = range.with_sample_rate(cpal::SampleRate(rate)).config();
+            let better = match &best {
+                None => true,
+                Some((best_tier, best_ch, _)) => (tier, channels) < (*best_tier, *best_ch),
+            };
+            if better {
+                best = Some((tier, channels, candidate));
+            }
+        }
+        if let Some((_, _, cfg)) = best {
+            return Ok(cfg);
+        }
+    }
+    device
+        .default_input_config()
+        .map(|c| c.config())
+        .map_err(|e| format!("No supported input config: {e}"))
+}
+
+/// Select the best F32 output config supported by `device`: prefer 48 kHz stereo/mono,
+/// else device default F32 config.
+fn select_output_config(device: &cpal::Device) -> Result<cpal::StreamConfig, String> {
+    use cpal::traits::DeviceTrait;
+    if let Ok(configs) = device.supported_output_configs() {
+        let mut best: Option<(u8, u16, cpal::StreamConfig)> = None;
+        for range in configs {
+            if range.sample_format() != cpal::SampleFormat::F32 {
+                continue;
+            }
+            let min_sr = range.min_sample_rate().0;
+            let max_sr = range.max_sample_rate().0;
+            let (tier, rate) = if min_sr <= SAMPLE_RATE && SAMPLE_RATE <= max_sr {
+                (0u8, SAMPLE_RATE)
+            } else {
+                let nearest = if SAMPLE_RATE < min_sr { min_sr } else { max_sr };
+                (1u8, nearest)
+            };
+            let channels = range.channels();
+            let candidate = range.with_sample_rate(cpal::SampleRate(rate)).config();
+            let better = match &best {
+                None => true,
+                Some((best_tier, best_ch, _)) => (tier, channels) < (*best_tier, *best_ch),
+            };
+            if better {
+                best = Some((tier, channels, candidate));
+            }
+        }
+        if let Some((_, _, cfg)) = best {
+            return Ok(cfg);
+        }
+    }
+    device
+        .default_output_config()
+        .map(|c| c.config())
+        .map_err(|e| format!("No supported output config: {e}"))
+}
+
+/// Enumerate available microphone input devices on desktop via `cpal`.
+pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, dev) in devices.enumerate() {
+        let name = dev
+            .name()
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| format!("Microphone {}", idx + 1));
+        if seen.insert(name.clone()) {
+            out.push(AudioDeviceInfo {
+                device_id: name.clone(),
+                label: name,
+            });
+        }
+    }
+    out
+}
+
 enum NativeCmd {
     Connect {
         relay_url: String,
         namespace: String,
         jwt: String,
-        /// Local user's hex pubkey. Used as the MoQ broadcast path so other
-        /// clients can subscribe to `{my_pubkey}/audio/data`. Verified wire
-        /// contract at `@moq/publish/src/audio/encoder.ts:31`
-        /// (`Audio.Encoder.TRACK = "audio/data"`), matching the ecosystem
-        /// MoQ track layout.
         my_pubkey: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -379,6 +645,10 @@ enum NativeCmd {
     },
     SetMuted {
         muted: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SetInputDevice {
+        device_id: Option<String>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     SubscribeToParticipant {
@@ -397,20 +667,13 @@ enum NativeCmd {
 struct SharedState {
     connection: ConnectionState,
     tracks: Vec<String>,
-    /// Peak mic level (0.0–1.0) from the most recent encode frame. Updated
-    /// by the encoding thread in `do_start_publishing`; read by
-    /// `get_mic_level` for Phase 1.5 energy-gated speaking detection.
-    /// Shared via Arc so the encoding thread can update it without locking
-    /// `SharedState`'s mutex on every audio frame.
     last_mic_level: Arc<AtomicU32>,
-    /// Phase 3.7: per-participant peak audio level (0.0–1.0), keyed by hex
-    /// pubkey. Updated by each subscriber's decode task; read by
-    /// `get_all_participant_levels` for remote speaking detection.
     participant_levels: Arc<StdMutex<HashMap<String, f32>>>,
-    /// Per-participant playback gain (0.0–2.0, default 1.0), keyed by hex
-    /// pubkey. Set by `set_participant_volume` and read by each subscriber's
-    /// decode task before pushing samples into the playback ring.
-    participant_volumes: Arc<StdMutex<HashMap<String, f32>>>,
+    participant_volumes: Arc<StdMutex<HashMap<String, Arc<AtomicU32>>>>,
+    master_volume: Arc<AtomicU32>,
+    is_deafened: Arc<AtomicBool>,
+    announced_participants: Arc<StdMutex<HashSet<String>>>,
+    last_frame_ms: Arc<StdMutex<HashMap<String, f64>>>,
 }
 
 #[derive(Clone)]
@@ -425,18 +688,22 @@ impl NativeBridge {
         let mic_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let participant_levels = Arc::new(StdMutex::new(HashMap::new()));
         let participant_volumes = Arc::new(StdMutex::new(HashMap::new()));
+        let master_volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let is_deafened = Arc::new(AtomicBool::new(false));
+        let announced_participants = Arc::new(StdMutex::new(HashSet::new()));
+        let last_frame_ms = Arc::new(StdMutex::new(HashMap::new()));
         let shared = Arc::new(StdMutex::new(SharedState {
             connection: ConnectionState::Disconnected,
             tracks: Vec::new(),
             last_mic_level: mic_level.clone(),
             participant_levels: participant_levels.clone(),
             participant_volumes: participant_volumes.clone(),
+            master_volume: master_volume.clone(),
+            is_deafened: is_deafened.clone(),
+            announced_participants: announced_participants.clone(),
+            last_frame_ms: last_frame_ms.clone(),
         }));
         let shared_clone = shared.clone();
-        // The microphone starts muted. This flag outlives individual
-        // publish sessions on the bridge, so a session that begins without
-        // an explicit unmute (a speaker promotion, a session recycle) must
-        // never inherit an open mic from whatever came before.
         let is_muted = Arc::new(AtomicBool::new(true));
         let is_muted_clone = is_muted.clone();
         let encoding_shutdown = Arc::new(AtomicBool::new(false));
@@ -444,6 +711,10 @@ impl NativeBridge {
         let mic_level_clone = mic_level.clone();
         let participant_levels_clone = participant_levels.clone();
         let participant_volumes_clone = participant_volumes.clone();
+        let master_volume_clone = master_volume.clone();
+        let is_deafened_clone = is_deafened.clone();
+        let announced_clone = announced_participants.clone();
+        let last_frame_ms_clone = last_frame_ms.clone();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -464,12 +735,20 @@ impl NativeBridge {
                     broadcast: None,
                     track: None,
                     input_stream: None,
+                    selected_input_device: None,
+                    output_stream: None,
+                    mixer_channels: Arc::new(StdMutex::new(Vec::new())),
+                    announce_task: None,
                     subscribers: HashMap::new(),
                     is_muted: is_muted_clone,
                     encoding_shutdown: encoding_shutdown_clone,
                     mic_level: mic_level_clone,
                     participant_levels: participant_levels_clone,
                     participant_volumes: participant_volumes_clone,
+                    master_volume: master_volume_clone,
+                    is_deafened: is_deafened_clone,
+                    announced_participants: announced_clone,
+                    last_frame_ms: last_frame_ms_clone,
                     publishing_armed: false,
                 };
                 engine.run().await;
@@ -605,7 +884,71 @@ impl NativeBridge {
             .participant_volumes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        volumes.insert(pubkey.to_string(), clamped);
+        volumes
+            .entry(pubkey.to_string())
+            .and_modify(|atom| atom.store(clamped.to_bits(), Ordering::Relaxed))
+            .or_insert_with(|| Arc::new(AtomicU32::new(clamped.to_bits())));
+    }
+
+    /// Set master output volume (0.0–1.5) for all remote speakers.
+    pub fn set_master_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.5)
+        } else {
+            1.0
+        };
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared
+            .master_volume
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Mute/unmute all incoming remote audio locally (deafen).
+    pub fn set_deafened(&self, deafened: bool) {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.is_deafened.store(deafened, Ordering::Relaxed);
+    }
+
+    /// Switch the microphone input device (`None` = system default).
+    pub async fn set_input_device(&self, device_id: Option<&str>) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(NativeCmd::SetInputDevice {
+                device_id: device_id.map(str::to_string),
+                reply: tx,
+            })
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+
+    /// Return remote speaker pubkeys currently announced on the MoQ relay.
+    pub fn poll_announced_participants(&self) -> Vec<String> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let announced = shared
+            .announced_participants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        announced.iter().cloned().collect()
+    }
+
+    /// Return the last decoded frame timestamp (Unix ms) for one remote speaker.
+    pub fn get_last_frame_ms(&self, pubkey: &str) -> f64 {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared
+            .last_frame_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(pubkey).copied().unwrap_or(0.0)
+    }
+
+    /// Return all remote speakers' last decoded frame timestamps (Unix ms).
+    pub fn get_all_last_frame_ms(&self) -> HashMap<String, f64> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let map = shared
+            .last_frame_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.clone()
     }
 
     fn set_state(&self, state: ConnectionState) {
@@ -627,34 +970,29 @@ struct Engine {
     broadcast: Option<moq_lite::BroadcastProducer>,
     track: Option<moq_lite::TrackProducer>,
     input_stream: Option<cpal::Stream>,
+    selected_input_device: Option<String>,
+    /// Single shared cpal output stream mixing all active remote speakers.
+    output_stream: Option<cpal::Stream>,
+    mixer_channels: Arc<StdMutex<Vec<MixerChannel>>>,
+    announce_task: Option<tokio::task::AbortHandle>,
     subscribers: HashMap<String, SubState>,
     is_muted: Arc<AtomicBool>,
     encoding_shutdown: Arc<AtomicBool>,
-    /// `StartPublishing` was accepted and nothing has stopped it since.
-    /// Together with `is_muted` this decides whether a mute toggle may open
-    /// the input device (see [`decide_open_input`]).
     publishing_armed: bool,
-    /// Shared with the encoding thread and `SharedState.last_mic_level`.
-    /// Updated per-frame with the peak amplitude of the PCM input.
-    /// Stores `f32::to_bits()` in an `AtomicU32` (std has no `AtomicF32`).
     mic_level: Arc<AtomicU32>,
-    /// Phase 3.7: per-participant peak levels, shared between decode tasks
-    /// and `SharedState.participant_levels`. Each decode task locks only
-    /// this map (never `shared`), mirroring the `ring_buf_dec` pattern.
     participant_levels: Arc<StdMutex<HashMap<String, f32>>>,
-    /// Per-participant playback gain map shared with decode tasks.
-    participant_volumes: Arc<StdMutex<HashMap<String, f32>>>,
+    participant_volumes: Arc<StdMutex<HashMap<String, Arc<AtomicU32>>>>,
+    master_volume: Arc<AtomicU32>,
+    is_deafened: Arc<AtomicBool>,
+    announced_participants: Arc<StdMutex<HashSet<String>>>,
+    last_frame_ms: Arc<StdMutex<HashMap<String, f64>>>,
 }
 
 struct SubState {
-    _output_stream: cpal::Stream,
     _decode_task: tokio::task::AbortHandle,
 }
 
 impl SubState {
-    /// Stop this subscription's decode task; the output stream closes when
-    /// `self` drops. An `AbortHandle` does nothing when merely dropped, so
-    /// every retirement path has to call this.
     fn abort(self) {
         self._decode_task.abort();
     }
@@ -717,6 +1055,22 @@ impl Engine {
                     };
                 let _ = reply.send(result);
             }
+            NativeCmd::SetInputDevice { device_id, reply } => {
+                self.selected_input_device = device_id.filter(|s| !s.trim().is_empty());
+                let result = if self.input_stream.is_some() {
+                    // Restart capture stream on the newly chosen device cleanly.
+                    self.encoding_shutdown.store(true, Ordering::Relaxed);
+                    self.input_stream = None;
+                    if !self.is_muted.load(Ordering::Relaxed) && self.publishing_armed {
+                        self.open_input_stream()
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
             NativeCmd::SubscribeToParticipant { pubkey, reply } => {
                 let _ = reply.send(self.do_subscribe(&pubkey).await);
             }
@@ -724,10 +1078,17 @@ impl Engine {
                 if let Some(sub) = self.subscribers.remove(&pubkey) {
                     sub._decode_task.abort();
                 }
-                // Phase 3.7: remove level tracking AFTER abort to avoid
-                // re-insert race from the not-yet-cancelled decode loop.
+                if let Ok(mut channels) = self.mixer_channels.lock() {
+                    channels.retain(|c| c.pubkey != pubkey);
+                }
                 if let Ok(mut map) = self.participant_levels.lock() {
                     map.remove(&pubkey);
+                }
+                if let Ok(mut map) = self.last_frame_ms.lock() {
+                    map.remove(&pubkey);
+                }
+                if self.subscribers.is_empty() {
+                    self.output_stream = None;
                 }
                 let _ = reply.send(Ok(()));
             }
@@ -795,6 +1156,33 @@ impl Engine {
         // with the web backend.)
         origin_producer.publish_broadcast(my_pubkey, broadcast_producer.consume());
 
+        // Spawn MoQ ANNOUNCE discovery task watching remote speaker broadcasts.
+        if let Some(old_announce) = self.announce_task.take() {
+            old_announce.abort();
+        }
+        if let Ok(mut set) = self.announced_participants.lock() {
+            set.clear();
+        }
+        let mut announce_consumer = origin_producer.consume();
+        let announced_set = self.announced_participants.clone();
+        let my_pk_owned = my_pubkey.to_string();
+        let announce_handle = tokio::spawn(async move {
+            while let Some((path, broadcast_opt)) = announce_consumer.announced().await {
+                let path_str = path.as_str().trim_start_matches('/');
+                if !is_hex_pubkey(path_str) || path_str.eq_ignore_ascii_case(&my_pk_owned) {
+                    continue;
+                }
+                if let Ok(mut set) = announced_set.lock() {
+                    if broadcast_opt.is_some() {
+                        set.insert(path_str.to_string());
+                    } else {
+                        set.remove(path_str);
+                    }
+                }
+            }
+        });
+        self.announce_task = Some(announce_handle.abort_handle());
+
         self.moq_session = Some(session);
         self.origin = Some(origin_producer);
         self.broadcast = Some(broadcast_producer);
@@ -838,9 +1226,6 @@ impl Engine {
     fn open_input_stream_inner(&mut self) -> Result<(), String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-        // Before the capture device is touched: the encoding thread needs a
-        // track to publish into, and the unmute path (`SetMuted`) reaches
-        // this function without going through `do_start_publishing`.
         let track = self
             .track
             .clone()
@@ -849,17 +1234,23 @@ impl Engine {
         self.encoding_shutdown.store(false, Ordering::Relaxed);
 
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| "No input device available".to_string())?;
+        let device = if let Some(ref wanted_name) = self.selected_input_device {
+            host.input_devices()
+                .ok()
+                .and_then(|mut iter| {
+                    iter.find(|d| d.name().ok().as_deref() == Some(wanted_name.as_str()))
+                })
+                .or_else(|| host.default_input_device())
+        } else {
+            host.default_input_device()
+        }
+        .ok_or_else(|| "No input device available".to_string())?;
+
+        let stream_config = select_input_config(&device)?;
+        let hw_channels = stream_config.channels as usize;
+        let hw_sample_rate = stream_config.sample_rate.0;
 
         let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-
-        let stream_config = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: cpal::SampleRate(SAMPLE_RATE),
-            buffer_size: cpal::BufferSize::Default,
-        };
 
         let err_fn = |err: cpal::StreamError| {
             log::error!("Audio input error: {}", err);
@@ -869,10 +1260,6 @@ impl Engine {
             .build_input_stream(
                 &stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    // Always forward real samples: the encoding thread owns
-                    // the mute gate (drop frames + advance the timestamp
-                    // clock), so a muted window appears on the wire as a real
-                    // wall-clock gap and unmute stays sample-accurate.
                     let _ = audio_tx.send(data.to_vec());
                 },
                 err_fn,
@@ -901,36 +1288,22 @@ impl Engine {
                     return;
                 }
             };
+            let mut mono_scratch = Vec::with_capacity(OPUS_FRAME_SIZE * 2);
+            let mut resampler = LinearResampler::new(hw_sample_rate, SAMPLE_RATE);
             let mut pcm_buffer = Vec::with_capacity(OPUS_FRAME_SIZE * 2);
             let mut output = vec![0u8; 4000];
             let mut track = track;
-            // Frame-index-derived timestamp clock (NOT wall clock): each
-            // captured PCM frame occupies exactly one FRAME_DURATION_US slot
-            // in the timeline, and the counter advances on EVERY frame —
-            // including encoder failures and muted frames — so a mute gap
-            // shows up on the wire as a real wall-clock gap (timestamps jump
-            // forward by the muted duration) rather than collapsing the
-            // silence. A send-time wall clock would drift forward of the
-            // actual capture time whenever `write_frame` blocks on transport
-            // backpressure, and WebCodecs listeners schedule playback off
-            // this value (a monotonically increasing frame index).
             let mut frame_index: u64 = 0;
-            // Mute-edge latch: FIN the open group exactly once per
-            // unmuted→muted transition so listeners see a clean group
-            // boundary instead of a half-delivered group that never
-            // completes (web watchers render a "stalled"
-            // indicator on the latter).
             let mut was_muted = false;
-            // Batched group state: FRAMES_PER_GROUP consecutive frames share
-            // one moq-lite group (one QUIC uni-stream). `append_group()`
-            // opens the stream; `finish()` FINs it.
             let mut current_group: Option<moq_lite::GroupProducer> = None;
             let mut pacer = GroupPacer::default();
             while let Ok(samples) = audio_rx.recv() {
                 if encoding_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                pcm_buffer.extend_from_slice(&samples);
+                mono_scratch.clear();
+                downmix_to_mono(&samples, hw_channels, &mut mono_scratch);
+                resampler.process_into(&mono_scratch, &mut pcm_buffer);
                 let mut read_pos = 0;
                 while pcm_buffer.len() - read_pos >= OPUS_FRAME_SIZE {
                     let frame = &pcm_buffer[read_pos..read_pos + OPUS_FRAME_SIZE];
@@ -938,10 +1311,6 @@ impl Engine {
                     frame_index += 1;
                     read_pos += OPUS_FRAME_SIZE;
                     if is_muted.load(Ordering::Relaxed) {
-                        // EGG-03 rule 8: mute = stop publishing. No silence
-                        // frames; the mic stays open, the timestamp clock
-                        // keeps advancing, and the group gets a clean FIN so
-                        // listeners don't sit on a half-delivered group.
                         if !was_muted {
                             was_muted = true;
                             if let Some(mut g) = current_group.take() {
@@ -953,8 +1322,6 @@ impl Engine {
                         continue;
                     }
                     was_muted = false;
-                    // Peak amplitude for speaking detection (Phase 1.5) —
-                    // computed from the raw PCM frame before encoding.
                     let peak = frame
                         .iter()
                         .fold(0.0f32, |acc, &s| acc.max(s.abs()));
@@ -966,8 +1333,6 @@ impl Engine {
                             continue;
                         }
                     };
-                    // hang "legacy" container frame:
-                    // varint(timestamp_us) ++ opus packet.
                     let ts = encode_quic_varint(timestamp_us);
                     let mut payload = Vec::with_capacity(ts.len() + encoded.len());
                     payload.extend_from_slice(&ts);
@@ -976,10 +1341,7 @@ impl Engine {
                         match track.append_group() {
                             Ok(g) => current_group = Some(g),
                             Err(e) => {
-                                log::warn!(
-                                    "Group open failed: {}, stopping encoding",
-                                    e
-                                );
+                                log::warn!("Group open failed: {}, stopping encoding", e);
                                 return;
                             }
                         }
@@ -995,90 +1357,173 @@ impl Engine {
                         return;
                     }
                     if pacer.on_frame_written()
-                        && let Some(mut g) = current_group.take() {
-                            let _ = g.finish();
-                        }
+                        && let Some(mut g) = current_group.take()
+                    {
+                        let _ = g.finish();
+                    }
                 }
                 if read_pos > 0 {
                     pcm_buffer.drain(..read_pos);
                 }
             }
-            // Channel closed (StopPublishing dropped the input stream) — FIN
-            // the open group so listeners aren't left on a half-delivered
-            // group, then clear the level.
             if let Some(mut g) = current_group.take() {
                 let _ = g.finish();
             }
-            // Clear the level when encoding stops.
             mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
         });
 
         Ok(())
     }
 
-    async fn do_subscribe(&mut self, pubkey: &str) -> Result<(), String> {
+    /// Ensure the single shared cpal output mixer stream is running.
+    fn ensure_output_mixer(&mut self) -> Result<(), String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-
-        let origin = self.origin.as_ref().ok_or("Not connected")?;
-        // Broadcast path is the speaker's hex pubkey (no `/audio` suffix —
-        // that was the old wrong convention; this matches the ecosystem
-        // MoQ track layout.)
-        let broadcast_consumer = origin
-            .consume()
-            .get_broadcast(pubkey)
-            .ok_or("Broadcast not found")?;
-
-        // Track name is the literal `"audio/data"` — verified at
-        // `@moq/publish/src/audio/encoder.ts:31`.
-        let track_consumer = broadcast_consumer
-            .subscribe_track(&moq_lite::Track::new("audio/data"))
-            .map_err(|e| format!("Subscribe failed: {}", e))?;
-
+        if self.output_stream.is_some() {
+            return Ok(());
+        }
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or_else(|| "No output device".to_string())?;
+        let stream_config = select_output_config(&device)?;
+        let out_channels = (stream_config.channels as usize).max(1);
+        let out_rate = stream_config.sample_rate.0;
 
-        let stream_config = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: cpal::SampleRate(SAMPLE_RATE),
-            buffer_size: cpal::BufferSize::Default,
-        };
+        let mixer_channels = self.mixer_channels.clone();
+        let master_volume = self.master_volume.clone();
+        let is_deafened = self.is_deafened.clone();
 
-        // Playback buffer: the decode task produces into it, the cpal output
-        // callback consumes from it. Lock-free, so the audio thread never
-        // waits on the decoder (which used to hold the shared mutex across
-        // its own drain).
-        let ring_buf: Arc<SpscSampleRing> =
-            Arc::new(SpscSampleRing::with_capacity_samples(RING_BUFFER_MAX_SAMPLES));
+        // Preallocated buffers captured by the RT callback — zero allocations during playback.
+        let mut mix_48k = vec![0.0f32; 16_384];
+        let mut tmp_48k = vec![0.0f32; 16_384];
+        let mut resampled = Vec::<f32>::with_capacity(16_384);
+        let mut resampler = LinearResampler::new(SAMPLE_RATE, out_rate);
 
         let err_fn = |err: cpal::StreamError| {
-            log::error!("Audio output error: {}", err);
+            log::error!("Audio output mixer error: {}", err);
         };
 
-        let ring_buf_out = ring_buf.clone();
-        let output_stream = device
+        let stream = device
             .build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    // Real-time context: no lock, no allocation. Applies the
-                    // latency cap, then fills from what is buffered (silence
-                    // for any shortfall).
-                    ring_buf_out.drain_into(data, RING_BUFFER_MAX_SAMPLES);
+                    let out_frames = data.len() / out_channels;
+                    if out_frames == 0 {
+                        return;
+                    }
+                    let Ok(channels_guard) = mixer_channels.try_lock() else {
+                        data.fill(0.0);
+                        return;
+                    };
+                    if channels_guard.is_empty() {
+                        data.fill(0.0);
+                        return;
+                    }
+                    let master = f32::from_bits(master_volume.load(Ordering::Relaxed));
+                    let deafened = is_deafened.load(Ordering::Relaxed);
+
+                    let needed_48k = resampler.input_frames_for(out_frames).min(mix_48k.len());
+                    mix_channels_48k(
+                        &channels_guard,
+                        needed_48k,
+                        master,
+                        deafened,
+                        &mut mix_48k,
+                        &mut tmp_48k,
+                    );
+                    drop(channels_guard);
+
+                    if resampler.is_identity() {
+                        let copy_frames = out_frames.min(needed_48k);
+                        for (frame, &s) in data[..copy_frames * out_channels]
+                            .chunks_exact_mut(out_channels)
+                            .zip(mix_48k[..copy_frames].iter())
+                        {
+                            frame.fill(s);
+                        }
+                        if copy_frames < out_frames {
+                            data[copy_frames * out_channels..].fill(0.0);
+                        }
+                    } else {
+                        resampled.clear();
+                        resampler.process_into(&mix_48k[..needed_48k], &mut resampled);
+                        let copy_frames = out_frames.min(resampled.len());
+                        for (frame, &s) in data[..copy_frames * out_channels]
+                            .chunks_exact_mut(out_channels)
+                            .zip(resampled[..copy_frames].iter())
+                        {
+                            frame.fill(s);
+                        }
+                        if copy_frames < out_frames {
+                            data[copy_frames * out_channels..].fill(0.0);
+                        }
+                    }
                 },
                 err_fn,
                 None,
             )
-            .map_err(|e| format!("Build output stream failed: {}", e))?;
+            .map_err(|e| format!("Build output mixer stream failed: {}", e))?;
 
-        output_stream
+        stream
             .play()
-            .map_err(|e| format!("Play output failed: {}", e))?;
+            .map_err(|e| format!("Play output mixer stream failed: {}", e))?;
+        self.output_stream = Some(stream);
+        Ok(())
+    }
+
+    async fn do_subscribe(&mut self, pubkey: &str) -> Result<(), String> {
+        let origin = self.origin.as_ref().ok_or("Not connected")?.clone();
+        let consumer = origin.consume();
+        let broadcast_consumer = if let Some(bc) = consumer.get_broadcast(pubkey) {
+            bc
+        } else {
+            // Wait up to 5s for the MoQ broadcast ANNOUNCE to arrive (avoids
+            // failing immediately on late-joiner announce races).
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                consumer.announced_broadcast(pubkey),
+            )
+            .await
+            .map_err(|_| "Timed out waiting for speaker broadcast".to_string())?
+            .ok_or_else(|| "Broadcast not found".to_string())?
+        };
+
+        let track_consumer = broadcast_consumer
+            .subscribe_track(&moq_lite::Track::new("audio/data"))
+            .map_err(|e| format!("Subscribe failed: {}", e))?;
+
+        self.ensure_output_mixer()?;
+
+        let ring_buf: Arc<SpscSampleRing> =
+            Arc::new(SpscSampleRing::with_capacity_samples(RING_BUFFER_MAX_SAMPLES));
+
+        let gain_atom = {
+            let mut volumes = self
+                .participant_volumes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            volumes
+                .entry(pubkey.to_string())
+                .or_insert_with(|| Arc::new(AtomicU32::new(1.0f32.to_bits())))
+                .clone()
+        };
+
+        {
+            let mut channels = self
+                .mixer_channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            channels.retain(|c| c.pubkey != pubkey);
+            channels.push(MixerChannel {
+                pubkey: pubkey.to_string(),
+                ring: ring_buf.clone(),
+                gain: gain_atom,
+            });
+        }
 
         let ring_buf_dec = ring_buf.clone();
-        // Phase 3.7: clone participant_levels + volumes + pubkey for the decode task.
         let levels_map = self.participant_levels.clone();
-        let volumes_map = self.participant_volumes.clone();
+        let last_frame_map = self.last_frame_ms.clone();
         let pubkey_for_level = pubkey.to_string();
         let decode_task = tokio::spawn(async move {
             let mut decoder = match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
@@ -1093,41 +1538,17 @@ impl Engine {
             loop {
                 match track.read_frame().await {
                     Ok(Some(frame)) => {
-                        // Decode with a bare-Opus fallback: conforming
-                        // speakers send `varint(timestamp_us) ++
-                        // opus_packet` (nostr.blue web among them — the
-                        // reference listener's legacy-prefix stripper
-                        // expects it),
-                        // but old nostr.blue desktop builds published bare
-                        // Opus packets, whose TOC byte the stripper eats.
-                        // (Desktop playback is ring-buffer based, so the
-                        // timestamp value itself is not needed here — only
-                        // the prefix must go.)
                         match decode_with_fallback(&mut decoder, &frame, &mut output) {
                             Ok(len) => {
-                                // Phase 3.7: compute peak amplitude for remote
-                                // speaking detection (matches the local mic
-                                // level computation in do_start_publishing).
+                                if let Ok(mut map) = last_frame_map.lock() {
+                                    map.insert(pubkey_for_level.clone(), now_unix_ms());
+                                }
                                 let peak = output[..len]
                                     .iter()
                                     .fold(0.0f32, |acc, &s| acc.max(s.abs()));
                                 if let Ok(mut map) = levels_map.lock() {
                                     map.insert(pubkey_for_level.clone(), peak);
                                 }
-                                let gain = volumes_map
-                                    .lock()
-                                    .ok()
-                                    .and_then(|m| m.get(&pubkey_for_level).copied())
-                                    .unwrap_or(1.0);
-                                if (gain - 1.0).abs() > f32::EPSILON {
-                                    for sample in &mut output[..len] {
-                                        *sample = (*sample * gain).clamp(-1.0, 1.0);
-                                    }
-                                }
-                                // Produced into the lock-free ring; the
-                                // output callback drains it (and applies the
-                                // latency cap) from the audio thread. Only a
-                                // stalled consumer makes this drop samples.
                                 let accepted = ring_buf_dec.push_slice(&output[..len]);
                                 if accepted < len {
                                     log::debug!(
@@ -1150,14 +1571,10 @@ impl Engine {
             }
         });
 
-        // A re-subscribe replaces the previous subscription AND aborts its
-        // decode task: overwriting the entry alone left the old decode
-        // loop running for the life of the remote track.
         replace_subscriber(
             &mut self.subscribers,
             pubkey,
             SubState {
-                _output_stream: output_stream,
                 _decode_task: decode_task.abort_handle(),
             },
         );
@@ -1166,19 +1583,32 @@ impl Engine {
     }
 
     fn do_disconnect(&mut self) {
+        self.encoding_shutdown.store(true, Ordering::Relaxed);
         self.input_stream = None;
+        self.output_stream = None;
         self.publishing_armed = false;
         self.track = None;
         self.broadcast = None;
+        if let Some(announce) = self.announce_task.take() {
+            announce.abort();
+        }
         for sub in self.subscribers.values() {
             sub._decode_task.abort();
         }
         self.subscribers.clear();
-        // Phase 3.7: clear all per-participant levels and volume overrides.
+        if let Ok(mut channels) = self.mixer_channels.lock() {
+            channels.clear();
+        }
         if let Ok(mut map) = self.participant_levels.lock() {
             map.clear();
         }
         if let Ok(mut map) = self.participant_volumes.lock() {
+            map.clear();
+        }
+        if let Ok(mut set) = self.announced_participants.lock() {
+            set.clear();
+        }
+        if let Ok(mut map) = self.last_frame_ms.lock() {
             map.clear();
         }
         self.moq_session = None;
@@ -1688,5 +2118,79 @@ mod tests {
         });
         producer.join().expect("producer thread");
         consumer.join().expect("consumer thread");
+    }
+
+    #[test]
+    fn downmix_to_mono_averages_channels() {
+        let mut out = Vec::new();
+        downmix_to_mono(&[0.5, -0.5, 1.0, 0.0], 2, &mut out);
+        assert_eq!(out, vec![0.0, 0.5]);
+
+        out.clear();
+        downmix_to_mono(&[0.25, -0.75], 1, &mut out);
+        assert_eq!(out, vec![0.25, -0.75]);
+    }
+
+    #[test]
+    fn linear_resampler_converts_44100_to_48000_and_back() {
+        let mut up = LinearResampler::new(44_100, 48_000);
+        let input: Vec<f32> = (0..441).map(|i| (i as f32) / 441.0).collect();
+        let mut out = Vec::new();
+        up.process_into(&input, &mut out);
+        assert!((out.len() as i32 - 480).abs() <= 2, "got {} samples", out.len());
+
+        let mut down = LinearResampler::new(48_000, 44_100);
+        let mut back = Vec::new();
+        down.process_into(&out, &mut back);
+        assert!((back.len() as i32 - 441).abs() <= 2, "got {} samples", back.len());
+    }
+
+    #[test]
+    fn soft_clip_bounds_and_preserves_unity_range() {
+        assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
+        assert!((soft_clip(-0.8) - (-0.8)).abs() < 1e-6);
+        assert!(soft_clip(3.0) <= 1.0 && soft_clip(3.0) > 0.9);
+        assert!(soft_clip(-3.0) >= -1.0 && soft_clip(-3.0) < -0.9);
+    }
+
+    #[test]
+    fn shared_mixer_applies_speaker_gain_master_and_deafen() {
+        let r1 = Arc::new(SpscSampleRing::with_capacity_samples(64));
+        let r2 = Arc::new(SpscSampleRing::with_capacity_samples(64));
+        r1.push_slice(&[0.4, 0.4, 0.4, 0.4]);
+        r2.push_slice(&[0.2, 0.2, 0.2, 0.2]);
+        let channels = vec![
+            MixerChannel {
+                pubkey: "aa".repeat(32),
+                ring: r1.clone(),
+                gain: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            },
+            MixerChannel {
+                pubkey: "bb".repeat(32),
+                ring: r2.clone(),
+                gain: Arc::new(AtomicU32::new(0.5f32.to_bits())),
+            },
+        ];
+        let mut mix = [0.0f32; 4];
+        let mut tmp = [0.0f32; 4];
+        mix_channels_48k(&channels, 4, 1.0, false, &mut mix, &mut tmp);
+        // 0.4 * 1.0 + 0.2 * 0.5 = 0.5
+        for s in mix {
+            assert!((s - 0.5).abs() < 1e-5, "expected 0.5, got {s}");
+        }
+
+        // Deafen drains rings (so audio doesn't buffer up) while outputting silence.
+        r1.push_slice(&[0.8, 0.8]);
+        mix_channels_48k(&channels, 2, 1.0, true, &mut mix, &mut tmp);
+        assert_eq!(&mix[..2], &[0.0, 0.0]);
+        assert!(r1.is_empty());
+    }
+
+    #[test]
+    fn is_hex_pubkey_validates_64_hex_chars() {
+        assert!(is_hex_pubkey(&"ab".repeat(32)));
+        assert!(!is_hex_pubkey("catalog.json"));
+        assert!(!is_hex_pubkey("audio/data"));
+        assert!(!is_hex_pubkey(&"zz".repeat(32)));
     }
 }

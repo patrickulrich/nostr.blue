@@ -24,12 +24,24 @@ const PRESENCE_LIVE_THRESHOLD_SECS: u64 = 600;
 /// freshly-created room surfaces as Live before its first speaker heartbeat
 /// arrives (ecosystem convention).
 const ROOM_STALE_THRESHOLD_SECS: u64 = 600;
+/// Live streaming event (NIP-53 addressable broadcast)
+pub const KIND_LIVE_STREAM: u16 = 30311;
+/// Live chat message attached to a NIP-53 activity
+pub const KIND_LIVE_CHAT: u16 = 1311;
+/// Live stream raid event redirecting viewers from one stream to another
+pub const KIND_LIVE_RAID: u16 = 1312;
+/// Live stream clip event referencing a clip recording from a stream
+pub const KIND_LIVE_CLIP: u16 = 1313;
 /// Meeting space event (container/venue for meetings)
 pub const KIND_MEETING_SPACE: u16 = 30312;
 /// Meeting room event (individual scheduled meeting)
 pub const KIND_MEETING_ROOM: u16 = 30313;
 /// Room presence indicator (for tracking who's in a meeting)
 pub const KIND_ROOM_PRESENCE: u16 = 10312;
+/// Per NIP-53: clients may treat `status=live` events with no update for >1 hour as `ended`.
+pub const LIVE_STREAM_STALE_SECS: u64 = 3600;
+/// Scheduled streams more than 8 hours past their `starts` time without going live are treated as ended.
+pub const PLANNED_STREAM_STALE_PAST_SECS: u64 = 8 * 3600;
 /// Live activity status
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -169,6 +181,50 @@ pub struct MeetingSpace {
     pub hashtags: Vec<String>,
     pub relays: Vec<String>,
     pub providers: Vec<LiveParticipant>,
+}
+
+impl MeetingSpace {
+    /// Whether `pubkey` is the authoritative host (event author) of this room.
+    pub fn is_host(&self, pubkey: &str) -> bool {
+        !pubkey.is_empty() && self.pubkey.eq_ignore_ascii_case(pubkey)
+    }
+
+    /// Resolve `pubkey`'s effective role in this room.
+    ///
+    /// The event author is always `"host"`; anyone else listed in a `p` tag
+    /// receives their explicit role marker or defaults to `"participant"`.
+    pub fn role_of(&self, pubkey: &str) -> Option<&str> {
+        if self.is_host(pubkey) {
+            return Some("host");
+        }
+        self.providers
+            .iter()
+            .find(|p| p.pubkey.eq_ignore_ascii_case(pubkey))
+            .map(|p| {
+                p.role
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or("participant")
+            })
+    }
+
+    /// Whether `pubkey` can moderate this room (host or explicit `admin` role).
+    pub fn can_moderate(&self, pubkey: &str) -> bool {
+        self.is_host(pubkey)
+            || matches!(
+                self.role_of(pubkey).map(|r| r.to_ascii_lowercase()).as_deref(),
+                Some("host") | Some("admin")
+            )
+    }
+
+    /// Whether `pubkey` holds a speak-capable role (`host`, `admin`, or `speaker`).
+    pub fn is_speak_capable(&self, pubkey: &str) -> bool {
+        self.is_host(pubkey)
+            || matches!(
+                self.role_of(pubkey).map(|r| r.to_ascii_lowercase()).as_deref(),
+                Some("host") | Some("admin") | Some("speaker")
+            )
+    }
 }
 /// Meeting Room Event parsed from Kind 30313 events
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -518,10 +574,640 @@ pub struct ParsedLiveHost {
     /// Whether the proof signature is valid per NIP-53
     pub is_verified: bool,
 }
-/// Parse a NIP-53 Kind 30311 live streaming event into a LiveEvent struct.
-/// This is the canonical parser used by all live stream components.
+/// Role of a participant tagged on a NIP-53 live streaming event (`p` tag 4th element).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiveParticipantRole {
+    Host,
+    Owner,
+    Moderator,
+    Speaker,
+    Participant,
+    Custom(String),
+}
+
+impl LiveParticipantRole {
+    pub fn from_marker(marker: &str) -> Self {
+        match marker.trim().to_ascii_lowercase().as_str() {
+            "host" => Self::Host,
+            "owner" => Self::Owner,
+            "moderator" | "mod" => Self::Moderator,
+            "speaker" => Self::Speaker,
+            "" | "participant" => Self::Participant,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Host => "Host",
+            Self::Owner => "Owner",
+            Self::Moderator => "Mod",
+            Self::Speaker => "Speaker",
+            Self::Participant => "Participant",
+            Self::Custom(other) => other.as_str(),
+        }
+    }
+
+    pub fn is_privileged(&self) -> bool {
+        matches!(self, Self::Host | Self::Owner | Self::Moderator)
+    }
+}
+
+/// Participant tagged on a NIP-53 Kind 30311 live streaming event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStreamParticipant {
+    pub pubkey: String,
+    pub relay_hint: Option<String>,
+    pub role: LiveParticipantRole,
+    pub proof: Option<String>,
+    pub is_verified: bool,
+}
+
+/// Reachability verdict for a live streaming URL from background manifest probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StreamLivenessVerdict {
+    Online,
+    Offline,
+    #[default]
+    Unknown,
+}
+
+/// Canonical parsed representation of a NIP-53 Kind 30311 live streaming event.
 ///
-/// Returns `Some(LiveEvent)` on successful parse, `None` on failure (with warning logged).
+/// Built by a lenient per-tag parser so real-world events carrying uppercase `#t`
+/// hashtags, bare `p` tags without role markers, or a malformed optional tag
+/// still parse cleanly instead of being dropped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedLiveStream {
+    pub event_id: String,
+    pub pubkey: String,
+    pub d_tag: String,
+    pub coordinate: String,
+    pub created_at: u64,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub image: Option<String>,
+    /// All playable HTTP/HTTPS streaming URLs ordered by preference (HTTPS HLS `.m3u8` first).
+    pub streaming_urls: Vec<String>,
+    /// Primary playable streaming URL (`streaming_urls.first()`).
+    pub streaming_url: Option<String>,
+    /// VOD replay URLs (`recording` tags), typically populated when the stream ends.
+    pub recording_urls: Vec<String>,
+    /// Primary VOD replay URL (`recording_urls.first()`).
+    pub recording_url: Option<String>,
+    /// Raw status tag before staleness evaluation.
+    pub raw_status: LiveStatus,
+    pub current_participants: Option<u64>,
+    pub total_participants: Option<u64>,
+    pub starts: Option<u64>,
+    pub ends: Option<u64>,
+    /// Deduplicated, lowercase hashtags (`t` tags).
+    pub tags: Vec<String>,
+    /// Stream-scoped relay URLs (`relays` tags, valid `ws://` or `wss://`).
+    pub relays: Vec<String>,
+    /// Pinned chat event IDs (hex, `pinned` tags).
+    pub pinned: Vec<String>,
+    /// Optional NIP-75 Zap Goal event ID (hex, `goal` tag).
+    pub goal_event_id: Option<String>,
+    /// Optional NIP-36 content warning (`content-warning` tag).
+    pub content_warning: Option<String>,
+    /// Linked NIP-99 marketplace product coordinates (`a` tags starting with `30402:`).
+    pub product_coords: Vec<String>,
+    /// Host pubkey extracted from a `p` tag with `Host` role (case-insensitive).
+    pub host_pubkey: Option<String>,
+    /// Whether the host has a valid NIP-53 Schnorr proof signature.
+    pub host_verified: bool,
+    /// All parsed `p` participants with their roles.
+    pub participants: Vec<LiveStreamParticipant>,
+    /// Optional `service` URL tag.
+    pub service_url: Option<String>,
+}
+
+impl ParsedLiveStream {
+    /// Compute effective stream status at `now_secs`, applying NIP-53's 1-hour
+    /// stale-live rule and 8-hour stale-planned rule.
+    pub fn effective_status(&self, now_secs: u64) -> LiveStatus {
+        effective_stream_status(
+            self.raw_status,
+            self.created_at,
+            self.starts,
+            self.ends,
+            now_secs,
+        )
+    }
+
+    /// Primary display pubkey: verified/declared Host `p` tag if present, else event signer.
+    pub fn primary_author_pubkey(&self) -> &str {
+        self.host_pubkey.as_deref().unwrap_or(&self.pubkey)
+    }
+
+    /// Whether a VOD recording URL is available for replay.
+    pub fn has_replay(&self) -> bool {
+        self.recording_url.is_some()
+    }
+
+    /// Encode this stream's NIP-19 `naddr1...` address embedding up to 3 relay hints.
+    pub fn naddr(&self) -> String {
+        build_stream_naddr(&self.pubkey, &self.d_tag, &self.relays)
+    }
+
+    /// Resolve a user's highest-priority role on this stream.
+    pub fn role_for_pubkey(&self, pubkey_hex: &str) -> Option<LiveParticipantRole> {
+        if self
+            .host_pubkey
+            .as_deref()
+            .is_some_and(|pk| pk.eq_ignore_ascii_case(pubkey_hex))
+        {
+            return Some(LiveParticipantRole::Host);
+        }
+        let mut best: Option<LiveParticipantRole> = None;
+        for p in &self.participants {
+            if !p.pubkey.eq_ignore_ascii_case(pubkey_hex) {
+                continue;
+            }
+            let rank = |r: &LiveParticipantRole| match r {
+                LiveParticipantRole::Host => 5,
+                LiveParticipantRole::Owner => 4,
+                LiveParticipantRole::Moderator => 3,
+                LiveParticipantRole::Speaker => 2,
+                LiveParticipantRole::Participant => 1,
+                LiveParticipantRole::Custom(_) => 1,
+            };
+            if best.as_ref().is_none_or(|cur| rank(&p.role) > rank(cur)) {
+                best = Some(p.role.clone());
+            }
+        }
+        if best.is_none() && self.pubkey.eq_ignore_ascii_case(pubkey_hex) {
+            return Some(LiveParticipantRole::Host);
+        }
+        best
+    }
+}
+
+/// Compute effective NIP-53 live-stream status given current Unix seconds.
+///
+/// - `Live` becomes `Ended` if `ends` has passed or the event has not been updated
+///   for more than [`LIVE_STREAM_STALE_SECS`] (1 hour per NIP-53).
+/// - `Planned` becomes `Ended` if `ends` has passed or `starts` was more than
+///   [`PLANNED_STREAM_STALE_PAST_SECS`] (8 hours) ago.
+pub fn effective_stream_status(
+    raw: LiveStatus,
+    created_at: u64,
+    starts: Option<u64>,
+    ends: Option<u64>,
+    now_secs: u64,
+) -> LiveStatus {
+    match raw {
+        LiveStatus::Live => {
+            if let Some(end_ts) = ends
+                && end_ts > 0
+                && now_secs > end_ts
+            {
+                return LiveStatus::Ended;
+            }
+            if now_secs.saturating_sub(created_at) > LIVE_STREAM_STALE_SECS {
+                return LiveStatus::Ended;
+            }
+            LiveStatus::Live
+        }
+        LiveStatus::Planned => {
+            if let Some(end_ts) = ends
+                && end_ts > 0
+                && now_secs > end_ts
+            {
+                return LiveStatus::Ended;
+            }
+            if let Some(start_ts) = starts
+                && start_ts > 0
+                && now_secs > start_ts.saturating_add(PLANNED_STREAM_STALE_PAST_SECS)
+            {
+                return LiveStatus::Ended;
+            }
+            LiveStatus::Planned
+        }
+        LiveStatus::Ended => LiveStatus::Ended,
+    }
+}
+
+/// Build a NIP-19 `naddr1...` for a kind-30311 stream including up to 3 valid relay hints.
+pub fn build_stream_naddr(pubkey_hex: &str, d_tag: &str, relays: &[String]) -> String {
+    let fallback = format!("{KIND_LIVE_STREAM}:{pubkey_hex}:{d_tag}");
+    let Ok(pk) = PublicKey::parse(pubkey_hex) else {
+        return fallback;
+    };
+    let coord = Coordinate::new(Kind::LiveEvent, pk).identifier(d_tag);
+    let relay_hints: Vec<RelayUrl> = relays
+        .iter()
+        .filter_map(|u| RelayUrl::parse(u.trim()).ok())
+        .take(3)
+        .collect();
+    if !relay_hints.is_empty() {
+        let nip19 = Nip19Coordinate::new(coord.clone(), relay_hints);
+        if let Ok(encoded) = nip19.to_bech32() {
+            return encoded;
+        }
+    }
+    coord.to_bech32().unwrap_or(fallback)
+}
+
+fn is_safe_http_media_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match url::Url::parse(trimmed) {
+        Ok(u) => {
+            let scheme = u.scheme();
+            (scheme == "https" || scheme == "http")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str().is_some()
+        }
+        Err(_) => false,
+    }
+}
+
+fn streaming_url_priority(url: &str) -> u8 {
+    let lower = url.to_ascii_lowercase();
+    let is_https = lower.starts_with("https://");
+    let is_hls = lower.contains(".m3u8");
+    match (is_https, is_hls) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 3,
+    }
+}
+
+/// Lenient canonical parser for NIP-53 Kind 30311 live streaming events.
+///
+/// Unlike `nostr::nips::nip53::LiveEvent::try_from`, this parses each tag
+/// independently so events with uppercase `#t` hashtags, bare `p` tags without
+/// role markers, or one malformed optional tag are never silently dropped.
+pub fn parse_live_stream(event: &Event) -> Option<ParsedLiveStream> {
+    if event.kind != Kind::LiveEvent {
+        return None;
+    }
+    let d_tag = event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("d"))
+        .and_then(|t| t.as_slice().get(1))
+        .map(|s| s.to_string())?;
+
+    let mut title: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut image: Option<String> = None;
+    let mut streaming_urls: Vec<String> = Vec::new();
+    let mut recording_urls: Vec<String> = Vec::new();
+    let mut raw_status = LiveStatus::Planned;
+    let mut current_participants: Option<u64> = None;
+    let mut total_participants: Option<u64> = None;
+    let mut starts: Option<u64> = None;
+    let mut ends: Option<u64> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut relays: Vec<String> = Vec::new();
+    let mut pinned: Vec<String> = Vec::new();
+    let mut goal_event_id: Option<String> = None;
+    let mut content_warning: Option<String> = None;
+    let mut product_coords: Vec<String> = Vec::new();
+    let mut participants: Vec<LiveStreamParticipant> = Vec::new();
+    let mut host_pubkey: Option<String> = None;
+    let mut host_verified = false;
+    let mut service_url: Option<String> = None;
+
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        let Some(name) = slice.first().map(|s| s.as_str()) else {
+            continue;
+        };
+        let val1 = slice.get(1).map(|s| s.trim()).unwrap_or("");
+        match name {
+            "title" if !val1.is_empty() => title = Some(val1.to_string()),
+            "summary" if !val1.is_empty() => summary = Some(val1.to_string()),
+            "image" if is_safe_http_media_url(val1) => image = Some(val1.to_string()),
+            "streaming" if is_safe_http_media_url(val1) => {
+                if !streaming_urls.iter().any(|u| u == val1) {
+                    streaming_urls.push(val1.to_string());
+                }
+            }
+            "recording" if is_safe_http_media_url(val1) => {
+                if !recording_urls.iter().any(|u| u == val1) {
+                    recording_urls.push(val1.to_string());
+                }
+            }
+            "status" => {
+                if let Some(parsed) = LiveStatus::from_str(val1) {
+                    raw_status = parsed;
+                }
+            }
+            "current_participants" => {
+                if let Ok(n) = val1.parse::<u64>() {
+                    current_participants = Some(n);
+                }
+            }
+            "total_participants" => {
+                if let Ok(n) = val1.parse::<u64>() {
+                    total_participants = Some(n);
+                }
+            }
+            "starts" => {
+                if let Ok(ts) = val1.parse::<u64>() {
+                    starts = Some(ts);
+                }
+            }
+            "ends" => {
+                if let Ok(ts) = val1.parse::<u64>() {
+                    ends = Some(ts);
+                }
+            }
+            "t" if !val1.is_empty() => {
+                let normalized = val1.trim_start_matches('#').to_ascii_lowercase();
+                if !normalized.is_empty() && !tags.contains(&normalized) {
+                    tags.push(normalized);
+                }
+            }
+            "relays" => {
+                for raw_relay in slice.iter().skip(1) {
+                    let trimmed = raw_relay.trim();
+                    if let Ok(parsed) = RelayUrl::parse(trimmed) {
+                        let s = parsed.to_string();
+                        if !relays.contains(&s) {
+                            relays.push(s);
+                        }
+                    }
+                }
+            }
+            "pinned" => {
+                if let Ok(eid) = EventId::from_hex(val1) {
+                    let hex = eid.to_hex();
+                    if !pinned.contains(&hex) {
+                        pinned.push(hex);
+                    }
+                }
+            }
+            "goal" => {
+                if let Ok(eid) = EventId::from_hex(val1) {
+                    goal_event_id = Some(eid.to_hex());
+                }
+            }
+            "content-warning" => {
+                content_warning = Some(val1.to_string());
+            }
+            "a" if val1.starts_with("30402:") => {
+                if !product_coords.iter().any(|c| c == val1) {
+                    product_coords.push(val1.to_string());
+                }
+            }
+            "service" if is_safe_http_media_url(val1) => {
+                service_url = Some(val1.to_string());
+            }
+            "p" => {
+                let Ok(pk) = PublicKey::parse(val1) else {
+                    continue;
+                };
+                let relay_hint = slice
+                    .get(2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && RelayUrl::parse(s).is_ok())
+                    .map(|s| s.to_string());
+                let marker = slice.get(3).map(|s| s.as_str()).unwrap_or("");
+                let role = LiveParticipantRole::from_marker(marker);
+                let proof_str = slice
+                    .get(4)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let proof_sig = proof_str.as_ref().and_then(|p| Signature::from_str(p).ok());
+                let is_verified = verify_host_proof(event, &pk, proof_sig.as_ref());
+                let pk_hex = pk.to_hex();
+                if role == LiveParticipantRole::Host && host_pubkey.is_none() {
+                    host_pubkey = Some(pk_hex.clone());
+                    host_verified = is_verified;
+                }
+                participants.push(LiveStreamParticipant {
+                    pubkey: pk_hex,
+                    relay_hint,
+                    role,
+                    proof: proof_str,
+                    is_verified,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    streaming_urls.sort_by_key(|u| streaming_url_priority(u));
+    let streaming_url = streaming_urls.first().cloned();
+    let recording_url = recording_urls.first().cloned();
+    let pubkey_hex = event.pubkey.to_hex();
+    let coordinate = format!("{KIND_LIVE_STREAM}:{pubkey_hex}:{d_tag}");
+
+    Some(ParsedLiveStream {
+        event_id: event.id.to_hex(),
+        pubkey: pubkey_hex,
+        d_tag,
+        coordinate,
+        created_at: event.created_at.as_secs(),
+        title,
+        summary,
+        image,
+        streaming_urls,
+        streaming_url,
+        recording_urls,
+        recording_url,
+        raw_status,
+        current_participants,
+        total_participants,
+        starts,
+        ends,
+        tags,
+        relays,
+        pinned,
+        goal_event_id,
+        content_warning,
+        product_coords,
+        host_pubkey,
+        host_verified,
+        participants,
+        service_url,
+    })
+}
+
+/// Parsed Kind 1312 live stream raid event redirecting viewers to another stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRaid {
+    pub event_id: String,
+    pub author_pubkey: String,
+    pub created_at: u64,
+    /// Source stream coordinate (`["a", "30311:...", relay?, "root"]`).
+    pub from_coordinate: Option<String>,
+    /// Target stream coordinate (`["a", "30311:...", relay?, "mention"]`).
+    pub to_coordinate: Option<String>,
+    /// Optional relay hint for target stream.
+    pub to_relay_hint: Option<String>,
+    pub message: String,
+}
+
+/// Parse a Kind 1312 live stream raid event.
+pub fn parse_live_raid(event: &Event) -> Option<LiveRaid> {
+    if event.kind.as_u16() != KIND_LIVE_RAID {
+        return None;
+    }
+    let mut from_coordinate: Option<String> = None;
+    let mut to_coordinate: Option<String> = None;
+    let mut to_relay_hint: Option<String> = None;
+    let mut unmarked: Vec<(String, Option<String>)> = Vec::new();
+
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(|s| s.as_str()) != Some("a") {
+            continue;
+        }
+        let Some(coord) = slice.get(1).map(|s| s.trim()).filter(|s| s.starts_with("30311:")) else {
+            continue;
+        };
+        let relay = slice
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let marker = slice.get(3).map(|s| s.trim().to_ascii_lowercase());
+        match marker.as_deref() {
+            Some("root") => from_coordinate = Some(coord.to_string()),
+            Some("mention") => {
+                to_coordinate = Some(coord.to_string());
+                to_relay_hint = relay;
+            }
+            _ => unmarked.push((coord.to_string(), relay)),
+        }
+    }
+    if from_coordinate.is_none() && unmarked.len() >= 2 {
+        from_coordinate = Some(unmarked[0].0.clone());
+        if to_coordinate.is_none() {
+            to_coordinate = Some(unmarked[1].0.clone());
+            to_relay_hint = unmarked[1].1.clone();
+        }
+    } else if to_coordinate.is_none() && unmarked.len() == 1 {
+        to_coordinate = Some(unmarked[0].0.clone());
+        to_relay_hint = unmarked[0].1.clone();
+    }
+    if from_coordinate.is_none() && to_coordinate.is_none() {
+        return None;
+    }
+    Some(LiveRaid {
+        event_id: event.id.to_hex(),
+        author_pubkey: event.pubkey.to_hex(),
+        created_at: event.created_at.as_secs(),
+        from_coordinate,
+        to_coordinate,
+        to_relay_hint,
+        message: event.content.clone(),
+    })
+}
+
+/// Parsed Kind 1313 live stream clip event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveClip {
+    pub event_id: String,
+    pub author_pubkey: String,
+    pub created_at: u64,
+    /// Parent stream coordinate (`30311:<pk>:<d>`).
+    pub stream_coordinate: Option<String>,
+    pub stream_relay_hint: Option<String>,
+    pub title: Option<String>,
+    /// Playable clip media URL (`r` tag).
+    pub clip_url: Option<String>,
+    pub host_pubkey: Option<String>,
+    pub content: String,
+}
+
+/// Parse a Kind 1313 live stream clip event.
+pub fn parse_live_clip(event: &Event) -> Option<LiveClip> {
+    if event.kind.as_u16() != KIND_LIVE_CLIP {
+        return None;
+    }
+    let mut stream_coordinate: Option<String> = None;
+    let mut stream_relay_hint: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut clip_url: Option<String> = None;
+    let mut host_pubkey: Option<String> = None;
+
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        let Some(name) = slice.first().map(|s| s.as_str()) else {
+            continue;
+        };
+        let val1 = slice.get(1).map(|s| s.trim()).unwrap_or("");
+        match name {
+            "a" if val1.starts_with("30311:") && stream_coordinate.is_none() => {
+                stream_coordinate = Some(val1.to_string());
+                stream_relay_hint = slice
+                    .get(2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
+            "title" if !val1.is_empty() => title = Some(val1.to_string()),
+            "r" if is_safe_http_media_url(val1) && clip_url.is_none() => {
+                clip_url = Some(val1.to_string());
+            }
+            "p" if host_pubkey.is_none() => {
+                if let Ok(pk) = PublicKey::parse(val1) {
+                    host_pubkey = Some(pk.to_hex());
+                }
+            }
+            _ => {}
+        }
+    }
+    if stream_coordinate.is_none() && clip_url.is_none() {
+        return None;
+    }
+    Some(LiveClip {
+        event_id: event.id.to_hex(),
+        author_pubkey: event.pubkey.to_hex(),
+        created_at: event.created_at.as_secs(),
+        stream_coordinate,
+        stream_relay_hint,
+        title,
+        clip_url,
+        host_pubkey,
+        content: event.content.clone(),
+    })
+}
+
+/// Compute a snapshot-stable status tier for sorting streams:
+/// 3 = Live & not confirmed offline (with playable URL),
+/// 2 = Planned (upcoming),
+/// 1 = Ended with VOD recording,
+/// 0 = Ended without recording or confirmed offline.
+pub fn live_stream_rank_tier(
+    stream: &ParsedLiveStream,
+    liveness: StreamLivenessVerdict,
+    now_secs: u64,
+) -> u8 {
+    match stream.effective_status(now_secs) {
+        LiveStatus::Live => {
+            if stream.streaming_url.is_none() || liveness == StreamLivenessVerdict::Offline {
+                0
+            } else {
+                3
+            }
+        }
+        LiveStatus::Planned => 2,
+        LiveStatus::Ended => {
+            if stream.has_replay() {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Parse a NIP-53 Kind 30311 live streaming event into a LiveEvent struct.
+/// Legacy compatibility wrapper — prefer [`parse_live_stream`] which is lenient
+/// against uppercase hashtags and bare `p` tags.
 pub fn parse_nip53_live_event(event: &Event) -> Option<LiveEvent> {
     match LiveEvent::try_from(event.tags.clone().to_vec()) {
         Ok(le) => Some(le),
@@ -815,27 +1501,36 @@ pub fn build_room_presence_tags(
 ) -> Vec<Tag> {
     vec![
         Tag::custom("a", [room_coordinate]),
-        Tag::custom("hand",
-            [if hand { "1" } else { "0" }],
-        ),
-        Tag::custom("muted",
-            [if muted { "1" } else { "0" }],
-        ),
-        Tag::custom("publishing",
-            [if publishing { "1" } else { "0" }],
-        ),
-        Tag::custom("onstage",
-            [if onstage { "1" } else { "0" }],
-        ),
+        Tag::custom("hand", [if hand { "1" } else { "0" }]),
+        Tag::custom("muted", [if muted { "1" } else { "0" }]),
+        Tag::custom("publishing", [if publishing { "1" } else { "0" }]),
+        Tag::custom("onstage", [if onstage { "1" } else { "0" }]),
+        Tag::custom("alt", ["Room presence"]),
     ]
 }
-/// Build tags for a Kind 10112 Nests server list event
+/// Build tags for a Kind 10112 Nests server list event.
+///
+/// Kind 10112 is replaceable (not addressable), so no `d` tag is emitted.
+/// Preserves priority ordering, deduplicates by normalized relay URL, and caps
+/// at 64 entries.
 pub fn build_nests_servers_tags(servers: &[NestsServer]) -> Vec<Tag> {
-    let mut tags: Vec<Tag> = vec![Tag::identifier("nests-servers")];
+    const MAX_SERVERS: usize = 64;
+    let mut tags: Vec<Tag> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for server in servers {
-        tags.push(Tag::custom("server",
-            [&server.relay_url, &server.auth_url],
-        ));
+        let relay_url = server.relay_url.trim().trim_end_matches('/');
+        let auth_url = server.auth_url.trim().trim_end_matches('/');
+        if relay_url.is_empty() || auth_url.is_empty() {
+            continue;
+        }
+        let key = relay_url.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        tags.push(Tag::custom("server", [relay_url, auth_url]));
+        if tags.len() >= MAX_SERVERS {
+            break;
+        }
     }
     tags
 }
@@ -937,53 +1632,59 @@ pub fn nest_effective_status(
 ///
 /// Implements the client-side authority check that relays do NOT enforce:
 /// the signer must be the room's host (event author) OR hold a `host`/`admin`
-/// role on the active 30312. Also enforces a 60s freshness gate and dedup
-/// by event id (ecosystem admin-command conventions).
+/// role on the active 30312. Also enforces a 60s freshness gate (relative to
+/// caller-supplied `now_secs`) and dedup by event id (EGG-07 admin-command
+/// conventions).
 ///
-/// Only `kick` is honored as a wire action (the ecosystem convention
-/// doesn't implement `mute`/`unmute`).
+/// Honors `kick` (disconnect target from room) and `mute` (force-mute target
+/// speaker's microphone).
 pub fn should_honor_admin_command(
     event: &Event,
     space: &MeetingSpace,
     seen: &mut std::collections::HashSet<nostr::event::EventId>,
+    now_secs: u64,
 ) -> Option<AdminAction> {
-    // Freshness: only honor commands from the last 60s.
-    let now = Timestamp::now().as_secs();
-    if event.created_at.as_secs() < now.saturating_sub(60) {
-        return None;
-    }
-    // Dedup by event id.
-    if !seen.insert(event.id) {
+    // Freshness: only honor commands within the 60s replay window (plus minor
+    // clock-skew tolerance on the future side).
+    let created = event.created_at.as_secs();
+    if created < now_secs.saturating_sub(60) || created > now_secs.saturating_add(120) {
         return None;
     }
     // Authority: signer is the room host (event author) OR has host/admin role.
     let signer_hex = event.pubkey.to_hex();
-    let is_authority = signer_hex == space.pubkey
-        || space.providers.iter().any(|p| {
-            p.pubkey == signer_hex && matches!(p.role.as_deref(), Some("host") | Some("admin"))
-        });
-    if !is_authority {
+    if !space.can_moderate(&signer_hex) {
         return None;
     }
-    // Action: only honor `kick` (reference client doesn't implement mute/unmute).
-    let action = event
+    // Action: parse canonical `["action", verb]` tag (falling back to content
+    // if empty for interop with minimal producers).
+    let action_tag = event
         .tags
         .iter()
         .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("action"))
         .and_then(|t| t.as_slice().get(1))
         .map(|s| s.as_str());
-    match action {
-        Some("kick") => Some(AdminAction::Kick),
-        _ => None,
+    let verb = action_tag
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| event.content.trim());
+    let parsed = match verb.to_ascii_lowercase().as_str() {
+        "kick" => AdminAction::Kick,
+        "mute" => AdminAction::Mute,
+        _ => return None,
+    };
+    // Dedup by event id only after validation passes.
+    if !seen.insert(event.id) {
+        return None;
     }
+    Some(parsed)
 }
 
 /// Admin actions a client honors from kind 4312 events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminAction {
-    /// Disconnect the target user from the room. The only action the
-    /// ecosystem admin-command set defines.
+    /// Disconnect the target user from the room.
     Kick,
+    /// Force-mute the target speaker's microphone without removing them.
+    Mute,
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,17 +1841,111 @@ mod tests {
         assert_eq!(a_tag, "30312:abc123:my-room");
         assert!(tags.iter().any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("hand") && t.as_slice().get(1).map(|s| s.as_str()) == Some("1")));
         assert!(tags.iter().any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("publishing") && t.as_slice().get(1).map(|s| s.as_str()) == Some("1")));
+        assert!(tags.iter().any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("alt") && t.as_slice().get(1).map(|s| s.as_str()) == Some("Room presence")));
     }
     #[test]
     fn test_build_nests_servers_tags() {
         let servers = vec![
-            NestsServer { relay_url: "wss://relay.example.com".into(), auth_url: "https://auth.example.com".into() },
+            NestsServer { relay_url: "https://moq.example.com:4443/".into(), auth_url: "https://moq-auth.example.com/".into() },
+            NestsServer { relay_url: "https://MOQ.EXAMPLE.COM:4443".into(), auth_url: "https://dup.example.com".into() },
+            NestsServer { relay_url: "https://moq2.example.com:4443".into(), auth_url: "https://moq-auth2.example.com".into() },
         ];
         let tags = build_nests_servers_tags(&servers);
-        assert!(tags.iter().any(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('d').unwrap())));
-        let server_tag = tags.iter().find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("server")).unwrap();
-        assert_eq!(server_tag.as_slice()[1], "wss://relay.example.com");
-        assert_eq!(server_tag.as_slice()[2], "https://auth.example.com");
+        // Replaceable kind 10112 must NOT emit a `d` tag.
+        assert!(!tags.iter().any(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('d').unwrap())));
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].as_slice(), &["server", "https://moq.example.com:4443", "https://moq-auth.example.com"]);
+        assert_eq!(tags[1].as_slice(), &["server", "https://moq2.example.com:4443", "https://moq-auth2.example.com"]);
+    }
+    #[test]
+    fn test_meeting_space_role_helpers() {
+        let mut ms = sample_room_for_role_flip();
+        let host_pk = ms.pubkey.clone();
+        let admin_pk = "dd".repeat(32);
+        let speaker_pk = "cc".repeat(32);
+        let listener_pk = "ee".repeat(32);
+        ms.providers.push(LiveParticipant {
+            pubkey: admin_pk.clone(),
+            relay_hint: None,
+            role: Some("admin".into()),
+            proof: None,
+        });
+        assert!(ms.is_host(&host_pk));
+        assert!(ms.is_host(&host_pk.to_uppercase()));
+        assert!(!ms.is_host(&admin_pk));
+        assert!(ms.can_moderate(&host_pk));
+        assert!(ms.can_moderate(&admin_pk));
+        assert!(!ms.can_moderate(&speaker_pk));
+        assert!(!ms.can_moderate(&listener_pk));
+        assert!(ms.is_speak_capable(&host_pk));
+        assert!(ms.is_speak_capable(&admin_pk));
+        assert!(ms.is_speak_capable(&speaker_pk));
+        assert!(!ms.is_speak_capable(&listener_pk));
+    }
+    #[test]
+    fn test_should_honor_admin_command_kick_mute_and_gates() {
+        let host_keys = Keys::generate();
+        let admin_keys = Keys::generate();
+        let rando_keys = Keys::generate();
+        let target_pk = Keys::generate().public_key().to_hex();
+        let mut space = sample_room_for_role_flip();
+        space.pubkey = host_keys.public_key().to_hex();
+        space.providers = vec![LiveParticipant {
+            pubkey: admin_keys.public_key().to_hex(),
+            relay_hint: None,
+            role: Some("admin".into()),
+            proof: None,
+        }];
+        let now = 1_700_000_100u64;
+        let mut seen = std::collections::HashSet::new();
+
+        // Host kick succeeds once, then dedups.
+        let kick_ev = EventBuilder::new(Kind::Custom(4312), "")
+            .tags(build_admin_command_tags(&space.coordinate, &target_pk, "kick"))
+            .custom_created_at(Timestamp::from(now - 5))
+            .finalize(&host_keys)
+            .unwrap();
+        assert_eq!(
+            should_honor_admin_command(&kick_ev, &space, &mut seen, now),
+            Some(AdminAction::Kick)
+        );
+        assert_eq!(
+            should_honor_admin_command(&kick_ev, &space, &mut seen, now),
+            None
+        );
+
+        // Admin mute succeeds.
+        let mute_ev = EventBuilder::new(Kind::Custom(4312), "")
+            .tags(build_admin_command_tags(&space.coordinate, &target_pk, "mute"))
+            .custom_created_at(Timestamp::from(now - 10))
+            .finalize(&admin_keys)
+            .unwrap();
+        assert_eq!(
+            should_honor_admin_command(&mute_ev, &space, &mut seen, now),
+            Some(AdminAction::Mute)
+        );
+
+        // Unauthorized sender rejected.
+        let unauth_ev = EventBuilder::new(Kind::Custom(4312), "")
+            .tags(build_admin_command_tags(&space.coordinate, &target_pk, "kick"))
+            .custom_created_at(Timestamp::from(now))
+            .finalize(&rando_keys)
+            .unwrap();
+        assert_eq!(
+            should_honor_admin_command(&unauth_ev, &space, &mut seen, now),
+            None
+        );
+
+        // Stale (>60s) command rejected.
+        let stale_ev = EventBuilder::new(Kind::Custom(4312), "")
+            .tags(build_admin_command_tags(&space.coordinate, &target_pk, "mute"))
+            .custom_created_at(Timestamp::from(now - 61))
+            .finalize(&host_keys)
+            .unwrap();
+        assert_eq!(
+            should_honor_admin_command(&stale_ev, &space, &mut seen, now),
+            None
+        );
     }
     #[test]
     fn test_parse_nests_servers() {
@@ -1593,5 +2388,126 @@ mod tests {
         ms.created_at = 1_000_000_000;
         let now = 1_000_000_000 + 10 * 24 * 60 * 60; // 10d after creation
         assert!(!is_within_ended_window(&ms, now));
+    }
+
+    #[test]
+    fn test_parse_live_stream_lenient_uppercase_hashtags_and_bare_p_tags() {
+        let keys = Keys::generate();
+        let host_keys = Keys::generate();
+        let guest_keys = Keys::generate();
+        let goal_id = EventId::from_byte_array([0x11; 32]);
+        let pinned_id = EventId::from_byte_array([0x22; 32]);
+        let event = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("stream-upper"),
+                Tag::custom("title", ["Bitcoin Live Show"]),
+                Tag::custom("summary", ["Talking Nostr & sats"]),
+                Tag::custom("image", ["https://cdn.example.com/thumb.jpg"]),
+                Tag::custom("streaming", ["moq://relay.example.com/stream"]),
+                Tag::custom("streaming", ["https://stream.example.com/live/index.m3u8"]),
+                Tag::custom("recording", ["https://vod.example.com/replay.mp4"]),
+                Tag::custom("status", ["LIVE"]),
+                Tag::custom("current_participants", ["42"]),
+                Tag::custom("total_participants", ["120"]),
+                Tag::custom("starts", ["1700000000"]),
+                Tag::custom("t", ["Bitcoin"]),
+                Tag::custom("t", ["Nostr"]),
+                Tag::custom("t", ["bitcoin"]),
+                Tag::custom("relays", ["not-a-relay", "wss://relay.example.com", "wss://livechat.example.com"]),
+                Tag::custom("p", [host_keys.public_key().to_hex(), String::new(), "host".to_string()]),
+                Tag::custom("p", [guest_keys.public_key().to_hex()]),
+                Tag::custom("goal", [goal_id.to_hex()]),
+                Tag::custom("pinned", [pinned_id.to_hex()]),
+                Tag::custom("content-warning", ["Loud audio"]),
+                Tag::custom("a", [format!("30402:{}:merch-hat", host_keys.public_key().to_hex())]),
+            ])
+            .custom_created_at(Timestamp::from(1700000100))
+            .finalize(&keys)
+            .unwrap();
+
+        // Upstream strict parser rejects uppercase #t and bare p tags, proving why lenient parsing is required.
+        assert!(parse_nip53_live_event(&event).is_none());
+
+        let parsed = parse_live_stream(&event).expect("lenient parser must succeed");
+        assert_eq!(parsed.d_tag, "stream-upper");
+        assert_eq!(parsed.title.as_deref(), Some("Bitcoin Live Show"));
+        assert_eq!(
+            parsed.streaming_url.as_deref(),
+            Some("https://stream.example.com/live/index.m3u8")
+        );
+        assert_eq!(
+            parsed.recording_url.as_deref(),
+            Some("https://vod.example.com/replay.mp4")
+        );
+        assert_eq!(parsed.raw_status, LiveStatus::Live);
+        assert_eq!(parsed.current_participants, Some(42));
+        assert_eq!(parsed.total_participants, Some(120));
+        assert_eq!(parsed.tags, vec!["bitcoin", "nostr"]);
+        assert_eq!(parsed.relays.len(), 2);
+        assert_eq!(parsed.host_pubkey.as_deref(), Some(host_keys.public_key().to_hex().as_str()));
+        assert_eq!(parsed.participants.len(), 2);
+        assert_eq!(parsed.participants[1].role, LiveParticipantRole::Participant);
+        assert_eq!(parsed.goal_event_id, Some(goal_id.to_hex()));
+        assert_eq!(parsed.pinned, vec![pinned_id.to_hex()]);
+        assert_eq!(parsed.content_warning.as_deref(), Some("Loud audio"));
+        assert_eq!(parsed.product_coords.len(), 1);
+        assert!(parsed.naddr().starts_with("naddr1"));
+    }
+
+    #[test]
+    fn test_effective_stream_status_staleness() {
+        // Fresh live stream stays Live
+        assert_eq!(
+            effective_stream_status(LiveStatus::Live, 10_000, Some(9_000), None, 10_500),
+            LiveStatus::Live
+        );
+        // Live stream >1h without update flips to Ended
+        assert_eq!(
+            effective_stream_status(LiveStatus::Live, 10_000, Some(9_000), None, 13_601),
+            LiveStatus::Ended
+        );
+        // Live stream past `ends` flips to Ended
+        assert_eq!(
+            effective_stream_status(LiveStatus::Live, 10_000, Some(9_000), Some(10_200), 10_201),
+            LiveStatus::Ended
+        );
+        // Planned stream in future stays Planned
+        assert_eq!(
+            effective_stream_status(LiveStatus::Planned, 10_000, Some(20_000), None, 15_000),
+            LiveStatus::Planned
+        );
+        // Planned stream >8h past starts flips to Ended
+        assert_eq!(
+            effective_stream_status(LiveStatus::Planned, 10_000, Some(10_000), None, 10_000 + PLANNED_STREAM_STALE_PAST_SECS + 1),
+            LiveStatus::Ended
+        );
+    }
+
+    #[test]
+    fn test_parse_live_raid_and_clip() {
+        let keys = Keys::generate();
+        let target_pk = Keys::generate().public_key().to_hex();
+        let raid_ev = EventBuilder::new(Kind::Custom(KIND_LIVE_RAID), "Raid incoming!")
+            .tags(vec![
+                Tag::custom("a", [format!("30311:{}:src", keys.public_key().to_hex()), String::new(), "root".to_string()]),
+                Tag::custom("a", [format!("30311:{target_pk}:dst"), "wss://relay.example.com".to_string(), "mention".to_string()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let raid = parse_live_raid(&raid_ev).expect("raid parses");
+        assert_eq!(raid.to_coordinate.as_deref(), Some(format!("30311:{target_pk}:dst").as_str()));
+        assert_eq!(raid.to_relay_hint.as_deref(), Some("wss://relay.example.com"));
+
+        let clip_ev = EventBuilder::new(Kind::Custom(KIND_LIVE_CLIP), "Best moment")
+            .tags(vec![
+                Tag::custom("a", [format!("30311:{target_pk}:dst")]),
+                Tag::custom("r", ["https://cdn.example.com/clip.mp4"]),
+                Tag::custom("title", ["Epic clip"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let clip = parse_live_clip(&clip_ev).expect("clip parses");
+        assert_eq!(clip.title.as_deref(), Some("Epic clip"));
+        assert_eq!(clip.clip_url.as_deref(), Some("https://cdn.example.com/clip.mp4"));
     }
 }

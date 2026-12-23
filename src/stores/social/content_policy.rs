@@ -163,14 +163,24 @@ pub fn evaluate_event_visibility(
         return VisibilityDecision::Hidden(ContentHideReason::MutedEvent);
     }
     let is_self = viewer_pubkey_hex.is_some_and(|me| me.eq_ignore_ascii_case(&author_hex));
-    if !is_self && !muted_words.is_empty() {
+    if !is_self {
         let hashtags: Vec<String> = event
             .tags
             .iter()
             .filter(|tag| tag.kind() == "t")
             .filter_map(|tag| tag.content().map(str::to_string))
             .collect();
-        if crate::utils::content_filter::contains_muted_word(&event.content, &hashtags, muted_words)
+        if !muted_words.is_empty()
+            && crate::utils::content_filter::contains_muted_word(
+                &event.content,
+                &hashtags,
+                muted_words,
+            )
+        {
+            return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
+        }
+        if crate::stores::social::lists_store::match_subscribed_mute_word(&event.content, &hashtags)
+            .is_some()
         {
             return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
         }
@@ -213,6 +223,7 @@ pub fn use_event_visibility(event: Event) -> dioxus::prelude::Memo<VisibilityDec
         }
         let current_pk = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
         let inv_tok = *nostr_client::MUTE_BLOCK_INVALIDATE.read();
+        let _mute_set_ver = *crate::stores::social::lists_store::MUTE_SET_INDEX_VERSION.read();
         let cached = nostr_client::MUTE_LIST_CACHE.read().clone();
         let global_cache = match (&current_pk, &cached) {
             (Some(pk), Some(entry))
@@ -289,6 +300,7 @@ pub fn use_metadata_visibility(
 
         let current_pk = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
         let inv_tok = *nostr_client::MUTE_BLOCK_INVALIDATE.read();
+        let _mute_set_ver = *crate::stores::social::lists_store::MUTE_SET_INDEX_VERSION.read();
         let cached = nostr_client::MUTE_LIST_CACHE.read().clone();
         let global_cache = match (&current_pk, &cached) {
             (Some(pk), Some(entry))
@@ -319,16 +331,24 @@ pub fn use_metadata_visibility(
         let is_self = current_pk
             .as_deref()
             .is_some_and(|me| me.eq_ignore_ascii_case(&author_pubkey_hex));
-        if !is_self
-            && !words.is_empty()
-            && !text_for_mute_words.is_empty()
-            && crate::utils::content_filter::contains_muted_word(
+        if !is_self && !text_for_mute_words.is_empty() {
+            if !words.is_empty()
+                && crate::utils::content_filter::contains_muted_word(
+                    &text_for_mute_words,
+                    &[],
+                    words,
+                )
+            {
+                return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
+            }
+            if crate::stores::social::lists_store::match_subscribed_mute_word(
                 &text_for_mute_words,
                 &[],
-                words,
             )
-        {
-            return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
+            .is_some()
+            {
+                return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
+            }
         }
         VisibilityDecision::Show
     }))
@@ -338,6 +358,25 @@ pub fn use_metadata_visibility(
 /// should suppress rendering.
 pub fn is_hidden(decision: &VisibilityDecision) -> bool {
     matches!(decision, VisibilityDecision::Hidden(_))
+}
+
+/// Non-reactive synchronous check against the cached mute/block list for the
+/// current account. Safe to call from background ingest pumps and async tasks.
+pub fn is_author_blocked_cached(pubkey_hex: &str) -> bool {
+    use dioxus::prelude::ReadableExt;
+    let current_pk = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone();
+    let inv_tok = *crate::stores::nostr_client::MUTE_BLOCK_INVALIDATE.peek();
+    let cached = crate::stores::nostr_client::MUTE_LIST_CACHE.peek().clone();
+    let Some(entry) = (match (&current_pk, &cached) {
+        (Some(pk), Some(entry)) if entry.pubkey == *pk && entry.invalidate_token == inv_tok => {
+            Some(entry)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    crate::stores::nostr_client::is_user_blocked_cached(pubkey_hex, entry.blocked_users.as_ref())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

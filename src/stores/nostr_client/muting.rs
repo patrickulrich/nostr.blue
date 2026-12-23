@@ -355,12 +355,34 @@ const NIP56_REPORT_TYPES: &[&str] = &[
 /// When `blob_hashes` is non-empty (BUD-09), the report also carries `x`
 /// tags for the referenced Blossom blobs and is additionally `PUT` to the
 /// `/report` endpoint of every configured Blossom server.
+#[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
 pub async fn report_post(
     event_id: String,
     author_pubkey: String,
     report_type: String,
     details: Option<String>,
     blob_hashes: Vec<String>,
+) -> std::result::Result<String, String> {
+    report_post_with_extra_tags(
+        event_id,
+        author_pubkey,
+        report_type,
+        details,
+        blob_hashes,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Report a post with optional extra Nostr tags (e.g. `["a", community_a_tag]`
+/// for NIP-72 community-scoped reports).
+pub async fn report_post_with_extra_tags(
+    event_id: String,
+    author_pubkey: String,
+    report_type: String,
+    details: Option<String>,
+    blob_hashes: Vec<String>,
+    extra_tags: Vec<nostr::event::Tag>,
 ) -> std::result::Result<String, String> {
     let client = get_client().ok_or("Client not initialized")?;
     super::fetching::ensure_relays_ready(&client).await;
@@ -405,11 +427,13 @@ pub async fn report_post(
             tags.push(Tag::custom("x", vec![hash.clone(), report_type.clone()]));
         }
     }
+    tags.extend(extra_tags);
     let content = details.unwrap_or_default();
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(1984), content).tags(tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign report: {}", e))?;
+    crate::stores::social::wot_store::ingest_live_report(&event);
     let event_id = event.id.to_hex();
     // BUD-09: fan the signed report out to every configured Blossom server.
     if !blob_hashes.is_empty() {
@@ -446,5 +470,59 @@ pub async fn report_post(
         std::collections::HashMap::new(),
     ).await;
     log::info!("Report queued: {}", event_id);
+    Ok(event_id)
+}
+
+/// Report a user profile (publish NIP-56 kind 1984 event with marked `p` tag).
+///
+/// Immediately ingests the signed report into `wot_store` so the reporter sees
+/// their own warning state without waiting for relay echo.
+pub async fn report_user(
+    target_pubkey: String,
+    report_type: String,
+    details: Option<String>,
+) -> std::result::Result<String, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    super::fetching::ensure_relays_ready(&client).await;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    let report_type = report_type.trim().to_lowercase();
+    if report_type.is_empty() {
+        return Err("Report type cannot be empty (NIP-56)".to_string());
+    }
+    if !NIP56_REPORT_TYPES.contains(&report_type.as_str()) {
+        log::warn!(
+            "Unknown NIP-56 report type '{}', proceeding (may be a future type)",
+            report_type
+        );
+    }
+    let normalized = crate::utils::nips::nip19::normalize_pubkey(&target_pubkey)?;
+    log::info!("Reporting user: {} for: {}", normalized, report_type);
+    use nostr::event::{EventBuilder, Kind, Tag};
+    use nostr::key::PublicKey;
+    use nostr::nips::nip56::{Nip56Tag, Report};
+    use std::str::FromStr;
+    let pk = PublicKey::from_hex(&normalized).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let report = Report::from_str(&report_type).unwrap_or(Report::Other);
+    let tags = vec![Tag::from(Nip56Tag::PublicKey {
+        public_key: pk,
+        report,
+    })];
+    let content = details.unwrap_or_default();
+    let builder = EventBuilder::new(Kind::from(1984), content).tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign user report: {}", e))?;
+    let event_id = event.id.to_hex();
+    crate::stores::social::wot_store::ingest_live_report(&event);
+    crate::stores::publish_queue::enqueue(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("report".to_string()),
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    log::info!("User report queued: {}", event_id);
     Ok(event_id)
 }

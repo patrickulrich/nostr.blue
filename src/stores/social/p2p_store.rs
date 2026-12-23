@@ -6,8 +6,7 @@ use crate::utils::nip69::{parse_p2p_order, Layer, Network, OrderStatus, OrderTyp
 use dioxus::prelude::*;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::time::Duration;
-const ORDER_CACHE_SIZE: usize = 500;
+const ORDER_CACHE_SIZE: usize = 1500;
 /// P2P order cache (keyed by naddr string, O(1) per-order reactive)
 pub static P2P_ORDERS_CACHE: GlobalEntityStore<String, P2POrder> =
     Global::new(|| EntityMap::new(ORDER_CACHE_SIZE));
@@ -41,25 +40,101 @@ pub fn get_cached_order_by_coordinate(coordinate: &str) -> Option<P2POrder> {
         .into_values()
         .find(|order| order.coordinate == coordinate)
 }
-/// Cache an order
+/// Monotonic cache insert: never let an older kind-38383 revision resurrect a
+/// newer terminal/in-progress order, and avoid inserting already-terminal
+/// orders that aren't currently cached (preventing terminal spam from evicting
+/// active Pending orders).
+fn should_accept_order(existing: Option<&P2POrder>, incoming: &P2POrder) -> bool {
+    match existing {
+        Some(prev) => incoming.created_at >= prev.created_at,
+        None => !incoming.status.is_terminal(),
+    }
+}
+
+/// Compact tombstone map (`naddr` -> terminal `created_at`) so already-closed
+/// orders do not bloat `P2P_ORDERS_CACHE`, yet a lagging relay delivering an
+/// older `Pending` event cannot resurrect a closed order.
+static TERMINAL_TOMBSTONES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
+
+fn tombstones() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    TERMINAL_TOMBSTONES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_tombstone(naddr: &str, created_at: u64) {
+    let mut map = tombstones().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(naddr.to_string())
+        .and_modify(|ts| {
+            if created_at > *ts {
+                *ts = created_at;
+            }
+        })
+        .or_insert(created_at);
+    if map.len() > 2_000 {
+        let mut by_ts: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        by_ts.sort_by_key(|(_, ts)| *ts);
+        for (k, _) in by_ts.into_iter().take(500) {
+            map.remove(&k);
+        }
+    }
+}
+
+fn is_superseded_by_tombstone(naddr: &str, created_at: u64) -> bool {
+    let map = tombstones().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(naddr).is_some_and(|&ts| created_at < ts)
+}
+
+/// Cache an order (monotonic by `created_at`).
 pub fn cache_order(order: P2POrder) {
-    if dioxus_core::Runtime::try_current().is_some()
-        && P2P_ORDERS_CACHE
-            .resolve()
-            .insert_entry(order.naddr.clone(), order)
-    {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    if order.status.is_terminal() {
+        record_tombstone(&order.naddr, order.created_at);
+    } else if is_superseded_by_tombstone(&order.naddr, order.created_at) {
+        return;
+    }
+    let store = P2P_ORDERS_CACHE.resolve();
+    let existing = store.peek_entry(&order.naddr);
+    if !should_accept_order(existing.as_ref(), &order) {
+        return;
+    }
+    if store.insert_entry(order.naddr.clone(), order) {
         bump_orders_version();
     }
 }
-/// Parse and cache orders from events
+/// Parse and cache orders from events (monotonic by `created_at`).
 pub fn cache_order_events(events: &[NostrEvent]) {
     if dioxus_core::Runtime::try_current().is_none() {
         return;
     }
     let store = P2P_ORDERS_CACHE.resolve();
-    let mut changed = false;
+    // Deduplicate incoming batch by naddr keeping newest created_at first so
+    // an older Pending event never lands before a newer Canceled/Success one.
+    let mut newest_by_naddr: std::collections::HashMap<String, P2POrder> =
+        std::collections::HashMap::new();
     for event in events {
-        if let Ok(order) = parse_p2p_order(event)
+        if let Ok(order) = parse_p2p_order(event) {
+            newest_by_naddr
+                .entry(order.naddr.clone())
+                .and_modify(|prev| {
+                    if order.created_at >= prev.created_at {
+                        *prev = order.clone();
+                    }
+                })
+                .or_insert(order);
+        }
+    }
+    let mut changed = false;
+    for order in newest_by_naddr.into_values() {
+        if order.status.is_terminal() {
+            record_tombstone(&order.naddr, order.created_at);
+        } else if is_superseded_by_tombstone(&order.naddr, order.created_at) {
+            continue;
+        }
+        let existing = store.peek_entry(&order.naddr);
+        if should_accept_order(existing.as_ref(), &order)
             && store.insert_entry(order.naddr.clone(), order)
         {
             changed = true;
@@ -135,10 +210,13 @@ impl Default for P2PFilterState {
     }
 }
 impl P2PFilterState {
-    /// Check if any filters are active
+    /// Check if any non-default filters are active.
+    /// `Default` sets `status: Some(OrderStatus::Pending)`, so treat both `None`
+    /// and `Some(OrderStatus::Pending)` as default/empty so clearing filters
+    /// actually clears the "On" indicator badge.
     pub fn is_empty(&self) -> bool {
         self.order_type.is_none()
-            && self.status.is_none()
+            && matches!(self.status, None | Some(OrderStatus::Pending))
             && self.currency.is_none()
             && self.payment_method.is_none()
             && self.layer.is_none()
@@ -168,9 +246,10 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
                     return false;
                 }
             if let Some(currency) = &filters.currency
-                && &order.currency != currency {
-                    return false;
-                }
+                && !order.currency.eq_ignore_ascii_case(currency)
+            {
+                return false;
+            }
             if let Some(pm) = &filters.payment_method {
                 let pm_lower = pm.to_lowercase();
                 if !order
@@ -191,7 +270,7 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
                 }
             if let Some(platform) = &filters.platform {
                 match &order.platform {
-                    Some(op) if op == platform => {}
+                    Some(op) if op.eq_ignore_ascii_case(platform) => {}
                     _ => return false,
                 }
             }
@@ -217,7 +296,7 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
             }
             if let Some(min_rating) = filters.min_rating {
                 match &order.rating {
-                    Some(r) if r.total_rating >= min_rating => {}
+                    Some(r) if r.total_reviews > 0 && r.average() >= min_rating => {}
                     _ => return false,
                 }
             }
@@ -256,8 +335,10 @@ impl OrderSortBy {
 /// Sort orders
 pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
     match sort_by {
-        OrderSortBy::Newest => orders.sort_by_key(|b| std::cmp::Reverse(b.created_at)),
-        OrderSortBy::Oldest => orders.sort_by_key(|a| a.created_at),
+        OrderSortBy::Newest => {
+            orders.sort_by_key(|b| std::cmp::Reverse(b.published_at.unwrap_or(b.created_at)))
+        }
+        OrderSortBy::Oldest => orders.sort_by_key(|a| a.published_at.unwrap_or(a.created_at)),
         OrderSortBy::PremiumLow => orders.sort_by(|a, b| {
             let pa = a.premium.unwrap_or(0.0);
             let pb = b.premium.unwrap_or(0.0);
@@ -309,16 +390,18 @@ pub fn orders_filter(limit: usize) -> Filter {
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
         .limit(limit)
 }
-/// Build filter for fetching ALL P2P orders without limit.
-/// Uses a 30-day lookback for performance.
-/// Always fetches orders from all daemons/platforms.
+/// Build filter for fetching open Pending P2P orders (mirroring `mostro-cli`
+/// spec 022: filter `#s = "pending"` + explicit limit so 30 days of canceled /
+/// completed order history never hits relay caps and truncates active orders).
 pub fn orders_filter_all() -> Filter {
     let now_secs = crate::platform::timestamp::now_secs();
     let thirty_days_ago = now_secs.saturating_sub(30 * 24 * 60 * 60);
     Filter::new()
         .kind(Kind::PeerToPeerOrder)
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
+        .custom_tag(SingleLetterTag::from_char('s').unwrap(), "pending")
         .since(Timestamp::from(thirty_days_ago))
+        .limit(500)
 }
 /// Build filter for fetching orders by author
 pub fn orders_filter_by_author(pubkey: PublicKey, limit: usize) -> Filter {
@@ -370,83 +453,81 @@ impl Drop for LoadingOrdersGuard {
     }
 }
 
-/// Fetch P2P orders with filters (limited)
+fn deduplicate_order_events(events: &[NostrEvent]) -> Vec<P2POrder> {
+    let mut dedup = std::collections::HashMap::<String, P2POrder>::new();
+    for order in events.iter().filter_map(|e| parse_p2p_order(e).ok()) {
+        dedup
+            .entry(order.naddr.clone())
+            .and_modify(|existing| {
+                if order.created_at >= existing.created_at {
+                    *existing = order.clone();
+                }
+            })
+            .or_insert(order);
+    }
+    dedup.into_values().collect()
+}
+
+async fn fetch_p2p_events(
+    client: &Client,
+    filter: Filter,
+    profile: crate::stores::nostr_client::FetchProfile,
+) -> std::result::Result<Vec<NostrEvent>, String> {
+    let connected = crate::stores::relay::specialty::ensure_p2p_relays_connected(client).await;
+    let targets: Vec<(RelayUrl, Vec<Filter>)> = connected
+        .iter()
+        .filter_map(|u| RelayUrl::parse(u).ok())
+        .map(|url| (url, vec![filter.clone()]))
+        .collect();
+    let target = if targets.is_empty() {
+        crate::stores::relay::connection::ensure_relays_ready(client).await;
+        crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        crate::stores::nostr_client::FetchTarget::Targeted(targets)
+    };
+    crate::stores::nostr_client::fetch_with_client(client, target, profile)
+        .await
+        .map(|events| events.into_iter().collect())
+        .map_err(|e| e.to_string())
+}
+
+/// Fetch P2P orders with filters (limited), targeting P2P specialty relays.
 pub async fn fetch_orders(limit: usize) -> std::result::Result<Vec<P2POrder>, String> {
     *LOADING_ORDERS.write() = true;
     let _loading_guard = LoadingOrdersGuard;
     let filter = orders_filter(limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    match result {
-        Ok(events) => {
-            cache_order_events(&events);
-            let orders: Vec<P2POrder> = events
-                .iter()
-                .filter_map(|e| parse_p2p_order(e).ok())
-                .collect();
-            Ok(orders)
-        }
-        Err(e) => Err(e),
-    }
+    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    let events = fetch_p2p_events(
+        &client,
+        filter,
+        crate::stores::nostr_client::FetchProfile::Discovery,
+    )
+    .await?;
+    cache_order_events(&events);
+    Ok(deduplicate_order_events(&events))
 }
-/// Fetch ALL P2P orders (full order book)
-///
-/// Connects the daemon's relays via the specialty relay system and queries them
-/// specifically with `fetch_events_from` for targeted, reliable results.
-/// Falls back to broadcast if no P2P relays connect.
-/// Uses 30-day lookback, auto-deduplicated by relay pool.
-/// Always fetches orders from all daemons/platforms.
+
+/// Fetch ALL P2P orders (full order book) using `FetchProfile::Discovery`
+/// (`min_collect = 3s`) so fast empty relays never short-circuit Mostro relays.
 pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
     *LOADING_ORDERS.write() = true;
     let _loading_guard = LoadingOrdersGuard;
     let filter = orders_filter_all();
-    let client = crate::stores::nostr_client::get_client()
-        .ok_or("Client not initialized")?;
-
-    let connected = crate::stores::relay::specialty::ensure_p2p_relays_connected(&client).await;
-
-    let result = if connected.is_empty() {
-        log::warn!("No P2P relays connected, falling back to broadcast fetch");
-        crate::stores::relay::connection::ensure_relays_ready(&client).await;
-        crate::stores::nostr_client::fetch_with_client(
-            &client,
-            crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
-            crate::stores::nostr_client::FetchProfile::Backfill,
-        )
-        .await
-        .map_err(|e| e.to_string())
-    } else {
-        crate::stores::relay::connection::fetch_events_from_relays(
-            &client,
-            filter,
-            connected,
-            Duration::from_secs(30),
-        )
-        .await
-    };
-
-    match result {
-        Ok(events) => {
-            cache_order_events(&events);
-            let mut dedup = std::collections::HashMap::<String, P2POrder>::new();
-            for order in events.iter().filter_map(|e| parse_p2p_order(e).ok()) {
-                dedup
-                    .entry(order.naddr.clone())
-                    .and_modify(|existing| {
-                        if order.created_at > existing.created_at {
-                            *existing = order.clone();
-                        }
-                    })
-                    .or_insert(order);
-            }
-            let orders: Vec<P2POrder> = dedup.into_values().collect();
-            log::info!("Fetched {} P2P orders for full order book", orders.len());
-            Ok(orders)
-        }
-        Err(e) => Err(e),
-    }
+    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    let events = fetch_p2p_events(
+        &client,
+        filter,
+        crate::stores::nostr_client::FetchProfile::Discovery,
+    )
+    .await?;
+    cache_order_events(&events);
+    let orders = deduplicate_order_events(&events);
+    *P2P_INITIALIZED.write() = true;
+    log::info!("Fetched {} P2P orders for full order book", orders.len());
+    Ok(orders)
 }
-/// Fetch orders by author
+
+/// Fetch orders by author, targeting P2P specialty relays.
 pub async fn fetch_orders_by_author(
     pubkey: &str,
     limit: usize,
@@ -455,17 +536,19 @@ pub async fn fetch_orders_by_author(
         .or_else(|_| PublicKey::from_bech32(pubkey))
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = orders_filter_by_author(pk, limit);
-    let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-            .await?;
+    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    let events = fetch_p2p_events(
+        &client,
+        filter,
+        crate::stores::nostr_client::FetchProfile::Std,
+    )
+    .await?;
     cache_order_events(&events);
-    let orders: Vec<P2POrder> = events
-        .iter()
-        .filter_map(|e| parse_p2p_order(e).ok())
-        .collect();
-    Ok(orders)
+    Ok(deduplicate_order_events(&events))
 }
-/// Fetch a specific order by naddr
+
+/// Fetch a specific order by naddr, targeting P2P specialty relays (plus any relay
+/// hints encoded in the `naddr1…`).
 pub async fn fetch_order_by_naddr(naddr: &str) -> std::result::Result<Option<P2POrder>, String> {
     if let Some(cached) = get_cached_order(naddr) {
         return Ok(Some(cached));
@@ -475,18 +558,24 @@ pub async fn fetch_order_by_naddr(naddr: &str) -> std::result::Result<Option<P2P
     let pk = coordinate.public_key;
     let identifier = coordinate.identifier.clone();
     let filter = order_filter_by_coordinate(pk, &identifier);
-    let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-            .await?;
-    if let Some(event) = events.first()
-        && let Ok(order) = parse_p2p_order(event) {
-            cache_order(order.clone());
-            return Ok(Some(order));
-        }
+    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    let events = fetch_p2p_events(
+        &client,
+        filter,
+        crate::stores::nostr_client::FetchProfile::Std,
+    )
+    .await?;
+    if let Some(event) = events.iter().max_by_key(|e| e.created_at)
+        && let Ok(order) = parse_p2p_order(event)
+    {
+        cache_order(order.clone());
+        return Ok(Some(order));
+    }
     Ok(None)
 }
 /// Clear all caches (e.g., on logout)
 pub fn clear_caches() {
+    tombstones().lock().unwrap_or_else(|e| e.into_inner()).clear();
     if dioxus_core::Runtime::try_current().is_some() {
         P2P_ORDERS_CACHE.resolve().clear_entries();
         bump_orders_version();
@@ -556,13 +645,11 @@ pub fn derive_market_price(orders: &[P2POrder]) -> Option<f64> {
                 FiatAmount::Fixed(amt) => *amt,
                 FiatAmount::Range { min, max } => (*min + *max) / 2.0,
             };
-            let btc = o.amount_sats as f64 / 100_000_000.0;
-            if btc <= 0.0 || fiat <= 0.0 {
-                return None;
-            }
-            let raw_price = fiat / btc;
-            let premium = o.premium.unwrap_or(0.0);
-            let market_price = raw_price / (1.0 + premium / 100.0);
+            let market_price = nostrblue_mostro::implied_spot_price_from_order(
+                fiat,
+                o.amount_sats,
+                o.premium.unwrap_or(0.0),
+            )?;
             if (1_000.0..=1_000_000.0).contains(&market_price) {
                 Some(market_price)
             } else {
@@ -579,5 +666,45 @@ pub fn derive_market_price(orders: &[P2POrder]) -> Option<f64> {
         Some((implied_prices[mid - 1] + implied_prices[mid]) / 2.0)
     } else {
         Some(implied_prices[mid])
+    }
+}
+
+#[cfg(test)]
+mod monotonicity_tests {
+    use super::*;
+
+    fn signed_order(keys: &Keys, d: &str, status: &str, created_at: u64) -> P2POrder {
+        let ev = EventBuilder::new(Kind::Custom(38383), "")
+            .custom_created_at(Timestamp::from(created_at))
+            .tag(Tag::parse(["d", d]).unwrap())
+            .tag(Tag::parse(["k", "sell"]).unwrap())
+            .tag(Tag::parse(["f", "USD"]).unwrap())
+            .tag(Tag::parse(["s", status]).unwrap())
+            .tag(Tag::parse(["amt", "100000"]).unwrap())
+            .tag(Tag::parse(["fa", "100"]).unwrap())
+            .tag(Tag::parse(["pm", "Strike"]).unwrap())
+            .tag(Tag::parse(["network", "mainnet"]).unwrap())
+            .tag(Tag::parse(["layer", "lightning"]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "order"]).unwrap())
+            .finalize(keys)
+            .unwrap();
+        parse_p2p_order(&ev).unwrap()
+    }
+
+    #[test]
+    fn should_accept_order_enforces_monotonicity_and_terminal_spam_guard() {
+        let keys = Keys::generate();
+        let pending_old = signed_order(&keys, "ord-1", "pending", 100);
+        let canceled_new = signed_order(&keys, "ord-1", "canceled", 200);
+
+        // Fresh pending order with no existing entry is accepted.
+        assert!(should_accept_order(None, &pending_old));
+        // Already-terminal order with no existing entry is skipped (spam guard).
+        assert!(!should_accept_order(None, &canceled_new));
+        // Newer terminal update over cached pending order IS accepted.
+        assert!(should_accept_order(Some(&pending_old), &canceled_new));
+        // Older pending revision MUST NOT resurrect a newer canceled order.
+        assert!(!should_accept_order(Some(&canceled_new), &pending_old));
     }
 }

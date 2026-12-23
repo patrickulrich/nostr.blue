@@ -1,7 +1,7 @@
 //! Repository Permissions
 //!
 //! Role-based permission checks for NIP-34 Git repository operations.
-//! Follows gittr's permission model: Owner > Maintainer > Contributor.
+//! Role hierarchy: Owner > Maintainer > Contributor.
 use crate::utils::nip34::Repository;
 
 /// Check if user is the repository owner

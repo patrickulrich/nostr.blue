@@ -5,14 +5,12 @@
 
 use dioxus::prelude::*;
 
-use crate::components::ClientInitializing;
+use crate::components::icons::LayersIcon;
+use crate::components::{ClientInitializing, PackCard, PackCardSkeleton};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::packs_store::StarterPack;
 use crate::stores::{auth_store, nostr_client, packs_store, profiles};
-use crate::utils::time::format_relative_time;
-use crate::utils::truncate_pubkey;
-use crate::utils::validation::is_valid_http_url;
-use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Tab selection
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -253,146 +251,15 @@ fn TabButton(label: &'static str, active: bool, onclick: EventHandler<MouseEvent
     }
 }
 
-/// Pack card component
-#[component]
-fn PackCard(pack: StarterPack) -> Element {
-    let naddr = pack.naddr.clone();
-    let author_profile = profiles::get_profile(&pack.author_pubkey);
-    let author_name = author_profile
-        .as_ref()
-        .and_then(crate::stores::profiles::display_name_or_name)
-        .unwrap_or_else(|| truncate_pubkey(&pack.author_pubkey));
-    let author_picture = author_profile.as_ref().and_then(|p| p.picture.clone());
-    let member_count = pack.members.len();
-    let created_ts = nostr::types::time::Timestamp::from(pack.created_at);
-
-    rsx! {
-        Link {
-            to: Route::PackDetail { naddr },
-            class: "group block bg-card border border-border rounded-lg overflow-hidden hover:border-primary/50 transition",
-
-            // Cover image
-            div { class: "h-36 bg-muted overflow-hidden",
-                if let Some(ref img) = pack.image_url.as_ref().filter(|u| is_valid_http_url(u)) {
-                    img {
-                        src: "{img}",
-                        alt: "{pack.name}",
-                        class: "w-full h-full object-cover group-hover:scale-105 transition",
-                    }
-                } else {
-                    div { class: "w-full h-full flex items-center justify-center",
-                        span { class: "text-4xl", "📦" }
-                    }
-                }
-            }
-
-            div { class: "p-4 space-y-3",
-                // Pack name
-                h3 { class: "font-semibold truncate", "{pack.name}" }
-
-                // Author
-                div { class: "flex items-center gap-2",
-                    if let Some(ref pic) = author_picture.as_ref().filter(|u| is_valid_http_url(u)) {
-                        img {
-                            src: "{pic}",
-                            alt: "{author_name}",
-                            class: "w-5 h-5 rounded-full",
-                        }
-                    } else {
-                        div { class: "w-5 h-5 rounded-full bg-primary/20 flex items-center justify-center",
-                            span { class: "text-xs font-bold text-primary",
-                                "{author_name.chars().next().unwrap_or('?').to_uppercase()}"
-                            }
-                        }
-                    }
-                    span { class: "text-sm text-muted-foreground truncate", "{author_name}" }
-                }
-
-                // Member avatars preview
-                if !pack.members.is_empty() {
-                    div { class: "flex items-center",
-                        div { class: "flex -space-x-2",
-                            for member in pack.members.iter().take(5) {
-                                MemberAvatar { pubkey: member.pubkey.clone() }
-                            }
-                        }
-                        if member_count > 5 {
-                            span { class: "ml-2 text-xs text-muted-foreground",
-                                "+{member_count - 5}"
-                            }
-                        }
-                    }
-                }
-
-                // Footer
-                div { class: "text-xs text-muted-foreground",
-                    "{member_count} people · {format_relative_time(created_ts)}"
-                }
-            }
-        }
-    }
-}
-
-/// Small member avatar (for card preview)
-#[component]
-fn MemberAvatar(pubkey: String) -> Element {
-    let profile = profiles::get_profile(&pubkey);
-    let picture = profile
-        .as_ref()
-        .and_then(|p| p.picture.clone())
-        .filter(|u| is_valid_http_url(u));
-    let name = profile
-        .as_ref()
-        .and_then(crate::stores::profiles::display_name_or_name)
-        .unwrap_or_default();
-
-    rsx! {
-        if let Some(pic) = picture {
-            img {
-                src: "{pic}",
-                alt: "{name}",
-                class: "w-7 h-7 rounded-full border-2 border-card",
-            }
-        } else {
-            div { class: "w-7 h-7 rounded-full border-2 border-card bg-muted flex items-center justify-center",
-                span { class: "text-xs text-muted-foreground",
-                    "{name.chars().next().unwrap_or('?').to_uppercase()}"
-                }
-            }
-        }
-    }
-}
-
-/// Pack card skeleton
-#[component]
-fn PackCardSkeleton() -> Element {
-    rsx! {
-        div { class: "bg-card border border-border rounded-lg overflow-hidden animate-pulse",
-            div { class: "h-36 bg-muted" }
-            div { class: "p-4 space-y-3",
-                div { class: "h-5 bg-muted rounded w-3/4" }
-                div { class: "flex items-center gap-2",
-                    div { class: "w-5 h-5 rounded-full bg-muted" }
-                    div { class: "h-4 bg-muted rounded w-1/2" }
-                }
-                div { class: "flex -space-x-2",
-                    for _ in 0..4 {
-                        div { class: "w-7 h-7 rounded-full bg-muted border-2 border-card" }
-                    }
-                }
-                div { class: "h-3 bg-muted rounded w-1/3" }
-            }
-        }
-    }
-}
-
 /// Empty state
 #[component]
 fn EmptyState(message: String) -> Element {
     rsx! {
-        div { class: "flex flex-col items-center justify-center py-16 text-center",
-            div { class: "text-6xl mb-4", "📦" }
-            p { class: "text-muted-foreground", "{message}" }
+        div { class: "flex flex-col items-center justify-center py-16 text-center gap-3",
+            div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center",
+                LayersIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+            }
+            p { class: "text-sm text-muted-foreground", "{message}" }
         }
     }
 }

@@ -1,7 +1,7 @@
 //! The expanded view of one weather alert.
-use nostrblue_ui::modal::{DialogDescription, DialogTitle, Modal};
-use nostrblue_services_api::weather::types::WeatherAlert;
 use dioxus::prelude::*;
+use nostrblue_services_api::weather::types::WeatherAlert;
+use nostrblue_ui::modal::{DialogDescription, DialogTitle, Modal};
 
 /// One alert, opened. It has its own close button and is not dismissed by a
 /// press outside it or by Escape: an alert's instructions are worth reading
@@ -19,29 +19,40 @@ pub fn ExpandedAlert(alert: WeatherAlert, on_close: EventHandler<()>) -> Element
                 class: "sr-only",
                 "A weather alert, with its headline, description, instructions and source."
             }
-                div { class: "flex items-center justify-between mb-4",
-                    DialogTitle { class: "font-semibold text-lg {alert.severity.text_class()}", "{alert.event}" }
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg",
-                        onclick: move |_| on_close.call(()),
-                        "\u{2715}"
+            div { class: "flex items-center justify-between gap-2 mb-4",
+                div { class: "flex items-center gap-2 min-w-0",
+                    nostrblue_icons::AlertTriangleIcon { class: "w-5 h-5 shrink-0 {alert.severity.text_class()}".to_string() }
+                    DialogTitle { class: "font-semibold text-lg truncate {alert.severity.text_class()}",
+                        "{alert.event}"
                     }
                 }
-                if let Some(headline) = &alert.headline {
-                    p { class: "font-medium mb-2", "{headline}" }
+                button {
+                    r#type: "button",
+                    aria_label: "Close alert",
+                    class: "p-2 hover:bg-accent rounded-xl text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0",
+                    onclick: move |_| on_close.call(()),
+                    nostrblue_icons::XIcon { class: "w-4 h-4".to_string() }
                 }
-                if let Some(desc) = &alert.description {
-                    div { class: "text-sm text-muted-foreground mb-3 whitespace-pre-wrap max-h-60 overflow-auto", "{desc}" }
+            }
+            if let Some(headline) = &alert.headline {
+                p { class: "font-medium text-sm mb-2.5 text-foreground", "{headline}" }
+            }
+            if let Some(desc) = &alert.description {
+                div { class: "text-sm text-muted-foreground mb-3 whitespace-pre-wrap max-h-60 overflow-auto leading-relaxed",
+                    "{desc}"
                 }
-                if let Some(instr) = &alert.instruction {
-                    div { class: "bg-accent rounded-lg p-3 mb-3",
-                        p { class: "text-xs font-semibold mb-1", "Instructions" }
-                        p { class: "text-sm", "{instr}" }
+            }
+            if let Some(instr) = &alert.instruction {
+                div { class: "bg-accent/70 border border-border rounded-xl p-3.5 mb-3",
+                    p { class: "text-xs font-semibold uppercase tracking-wide text-foreground mb-1",
+                        "Recommended action"
                     }
+                    p { class: "text-sm text-foreground/90 leading-relaxed", "{instr}" }
                 }
-                if let Some(sender) = &alert.sender_name {
-                    p { class: "text-xs text-muted-foreground", "Source: {sender}" }
-                }
+            }
+            if let Some(sender) = &alert.sender_name {
+                p { class: "text-xs text-muted-foreground", "Issued by {sender}" }
+            }
         }
     }
 }

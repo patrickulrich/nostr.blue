@@ -20,12 +20,18 @@ pub struct SensitiveContentProps {
 #[component]
 pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
     let internal = use_signal(|| false);
-    let show_all = *settings_store::SETTINGS
-        .resolve()
-        .show_sensitive_content()
-        .read();
+    let policy = {
+        let store = settings_store::SETTINGS.resolve();
+        let explicit = *store.sensitive_content_policy().read();
+        let legacy_show = *store.show_sensitive_content().read();
+        explicit.unwrap_or(if legacy_show {
+            settings_store::SensitiveContentPolicy::Show
+        } else {
+            settings_store::SensitiveContentPolicy::Blur
+        })
+    };
 
-    if show_all {
+    if policy == settings_store::SensitiveContentPolicy::Show {
         return rsx! { {props.children} };
     }
 
@@ -43,6 +49,32 @@ pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
             handler.call(value);
         }
     };
+
+    if policy == settings_store::SensitiveContentPolicy::Hide && !is_revealed {
+        return rsx! {
+            div { class: "flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-muted/60 border border-border/70 text-xs text-muted-foreground",
+                div { class: "flex items-center gap-2 min-w-0",
+                    EyeOffIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                    span { class: "truncate",
+                        if let Some(ref reason) = props.reason {
+                            "Hidden sensitive content · {reason}"
+                        } else {
+                            "Hidden sensitive content"
+                        }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "text-xs font-medium text-primary hover:underline shrink-0 cursor-pointer",
+                    onclick: move |evt| {
+                        evt.stop_propagation();
+                        set_revealed(true);
+                    },
+                    "Reveal"
+                }
+            }
+        };
+    }
 
     rsx! {
         div { class: "relative overflow-hidden rounded-lg",

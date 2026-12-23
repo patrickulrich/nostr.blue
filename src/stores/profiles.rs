@@ -174,6 +174,63 @@ fn mirror_profile_to_registry(profile: &Profile) {
             .resolve()
             .insert_entry(profile.pubkey.clone(), profile.clone());
     }
+    sync_profile_to_roster(profile);
+}
+
+fn sync_profile_to_roster(profile: &Profile) {
+    if !profile_has_identity(profile) {
+        return;
+    }
+    crate::stores::account_roster::sync_profile_metadata(
+        &profile.pubkey,
+        profile.resolved_name(),
+        profile.picture.clone(),
+        profile.nip05.clone(),
+    );
+}
+
+/// Insert DB-warmed contact/self profiles into `PROFILE_CACHE` AND mirror
+/// every inserted entry into `PROFILE_REGISTRY` (and `account_roster`),
+/// bumping `PROFILE_CACHE_VERSION` once if any entry was inserted.
+pub fn insert_db_warmed_profiles(entries: &[(PublicKey, Metadata, Option<u64>)]) -> usize {
+    let mut newly_inserted: Vec<Profile> = Vec::new();
+    {
+        let mut cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for (pk, metadata, created_at) in entries {
+            let pk_hex = pk.to_hex();
+            if cache.peek(&pk_hex).is_some() {
+                continue;
+            }
+            let mut profile = metadata_to_profile(pk_hex.clone(), metadata);
+            profile.event_created_at = *created_at;
+            cache.put(pk_hex, profile.clone());
+            newly_inserted.push(profile);
+        }
+    }
+    let count = newly_inserted.len();
+    if count > 0 {
+        for profile in &newly_inserted {
+            mirror_profile_to_registry(profile);
+        }
+        bump_cache_version();
+    }
+    count
+}
+
+/// Warm a single pubkey (such as the signed-in user) immediately from the
+/// local SDK database into `PROFILE_CACHE`, `PROFILE_REGISTRY`, and
+/// `account_roster` without waiting for network relays.
+pub async fn warm_profile_from_db(pubkey: PublicKey) -> Option<Profile> {
+    let client = nostr_client::get_client()?;
+    let filter = Filter::new().kind(Kind::Metadata).author(pubkey);
+    let db_events = client.database().query(filter).await.ok()?;
+    let newest = newest_metadata_by_author(db_events.into_iter().collect())
+        .into_iter()
+        .next()?;
+    let profile = parse_profile_event(&newest).ok()?;
+    let winner = upsert_profile_newest_wins(&profile);
+    bump_cache_version();
+    Some(winner)
 }
 
 /// Clear in-memory profile caches on account switch / logout.
@@ -234,7 +291,7 @@ const PROFILE_EXHAUSTED_MAX_ATTEMPTS: u8 = 2;
 /// still retry later in case of a race or a late publish) — a dead-list
 /// with bounded attempts.
 pub static PROFILE_EXHAUSTED: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, (u8, instant::Instant)>>,
+    std::sync::Mutex<HashMap<String, (u8, universal_time::Instant)>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Pubkeys whose last batch lookup errored specifically because no indexer
 /// relay was connected yet (cold start racing the TLS handshakes). Kept so
@@ -317,7 +374,7 @@ pub fn is_profile_exhausted(pubkey: &str) -> bool {
 /// the indexers. Clears the entry for pubkeys that *were* found.
 fn update_exhaustion(found: &HashSet<String>, not_found: impl Iterator<Item = String>) {
     let mut exh = PROFILE_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
-    let now = instant::Instant::now();
+    let now = universal_time::Instant::now();
     for pk in found {
         exh.remove(pk);
     }
@@ -328,7 +385,7 @@ fn update_exhaustion(found: &HashSet<String>, not_found: impl Iterator<Item = St
     }
     const MAX_EXHAUSTED_ENTRIES: usize = 5000;
     if exh.len() > MAX_EXHAUSTED_ENTRIES {
-        let mut by_age: Vec<(String, instant::Instant)> =
+        let mut by_age: Vec<(String, universal_time::Instant)> =
             exh.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
         by_age.sort_by_key(|(_, ts)| *ts);
         let to_drop = exh.len() - MAX_EXHAUSTED_ENTRIES;
@@ -1196,6 +1253,39 @@ pub fn get_cached_profile(pubkey: &str) -> Option<Profile> {
         .cloned()
 }
 
+/// Synchronously search cached profiles by display name, username, NIP-05, or
+/// pubkey prefix (case-insensitive) without triggering network fetches.
+pub fn search_cached_profiles(query: &str, limit: usize) -> Vec<Profile> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let cache = PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut matches = Vec::new();
+    for (_pk, profile) in cache.iter() {
+        let hit = profile
+            .display_name
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(&q))
+            || profile
+                .name
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(&q))
+            || profile
+                .nip05
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(&q))
+            || profile.pubkey.to_lowercase().starts_with(&q);
+        if hit {
+            matches.push(profile.clone());
+            if matches.len() >= limit {
+                break;
+            }
+        }
+    }
+    matches
+}
+
 /// Get a full `Profile` reactively with O(1) per-pubkey tracking via
 /// [`PROFILE_REGISTRY`]. Re-renders ONLY when this specific pubkey's profile
 /// changes (eliminating O(N×M) wakeups on `PROFILE_CACHE`).
@@ -1346,7 +1436,7 @@ pub async fn fetch_profiles_batch_native(
         // (observed 2026-10-29: budget-exceeded fired during "Outbox
         // rescue: fetching metadata for 3 profiles"), wasting the wave;
         // defer them to the next drain instead.
-        let tier_started = instant::Instant::now();
+        let tier_started = universal_time::Instant::now();
         let network_tier = async {
         let mut inserted = 0u32;
         // Pubkeys the pipeline resolved to an identity-bearing snapshot
@@ -1589,7 +1679,7 @@ pub async fn sweep_profiles() {
     }
     // Clear exhausted entries whose cooldown has elapsed so they become
     // retryable for the next drain cycle.
-    let now = instant::Instant::now();
+    let now = universal_time::Instant::now();
     let expired_count = {
         let mut exh = PROFILE_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
         let before = exh.len();
@@ -2104,5 +2194,27 @@ mod tests {
             assert_eq!(entry.last_revalidated_at, Some(stamp));
             cache.pop(&pk_hex);
         }
+    }
+
+    #[test]
+    fn insert_db_warmed_profiles_mirrors_to_profile_registry() {
+        let _lock = PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+
+        let pk = nostr::key::Keys::generate().public_key();
+        let pk_hex = pk.to_hex();
+        let meta = Metadata::new()
+            .display_name("Alice Warmed")
+            .nip05("_@alice.example");
+        let inserted = insert_db_warmed_profiles(&[(pk, meta, Some(1_700_000_123))]);
+        assert_eq!(inserted, 1);
+
+        let tracked = get_profile_tracked(&pk_hex).expect("mirrored into PROFILE_REGISTRY");
+        assert_eq!(tracked.display_name.as_deref(), Some("Alice Warmed"));
+        assert_eq!(tracked.nip05.as_deref(), Some("_@alice.example"));
+        evict_profile(&pk_hex);
     }
 }

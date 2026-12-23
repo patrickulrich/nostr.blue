@@ -17,6 +17,24 @@ use crate::android_jni::{
 /// Still reached through this module by the code that predates the bridge.
 pub use crate::android_jni::{clear_pending_exception, find_app_class, get_jvm};
 
+static ANDROID_BACK_REQUESTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter incremented each time Android delivers a hardware/gesture
+/// back-button press through `MainActivity.handleAndroidBackPressed`.
+pub fn android_back_request_count() -> u64 {
+    ANDROID_BACK_REQUESTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPressed(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+) {
+    ANDROID_BACK_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Pure: what one `pollFileResult` answer means for the pick loop.
 #[derive(Debug, PartialEq)]
 enum PickPoll {

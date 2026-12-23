@@ -1,17 +1,23 @@
 //! Code Import Page
 //!
-//! Import repositories from GitHub, GitLab, etc. into NIP-34.
-use crate::components::icons;
+//! Import repositories from GitHub, GitLab, or Codeberg into NIP-34 (Kind 30617)
+//! using `ComposerShell` + `NostrPublishOptionsBar`.
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerShell, ComposerWidth, NostrOptionsCaps, NostrOptionsState,
+    NostrPublishOptionsBar,
+};
+use crate::components::{icons, ApiAuthRequiredState};
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::git_hosting::{
     github_import::{fetch_repo_from_url, GitHubRepo},
-    publish_repository,
+    publish_repository_with_extras,
 };
 use crate::stores::auth_store;
+use crate::stores::create_menu_store::CreateAction;
 use dioxus::prelude::*;
-use crate::components::ApiAuthRequiredState;
-/// Import wizard steps
+use nostr_sdk::prelude::Tag;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportStep {
     EnterUrl,
@@ -20,22 +26,23 @@ enum ImportStep {
     Publishing,
     Complete,
 }
-/// Code import page component
+
 #[component]
 pub fn CodeImport() -> Element {
-    let auth = auth_store::AUTH_STATE.read();
-    let nav = use_navigator();
+    let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
     let mut current_step = use_signal(|| ImportStep::EnterUrl);
-    let url_input = use_signal(String::new);
+    let mut url_input = use_signal(String::new);
     let mut is_fetching = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
-    let mut github_repo = use_signal(|| None::<GitHubRepo>);
+    let mut imported_repo = use_signal(|| None::<GitHubRepo>);
     let mut repo_id = use_signal(String::new);
     let mut repo_name = use_signal(String::new);
     let mut repo_description = use_signal(String::new);
-    let include_web_url = use_signal(|| true);
-    let include_clone_url = use_signal(|| true);
+    let mut include_web_url = use_signal(|| true);
+    let mut include_clone_url = use_signal(|| true);
     let mut published_naddr = use_signal(|| None::<String>);
+    let nostr_opts = use_signal(NostrOptionsState::default);
+
     let content_hash = use_memo(move || {
         calculate_multi_hash(&[
             &url_input.read(),
@@ -47,17 +54,19 @@ pub fn CodeImport() -> Element {
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
-    if !auth.is_authenticated {
+
+    if !is_authenticated {
         return rsx! {
-ApiAuthRequiredState {
+            ApiAuthRequiredState {
                 description: Some("Connect with your Nostr identity to import repositories.".to_string()),
                 back_to: Some(Route::CodeHome {}),
                 back_label: "Back to Code".to_string(),
             }
         };
     }
-    let handle_fetch_repo = move |_: ()| {
-        let url = url_input.read().clone();
+
+    let handle_fetch_repo = use_callback(move |_: ()| {
+        let url = url_input.read().trim().to_string();
         if url.is_empty() {
             error_message.set(Some("Please enter a repository URL".to_string()));
             return;
@@ -67,10 +76,28 @@ ApiAuthRequiredState {
             error_message.set(None);
             match fetch_repo_from_url(&url).await {
                 Ok(repo) => {
-                    repo_id.set(repo.name.clone());
+                    let slug = repo
+                        .name
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' {
+                                c
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect::<String>()
+                        .trim_matches('-')
+                        .to_string();
+                    repo_id.set(if slug.is_empty() {
+                        repo.name.clone()
+                    } else {
+                        slug
+                    });
                     repo_name.set(repo.name.clone());
                     repo_description.set(repo.description.clone().unwrap_or_default());
-                    github_repo.set(Some(repo));
+                    imported_repo.set(Some(repo));
                     current_step.set(ImportStep::Preview);
                 }
                 Err(e) => {
@@ -79,146 +106,234 @@ ApiAuthRequiredState {
             }
             is_fetching.set(false);
         });
-    };
-    let handle_configure = move |_| {
-        current_step.set(ImportStep::Configure);
-    };
-    let handle_publish = {
-        let _nav = nav;
-        move |_| {
-            let repo = match github_repo.read().clone() {
-                Some(r) => r,
-                None => return,
-            };
-            let id = repo_id.read().clone();
-            let name = repo_name.read().clone();
-            let description = repo_description.read().clone();
-            let include_web = *include_web_url.read();
-            let include_clone = *include_clone_url.read();
-            spawn(async move {
-                current_step.set(ImportStep::Publishing);
-                error_message.set(None);
-                let mut clone_urls = vec![];
-                let mut web_urls = vec![];
-                if include_clone {
-                    clone_urls.push(repo.clone_url.as_str());
-                }
-                if include_web {
-                    web_urls.push(repo.html_url.as_str());
-                }
-                let relays = [
-                    "wss://relay.damus.io",
-                    "wss://nos.lol",
-                    "wss://relay.snort.social",
-                ];
-                let name_opt = if name.is_empty() {
-                    None
-                } else {
-                    Some(name.as_str())
-                };
-                let desc_opt = if description.is_empty() {
-                    None
-                } else {
-                    Some(description.as_str())
-                };
-                let topics: Vec<&str> = repo.topics.iter().map(|t| t.as_str()).collect();
-                match publish_repository(
-                    &id,
-                    name_opt,
-                    desc_opt,
-                    &clone_urls,
-                    &web_urls,
-                    &relays,
-                    &[],
-                    &topics,
-                )
-                .await
-                {
-                    Ok(event_id) => {
-                        unsaved.mark_saved(*content_hash.read());
-                        published_naddr.set(Some(event_id.to_hex()));
-                        current_step.set(ImportStep::Complete);
-                    }
-                    Err(e) => {
-                        error_message.set(Some(e));
-                        current_step.set(ImportStep::Configure);
-                    }
-                }
-            });
+    });
+
+    let handle_publish = use_callback(move |_: ()| {
+        let repo = match imported_repo.read().clone() {
+            Some(r) => r,
+            None => return,
+        };
+        let id = repo_id.read().trim().to_string();
+        if id.is_empty() {
+            error_message.set(Some("Repository ID is required".to_string()));
+            return;
         }
-    };
-    rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::DownloadIcon { class: "w-5 h-5".to_string() }
-                        "Import Repository"
-                    }
-                }
-                div { class: "px-4 pb-4",
-                    StepIndicator { current: *current_step.read() }
+        let name = repo_name.read().clone();
+        let description = repo_description.read().clone();
+        let include_web = *include_web_url.read();
+        let include_clone = *include_clone_url.read();
+        let opts_tags = nostr_opts.read().to_publish_options().to_nostr_tags();
+
+        spawn(async move {
+            current_step.set(ImportStep::Publishing);
+            error_message.set(None);
+            let mut clone_urls = vec![];
+            let mut web_urls = vec![];
+            if include_clone {
+                clone_urls.push(repo.clone_url.as_str());
+            }
+            if include_web {
+                web_urls.push(repo.html_url.as_str());
+            }
+            let mut relays: Vec<String> = crate::utils::relay::configured_write_relay_urls()
+                .into_iter()
+                .map(|r| r.to_string())
+                .collect();
+            for default_r in crate::stores::relay::specialty::urls::CODE_DISCOVERY {
+                if !relays.iter().any(|r| r == default_r) {
+                    relays.push((*default_r).to_string());
                 }
             }
-            div { class: "p-4 max-w-2xl mx-auto",
-                if let Some(error) = error_message.read().as_ref() {
-                    div { class: "mb-6 p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                        "{error}"
+            let relay_refs: Vec<&str> = relays.iter().map(String::as_str).collect();
+            let name_opt = (!name.trim().is_empty()).then_some(name.trim());
+            let desc_opt = (!description.trim().is_empty()).then_some(description.trim());
+            let mut extra_tags: Vec<Tag> = repo
+                .topics
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .map(Tag::hashtag)
+                .collect();
+            extra_tags.extend(opts_tags);
+
+            match publish_repository_with_extras(
+                &id,
+                name_opt,
+                desc_opt,
+                &clone_urls,
+                &web_urls,
+                &relay_refs,
+                &[],
+                &extra_tags,
+            )
+            .await
+            {
+                Ok(event_id) => {
+                    unsaved.mark_saved(*content_hash.read());
+                    let addr = crate::stores::nostr_client::get_cached_pubkey()
+                        .ok()
+                        .and_then(|pk| {
+                            use nostr_sdk::prelude::{Coordinate, Kind, ToBech32};
+                            Coordinate::new(Kind::GitRepoAnnouncement, pk)
+                                .identifier(&id)
+                                .to_bech32()
+                                .ok()
+                        })
+                        .unwrap_or_else(|| event_id.to_hex());
+                    published_naddr.set(Some(addr));
+                    current_step.set(ImportStep::Complete);
+                }
+                Err(e) => {
+                    error_message.set(Some(e));
+                    current_step.set(ImportStep::Configure);
+                }
+            }
+        });
+    });
+
+    let step = *current_step.read();
+    let (submit_label, submitting_label, can_submit, is_submitting) = match step {
+        ImportStep::EnterUrl => (
+            "Fetch Repo".to_string(),
+            "Fetching…".to_string(),
+            !url_input.read().trim().is_empty() && !*is_fetching.read(),
+            *is_fetching.read(),
+        ),
+        ImportStep::Preview => (
+            "Continue".to_string(),
+            "Loading…".to_string(),
+            imported_repo.read().is_some(),
+            false,
+        ),
+        ImportStep::Configure => (
+            "Publish to Nostr".to_string(),
+            "Publishing…".to_string(),
+            !repo_id.read().trim().is_empty(),
+            false,
+        ),
+        ImportStep::Publishing => (
+            "Publishing…".to_string(),
+            "Publishing…".to_string(),
+            false,
+            true,
+        ),
+        ImportStep::Complete => (
+            "Imported".to_string(),
+            "Imported".to_string(),
+            false,
+            false,
+        ),
+    };
+
+    let on_shell_submit = move |_: ()| {
+        let cur = *current_step.peek();
+        match cur {
+            ImportStep::EnterUrl => handle_fetch_repo.call(()),
+            ImportStep::Preview => current_step.set(ImportStep::Configure),
+            ImportStep::Configure => handle_publish.call(()),
+            ImportStep::Publishing | ImportStep::Complete => {}
+        }
+    };
+
+    let preview_tags = {
+        let mut tags = Vec::new();
+        let id = repo_id.read().trim().to_string();
+        if !id.is_empty() {
+            tags.push(vec!["d".to_string(), id]);
+        }
+        if let Some(ref r) = *imported_repo.read() {
+            if *include_clone_url.read() {
+                tags.push(vec!["clone".to_string(), r.clone_url.clone()]);
+            }
+            if *include_web_url.read() {
+                tags.push(vec!["web".to_string(), r.html_url.clone()]);
+            }
+        }
+        tags
+    };
+
+    rsx! {
+        ComposerShell {
+            action: Some(CreateAction::CodeRepo),
+            title: "Import Repository".to_string(),
+            subtitle: Some("GitHub, GitLab, or Codeberg → NIP-34 Kind 30617".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::CodeHome {}),
+            submit_label,
+            submitting_label,
+            can_submit,
+            is_submitting,
+            on_submit: on_shell_submit,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read() && step != ImportStep::Complete,
+
+            div { class: "pb-2",
+                StepIndicator { current: step }
+            }
+
+            match step {
+                ImportStep::EnterUrl => rsx! {
+                    EnterUrlStep {
+                        url_input,
+                        is_fetching: *is_fetching.read(),
+                        on_submit: move |_| handle_fetch_repo.call(()),
                     }
-                }
-                match *current_step.read() {
-                    ImportStep::EnterUrl => rsx! {
-                        EnterUrlStep {
-                            url_input,
-                            is_fetching: *is_fetching.read(),
-                            on_submit: handle_fetch_repo,
-                        }
-                    },
-                    ImportStep::Preview => rsx! {
-                        PreviewStep {
-                            repo: github_repo.read().clone(),
-                            on_continue: handle_configure,
-                            on_back: move |_| current_step.set(ImportStep::EnterUrl),
-                        }
-                    },
-                    ImportStep::Configure => rsx! {
-                        ConfigureStep {
-                            repo_id,
-                            repo_name,
-                            repo_description,
-                            include_web_url,
-                            include_clone_url,
-                            on_publish: handle_publish,
-                            on_back: move |_| current_step.set(ImportStep::Preview),
-                        }
-                    },
-                    ImportStep::Publishing => rsx! {
-                        PublishingStep {}
-                    },
-                    ImportStep::Complete => rsx! {
-                        CompleteStep {
-                            repo_name: repo_name.read().clone(),
-                            event_id: published_naddr.read().clone(),
-                        }
-                    },
-                }
+                },
+                ImportStep::Preview => rsx! {
+                    PreviewStep {
+                        repo: imported_repo.read().clone(),
+                        on_continue: move |_| current_step.set(ImportStep::Configure),
+                        on_back: move |_| current_step.set(ImportStep::EnterUrl),
+                    }
+                },
+                ImportStep::Configure => rsx! {
+                    ConfigureStep {
+                        repo_id,
+                        repo_name,
+                        repo_description,
+                        include_web_url,
+                        include_clone_url,
+                        on_publish: move |_| handle_publish.call(()),
+                        on_back: move |_| current_step.set(ImportStep::Preview),
+                    }
+                    NostrPublishOptionsBar {
+                        state: nostr_opts,
+                        caps: NostrOptionsCaps::CODE,
+                        event_kind: 30617,
+                        preview_tags,
+                        disabled: false,
+                    }
+                },
+                ImportStep::Publishing => rsx! {
+                    PublishingStep {}
+                },
+                ImportStep::Complete => rsx! {
+                    CompleteStep {
+                        repo_name: repo_name.read().clone(),
+                        published_addr: published_naddr.read().clone(),
+                        on_reset: move |_| {
+                            url_input.set(String::new());
+                            imported_repo.set(None);
+                            repo_id.set(String::new());
+                            repo_name.set(String::new());
+                            repo_description.set(String::new());
+                            include_web_url.set(true);
+                            include_clone_url.set(true);
+                            published_naddr.set(None);
+                            error_message.set(None);
+                            current_step.set(ImportStep::EnterUrl);
+                        },
+                    }
+                },
             }
         }
     }
 }
+
 #[component]
 fn StepIndicator(current: ImportStep) -> Element {
-    let steps = [
-        ("URL", ImportStep::EnterUrl),
-        ("Preview", ImportStep::Preview),
-        ("Configure", ImportStep::Configure),
-        ("Publish", ImportStep::Publishing),
-    ];
+    let steps = ["URL", "Preview", "Configure", "Publish"];
     let current_idx = match current {
         ImportStep::EnterUrl => 0,
         ImportStep::Preview => 1,
@@ -227,26 +342,36 @@ fn StepIndicator(current: ImportStep) -> Element {
     };
     rsx! {
         div { class: "flex items-center justify-center gap-2",
-            for (idx , (label , _step)) in steps.iter().enumerate() {
-                if idx > 0 {
-                    div { class: if idx <= current_idx { "w-8 h-0.5 bg-primary" } else { "w-8 h-0.5 bg-muted" } }
-                }
-                div { class: "flex items-center gap-1.5",
-                    div { class: if idx < current_idx { "w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center text-xs" } else if idx == current_idx { "w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center text-xs ring-2 ring-primary ring-offset-2 ring-offset-background" } else { "w-6 h-6 rounded-full bg-muted text-muted-foreground flex items-center justify-center text-xs" },
-                        if idx < current_idx {
-                            "✓"
-                        } else {
-                            "{idx + 1}"
-                        }
+            for (idx, label) in steps.iter().enumerate() {
+                div { key: "{label}", class: "flex items-center gap-2",
+                    if idx > 0 {
+                        div { class: if idx <= current_idx { "w-8 h-0.5 bg-primary" } else { "w-8 h-0.5 bg-muted" } }
                     }
-                    span { class: if idx <= current_idx { "text-xs font-medium" } else { "text-xs text-muted-foreground" },
-                        "{label}"
+                    div { class: "flex items-center gap-1.5",
+                        div {
+                            class: if idx < current_idx {
+                                "w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center text-xs"
+                            } else if idx == current_idx {
+                                "w-6 h-6 rounded-full bg-primary text-primary-foreground flex items-center justify-center text-xs ring-2 ring-primary ring-offset-2 ring-offset-background"
+                            } else {
+                                "w-6 h-6 rounded-full bg-muted text-muted-foreground flex items-center justify-center text-xs"
+                            },
+                            if idx < current_idx {
+                                icons::CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                            } else {
+                                "{idx + 1}"
+                            }
+                        }
+                        span { class: if idx <= current_idx { "text-xs font-medium" } else { "text-xs text-muted-foreground" },
+                            "{label}"
+                        }
                     }
                 }
             }
         }
     }
 }
+
 #[component]
 fn EnterUrlStep(
     url_input: Signal<String>,
@@ -259,103 +384,59 @@ fn EnterUrlStep(
         }
     };
     rsx! {
-        div { class: "space-y-6",
-            div { class: "p-4 bg-muted rounded-lg",
-                div { class: "flex items-start gap-3",
-                    div { class: "w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0",
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-5 h-5 text-primary",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" }
-                            path { d: "M9 18c-4.51 2-5-2-7-2" }
-                        }
-                    }
-                    div {
-                        h3 { class: "font-semibold mb-1", "Import from GitHub" }
-                        p { class: "text-sm text-muted-foreground",
-                            "Import your existing repository to Nostr. This will create a NIP-34 repository announcement that links to your code."
-                        }
-                    }
+        ComposerCard {
+            title: Some("Import Existing Repository".to_string()),
+            description: Some("Link an existing GitHub, GitLab, or Codeberg repository to Nostr by publishing a NIP-34 Kind 30617 announcement.".to_string()),
+
+            ComposerField {
+                label: "Repository URL".to_string(),
+                required: true,
+                helper: Some("Accepts HTTPS, SSH (git@...), or bare host/owner/repo URLs.".to_string()),
+                input {
+                    class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                    r#type: "text",
+                    placeholder: "https://github.com/owner/repo or https://gitlab.com/group/repo",
+                    value: "{url_input}",
+                    disabled: is_fetching,
+                    oninput: move |e| url_input.set(e.value()),
+                    onkeypress: handle_key_press,
                 }
             }
-            div {
-                label { class: "block text-sm font-medium mb-2", "Repository URL" }
-                div { class: "flex gap-2",
-                    input {
-                        class: "flex-1 px-4 py-3 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "https://github.com/username/repository",
-                        value: "{url_input}",
-                        disabled: is_fetching,
-                        oninput: move |e| url_input.set(e.value()),
-                        onkeypress: handle_key_press,
+
+            div { class: "flex items-center justify-between flex-wrap gap-3 pt-1",
+                div { class: "flex items-center gap-2 flex-wrap",
+                    PlatformBadge { name: "GitHub" }
+                    PlatformBadge { name: "GitLab" }
+                    PlatformBadge { name: "Codeberg" }
+                }
+                button {
+                    r#type: "button",
+                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer",
+                    disabled: is_fetching || url_input.read().trim().is_empty(),
+                    onclick: move |_| on_submit.call(()),
+                    if is_fetching {
+                        icons::SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                        "Fetching…"
+                    } else {
+                        icons::DownloadIcon { class: "w-4 h-4".to_string() }
+                        "Fetch Repository"
                     }
-                }
-                p { class: "text-xs text-muted-foreground mt-2",
-                    "Supports GitHub URLs in various formats (HTTPS, SSH, etc.)"
-                }
-            }
-            button {
-                class: "w-full py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2",
-                disabled: is_fetching,
-                onclick: move |_| on_submit.call(()),
-                if is_fetching {
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-4 h-4 animate-spin",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        circle {
-                            class: "opacity-25",
-                            cx: "12",
-                            cy: "12",
-                            r: "10",
-                            stroke: "currentColor",
-                            stroke_width: "4",
-                        }
-                        path {
-                            class: "opacity-75",
-                            fill: "currentColor",
-                            d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                        }
-                    }
-                    "Fetching..."
-                } else {
-                    "Fetch Repository"
-                }
-            }
-            div { class: "text-center",
-                p { class: "text-xs text-muted-foreground mb-3", "Currently supported:" }
-                div { class: "flex justify-center gap-4",
-                    PlatformBadge { name: "GitHub", supported: true }
-                    PlatformBadge { name: "GitLab", supported: false }
-                    PlatformBadge { name: "Codeberg", supported: false }
                 }
             }
         }
     }
 }
+
 #[component]
-fn PlatformBadge(name: &'static str, supported: bool) -> Element {
+fn PlatformBadge(name: &'static str) -> Element {
     rsx! {
-        div { class: if supported { "px-3 py-1.5 bg-primary/10 text-primary rounded-full text-xs font-medium" } else { "px-3 py-1.5 bg-muted text-muted-foreground rounded-full text-xs" },
+        span { class: "inline-flex items-center gap-1 px-2.5 py-1 bg-primary/10 text-primary rounded-full text-xs font-medium",
+            icons::CheckIcon { class: "w-3 h-3".to_string() }
             "{name}"
-            if !supported {
-                " (soon)"
-            }
         }
     }
 }
+
 #[component]
 fn PreviewStep(
     repo: Option<GitHubRepo>,
@@ -366,71 +447,91 @@ fn PreviewStep(
         Some(r) => r,
         None => {
             return rsx! {
-                div { "No repository data" }
+                ComposerCard {
+                    p { class: "text-sm text-muted-foreground", "No repository metadata loaded." }
+                }
             };
         }
     };
     rsx! {
-        div { class: "space-y-6",
-            div { class: "p-6 border border-border rounded-lg",
-                div { class: "flex items-start gap-4",
+        ComposerCard {
+            title: Some("Repository Preview".to_string()),
+
+            div { class: "flex items-start gap-4",
+                if !repo.owner.avatar_url.is_empty() && crate::utils::validation::safe_external_href(&repo.owner.avatar_url).is_some() {
                     img {
-                        class: "w-12 h-12 rounded-lg",
+                        class: "w-12 h-12 rounded-xl object-cover bg-muted shrink-0",
                         src: "{repo.owner.avatar_url}",
                         alt: "{repo.owner.login}",
+                        referrerpolicy: "no-referrer",
                     }
-                    div { class: "flex-1 min-w-0",
-                        h2 { class: "font-semibold text-lg truncate", "{repo.full_name}" }
-                        if let Some(desc) = &repo.description {
-                            p { class: "text-sm text-muted-foreground mt-1", "{desc}" }
-                        }
-                    }
-                }
-                div { class: "mt-4 flex flex-wrap gap-4 text-sm",
-                    if let Some(lang) = &repo.language {
-                        div { class: "flex items-center gap-1.5",
-                            div { class: "w-3 h-3 rounded-full bg-primary" }
-                            "{lang}"
-                        }
-                    }
-                    div { class: "flex items-center gap-1 text-muted-foreground",
-                        "⭐ {repo.stargazers_count}"
-                    }
-                    div { class: "flex items-center gap-1 text-muted-foreground",
-                        "🍴 {repo.forks_count}"
-                    }
-                    div { class: "flex items-center gap-1 text-muted-foreground",
-                        "🔓 {repo.open_issues_count} issues"
+                } else {
+                    div { class: "w-12 h-12 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0",
+                        icons::BookClosedIcon { class: "w-6 h-6".to_string() }
                     }
                 }
-                div { class: "mt-4 space-y-2 text-sm",
-                    div { class: "flex items-center gap-2 p-2 bg-muted rounded",
-                        span { class: "text-muted-foreground", "Clone:" }
-                        code { class: "truncate", "{repo.clone_url}" }
-                    }
-                    div { class: "flex items-center gap-2 p-2 bg-muted rounded",
-                        span { class: "text-muted-foreground", "Web:" }
-                        code { class: "truncate", "{repo.html_url}" }
+                div { class: "flex-1 min-w-0",
+                    h2 { class: "font-semibold text-base text-foreground truncate", "{repo.full_name}" }
+                    if let Some(desc) = &repo.description {
+                        p { class: "text-sm text-muted-foreground mt-1", "{desc}" }
                     }
                 }
-                if !repo.topics.is_empty() {
-                    div { class: "mt-4 flex flex-wrap gap-2",
-                        for topic in repo.topics.iter() {
-                            span { class: "px-2 py-0.5 bg-primary/10 text-primary rounded text-xs",
-                                "{topic}"
-                            }
+            }
+
+            div { class: "flex flex-wrap gap-4 text-xs sm:text-sm text-muted-foreground",
+                if let Some(lang) = &repo.language {
+                    span { class: "inline-flex items-center gap-1.5 text-foreground font-medium",
+                        span { class: "w-2.5 h-2.5 rounded-full bg-primary" }
+                        "{lang}"
+                    }
+                }
+                span { class: "inline-flex items-center gap-1 tabular-nums",
+                    icons::StarIcon { class: "w-3.5 h-3.5".to_string() }
+                    "{repo.stargazers_count}"
+                }
+                span { class: "inline-flex items-center gap-1 tabular-nums",
+                    icons::GitBranchIcon { class: "w-3.5 h-3.5".to_string() }
+                    "{repo.forks_count} forks"
+                }
+                span { class: "inline-flex items-center gap-1 tabular-nums",
+                    icons::InfoCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                    "{repo.open_issues_count} issues"
+                }
+            }
+
+            div { class: "space-y-2 text-xs",
+                div { class: "flex items-center gap-2 p-2.5 bg-muted/60 rounded-xl",
+                    span { class: "text-muted-foreground shrink-0 font-medium", "Clone:" }
+                    code { class: "truncate font-mono text-foreground", "{repo.clone_url}" }
+                }
+                div { class: "flex items-center gap-2 p-2.5 bg-muted/60 rounded-xl",
+                    span { class: "text-muted-foreground shrink-0 font-medium", "Web:" }
+                    code { class: "truncate font-mono text-foreground", "{repo.html_url}" }
+                }
+            }
+
+            if !repo.topics.is_empty() {
+                div { class: "flex flex-wrap gap-1.5",
+                    for topic in repo.topics.iter() {
+                        span {
+                            key: "{topic}",
+                            class: "px-2.5 py-0.5 bg-primary/10 text-primary rounded-full text-xs font-medium",
+                            "#{topic}"
                         }
                     }
                 }
             }
-            div { class: "flex gap-3",
+
+            div { class: "flex gap-3 pt-2",
                 button {
-                    class: "flex-1 py-3 border border-border rounded-lg font-medium hover:bg-muted transition",
+                    r#type: "button",
+                    class: "flex-1 py-2.5 border border-border rounded-xl text-sm font-medium hover:bg-accent transition cursor-pointer",
                     onclick: move |e| on_back.call(e),
                     "Back"
                 }
                 button {
-                    class: "flex-1 py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 transition",
+                    r#type: "button",
+                    class: "flex-1 py-2.5 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
                     onclick: move |e| on_continue.call(e),
                     "Continue"
                 }
@@ -438,6 +539,7 @@ fn PreviewStep(
         }
     }
 }
+
 #[component]
 fn ConfigureStep(
     repo_id: Signal<String>,
@@ -449,92 +551,76 @@ fn ConfigureStep(
     on_back: EventHandler<MouseEvent>,
 ) -> Element {
     rsx! {
-        div { class: "space-y-6",
-            div { class: "p-4 bg-purple-500/10 rounded-lg border border-purple-500/20",
-                div { class: "flex items-start gap-3",
-                    div { class: "w-8 h-8 rounded-lg bg-purple-500/20 flex items-center justify-center shrink-0",
-                        crate::components::icons::InfoIcon { class: "w-4 h-4 text-purple-500".to_string() }
-                    }
-                    div {
-                        p { class: "text-sm",
-                            span { class: "font-medium", "NIP-34 Repository Announcement" }
-                            span { class: "text-muted-foreground",
-                                " - This creates a Kind 30617 event linking to your repository. The code stays on GitHub; this event helps others discover it on Nostr."
-                            }
-                        }
-                    }
-                }
-            }
-            div {
-                label { class: "block text-sm font-medium mb-2",
-                    "Repository ID "
-                    span { class: "text-destructive", "*" }
-                }
+        ComposerCard {
+            title: Some("Configure NIP-34 Announcement".to_string()),
+            description: Some("Your Git history remains hosted on the source forge; this Kind 30617 event registers it on Nostr for decentralized issues, PRs, and discovery.".to_string()),
+
+            ComposerField {
+                label: "Repository ID".to_string(),
+                required: true,
+                helper: Some("Unique kebab-case d-tag identifier.".to_string()),
                 input {
-                    class: "w-full px-3 py-2 bg-muted rounded-lg text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary",
+                    class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                     r#type: "text",
                     placeholder: "my-project",
                     value: "{repo_id}",
                     oninput: move |e| repo_id.set(e.value()),
                 }
-                p { class: "text-xs text-muted-foreground mt-1",
-                    "Unique identifier (d-tag). Cannot be changed after publishing."
-                }
             }
-            div {
-                label { class: "block text-sm font-medium mb-2", "Display Name" }
+            ComposerField { label: "Display Name".to_string(),
                 input {
-                    class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                    class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                     r#type: "text",
                     placeholder: "My Project",
                     value: "{repo_name}",
                     oninput: move |e| repo_name.set(e.value()),
                 }
             }
-            div {
-                label { class: "block text-sm font-medium mb-2", "Description" }
+            ComposerField { label: "Description".to_string(),
                 textarea {
-                    class: "w-full h-24 px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary resize-y",
+                    class: "w-full h-24 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
                     placeholder: "A brief description of your project...",
                     value: "{repo_description}",
                     oninput: move |e| repo_description.set(e.value()),
                 }
             }
-            div { class: "space-y-3",
+            div { class: "space-y-2.5",
                 label { class: "block text-sm font-medium", "Include URLs" }
-                label { class: "flex items-center gap-3 p-3 bg-muted rounded-lg cursor-pointer",
+                label { class: "flex items-center gap-3 p-3 bg-muted/60 rounded-xl cursor-pointer",
                     input {
                         r#type: "checkbox",
-                        class: "w-4 h-4 rounded border-border",
+                        class: "w-4 h-4 rounded border-border accent-primary",
                         checked: *include_clone_url.read(),
                         onchange: move |e| include_clone_url.set(e.checked()),
                     }
                     div {
                         div { class: "font-medium text-sm", "Clone URL" }
-                        div { class: "text-xs text-muted-foreground", "Allow cloning via HTTPS" }
+                        div { class: "text-xs text-muted-foreground", "Allow cloning and in-browser git browsing via HTTPS" }
                     }
                 }
-                label { class: "flex items-center gap-3 p-3 bg-muted rounded-lg cursor-pointer",
+                label { class: "flex items-center gap-3 p-3 bg-muted/60 rounded-xl cursor-pointer",
                     input {
                         r#type: "checkbox",
-                        class: "w-4 h-4 rounded border-border",
+                        class: "w-4 h-4 rounded border-border accent-primary",
                         checked: *include_web_url.read(),
                         onchange: move |e| include_web_url.set(e.checked()),
                     }
                     div {
                         div { class: "font-medium text-sm", "Web URL" }
-                        div { class: "text-xs text-muted-foreground", "Link to GitHub web interface" }
+                        div { class: "text-xs text-muted-foreground", "Link to upstream web interface" }
                     }
                 }
             }
-            div { class: "flex gap-3 pt-4",
+            div { class: "flex gap-3 pt-2",
                 button {
-                    class: "flex-1 py-3 border border-border rounded-lg font-medium hover:bg-muted transition",
+                    r#type: "button",
+                    class: "flex-1 py-2.5 border border-border rounded-xl text-sm font-medium hover:bg-accent transition cursor-pointer",
                     onclick: move |e| on_back.call(e),
                     "Back"
                 }
                 button {
-                    class: "flex-1 py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 transition",
+                    r#type: "button",
+                    class: "flex-1 py-2.5 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
                     onclick: move |e| on_publish.call(e),
                     "Publish to Nostr"
                 }
@@ -542,65 +628,67 @@ fn ConfigureStep(
         }
     }
 }
+
 #[component]
 fn PublishingStep() -> Element {
     rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-6 rounded-full bg-primary/10 flex items-center justify-center",
-                svg {
-                    "aria-hidden": "true",
-                    class: "w-8 h-8 text-primary animate-spin",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    circle {
-                        class: "opacity-25",
-                        cx: "12",
-                        cy: "12",
-                        r: "10",
-                        stroke: "currentColor",
-                        stroke_width: "4",
-                    }
-                    path {
-                        class: "opacity-75",
-                        fill: "currentColor",
-                        d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                    }
+        ComposerCard {
+            div { class: "text-center py-10 space-y-4",
+                div { class: "w-14 h-14 mx-auto rounded-full bg-primary/10 flex items-center justify-center",
+                    icons::SpinnerIcon { class: "w-7 h-7 text-primary animate-spin".to_string() }
                 }
+                h3 { class: "font-semibold text-lg", "Publishing…" }
+                p { class: "text-sm text-muted-foreground", "Creating your NIP-34 repository announcement on Nostr" }
             }
-            h3 { class: "font-semibold text-lg mb-2", "Publishing..." }
-            p { class: "text-muted-foreground", "Creating your repository announcement on Nostr" }
         }
     }
 }
+
 #[component]
-fn CompleteStep(repo_name: String, event_id: Option<String>) -> Element {
-    let nav = use_navigator();
+fn CompleteStep(
+    repo_name: String,
+    published_addr: Option<String>,
+    on_reset: EventHandler<()>,
+) -> Element {
     rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-6 rounded-full bg-green-500/10 flex items-center justify-center",
-                crate::components::icons::CheckCircleIcon { class: "w-8 h-8 text-green-500".to_string() }
-            }
-            h3 { class: "font-semibold text-lg mb-2", "Repository Published!" }
-            p { class: "text-muted-foreground mb-6", "\"{repo_name}\" has been published to Nostr." }
-            if let Some(id) = event_id {
-                div { class: "mb-6 p-3 bg-muted rounded-lg",
-                    p { class: "text-xs text-muted-foreground mb-1", "Event ID" }
-                    code { class: "text-sm break-all", "{id}" }
+        ComposerCard {
+            div { class: "text-center py-8 space-y-5",
+                div { class: "w-14 h-14 mx-auto rounded-full bg-emerald-500/10 flex items-center justify-center",
+                    icons::CheckCircleIcon { class: "w-7 h-7 text-emerald-500".to_string() }
                 }
-            }
-            div { class: "flex flex-col gap-3",
-                Link {
-                    to: Route::CodeRepositories {},
-                    class: "py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:opacity-90 transition text-center",
-                    "View My Repositories"
+                div {
+                    h3 { class: "font-semibold text-lg", "Repository Published!" }
+                    p { class: "text-sm text-muted-foreground mt-1", "\"{repo_name}\" has been announced on Nostr." }
                 }
-                button {
-                    class: "py-3 border border-border rounded-lg font-medium hover:bg-muted transition",
-                    onclick: move |_| {
-                        let _ = nav.push(Route::CodeImport {});
-                    },
-                    "Import Another"
+                if let Some(ref addr) = published_addr {
+                    div { class: "p-3 bg-muted/60 rounded-xl text-left",
+                        p { class: "text-xs text-muted-foreground mb-1",
+                            if addr.starts_with("naddr1") { "Repository Address" } else { "Event ID" }
+                        }
+                        code { class: "text-xs font-mono break-all", "{addr}" }
+                    }
+                }
+                div { class: "flex flex-col gap-2.5",
+                    if let Some(ref addr) = published_addr {
+                        if addr.starts_with("naddr1") {
+                            Link {
+                                to: Route::AddressViewer { address: addr.clone() },
+                                class: "py-2.5 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition text-center",
+                                "Open Repository"
+                            }
+                        }
+                    }
+                    Link {
+                        to: Route::CodeRepositories {},
+                        class: "py-2.5 border border-border rounded-xl text-sm font-medium hover:bg-accent transition text-center",
+                        "View My Repositories"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "py-2.5 border border-border rounded-xl text-sm font-medium hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| on_reset.call(()),
+                        "Import Another"
+                    }
                 }
             }
         }

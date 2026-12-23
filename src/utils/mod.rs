@@ -20,6 +20,7 @@ pub use nips::nip101e;
 
 pub use nostrblue_protocol::nkbips;
 pub use nkbips::nkbip03;
+pub use nkbips::nkbip04;
 pub use nkbips::nkbip06;
 pub use nkbips::nkbip08;
 
@@ -41,8 +42,8 @@ pub use recipes::recipe_tags;
 
 pub use nostrblue_protocol::{
     article_meta, content_filter, data_state, duration, error, event, generate_option_id,
-    list_kinds, mention_ranges, notification_nip78, pagination, recipe_slug,
-    slugify, stories, text, video_kinds, zeroize_string,
+    list_kinds, mention_ranges, nip68, notification_nip78, pagination, recipe_slug, slugify,
+    stories, text, video_kinds, zeroize_string,
 };
 #[cfg(feature = "code_hosting")]
 pub use nostrblue_protocol::path_validation;
@@ -50,6 +51,7 @@ pub use nostrblue_protocol::path_validation;
 pub use nostrblue_protocol::{media, workout_merger};
 
 pub mod bolt11;
+pub mod calendar_time;
 pub mod custom_emoji;
 pub mod db_corruption;
 pub mod date_helpers;
@@ -78,6 +80,7 @@ pub use format::{
 };
 #[cfg(feature = "cashu")]
 pub use format::{format_sats_with_separator, shorten_url};
+#[allow(unused_imports)]
 pub use list_kinds::{get_item_count, get_list_icon, get_list_type_name};
 #[cfg(feature = "code_hosting")]
 pub use path_validation::is_safe_path;

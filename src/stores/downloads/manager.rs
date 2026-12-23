@@ -10,10 +10,12 @@
 //! - Progress is throttled into the reactive store for UI, and periodically
 //!   flushed to SQLite so restarts resume cleanly.
 
+use super::identity;
 use super::model::{
-    extension_for_url, safe_component, show_key_for_track, DownloadItem, DownloadStatus,
-    MediaKind,
+    extension_for_url, safe_component, select_cleanup_victims, show_key_for_track, DownloadItem,
+    DownloadStatus, MediaKind, OfflineBundle,
 };
+use crate::platform::timestamp::{now_millis, now_secs};
 use crate::stores::audio::music_player::MusicTrack;
 use dioxus::prelude::*;
 use std::collections::HashMap;
@@ -22,7 +24,6 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use crate::platform::timestamp::now_secs;
 
 const MAX_CONCURRENT: usize = 2;
 /// Cancel flag values.
@@ -50,11 +51,7 @@ fn with_cancel_registry<R>(f: impl FnOnce(&mut HashMap<String, CancelFlag>) -> R
 }
 
 fn now_ms() -> u64 {
-    chrono::Utc::now()
-        .timestamp_millis()
-        .max(0)
-        .try_into()
-        .unwrap_or(u64::MAX)
+    now_millis()
 }
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
@@ -73,15 +70,32 @@ fn download_client() -> Result<reqwest::Client, String> {
 
 /// Relative file path (posix separators) for a track under the media root.
 pub fn file_path_for(track: &MusicTrack) -> String {
+    let canonical = identity::canonical_track_id(track);
     let ext = extension_for_url(&track.media_url);
-    let name = format!("{}.{}", safe_component(&track.id), ext);
+    let name = format!("{}.{}", safe_component(&canonical), ext);
     let kind = MediaKind::for_track(track);
     match (kind, show_key_for_track(track)) {
         (MediaKind::Podcast, Some(show)) => {
             format!("podcasts/{}/{}", safe_component(&show), name)
         }
+        (MediaKind::Scripture, Some(collection)) => {
+            format!("scripture/{}/{}", safe_component(&collection), name)
+        }
+        (MediaKind::Scripture, None) => format!("scripture/{name}"),
         _ => format!("music/{name}"),
     }
+}
+
+fn artwork_path_for(track: &MusicTrack, art_url: &str) -> String {
+    let key = show_key_for_track(track).unwrap_or_else(|| identity::canonical_track_id(track));
+    let path = art_url.split(['?', '#']).next().unwrap_or(art_url);
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+        .unwrap_or_else(|| "jpg".to_string());
+    format!("artwork/{}.{}", safe_component(&key), ext)
 }
 
 fn absolute_media_path(rel: &str) -> PathBuf {
@@ -146,6 +160,7 @@ pub fn spawn_loader() {
                     state.items = items;
                     state.storage_used_bytes = used;
                 }
+                refresh_downloads_browse_cache();
                 // The boot-time queue restore (init_player) runs before this
                 // loader finishes, so re-resolve local media for the restored
                 // queue now (only meaningful while playback has not started).
@@ -182,54 +197,131 @@ pub fn spawn_loader() {
 const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum allowed file size for automatic background podcast downloads (512 MiB).
 const MAX_AUTO_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum allowed size for cached offline artwork (5 MiB).
+const MAX_ARTWORK_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum allowed size for cached offline chapter/transcript JSON/text (2 MiB).
+const MAX_EXTRAS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Enqueue a track for download. Returns `false` when it cannot be enqueued
 /// (live stream, empty URL, unsafe/private SSRF URL, or already known).
 pub fn enqueue(track: &MusicTrack, auto: bool) -> bool {
-    if track.is_live_stream || track.media_url.is_empty() {
-        return false;
-    }
-    if let Err(reason) =
-        crate::platform::http::validate_media_download_url(&track.media_url, true)
+    enqueue_many(std::slice::from_ref(track), auto) > 0
+}
+
+/// Bulk enqueue a collection of tracks (e.g. "Download Album", "Download Playlist",
+/// "Download Surah") in a single DB transaction. Returns the number newly enqueued.
+pub fn enqueue_many(tracks: &[MusicTrack], auto: bool) -> usize {
+    let mut new_items = Vec::new();
+    let now = now_secs();
     {
-        log::warn!(
-            "Refusing to enqueue download for unsafe URL ({}): {}",
-            track.id,
-            reason
-        );
-        return false;
-    }
-    {
-        let state = super::store::DOWNLOADS.read();
-        if let Some(existing) = state.items.iter().find(|i| i.id == track.id) {
-            // Allow re-enqueueing terminal states (retry path rewrites auto).
-            if existing.status != DownloadStatus::Failed {
-                return false;
+        let mut state = super::store::DOWNLOADS.write();
+        for track in tracks {
+            if track.is_live_stream || track.media_url.is_empty() {
+                continue;
             }
+            if let Err(reason) =
+                crate::platform::http::validate_media_download_url(&track.media_url, true)
+            {
+                log::warn!(
+                    "Refusing to enqueue download for unsafe URL ({}): {}",
+                    track.id,
+                    reason
+                );
+                continue;
+            }
+            let candidates = identity::lookup_id_candidates(track);
+            let existing_non_failed = state.items.iter().any(|i| {
+                candidates.iter().any(|c| c == &i.id) && i.status != DownloadStatus::Failed
+            });
+            if existing_non_failed {
+                continue;
+            }
+            let canonical_id = identity::canonical_track_id(track);
+            let mut normalized_track = track.clone();
+            normalized_track.id = canonical_id.clone();
+            let item = DownloadItem {
+                id: canonical_id.clone(),
+                kind: MediaKind::for_track(&normalized_track),
+                status: DownloadStatus::Queued,
+                remote_url: normalized_track.media_url.clone(),
+                file_path: Some(file_path_for(&normalized_track)),
+                artwork_path: None,
+                bytes_downloaded: 0,
+                bytes_total: None,
+                error: None,
+                auto,
+                created_at: now,
+                completed_at: None,
+                last_played_at: None,
+                play_completed: false,
+                track: normalized_track,
+            };
+            match state.items.iter().position(|i| i.id == item.id) {
+                Some(idx) => state.items[idx] = item.clone(),
+                None => state.items.push(item.clone()),
+            }
+            new_items.push(item);
         }
     }
-    let item = DownloadItem {
-        id: track.id.clone(),
-        kind: MediaKind::for_track(track),
-        status: DownloadStatus::Queued,
-        remote_url: track.media_url.clone(),
-        file_path: Some(file_path_for(track)),
-        bytes_downloaded: 0,
-        bytes_total: None,
-        error: None,
-        auto,
-        created_at: now_secs(),
-        completed_at: None,
-        track: track.clone(),
+    let count = new_items.len();
+    if count > 0 {
+        crate::platform::spawn::spawn_detached(async move {
+            let _ = super::db::upsert_items_batch(new_items).await;
+        });
+        ensure_worker();
+        wake_worker();
+    }
+    count
+}
+
+/// Record that a track completed playback (≥95% or natural end). Updates
+/// `play_completed` + `last_played_at` and runs cleanup if auto-delete is enabled.
+pub fn on_track_playback_completed(track_id: &str) {
+    let now = now_secs();
+    let matched_id = {
+        let mut state = super::store::DOWNLOADS.write();
+        let mut found = None;
+        for item in state.items.iter_mut() {
+            if item.id == track_id || item.track.id == track_id {
+                item.play_completed = true;
+                item.last_played_at = Some(now);
+                found = Some(item.id.clone());
+                break;
+            }
+        }
+        found
     };
-    super::store::upsert_item_in_store(item.clone());
-    let item_for_db = item;
-    crate::platform::spawn::spawn_detached(async move {
-        let _ = super::db::upsert_item(&item_for_db).await;
+    if let Some(id) = matched_id {
+        let id_for_db = id.clone();
+        crate::platform::spawn::spawn_detached(async move {
+            let _ = super::db::mark_item_played(&id_for_db, now).await;
+        });
+        run_cleanup_pass();
+    }
+}
+
+/// Evaluate pure retention / auto-delete-played / storage-cap cleanup rules
+/// over all downloaded items (manual downloads are NEVER evicted).
+pub fn run_cleanup_pass() {
+    spawn_engine("downloads-cleanup", async move {
+        let (items, settings) = {
+            let state = super::store::DOWNLOADS.read();
+            (state.items.clone(), state.settings.clone())
+        };
+        let per_show_keep: HashMap<String, u32> = super::db::get_all_show_settings()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|s| s.keep_episodes.map(|k| (s.show_key, k)))
+            .collect();
+        let victims = select_cleanup_victims(&items, &settings, now_secs(), &per_show_keep);
+        if !victims.is_empty() {
+            log::info!("Downloads cleanup evicting {} auto-downloaded item(s)", victims.len());
+            for id in victims {
+                delete(&id);
+            }
+        }
     });
-    ensure_worker();
-    wake_worker();
-    true
 }
 
 pub fn pause(id: &str) {
@@ -786,10 +878,22 @@ async fn run_download(id: &str) {
         return;
     }
     let completed_at = now_secs();
+    let settings = super::store::DOWNLOADS.read().settings.clone();
+    let cached_art = if settings.include_offline_artwork {
+        cache_offline_artwork(&item.track).await
+    } else {
+        None
+    };
+    if settings.include_offline_extras {
+        cache_offline_extras(id, &item.track).await;
+    }
     update_item(id, |stored| {
         stored.status = DownloadStatus::Completed;
         stored.bytes_downloaded = downloaded;
         stored.completed_at = Some(completed_at);
+        if cached_art.is_some() {
+            stored.artwork_path = cached_art.clone();
+        }
         stored.error = None;
     });
     flush_item_to_db(id);
@@ -799,7 +903,81 @@ async fn run_download(id: &str) {
     });
     refresh_storage_used().await;
     refresh_downloads_browse_cache();
+    run_cleanup_pass();
     cleanup_cancel(id);
+}
+
+async fn cache_offline_artwork(track: &MusicTrack) -> Option<String> {
+    let art_url = track
+        .album_art_url
+        .as_deref()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+    if crate::platform::http::validate_media_download_url(art_url, true).is_err() {
+        return None;
+    }
+    let rel = artwork_path_for(track, art_url);
+    let dest = absolute_media_path(&rel);
+    if dest.is_file() {
+        return Some(rel);
+    }
+    let client = download_client().ok()?;
+    let resp = client.get(art_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_ARTWORK_BYTES {
+        return None;
+    }
+    if let Some(parent) = dest.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let tmp = tmp_path_for(&rel);
+    if tokio::fs::write(&tmp, &bytes).await.is_ok()
+        && tokio::fs::rename(&tmp, &dest).await.is_ok()
+    {
+        return Some(rel);
+    }
+    let _ = tokio::fs::remove_file(&tmp).await;
+    None
+}
+
+async fn fetch_bounded_text(url: &str, max_bytes: usize) -> Option<String> {
+    if crate::platform::http::validate_media_download_url(url, true).is_err() {
+        return None;
+    }
+    let client = download_client().ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+async fn cache_offline_extras(track_id: &str, track: &MusicTrack) {
+    let chapters_json = match track.chapters_url.as_deref() {
+        Some(url) if !url.is_empty() => fetch_bounded_text(url, MAX_EXTRAS_BYTES).await,
+        _ => None,
+    };
+    let transcript_text = match track.transcripts.first() {
+        Some(t) if !t.url.is_empty() => fetch_bounded_text(&t.url, MAX_EXTRAS_BYTES).await,
+        _ => None,
+    };
+    if chapters_json.is_none() && transcript_text.is_none() {
+        return;
+    }
+    let bundle = OfflineBundle {
+        track_id: track_id.to_string(),
+        chapters_json,
+        transcript_text,
+        show_notes_html: None,
+        updated_at: now_secs(),
+    };
+    let _ = super::db::upsert_offline_bundle(&bundle).await;
 }
 
 fn cleanup_cancel(id: &str) {
@@ -871,7 +1049,7 @@ async fn refresh_storage_used() {
 
 /// Regenerate the "downloads" Android Auto browse cache from completed items.
 fn refresh_downloads_browse_cache() {
-    #[cfg(feature = "mobile_platform")]
+    #[cfg(feature = "android_auto")]
     {
         let tracks: Vec<MusicTrack> = {
             let state = super::store::DOWNLOADS.read();
@@ -885,18 +1063,20 @@ fn refresh_downloads_browse_cache() {
                         track.media_url =
                             format!("file://{}", absolute_media_path(rel).display());
                     }
+                    if let Some(art_rel) = &i.artwork_path {
+                        track.album_art_url =
+                            Some(format!("file://{}", absolute_media_path(art_rel).display()));
+                    }
                     track
                 })
                 .collect()
         };
         if let Ok(json) = serde_json::to_string(&tracks) {
-            crate::platform::spawn::spawn_detached(async move {
+            std::mem::drop(tokio::task::spawn_blocking(move || {
                 let _ = crate::platform::android_media::save_browse_cache("downloads", &json);
-            });
+            }));
         }
     }
-    #[cfg(not(feature = "mobile_platform"))]
-    {}
 }
 
 #[cfg(test)]

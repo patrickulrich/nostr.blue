@@ -27,23 +27,24 @@ pub static PRICE_LAST_FETCH: GlobalSignal<u64> = Signal::global(|| 0);
 
 /// C1: Mostro-rates freshness. Timestamp of the last successful
 /// `ingest_mostro_rates` call. 0 means no Mostro rates have been ingested.
-/// Polled by `mostro_rates_are_fresh` and consulted by `get_btc_price`
-/// to decide whether Mostro or CoinGecko/Yadio wins for a given currency.
 pub static MOSTRO_RATES_FETCHED_AT: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// Monotonic `created_at` of the newest authenticated kind-30078 `mostro-rates` event.
+pub static MOSTRO_RATES_EVENT_CREATED_AT: GlobalSignal<u64> = Signal::global(|| 0);
 
 /// C1: currencies most recently ingested from the Mostro daemon's kind
 /// 30078 event. Lets `get_btc_price` prefer the daemon's quote over
-/// broad-market rates. Separate from `BTC_PRICES` so a CoinGecko refresh
-/// doesn't silently override the daemon's quote.
+/// broad-market rates.
 pub static MOSTRO_RATES: GlobalSignal<HashMap<String, f64>> = Signal::global(HashMap::new);
 
-/// 5-minute freshness window for Mostro rates (matches Mobile's
-/// `_maxCacheAge = Duration(hours: 1)` minus tolerance for daemon's
-/// 5-min publish interval).
-const MOSTRO_RATES_FRESH_SECS: u64 = 5 * 60;
+/// 15-minute freshness window for Mostro rates (daemon publishes every ~5m).
+const MOSTRO_RATES_FRESH_SECS: u64 = 15 * 60;
+
+/// Maximum acceptable event age for an incoming kind-30078 `mostro-rates` event.
+const MOSTRO_RATES_MAX_EVENT_AGE_SECS: u64 = 3600;
 
 /// Supported fiat currencies for CoinGecko
-const SUPPORTED_CURRENCIES: &str = "usd,eur,gbp,brl,try,ars,aud,mxn,cop";
+const SUPPORTED_CURRENCIES: &str = "usd,eur,gbp,cad,jpy,chf,brl,try,ars,aud,mxn,cop";
 /// Fetch BTC prices from CoinGecko (CORS-friendly)
 pub async fn fetch_btc_prices() -> Result<(), String> {
     let url = format!(
@@ -122,22 +123,99 @@ pub fn mostro_rates_are_fresh() -> bool {
     now.saturating_sub(fetched_at) <= MOSTRO_RATES_FRESH_SECS
 }
 
-/// Get cached price for currency.
+/// Clear cached daemon exchange rates (called on daemon switch and logout).
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub fn clear_mostro_rates() {
+    if dioxus::prelude::dioxus_core::Runtime::try_current().is_some() {
+        MOSTRO_RATES.write().clear();
+        *MOSTRO_RATES_FETCHED_AT.write() = 0;
+        *MOSTRO_RATES_EVENT_CREATED_AT.write() = 0;
+    }
+}
+
+/// Authenticate and ingest a kind-30078 `mostro-rates` event from the active daemon.
 ///
-/// C1 cascade (per Mobile's `nostr_exchange_service.dart`): prefer
-/// Mostro rates when fresh (they reflect the daemon's actual quote),
-/// fall back to CoinGecko `BTC_PRICES`, then USD as a last resort.
+/// Enforces:
+/// 1. `event.pubkey == expected_daemon`
+/// 2. Valid Nostr signature (`event.verify()`)
+/// 3. Monotonic `event.created_at >= MOSTRO_RATES_EVENT_CREATED_AT`
+/// 4. Event age ≤ 1 hour (`now - created_at <= 3600`)
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub fn ingest_mostro_rates_event(
+    event: &nostr::event::Event,
+    expected_daemon: &nostr::key::PublicKey,
+) -> Result<usize, String> {
+    if event.pubkey != *expected_daemon {
+        return Err("Ignoring mostro-rates event from non-active daemon".to_string());
+    }
+    if event.verify().is_err() {
+        return Err("Ignoring mostro-rates event with invalid signature".to_string());
+    }
+    let event_ts = event.created_at.as_secs();
+    let now = crate::platform::timestamp::now_secs();
+    if now.saturating_sub(event_ts) > MOSTRO_RATES_MAX_EVENT_AGE_SECS {
+        return Err("Ignoring stale mostro-rates event (>1h old)".to_string());
+    }
+    let last_ts = *MOSTRO_RATES_EVENT_CREATED_AT.read();
+    if event_ts < last_ts {
+        return Err("Ignoring older mostro-rates event".to_string());
+    }
+    let count = ingest_mostro_rates(&event.content)?;
+    *MOSTRO_RATES_EVENT_CREATED_AT.write() = event_ts;
+    Ok(count)
+}
+
+/// Pure multi-source BTC price lookup cascade (testable without Dioxus runtime).
+///
+/// Order: fresh `mostro_rates` → `yadio_rates` → `btc_prices` → `None`.
+/// NEVER silently substitutes `"USD"` for an unknown currency (which would be
+/// off by 50×–10,000× for VES, CUP, BOB, PYG, CLP, PEN, etc.).
+pub(crate) fn resolve_btc_price_cascade(
+    currency: &str,
+    mostro_rates: Option<&HashMap<String, f64>>,
+    yadio_rates: &HashMap<String, f64>,
+    btc_prices: &HashMap<String, f64>,
+) -> Option<f64> {
+    let upper = currency.trim().to_uppercase();
+    if upper.is_empty() {
+        return None;
+    }
+    if let Some(m) = mostro_rates
+        && let Some(p) = m.get(&upper).copied()
+        && p > 0.0
+        && p.is_finite()
+    {
+        return Some(p);
+    }
+    if let Some(p) = yadio_rates.get(&upper).copied()
+        && p > 0.0
+        && p.is_finite()
+    {
+        return Some(p);
+    }
+    if let Some(p) = btc_prices.get(&upper).copied()
+        && p > 0.0
+        && p.is_finite()
+    {
+        return Some(p);
+    }
+    None
+}
+
+/// Get cached BTC price for `currency` via the strict cascade:
+/// fresh `MOSTRO_RATES` → `YADIO_RATES` → `BTC_PRICES` → `None`.
 pub fn get_btc_price(currency: &str) -> Option<f64> {
-    let upper = currency.to_uppercase();
-    if mostro_rates_are_fresh()
-        && let Some(price) = MOSTRO_RATES.read().get(&upper).copied() {
-            return Some(price);
-        }
-    let prices = BTC_PRICES.read();
-    prices
-        .get(&upper)
-        .or_else(|| prices.get("USD"))
-        .copied()
+    let mostro_map = if mostro_rates_are_fresh() {
+        Some(MOSTRO_RATES.read().clone())
+    } else {
+        None
+    };
+    #[cfg(feature = "mostro")]
+    let yadio_map = crate::services::payments::yadio::YADIO_RATES.read().clone();
+    #[cfg(not(feature = "mostro"))]
+    let yadio_map: HashMap<String, f64> = HashMap::new();
+    let cg_map = BTC_PRICES.read();
+    resolve_btc_price_cascade(currency, mostro_map.as_ref(), &yadio_map, &cg_map)
 }
 /// Convert fiat amount to satoshis using cached BTC price
 /// Returns None if no price is available, amount is invalid, or result would overflow
@@ -166,6 +244,67 @@ pub fn fiat_to_sats(amount: f64, currency: &str) -> Option<u64> {
     }
     Some(sats as u64)
 }
+/// Convert satoshis to fiat amount using cached BTC price.
+pub fn sats_to_fiat(sats: u64, currency: &str) -> Option<f64> {
+    let btc_price = get_btc_price(currency)?;
+    if btc_price <= 0.0 || !btc_price.is_finite() {
+        return None;
+    }
+    let val = (sats as f64 / 100_000_000.0) * btc_price;
+    val.is_finite().then_some(val)
+}
+
+/// Format a secondary conversion string for a listing-native price:
+/// - If native is `sats`/`sat`/`btc` -> converts to `display_currency` (default `"USD"`).
+/// - If native is fiat -> converts to exact sats (`≈ 41,200 sats`).
+pub fn format_secondary_price(
+    amount: f64,
+    native_currency: &str,
+    display_currency: &str,
+) -> Option<String> {
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    let native = native_currency.trim().to_ascii_uppercase();
+    let preferred = if display_currency.trim().is_empty()
+        || display_currency.eq_ignore_ascii_case("SATS")
+    {
+        "USD"
+    } else {
+        display_currency.trim()
+    };
+
+    if native == "SATS" || native == "SAT" {
+        let fiat = sats_to_fiat(amount.round() as u64, preferred)?;
+        return Some(format!(
+            "≈ {}",
+            nostrblue_protocol::nip99_commerce::format_market_price_compact(fiat, preferred)
+        ));
+    }
+    if native == "BTC" {
+        let sats = (amount * 100_000_000.0).round() as u64;
+        let fiat = sats_to_fiat(sats, preferred)?;
+        return Some(format!(
+            "≈ {}",
+            nostrblue_protocol::nip99_commerce::format_market_price_compact(fiat, preferred)
+        ));
+    }
+    let sats = fiat_to_sats(amount, &native)?;
+    Some(format!(
+        "≈ {}",
+        nostrblue_protocol::nip99_commerce::format_sats_exact(sats)
+    ))
+}
+
+/// Fetch BTC prices only if stale (safe to call on Marketplace / Checkout mount).
+pub async fn ensure_prices_fresh() {
+    if prices_are_stale()
+        && let Err(e) = fetch_btc_prices().await
+    {
+        log::debug!("FX rate refresh skipped/failed: {e}");
+    }
+}
+
 /// Check if CoinGecko/HTTP prices are stale (older than 5 minutes).
 ///
 /// Note: this only reflects the HTTP source. Mostro rates have their own
@@ -226,5 +365,51 @@ mod tests {
         assert!(rates.contains_key("USD"));
         assert!(rates.contains_key("EUR"));
         assert!(!rates.contains_key("usd"));
+    }
+
+    #[test]
+    fn resolve_btc_price_cascade_prioritizes_sources_and_never_falls_back_to_usd() {
+        let mut mostro = HashMap::new();
+        mostro.insert("USD".to_string(), 91_000.0);
+        mostro.insert("VES".to_string(), 5_500_000.0);
+        mostro.insert("ZERO".to_string(), 0.0);
+
+        let mut yadio = HashMap::new();
+        yadio.insert("USD".to_string(), 90_000.0);
+        yadio.insert("CUP".to_string(), 30_000_000.0);
+
+        let mut cg = HashMap::new();
+        cg.insert("USD".to_string(), 89_000.0);
+        cg.insert("EUR".to_string(), 82_000.0);
+
+        // Fresh Mostro wins over Yadio and CoinGecko.
+        assert_eq!(
+            resolve_btc_price_cascade("usd", Some(&mostro), &yadio, &cg),
+            Some(91_000.0)
+        );
+        // Without fresh Mostro, Yadio wins over CoinGecko.
+        assert_eq!(
+            resolve_btc_price_cascade("USD", None, &yadio, &cg),
+            Some(90_000.0)
+        );
+        // Currency only in Yadio resolves cleanly.
+        assert_eq!(
+            resolve_btc_price_cascade("CUP", Some(&mostro), &yadio, &cg),
+            Some(30_000_000.0)
+        );
+        // Currency only in CoinGecko resolves cleanly.
+        assert_eq!(
+            resolve_btc_price_cascade("EUR", Some(&mostro), &yadio, &cg),
+            Some(82_000.0)
+        );
+        // Unknown / non-positive currencies MUST return None (never silently USD!).
+        assert_eq!(
+            resolve_btc_price_cascade("BOB", Some(&mostro), &yadio, &cg),
+            None
+        );
+        assert_eq!(
+            resolve_btc_price_cascade("ZERO", Some(&mostro), &yadio, &cg),
+            None
+        );
     }
 }

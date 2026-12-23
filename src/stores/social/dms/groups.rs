@@ -7,7 +7,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-use instant::Instant;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr::nips::nip17;
 use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};
@@ -24,6 +24,13 @@ pub static DM_LAST_READ: GlobalSignal<HashMap<String, u64>> = Signal::global(Has
 /// so background live delivery marks incoming messages read immediately
 /// instead of incrementing unread badges or firing OS notifications.
 pub static ACTIVE_DM_CONVERSATION: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+/// Pre-select a DM partner pubkey so navigating to `Route::DMs {}` opens
+/// directly into that conversation thread.
+#[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
+pub fn open_conversation_with(pubkey: String) {
+    *ACTIVE_DM_CONVERSATION.write() = Some(pubkey);
+}
 
 /// Delivery state of an outgoing NIP-17 DM rumor sent during this session.
 #[derive(Clone, Debug, PartialEq, Eq)]

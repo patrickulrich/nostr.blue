@@ -217,7 +217,8 @@ pub async fn verify_order_exists(
 
     events
         .into_iter()
-        .next()
+        .filter(|e| e.verify().is_ok())
+        .max_by_key(|e| e.created_at)
         .ok_or_else(|| "Order not found on relays within 10s".to_string())
 }
 

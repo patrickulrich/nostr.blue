@@ -257,7 +257,7 @@ pub async fn fetch_events_from_indexers(
     const INDEXER_GRACE: Duration = Duration::from_millis(400);
     let mut events_by_id: HashMap<nostr::event::EventId, nostr::event::Event> = HashMap::new();
     let mut answered: HashSet<RelayUrl> = HashSet::new();
-    let mut quorum_hit_at: Option<instant::Instant> = None;
+    let mut quorum_hit_at: Option<universal_time::Instant> = None;
     let deadline = crate::platform::timer::sleep(timeout);
     tokio::pin!(deadline);
     loop {
@@ -285,7 +285,7 @@ pub async fn fetch_events_from_indexers(
                             break;
                         }
                         if answered.len() >= quorum && quorum_hit_at.is_none() {
-                            quorum_hit_at = Some(instant::Instant::now());
+                            quorum_hit_at = Some(universal_time::Instant::now());
                         }
                     }
                     Some(SubFrame::Closed { relay_url, .. }) => {
@@ -294,7 +294,7 @@ pub async fn fetch_events_from_indexers(
                             break;
                         }
                         if answered.len() >= quorum && quorum_hit_at.is_none() {
-                            quorum_hit_at = Some(instant::Instant::now());
+                            quorum_hit_at = Some(universal_time::Instant::now());
                         }
                     }
                     Some(SubFrame::Shutdown) | None => break,
@@ -338,7 +338,7 @@ pub async fn wait_for_indexer_connected(client: &Client, timeout: Duration) -> b
         return true;
     }
 
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     loop {
         let elapsed = start.elapsed();
         if elapsed >= timeout {

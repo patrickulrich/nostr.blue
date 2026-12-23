@@ -1,248 +1,541 @@
+use crate::components::icons::{AlertTriangleIcon, ShieldIcon, WalletIcon};
+use crate::components::modal::DialogTitle;
+use crate::components::mostro::receive_invoice_picker::ReceiveInvoicePicker;
+use crate::components::Modal;
 use crate::routes::Route;
-use crate::stores::mostro::i18n;
+use crate::services::btc_price;
 use crate::stores::mostro::{self, MostroNodeConfig, TakeRequest};
+use crate::utils::format::format_sats_with_unit;
 use crate::utils::nip69::{FiatAmount, OrderType, P2POrder};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
 
 #[component]
 pub fn TakeMostroButton(order: P2POrder) -> Element {
     let taking = use_signal(|| false);
-    let show_amount_modal = use_signal(|| false);
-    let show_sell_invoice_modal = use_signal(|| false);
+    let mut show_review_modal = use_signal(|| false);
     let mut pending_daemon_switch: Signal<Option<MostroNodeConfig>> = use_signal(|| None);
-    let range_amount = use_signal(String::new);
-    let is_range = matches!(order.fiat_amount, FiatAmount::Range { .. });
+
     let is_sell = order.order_type == OrderType::Sell;
-    // Disable taking if the current user already owns this order as maker.
-    // `take_order` blocks self-takes server-side too, but disabling here is
-    // better UX (no error toast) and avoids corrupting local state.
-    // We check both TRADES and the durable creation_ledger so the disable
-    // survives a TRADES cache wipe (e.g., orphan cleanup).
+    let maintenance_mode = crate::stores::mostro::MOSTRO_NODE_INFO
+        .read()
+        .as_ref()
+        .is_some_and(|i| i.maintenance_mode);
     let owns_order = crate::stores::mostro::find_by_order_id(&order.order_id)
         .is_some_and(|t| t.role == crate::stores::mostro::TradeRole::Maker)
         || crate::stores::mostro::creation_ledger::entries_for_order(&order.order_id)
             .iter()
             .any(|e| e.role == crate::stores::mostro::TradeRole::Maker);
+    let restore_busy = crate::stores::mostro::is_restore_in_progress();
+    let disabled = owns_order || *taking.read() || restore_busy || maintenance_mode;
+
+    // Taker-perspective CTA: taking a Sell order means WE are buying BTC;
+    // taking a Buy order means WE are selling BTC.
+    let cta_label = if *taking.read() {
+        "Taking…"
+    } else if is_sell {
+        "Buy BTC"
+    } else {
+        "Sell BTC"
+    };
+    let cta_class = if *taking.read() {
+        "px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-muted text-muted-foreground cursor-wait"
+    } else if disabled {
+        "px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-muted text-muted-foreground opacity-60 cursor-not-allowed"
+    } else if is_sell {
+        "px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer"
+    } else {
+        "px-3.5 py-1.5 text-xs font-semibold rounded-xl bg-amber-600 text-white hover:bg-amber-700 transition cursor-pointer"
+    };
+    let tooltip = if owns_order {
+        "You can't take your own order"
+    } else if maintenance_mode {
+        "Daemon is currently in maintenance mode"
+    } else if restore_busy {
+        "Session restore in progress — please wait"
+    } else if is_sell {
+        "Buy BTC from this seller via Mostro escrow"
+    } else {
+        "Sell BTC to this buyer via Mostro escrow"
+    };
 
     rsx! {
         button {
-            class: if *taking.read() {
-                "px-3 py-1.5 text-sm bg-primary/60 text-primary-foreground rounded-lg cursor-wait"
-            } else {
-                "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition"
-            },
-            title: if owns_order {
-                "You can't take your own order"
-            } else if crate::stores::mostro::is_restore_in_progress() {
-                "Session restore in progress — please wait"
-            } else {
-                "Take this Mostro order (opens trade screen)"
-            },
-            disabled: owns_order
-                || *taking.read()
-                || crate::stores::mostro::is_restore_in_progress(),
+            r#type: "button",
+            class: "{cta_class}",
+            title: "{tooltip}",
+            disabled: disabled,
             onclick: move |e| {
                 e.prevent_default();
                 e.stop_propagation();
-                if owns_order || *taking.peek() || crate::stores::mostro::is_restore_in_progress() {
+                if disabled {
                     return;
                 }
-                // Phase 1.4 (C8): before taking, check if the order's
-                // source tag names a different daemon. If so, show a
-                // confirmation prompt — silently switching daemons is a
-                // phishing vector (a malicious order with a crafted source
-                // tag could redirect trades to an attacker's daemon).
                 match mostro::check_source_tag_daemon_switch(&order) {
                     Ok(Some(new_cfg)) => {
                         pending_daemon_switch.set(Some(new_cfg));
                     }
-                    Ok(None) => {
-                        // Same daemon or no source tag — proceed normally.
-                        proceed_to_take(
-                            is_range,
-                            is_sell,
-                            show_amount_modal,
-                            show_sell_invoice_modal,
-                            &order,
-                            taking,
-                        );
-                    }
-                    Err(_e) => {
-                        // No daemon configured — let take_order surface
-                        // the canonical error.
-                        proceed_to_take(
-                            is_range,
-                            is_sell,
-                            show_amount_modal,
-                            show_sell_invoice_modal,
-                            &order,
-                            taking,
-                        );
+                    Ok(None) | Err(_) => {
+                        show_review_modal.set(true);
                     }
                 }
             },
-            { if *taking.read() { i18n::tr("mostro.taking") } else { i18n::tr("mostro.take_with_mostro") } }
+            "{cta_label}"
         }
-        if *show_amount_modal.read() {
-            {render_range_modal(&order, show_amount_modal, range_amount, taking)}
-        }
-        // Phase 4.2 (U10): sell-take invoice prompt for non-range sell
-        // orders. The user can optionally provide a payout invoice or
-        // Lightning Address so the daemon knows where to send funds. If
-        // skipped, the daemon will request it via `Action::AddInvoice`
-        // later.
-        if *show_sell_invoice_modal.read() {
-            {render_sell_invoice_modal(&order, show_sell_invoice_modal, taking)}
+        if *show_review_modal.read() {
+            PreTakeReviewModal {
+                order: order.clone(),
+                taking,
+                on_close: move |_| show_review_modal.set(false),
+            }
         }
         if let Some(new_cfg) = (*pending_daemon_switch.read()).clone() {
-            {render_daemon_switch_prompt(
-                &order,
-                &new_cfg,
-                pending_daemon_switch,
-                show_amount_modal,
-                show_sell_invoice_modal,
-                is_range,
-                is_sell,
-                taking,
-            )}
+            DaemonSwitchModal {
+                new_cfg,
+                on_cancel: move |_| pending_daemon_switch.set(None),
+                on_switched: move |_| {
+                    pending_daemon_switch.set(None);
+                    show_review_modal.set(true);
+                },
+            }
         }
     }
 }
 
-/// Decide which prompt (if any) to show based on order type + range mode.
-/// Phase 4.2 (U10): non-range sell orders get an invoice prompt; range
-/// orders get the amount prompt; buy orders proceed directly.
-/// Phase 6.4: surfaces client-side validation warnings as a toast before
-/// proceeding.
-fn proceed_to_take(
-    is_range: bool,
-    is_sell: bool,
-    mut show_amount_modal: Signal<bool>,
-    mut show_sell_invoice_modal: Signal<bool>,
-    order: &P2POrder,
-    taking: Signal<bool>,
-) {
-    // Phase 6.4: validate against daemon limits before proceeding.
-    let warnings = mostro::validate_against_node_limits(
-        &order.currency,
-        Some(order.amount_sats as i64),
-        None,
-        "taker",
-    );
-    if !warnings.is_empty() {
-        let toast = consume_toast();
-        for w in warnings {
-            toast.warning(
-                "Daemon limit".to_string(),
-                ToastOptions::new()
-                    .description(w)
-                    .duration(Duration::from_secs(6)),
-            );
-        }
-    }
-
-    if is_range {
-        show_amount_modal.set(true);
-    } else if is_sell {
-        // Phase 4.2 (U10): sell-take (we're the buyer) — prompt for an
-        // optional payout invoice / Lightning Address.
-        show_sell_invoice_modal.set(true);
-    } else {
-        do_take(order, None, None, taking);
-    }
-}
-
-/// Phase 1.4 (C8): confirmation prompt shown when an order's source tag
-/// names a different daemon than the currently-selected one. The user must
-/// explicitly accept the switch before the take proceeds — silently
-/// switching daemons is a phishing vector.
-#[allow(clippy::too_many_arguments)]
-fn render_daemon_switch_prompt(
-    order: &P2POrder,
-    new_cfg: &MostroNodeConfig,
-    mut pending_daemon_switch: Signal<Option<MostroNodeConfig>>,
-    mut show_amount_modal: Signal<bool>,
-    mut show_sell_invoice_modal: Signal<bool>,
-    is_range: bool,
-    is_sell: bool,
-    taking: Signal<bool>,
+/// Confirmation modal when an order's `source` tag names a different daemon.
+#[component]
+fn DaemonSwitchModal(
+    new_cfg: MostroNodeConfig,
+    on_cancel: EventHandler<()>,
+    on_switched: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
-    let new_cfg_clone = new_cfg.clone();
-    let new_cfg_for_cancel = new_cfg.clone();
+    let mut switching = use_signal(|| false);
+    let active_count = crate::stores::mostro::active_trades_for_daemon().len();
     let new_pubkey = new_cfg.pubkey.clone();
-    // Show a truncated pubkey for readability.
     let short_pk: String = if new_pubkey.len() > 16 {
-        format!("{}…{}", &new_pubkey[..8], &new_pubkey[new_pubkey.len() - 8..])
+        format!(
+            "{}…{}",
+            &new_pubkey[..8],
+            &new_pubkey[new_pubkey.len() - 8..]
+        )
     } else {
         new_pubkey.clone()
     };
+
     rsx! {
         Modal {
-            open: open,
-            class: "p-6 w-96 space-y-4".to_string(),
-            dismissible: false,
-            DialogTitle { class: "text-sm font-semibold", "Switch Mostro Daemon?" }
-            p { class: "text-xs text-muted-foreground",
-                "This order was created on a different Mostro daemon. \
-                 Taking it will switch your active daemon."
+            open,
+            dismissible: true,
+            on_close: Some(EventHandler::new(move |_| {
+                if !*switching.read() {
+                    on_cancel.call(());
+                }
+            })),
+            class: "p-6 w-full max-w-md space-y-4".to_string(),
+            DialogTitle { class: "text-base font-bold", "Switch Mostro Daemon?" }
+            p { class: "text-xs text-muted-foreground leading-relaxed",
+                "This order belongs to a different Mostro escrow daemon. Switching changes which daemon handles your future trades."
             }
-            div { class: "p-3 bg-accent/50 rounded text-xs space-y-1",
-                p { "New daemon: " code { "{short_pk}" } }
-                p { "Relays: " {new_cfg.relays.to_vec().join(", ")} }
+            if active_count > 0 {
+                div { class: "p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2",
+                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                    span {
+                        "You have {active_count} active trade(s) on your current daemon. Complete or cancel them before switching so you don't miss updates."
+                    }
+                }
             }
-            p { class: "text-xs text-muted-foreground",
-                "Trade keys are not affected (they are daemon-agnostic), \
-                 but your future Mostro requests will go to this daemon."
+            div { class: "p-3 bg-muted/50 border border-border rounded-xl text-xs space-y-1",
+                p {
+                    span { class: "text-muted-foreground", "Daemon: " }
+                    code { class: "font-mono", "{short_pk}" }
+                }
+                p {
+                    span { class: "text-muted-foreground", "Relays: " }
+                    span { class: "font-mono break-all", {new_cfg.relays.join(", ")} }
+                }
             }
-            div { class: "flex gap-2",
+            div { class: "flex gap-2 pt-1",
                 button {
-                    class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
-                    onclick: move |_| {
-                        log::info!(
-                            "User dismissed daemon switch to {}",
-                            new_cfg_for_cancel.pubkey
-                        );
-                        pending_daemon_switch.set(None);
-                    },
+                    r#type: "button",
+                    class: "flex-1 px-3 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:bg-accent transition cursor-pointer",
+                    disabled: *switching.read(),
+                    onclick: move |_| on_cancel.call(()),
                     "Cancel"
                 }
                 button {
-                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm",
+                    r#type: "button",
+                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
+                    disabled: *switching.read() || active_count > 0,
                     onclick: {
-                        let order = order.clone();
-                        let new_cfg = new_cfg_clone.clone();
+                        let new_cfg = new_cfg.clone();
                         move |_| {
                             let new_cfg = new_cfg.clone();
-                            let order = order.clone();
-                            pending_daemon_switch.set(None);
+                            switching.set(true);
                             spawn(async move {
-                                if let Err(e) = mostro::save_node_config(new_cfg.clone()).await {
-                                    let toast = consume_toast();
-                                    toast.error(
-                                        "Failed to switch daemon".to_string(),
-                                        ToastOptions::new()
-                                            .description(e)
-                                            .duration(Duration::from_secs(5)),
-                                    );
-                                    return;
-                                }
-                                // Switch saved — proceed with the take flow.
-                                if is_range {
-                                    show_amount_modal.set(true);
-                                } else if is_sell {
-                                    show_sell_invoice_modal.set(true);
-                                } else {
-                                    do_take(&order, None, None, taking);
+                                match mostro::discovery::switch_active_daemon(
+                                    new_cfg, None, false,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        switching.set(false);
+                                        on_switched.call(());
+                                    }
+                                    Err(e) => {
+                                        switching.set(false);
+                                        let toast = consume_toast();
+                                        toast.error(
+                                            "Failed to switch daemon".to_string(),
+                                            ToastOptions::new()
+                                                .description(e)
+                                                .duration(Duration::from_secs(5)),
+                                        );
+                                    }
                                 }
                             });
                         }
                     },
-                    "Switch & Take"
+                    if *switching.read() { "Switching…" } else { "Switch & Continue" }
+                }
+            }
+        }
+    }
+}
+
+/// Unified Pre-Take Review Modal with directional summary, range quick-picks,
+/// shared `ReceiveInvoicePicker`, upfront payer-declaration notice, and bond disclosures.
+#[component]
+fn PreTakeReviewModal(
+    order: P2POrder,
+    taking: Signal<bool>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let open = use_signal(|| true);
+    let is_sell = order.order_type == OrderType::Sell;
+    let range_bounds = match &order.fiat_amount {
+        FiatAmount::Range { min, max } => Some((*min, *max)),
+        FiatAmount::Fixed(_) => None,
+    };
+    let mut range_input = use_signal(|| {
+        range_bounds
+            .map(|(min, _)| format!("{min:.0}"))
+            .unwrap_or_default()
+    });
+    let invoice_input = use_signal(|| {
+        if is_sell {
+            crate::stores::ui::p2p_settings::default_ln_address().unwrap_or_default()
+        } else {
+            String::new()
+        }
+    });
+    let mut invoice_err = use_signal(|| None::<String>);
+
+    let selected_fiat: Option<f64> = match &order.fiat_amount {
+        FiatAmount::Fixed(amt) => Some(*amt),
+        FiatAmount::Range { min, max } => range_input
+            .read()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&v| v >= *min && v <= *max),
+    };
+
+    let estimated_sats: Option<u64> = if order.amount_sats > 0 && range_bounds.is_none() {
+        Some(order.amount_sats)
+    } else if let (Some(fiat), Some(rate)) =
+        (selected_fiat, btc_price::get_btc_price(&order.currency))
+    {
+        let premium = order.premium.unwrap_or(0.0);
+        let raw = (fiat / rate) * 100_000_000.0 * (1.0 - premium / 100.0);
+        if raw.is_finite() && raw > 0.0 {
+            Some(raw.round() as u64)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let node_cfg = mostro::MOSTRO_NODE_CONFIG.read().clone();
+    let fee_rate = node_cfg.as_ref().and_then(|c| c.fee);
+    let split_fee_sats = match (estimated_sats, fee_rate) {
+        (Some(sats), Some(rate)) if sats > 0 && rate > 0.0 => {
+            Some(((sats as f64) * rate / 2.0).round() as u64)
+        }
+        _ => None,
+    };
+    let net_buyer_sats = match (estimated_sats, split_fee_sats) {
+        (Some(sats), Some(fee)) => Some(sats.saturating_sub(fee)),
+        (Some(sats), None) => Some(sats),
+        _ => None,
+    };
+    let requires_payer_declaration = is_sell
+        && !nostrblue_mostro::scruple::is_scruple_currency(&order.currency)
+        && node_cfg
+            .as_ref()
+            .and_then(|c| c.payer_declaration_required)
+            == Some(true);
+
+    let warnings = mostro::validate_against_node_limits(
+        &order.currency,
+        estimated_sats.map(|s| s.min(i64::MAX as u64) as i64),
+        None,
+        "taker",
+    );
+
+    let title = if is_sell {
+        "Review Order — Buy BTC"
+    } else {
+        "Review Order — Sell BTC"
+    };
+
+    let can_submit = selected_fiat.is_some() && !*taking.read();
+    let is_fixed_sats_order = order.amount_sats > 0 && range_bounds.is_none();
+    let is_cashu_order = order.layer == crate::utils::nip69::Layer::Cashu
+        || node_cfg.as_ref().is_some_and(|c| c.is_cashu_escrow());
+
+    let mut submit_take = {
+        let order = order.clone();
+        let node_cfg_for_val = node_cfg.clone();
+        move |include_invoice: bool| {
+            let fiat_override = if range_bounds.is_some() {
+                selected_fiat
+            } else {
+                None
+            };
+            let inv = if is_sell && !is_cashu_order && include_invoice {
+                let raw = invoice_input.read().trim().to_string();
+                if raw.is_empty() {
+                    None
+                } else {
+                    let now_secs = crate::platform::timestamp::now_secs();
+                    let (nets, fee, exp_win, min_sats) = node_cfg_for_val
+                        .as_ref()
+                        .map(|n| {
+                            (
+                                n.lnd_networks.clone(),
+                                n.fee,
+                                n.invoice_expiration_window,
+                                n.min_order_amount,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let expected_for_val = if is_fixed_sats_order {
+                        Some(order.amount_sats)
+                    } else {
+                        None
+                    };
+                    if let Err(e) = mostro::flow::validate_invoice_for_node_full(
+                        &raw,
+                        expected_for_val,
+                        fee,
+                        &nets,
+                        exp_win,
+                        min_sats,
+                        now_secs,
+                    ) {
+                        invoice_err.set(Some(e));
+                        return;
+                    }
+                    Some(raw)
+                }
+            } else {
+                None
+            };
+            on_close.call(());
+            do_take(&order, fiat_override, inv, taking);
+        }
+    };
+
+    let fiat_summary = match selected_fiat {
+        Some(f) => format!("{f:.2} {}", order.currency),
+        None => order.fiat_amount.display(&order.currency),
+    };
+    let sats_summary = match estimated_sats {
+        Some(s) if order.amount_sats > 0 && range_bounds.is_none() => format_sats_with_unit(s),
+        Some(s) => format!("~{}", format_sats_with_unit(s)),
+        None => "Market rate".to_string(),
+    };
+    let premium_label = order
+        .premium
+        .map(|p| if p >= 0.0 { format!("+{p:.1}%") } else { format!("{p:.1}%") })
+        .unwrap_or_else(|| "0.0%".to_string());
+
+    rsx! {
+        Modal {
+            open,
+            dismissible: true,
+            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            class: "p-5 w-full max-w-md space-y-4".to_string(),
+            DialogTitle { class: "text-base font-bold", "{title}" }
+
+            // Directional Summary Card
+            div { class: "rounded-2xl border border-border bg-muted/40 p-3.5 space-y-2 text-xs",
+                div { class: "flex justify-between",
+                    span { class: "text-muted-foreground",
+                        if is_sell { "You Pay" } else { "You Receive" }
+                    }
+                    span { class: "font-semibold font-mono tabular-nums text-foreground", "{fiat_summary}" }
+                }
+                div { class: "flex justify-between",
+                    span { class: "text-muted-foreground",
+                        if is_sell { "You Receive (BTC)" } else { "You Lock in Escrow" }
+                    }
+                    span { class: "font-semibold font-mono tabular-nums text-foreground", "{sats_summary}" }
+                }
+                div { class: "flex justify-between",
+                    span { class: "text-muted-foreground", "Premium" }
+                    span { class: "font-mono tabular-nums", "{premium_label}" }
+                }
+                if let Some(rate) = fee_rate {
+                    div { class: "flex justify-between",
+                        span { class: "text-muted-foreground", "Mostro split fee" }
+                        span { class: "font-mono tabular-nums",
+                            if let Some(f) = split_fee_sats {
+                                "{f} sats ({rate * 50.0:.2}%)"
+                            } else {
+                                "{rate * 50.0:.2}%"
+                            }
+                        }
+                    }
+                }
+                if !order.payment_methods.is_empty() {
+                    div { class: "flex justify-between gap-2 pt-1.5 border-t border-border/60",
+                        span { class: "text-muted-foreground shrink-0", "Payment" }
+                        span { class: "text-right text-foreground font-medium", {order.payment_methods.join(", ")} }
+                    }
+                }
+            }
+
+            // Range amount selector with quick-pick chips
+            if let Some((min, max)) = range_bounds {
+                {
+                    let mid = ((min + max) / 2.0).round();
+                    rsx! {
+                        div { class: "space-y-2",
+                            div { class: "flex items-center justify-between text-xs",
+                                label { class: "font-medium", "Choose Amount ({order.currency})" }
+                                div { class: "flex items-center gap-1",
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-0.5 rounded-full bg-muted hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                        onclick: move |_| range_input.set(format!("{min:.0}")),
+                                        "Min"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-0.5 rounded-full bg-muted hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                        onclick: move |_| range_input.set(format!("{mid:.0}")),
+                                        "50%"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-0.5 rounded-full bg-muted hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                        onclick: move |_| range_input.set(format!("{max:.0}")),
+                                        "Max"
+                                    }
+                                }
+                            }
+                            input {
+                                class: "w-full px-3 py-2 border border-border rounded-xl bg-background text-sm font-mono tabular-nums",
+                                r#type: "number",
+                                min: "{min}",
+                                max: "{max}",
+                                step: "1",
+                                value: "{range_input}",
+                                oninput: move |e| range_input.set(e.value()),
+                            }
+                            input {
+                                class: "w-full accent-primary",
+                                r#type: "range",
+                                min: "{min}",
+                                max: "{max}",
+                                step: "1",
+                                value: "{range_input}",
+                                oninput: move |e| range_input.set(e.value()),
+                            }
+                            if selected_fiat.is_none() {
+                                p { class: "text-xs text-destructive",
+                                    "Enter an amount between {min:.0} and {max:.0} {order.currency}."
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Shared ReceiveInvoicePicker for Lightning Sell takes (buying BTC)
+            if is_sell && !is_cashu_order {
+                ReceiveInvoicePicker {
+                    value: invoice_input,
+                    expected_sats: net_buyer_sats,
+                    is_fixed_sats: is_fixed_sats_order,
+                    label: "Payout Invoice or Lightning Address (optional)".to_string(),
+                    helper_text: Some(if is_fixed_sats_order {
+                        "Leave blank to provide your invoice after the seller locks escrow.".to_string()
+                    } else {
+                        "Market-priced order: use a Lightning Address (recommended) or leave blank to submit your exact invoice after the live quote locks.".to_string()
+                    }),
+                    error: invoice_err.read().clone(),
+                    on_change: move |_| invoice_err.set(None),
+                }
+            } else if is_sell && is_cashu_order {
+                div { class: "p-3 rounded-xl border border-purple-500/30 bg-purple-500/10 text-xs text-purple-700 dark:text-purple-300 flex items-start gap-2",
+                    WalletIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                    span {
+                        "Cashu 2-of-3 Escrow order: no Lightning invoice is needed — BTC settles via NUT-11 Cashu ecash."
+                    }
+                }
+            }
+
+            if requires_payer_declaration {
+                div { class: "p-3 rounded-xl border border-blue-500/30 bg-blue-500/10 text-xs text-blue-700 dark:text-blue-300 flex items-start gap-2",
+                    ShieldIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                    span {
+                        "This daemon requires a hashed Payer Account declaration before you mark fiat as sent (anti-triangulation protection — plaintext stays private)."
+                    }
+                }
+            }
+
+            if !warnings.is_empty() {
+                div { class: "rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 space-y-1.5",
+                    for (idx, w) in warnings.iter().enumerate() {
+                        p { key: "{idx}", class: "text-xs text-amber-700 dark:text-amber-300", "{w}" }
+                    }
+                }
+            }
+
+            div { class: "flex gap-2 pt-2 border-t border-border",
+                button {
+                    r#type: "button",
+                    class: "px-3.5 py-2 border border-border rounded-xl text-sm text-muted-foreground hover:bg-accent transition cursor-pointer",
+                    onclick: move |_| on_close.call(()),
+                    "Cancel"
+                }
+                if is_sell && !is_cashu_order && !invoice_input.read().trim().is_empty() {
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-2 border border-border rounded-xl text-sm hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                        disabled: !can_submit,
+                        onclick: {
+                            let mut submit = submit_take.clone();
+                            move |_| submit(false)
+                        },
+                        "Provide Later"
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: if is_sell {
+                        "flex-1 px-4 py-2 bg-emerald-600 text-white rounded-xl text-sm font-semibold hover:bg-emerald-700 transition cursor-pointer disabled:opacity-50"
+                    } else {
+                        "flex-1 px-4 py-2 bg-amber-600 text-white rounded-xl text-sm font-semibold hover:bg-amber-700 transition cursor-pointer disabled:opacity-50"
+                    },
+                    disabled: !can_submit,
+                    onclick: move |_| submit_take(true),
+                    if is_sell { "Confirm Buy BTC" } else { "Confirm Sell BTC" }
                 }
             }
         }
@@ -270,10 +563,7 @@ fn do_take(
                 toast.info(
                     "Trade initiated".to_string(),
                     ToastOptions::new()
-                        .description(format!(
-                            "Sent {} to Mostro daemon",
-                            result.sent_action
-                        ))
+                        .description(format!("Sent {} to Mostro daemon", result.sent_action))
                         .duration(Duration::from_secs(3)),
                 );
                 let _ = navigator().push(Route::MostroTradeDetail {
@@ -292,117 +582,4 @@ fn do_take(
         }
         taking.set(false);
     });
-}
-
-/// Phase 4.2 (U10): sell-take invoice prompt for non-range sell orders.
-/// The user can optionally provide a payout invoice (bolt11) or Lightning
-/// Address (user@domain.com). If skipped, the daemon will request the
-/// invoice via `Action::AddInvoice` once the trade progresses.
-fn render_sell_invoice_modal(
-    order: &P2POrder,
-    mut show_modal: Signal<bool>,
-    taking: Signal<bool>,
-) -> Element {
-    let modal_shown = use_signal(|| true);
-    // Phase 7.3: pre-fill with the user's default Lightning address if set.
-    let mut invoice_input =
-        use_signal(|| crate::stores::ui::p2p_settings::default_ln_address().unwrap_or_default());
-    rsx! {
-        Modal {
-            open: modal_shown,
-            class: "p-6 w-96 space-y-4".to_string(),
-            dismissible: false,
-            DialogTitle { class: "text-sm font-semibold", "Payout Invoice (optional)" }
-            p { class: "text-xs text-muted-foreground",
-                "You're taking a sell order (buying sats). Provide a \
-                 Lightning invoice or address where you'd like to \
-                 receive the payout. You can skip this and provide it later."
-            }
-            input {
-                class: "w-full p-2 border border-border rounded-lg bg-background text-sm font-mono",
-                r#type: "text",
-                placeholder: "lnbc... or you@domain.com",
-                value: "{invoice_input}",
-                oninput: move |e| invoice_input.set(e.value()),
-            }
-            div { class: "flex gap-2",
-                button {
-                    class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
-                    onclick: {
-                        let order = order.clone();
-                        move |_| {
-                            // Skip — no invoice. Daemon will request later.
-                            show_modal.set(false);
-                            do_take(&order, None, None, taking);
-                        }
-                    },
-                    "Skip"
-                }
-                button {
-                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
-                    disabled: invoice_input.read().trim().is_empty(),
-                    onclick: {
-                        let order = order.clone();
-                        move |_| {
-                            let inv = invoice_input.read().trim().to_string();
-                            show_modal.set(false);
-                            do_take(&order, None, Some(inv), taking);
-                        }
-                    },
-                    "Take Order"
-                }
-            }
-        }
-    }
-}
-
-fn render_range_modal(
-    order: &P2POrder,
-    mut show_modal: Signal<bool>,
-    mut range_amount: Signal<String>,
-    taking: Signal<bool>,
-) -> Element {
-    let modal_shown = use_signal(|| true);
-    let (min, max) = match &order.fiat_amount {
-        FiatAmount::Range { min, max } => (*min, *max),
-        _ => return rsx! {},
-    };
-    rsx! {
-        Modal {
-            open: modal_shown,
-            class: "p-6 w-80 space-y-4".to_string(),
-            dismissible: false,
-            DialogTitle { class: "text-sm font-semibold", "Specify Amount" }
-            p { class: "text-xs text-muted-foreground",
-                "This order accepts {min:.0}-{max:.0} {order.currency}. Enter your desired amount."
-            }
-            input {
-                class: "w-full p-2 border border-border rounded-lg bg-background text-sm",
-                r#type: "number",
-                placeholder: "{min:.0}-{max:.0}",
-                value: "{range_amount}",
-                oninput: move |e| range_amount.set(e.value()),
-            }
-            div { class: "flex gap-2",
-                button {
-                    class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
-                    onclick: move |_| show_modal.set(false),
-                    "Cancel"
-                }
-                button {
-                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
-                    disabled: range_amount.read().trim().parse::<f64>().ok().filter(|&v| v >= min && v <= max).is_none(),
-                    onclick: {
-                        let order = order.clone();
-                        move |_| {
-                            let amt = range_amount.read().trim().parse::<f64>().ok();
-                            show_modal.set(false);
-                            do_take(&order, amt, None, taking);
-                        }
-                    },
-                    "Take Order"
-                }
-            }
-        }
-    }
 }

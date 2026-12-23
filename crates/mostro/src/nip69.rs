@@ -55,6 +55,10 @@ pub enum OrderStatus {
     InProgress,
     Success,
     Expired,
+    #[serde(rename = "completed-by-admin")]
+    CompletedByAdmin,
+    #[serde(other)]
+    Unknown,
 }
 impl OrderStatus {
     pub fn as_str(&self) -> &'static str {
@@ -64,15 +68,20 @@ impl OrderStatus {
             OrderStatus::InProgress => "in-progress",
             OrderStatus::Success => "success",
             OrderStatus::Expired => "expired",
+            OrderStatus::CompletedByAdmin => "completed-by-admin",
+            OrderStatus::Unknown => "unknown",
         }
     }
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "pending" => Some(OrderStatus::Pending),
-            "canceled" | "cancelled" => Some(OrderStatus::Canceled),
+            "canceled" | "cancelled" | "canceled-by-admin" | "cooperatively-canceled" => {
+                Some(OrderStatus::Canceled)
+            }
             "in-progress" | "in_progress" | "inprogress" => Some(OrderStatus::InProgress),
             "success" | "completed" => Some(OrderStatus::Success),
+            "completed-by-admin" => Some(OrderStatus::CompletedByAdmin),
             "expired" => Some(OrderStatus::Expired),
             _ => None,
         }
@@ -80,6 +89,16 @@ impl OrderStatus {
     /// Check if order is active (can be taken)
     pub fn is_active(&self) -> bool {
         matches!(self, OrderStatus::Pending)
+    }
+    /// Check if order status is terminal on the public order book.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            OrderStatus::Canceled
+                | OrderStatus::Success
+                | OrderStatus::Expired
+                | OrderStatus::CompletedByAdmin
+        )
     }
 }
 impl std::fmt::Display for OrderStatus {
@@ -95,6 +114,7 @@ pub enum Network {
     Mainnet,
     Testnet,
     Signet,
+    Regtest,
 }
 impl Network {
     pub fn as_str(&self) -> &'static str {
@@ -102,6 +122,7 @@ impl Network {
             Network::Mainnet => "mainnet",
             Network::Testnet => "testnet",
             Network::Signet => "signet",
+            Network::Regtest => "regtest",
         }
     }
     #[allow(clippy::should_implement_trait)]
@@ -110,8 +131,9 @@ impl Network {
         let first = lower.split(',').next()?.trim();
         match first {
             "mainnet" | "main" | "bitcoin" => Some(Network::Mainnet),
-            "testnet" | "test" => Some(Network::Testnet),
+            "testnet" | "test" | "testnet3" | "testnet4" => Some(Network::Testnet),
             "signet" => Some(Network::Signet),
+            "regtest" => Some(Network::Regtest),
             _ => None,
         }
     }
@@ -129,6 +151,7 @@ pub enum Layer {
     Lightning,
     Onchain,
     Liquid,
+    Cashu,
 }
 impl Layer {
     pub fn as_str(&self) -> &'static str {
@@ -136,6 +159,7 @@ impl Layer {
             Layer::Lightning => "lightning",
             Layer::Onchain => "onchain",
             Layer::Liquid => "liquid",
+            Layer::Cashu => "cashu",
         }
     }
     #[allow(clippy::should_implement_trait)]
@@ -144,6 +168,7 @@ impl Layer {
             "lightning" | "ln" => Some(Layer::Lightning),
             "onchain" | "on-chain" | "mainchain" => Some(Layer::Onchain),
             "liquid" | "lbtc" => Some(Layer::Liquid),
+            "cashu" | "ecash" => Some(Layer::Cashu),
             _ => None,
         }
     }
@@ -205,6 +230,9 @@ pub struct Rating {
     pub min_rate: u32,
     #[serde(default)]
     pub days: u64,
+    /// Unix timestamp of user's first completed trade (if provided by daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
 }
 impl Rating {
     /// Return the average rating.
@@ -289,12 +317,21 @@ pub struct P2POrder {
     pub expires_at: Option<u64>,
     /// When the relay should delete the event (NIP-40)
     pub expiration: Option<u64>,
+    /// Optional `published_at` tag (unix timestamp) from NIP-69 / `mostro 0.20.5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
+    /// Optional `cashu_mint_url` tag when order uses Cashu 2-of-3 escrow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_mint_url: Option<String>,
+    /// Optional daemon instance name from `y` tag's third element (`["y", "mostro", "<name>"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_name: Option<String>,
 }
 impl P2POrder {
     /// Check if order has expired based on expires_at timestamp
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            now_secs() > expires_at
+            now_secs() >= expires_at
         } else {
             self.status == OrderStatus::Expired
         }
@@ -303,24 +340,37 @@ impl P2POrder {
     pub fn is_active(&self) -> bool {
         !self.is_expired() && self.status.is_active()
     }
-    /// Get time remaining until expiration (in seconds)
+    /// Get time remaining until expiration (in seconds).
+    /// Returns `None` once expired so callers display `"Expired"` instead of `"Expires in 0s"`.
     pub fn time_remaining(&self) -> Option<u64> {
-        self.expires_at
-            .map(|expires| expires.saturating_sub(now_secs()))
+        let expires = self.expires_at?;
+        let now = now_secs();
+        if expires > now {
+            Some(expires - now)
+        } else {
+            None
+        }
     }
-    /// Calculate satoshis at current rate (for premium-based orders)
+    /// Calculate satoshis at current rate (for premium-based orders).
+    /// Matches `mostro/src/util.rs:83-90`: `sats = (fiat / price) * 1e8 * (1 - premium / 100)`.
     pub fn calc_sats_at_rate(&self, exchange_rate: f64) -> u64 {
         if self.amount_sats > 0 {
             return self.amount_sats;
+        }
+        if exchange_rate <= 0.0 || !exchange_rate.is_finite() {
+            return 0;
         }
         let fiat = match &self.fiat_amount {
             FiatAmount::Fixed(amt) => *amt,
             FiatAmount::Range { max, .. } => *max,
         };
         let premium = self.premium.unwrap_or(0.0);
-        let premium_rate = exchange_rate * (1.0 + premium / 100.0);
-        if premium_rate > 0.0 {
-            ((fiat / premium_rate) * 100_000_000.0) as u64
+        let mut sats = (fiat / exchange_rate) * 100_000_000.0;
+        if premium != 0.0 {
+            sats -= (premium / 100.0) * sats;
+        }
+        if sats.is_finite() && sats > 0.0 {
+            sats.round() as u64
         } else {
             0
         }
@@ -335,23 +385,30 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
             event.kind.as_u16()
         ));
     }
-    // Phase 6.3: validate required platform tags. The `y` tag's first
-    // value must be "mostro"; the `z` tag must be "order". This rejects
-    // events from non-Mostro apps that happen to use kind 38383.
-    let has_y = event.tags.iter().any(|t| {
+    // Validate NIP-69 order tags: `z` must be "order", and `y` must name a
+    // non-empty platform (e.g. "mostro", "robosats", "lnp2pbot", "peach").
+    let y_tag = event.tags.iter().find(|t| {
         t.kind() == "y"
-            && t.as_slice().get(1).map(|s| s.as_str()) == Some("mostro")
+            && t.as_slice()
+                .get(1)
+                .is_some_and(|s| !s.trim().is_empty())
     });
     let has_z = event.tags.iter().any(|t| {
         t.kind() == "z"
             && t.as_slice().get(1).map(|s| s.as_str()) == Some("order")
     });
-    if !has_y || !has_z {
-        return Err(format!(
-            "Missing required platform tags: y=mostro ({}) or z=order ({})",
-            has_y, has_z
-        ));
+    let Some(y_tag) = y_tag else {
+        return Err("Missing required platform tag: y".to_string());
+    };
+    if !has_z {
+        return Err("Missing required tag: z=order".to_string());
     }
+    let platform = y_tag.as_slice().get(1).cloned();
+    let instance_name = y_tag
+        .as_slice()
+        .get(2)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let pubkey = event.pubkey.to_hex();
     let order_id = tag_value(event, "d").ok_or("Missing required 'd' tag (order ID)")?;
     let coordinate = format!("{}:{}:{}", KIND_P2P_ORDER, pubkey, order_id);
@@ -360,9 +417,12 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
         .and_then(|s| OrderType::from_str(&s))
         .ok_or("Missing or invalid 'k' tag (order type: buy/sell)")?;
     let currency = tag_value(event, "f").ok_or("Missing required 'f' tag (currency)")?;
-    let status = tag_value(event, "s")
-        .and_then(|s| OrderStatus::from_str(&s))
-        .unwrap_or(OrderStatus::Pending);
+    // Never default unrecognized status strings to `Pending`: an unknown or
+    // future daemon status must not appear as an active takeable order.
+    let status = match tag_value(event, "s") {
+        Some(raw) => OrderStatus::from_str(&raw).unwrap_or(OrderStatus::Unknown),
+        None => OrderStatus::Unknown,
+    };
     let amount_sats = tag_value(event, "amt")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
@@ -376,7 +436,6 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
     let layer = tag_value(event, "layer")
         .and_then(|s| Layer::from_str(&s))
         .unwrap_or(Layer::Lightning);
-    let platform = tag_value(event, "y");
     let source = tag_value(event, "source");
     let maker_name = tag_value(event, "name");
     let rating = tag_value(event, "rating").and_then(|s| Rating::from_json(&s));
@@ -384,6 +443,8 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
     let bond = tag_value(event, "bond").and_then(|s| s.parse::<f64>().ok());
     let expires_at = tag_value(event, "expires_at").and_then(|s| s.parse::<u64>().ok());
     let expiration = tag_value(event, "expiration").and_then(|s| s.parse::<u64>().ok());
+    let published_at = tag_value(event, "published_at").and_then(|s| s.parse::<u64>().ok());
+    let cashu_mint_url = tag_value(event, "cashu_mint_url");
     Ok(P2POrder {
         order_id,
         event_id: event.id.to_hex(),
@@ -408,6 +469,9 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
         bond,
         expires_at,
         expiration,
+        published_at,
+        cashu_mint_url,
+        instance_name,
     })
 }
 /// Parse fiat amount from fa tag (can be single value or range)
@@ -482,6 +546,7 @@ mod tests {
             max_rate: 5,
             min_rate: 1,
             days: 30,
+            since: None,
         };
         assert!((rating.average() - 4.5).abs() < f64::EPSILON);
     }
@@ -523,5 +588,98 @@ mod tests {
         assert_eq!(Network::from_str("mainnet"), Some(Network::Mainnet));
         assert_eq!(Network::from_str("testnet"), Some(Network::Testnet));
         assert_eq!(Network::from_str("signet"), Some(Network::Signet));
+        assert_eq!(Network::from_str("regtest"), Some(Network::Regtest));
+    }
+
+    #[test]
+    fn test_order_status_completed_by_admin_and_unknown_never_pending() {
+        assert_eq!(
+            OrderStatus::from_str("completed-by-admin"),
+            Some(OrderStatus::CompletedByAdmin)
+        );
+        assert!(OrderStatus::CompletedByAdmin.is_terminal());
+        assert_eq!(
+            OrderStatus::from_str("brand-new-daemon-status"),
+            None
+        );
+        assert_ne!(
+            OrderStatus::from_str("brand-new-daemon-status"),
+            Some(OrderStatus::Pending)
+        );
+        assert!(!OrderStatus::Unknown.is_terminal());
+    }
+
+    #[test]
+    fn test_time_remaining_returns_none_when_expired() {
+        let order = P2POrder {
+            event_id: String::new(),
+            pubkey: String::new(),
+            naddr: String::new(),
+            coordinate: String::new(),
+            order_id: "ord-1".to_string(),
+            order_type: OrderType::Sell,
+            currency: "USD".to_string(),
+            status: OrderStatus::Pending,
+            amount_sats: 100_000,
+            fiat_amount: FiatAmount::Fixed(100.0),
+            payment_methods: vec!["Wise".to_string()],
+            premium: Some(1.0),
+            source: None,
+            network: Network::Mainnet,
+            layer: Layer::Lightning,
+            maker_name: None,
+            geohash: None,
+            bond: None,
+            expires_at: Some(1), // Long expired unix timestamp
+            expiration: None,
+            platform: Some("mostro".to_string()),
+            instance_name: None,
+            cashu_mint_url: None,
+            published_at: None,
+            rating: None,
+            created_at: 1,
+        };
+        assert_eq!(order.time_remaining(), None);
+    }
+
+    #[test]
+    fn test_parse_p2p_order_accepts_non_mostro_platforms() {
+        use nostr::prelude::*;
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(38383), "")
+            .tags([
+                Tag::identifier("robosats-ord-1"),
+                Tag::parse(["k", "sell"]).unwrap(),
+                Tag::parse(["f", "EUR"]).unwrap(),
+                Tag::parse(["s", "pending"]).unwrap(),
+                Tag::parse(["z", "order"]).unwrap(),
+                Tag::parse(["y", "robosats"]).unwrap(),
+                Tag::parse(["fa", "100"]).unwrap(),
+                Tag::parse(["pm", "SEPA"]).unwrap(),
+                Tag::parse(["amt", "0"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_p2p_order(&event).expect("non-mostro y platform must be accepted");
+        assert_eq!(parsed.platform.as_deref(), Some("robosats"));
+        assert_eq!(parsed.status, OrderStatus::Pending);
+
+        // Unknown wire status parses as OrderStatus::Unknown (never Pending).
+        let unknown_status_event = EventBuilder::new(Kind::Custom(38383), "")
+            .tags([
+                Tag::identifier("robosats-ord-2"),
+                Tag::parse(["k", "sell"]).unwrap(),
+                Tag::parse(["f", "EUR"]).unwrap(),
+                Tag::parse(["s", "future-status"]).unwrap(),
+                Tag::parse(["z", "order"]).unwrap(),
+                Tag::parse(["y", "robosats"]).unwrap(),
+                Tag::parse(["fa", "100"]).unwrap(),
+                Tag::parse(["pm", "SEPA"]).unwrap(),
+                Tag::parse(["amt", "0"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed_unknown = parse_p2p_order(&unknown_status_event).unwrap();
+        assert_eq!(parsed_unknown.status, OrderStatus::Unknown);
     }
 }

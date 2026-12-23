@@ -23,10 +23,10 @@ pub const JESTER_ID_PREFIX: &str = "jester";
 pub fn jester_private_start_ref(opponent_hex: &str) -> String {
     use sha2::{Sha256, Digest};
     let hash1 = Sha256::digest(opponent_hex.as_bytes());
-    let hash1_hex = format!("{:x}", hash1);
+    let hash1_hex = hex::encode(hash1);
     let combined = format!("{}{}", hash1_hex, JESTER_START_POSITION_HASH);
     let hash2 = Sha256::digest(combined.as_bytes());
-    format!("{:x}", hash2)
+    hex::encode(hash2)
 }
 
 pub fn game_id_to_jester_id(event_id_hex: &str) -> Option<String> {

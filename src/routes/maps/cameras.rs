@@ -173,14 +173,23 @@ pub(super) fn CameraNotes(node: u64, point: Point) -> Element {
     let mut error = use_signal(String::new);
     let fetch_anchor = anchor.clone();
     let mut notes = use_resource(move || {
-        let filter = Filter::new()
+        let note_filter = Filter::new()
             .kind(Kind::Custom(1111))
             .custom_tag(
                 SingleLetterTag::from_char('I').unwrap(),
                 fetch_anchor.clone(),
             )
             .limit(30);
-        async move { nostr_client::fetch(filter, nostr_client::FetchProfile::Ui).await }
+        let att_filter = Filter::new()
+            .kind(Kind::Custom(31871))
+            .custom_tag(
+                SingleLetterTag::from_char('i').unwrap(),
+                fetch_anchor.clone(),
+            )
+            .limit(50);
+        async move {
+            nostr_client::fetch(vec![note_filter, att_filter], nostr_client::FetchProfile::Ui).await
+        }
     });
     let mut send = move |status: Option<&'static str>| {
         let body = status
@@ -204,6 +213,39 @@ pub(super) fn CameraNotes(node: u64, point: Point) -> Element {
             }
         });
     };
+    let (active_count, removed_count, note_rows) = match &*notes.read() {
+        Some(Ok(rows)) => {
+            let mut latest_by_author = std::collections::HashMap::<String, (u64, String)>::new();
+            let mut comments = Vec::new();
+            for e in rows {
+                if e.kind == Kind::Custom(31871) {
+                    let pk = e.pubkey.to_hex();
+                    let ts = e.created_at.as_secs();
+                    latest_by_author
+                        .entry(pk)
+                        .and_modify(|cur| {
+                            if ts > cur.0 {
+                                *cur = (ts, e.content.clone());
+                            }
+                        })
+                        .or_insert_with(|| (ts, e.content.clone()));
+                } else if e.kind == Kind::Custom(1111) {
+                    comments.push(e.clone());
+                }
+            }
+            comments.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            let active = latest_by_author
+                .values()
+                .filter(|(_, c)| c.eq_ignore_ascii_case("Still active"))
+                .count();
+            let removed = latest_by_author
+                .values()
+                .filter(|(_, c)| c.eq_ignore_ascii_case("Camera removed"))
+                .count();
+            (active, removed, comments)
+        }
+        _ => (0, 0, Vec::new()),
+    };
     rsx! {
         a {
             class: "text-primary",
@@ -216,11 +258,45 @@ pub(super) fn CameraNotes(node: u64, point: Point) -> Element {
             label: "Copy camera link",
             value: format!("https://nostr.blue/maps?{q}"),
         }
+        if active_count > 0 || removed_count > 0 {
+            div { class: "flex flex-wrap gap-2 text-xs",
+                if active_count > 0 {
+                    span { class: "px-2 py-0.5 rounded-full bg-red-500/15 text-red-600 dark:text-red-400 font-medium",
+                        "Still active ({active_count})"
+                    }
+                }
+                if removed_count > 0 {
+                    span { class: "px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-medium",
+                        "Camera removed ({removed_count})"
+                    }
+                }
+            }
+        }
         details {
             summary { class: "cursor-pointer", "Camera notes & status" }
-            if let Some(Ok(rows)) = &*notes.read() {
-                for e in rows.iter() {
-                    p { class: "text-sm break-words border-b py-1", "{e.content}" }
+            for e in note_rows {
+                {
+                    let pk = e.pubkey.to_hex();
+                    let author = crate::stores::profiles::get_profile(&pk)
+                        .and_then(|p| crate::stores::profiles::display_name_or_name(&p))
+                        .unwrap_or_else(|| crate::utils::truncate_pubkey(&pk));
+                    let ago = crate::utils::format_relative_time_or(
+                        e.created_at.as_secs() * 1000,
+                        "",
+                    );
+                    rsx! {
+                        div { key: "{e.id}", class: "text-sm break-words border-b border-border py-1.5 space-y-0.5",
+                            div { class: "flex items-center justify-between text-xs text-muted-foreground",
+                                Link {
+                                    class: "text-primary hover:underline",
+                                    to: Route::Profile { pubkey: pk },
+                                    "{author}"
+                                }
+                                span { "{ago}" }
+                            }
+                            p { "{e.content}" }
+                        }
+                    }
                 }
             }
             input {

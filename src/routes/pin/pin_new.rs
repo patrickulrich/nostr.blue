@@ -1,9 +1,13 @@
 //! Create New Pin Page
 //! Allows users to create pins by entering a URL, nostr event ID, or address
 //! Features metadata fetch preview and collaborative board support
-use crate::components::{ClientInitializing, MediaUploader};
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth,
+};
+use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{self, PinContentType, PinInput, PinReference, Pinboard};
 use crate::utils::nip73::ExternalContentId;
@@ -228,7 +232,7 @@ pub fn PinNew() -> Element {
     let mut reference_input = use_signal(String::new);
     let mut title = use_signal(String::new);
     let mut comment = use_signal(String::new);
-    let mut tags_input = use_signal(String::new);
+    let tags_list = use_signal(Vec::<String>::new);
     let mut fetch_state = use_signal(|| FetchState::Idle);
     let mut fetched_metadata = use_signal(PinPreviewMetadata::default);
     let mut custom_image_url = use_signal(|| None::<String>);
@@ -245,11 +249,12 @@ pub fn PinNew() -> Element {
         let image = custom_image.as_deref().unwrap_or_default();
         let selected = selected_board_addrs.read().join("\0");
         let others = other_boards.read().join("\0");
+        let tags_joined = tags_list.read().join(",");
         calculate_multi_hash(&[
             &reference_input.read(),
             &title.read(),
             &comment.read(),
-            &tags_input.read(),
+            &tags_joined,
             image,
             &selected,
             &others,
@@ -259,7 +264,8 @@ pub fn PinNew() -> Element {
     let detected_type = use_memo(move || DetectedInputType::detect(&reference_input.read()));
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
+        let has_signer = *HAS_SIGNER.read();
+        if !client_initialized || !has_signer {
             return;
         }
         spawn(async move {
@@ -318,8 +324,10 @@ pub fn PinNew() -> Element {
             }
         }
     };
-    let handle_submit = move |evt: dioxus::events::FormEvent| {
-        evt.prevent_default();
+    let mut submit_pin = move || {
+        if *is_submitting.read() {
+            return;
+        }
         let current_type = detected_type.read().clone();
         let pin_reference = match current_type.to_pin_reference() {
             Some(r) => r,
@@ -332,12 +340,7 @@ pub fn PinNew() -> Element {
         };
         error.set(None);
         is_submitting.set(true);
-        let tags: Vec<String> = tags_input
-            .read()
-            .split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
+        let tags: Vec<String> = tags_list.read().clone();
         let mut all_boards = selected_board_addrs.read().clone();
         all_boards.extend(other_boards.read().clone());
         let pin_title = if title.read().is_empty() {
@@ -358,6 +361,7 @@ pub fn PinNew() -> Element {
             reference: pin_reference,
             title: pin_title,
             image: pin_image,
+            geo: None,
             content: pin_comment,
             tags,
         };
@@ -382,150 +386,147 @@ pub fn PinNew() -> Element {
     let is_fetching = matches!(*fetch_state.read(), FetchState::Fetching);
     let fetch_succeeded = matches!(*fetch_state.read(), FetchState::Success);
     let total_boards_selected = selected_board_addrs.read().len() + other_boards.read().len();
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-4",
-                    Link {
-                        to: Route::PinBoardsHome {},
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        span { class: "text-2xl", "+" }
-                        "New Pin"
-                    }
-                }
-            }
-            if !*nostr_client::CLIENT_INITIALIZED.read() {
-                ClientInitializing {}
-            } else if !*HAS_SIGNER.read() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "+" }
-                        h2 { class: "text-xl font-semibold mb-2", "Sign In Required" }
-                        p { class: "text-muted-foreground mb-4",
-                            "You need to sign in to create a pin"
-                        }
-                    }
-                }
+        ComposerShell {
+            action: Some(CreateAction::Pin),
+            title: "New Pin".to_string(),
+            subtitle: Some("Save links, notes, or coordinates to your profile or boards".to_string()),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::PinBoardsHome {}),
+            submit_label: if total_boards_selected == 0 {
+                "Create Profile Pin".to_string()
             } else {
-                div { class: "p-4 max-w-2xl mx-auto",
-                    form { onsubmit: handle_submit, class: "space-y-6",
-                        if let Some(ref err) = *error.read() {
-                            div { class: "p-4 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg",
-                                "{err}"
+                "Create Pin".to_string()
+            },
+            submitting_label: "Creating Pin…".to_string(),
+            can_submit: has_valid_reference && !*is_submitting.read(),
+            is_submitting: *is_submitting.read(),
+            on_submit: move |_| submit_pin(),
+            error: error.read().clone(),
+            on_dismiss_error: move |_| error.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            form {
+                onsubmit: move |evt: dioxus::events::FormEvent| {
+                    evt.prevent_default();
+                    submit_pin();
+                },
+                class: "space-y-5",
+
+                ComposerCard {
+                    title: Some("Reference".to_string()),
+                    description: Some("Paste a web URL, Nostr nevent/note/naddr, ISBN, or podcast GUID.".to_string()),
+
+                    ComposerField { label: "What do you want to pin?".to_string(), required: true,
+                        div { class: "flex gap-2",
+                            input {
+                                class: "flex-1 px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                r#type: "text",
+                                placeholder: "https://... or nevent1... or naddr1...",
+                                value: "{reference_input}",
+                                oninput: move |evt| {
+                                    reference_input.set(evt.value());
+                                    fetch_state.set(FetchState::Idle);
+                                    fetched_metadata.set(PinPreviewMetadata::default());
+                                },
+                                required: true,
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 bg-secondary hover:bg-secondary/80 text-secondary-foreground rounded-xl text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 shrink-0 cursor-pointer",
+                                disabled: !has_valid_reference || !supports_fetch || is_fetching,
+                                onclick: handle_fetch,
+                                if is_fetching {
+                                    span { class: "w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                } else {
+                                    svg {
+                                        "aria-hidden": "true",
+                                        class: "w-4 h-4",
+                                        fill: "none",
+                                        stroke: "currentColor",
+                                        view_box: "0 0 24 24",
+                                        path {
+                                            stroke_linecap: "round",
+                                            stroke_linejoin: "round",
+                                            stroke_width: "2",
+                                            d: "M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15",
+                                        }
+                                    }
+                                }
+                                "Fetch"
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2",
-                                "What do you want to pin? "
-                                span { class: "text-red-500", "*" }
-                            }
-                            div { class: "flex gap-2",
-                                input {
-                                    class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    r#type: "text",
-                                    placeholder: "https://... or nevent1... or naddr1...",
-                                    value: "{reference_input}",
-                                    oninput: move |evt| {
-                                        reference_input.set(evt.value());
-                                        fetch_state.set(FetchState::Idle);
-                                        fetched_metadata.set(PinPreviewMetadata::default());
-                                    },
-                                    required: true,
+                        div { class: "mt-2 flex items-center gap-2 text-xs",
+                            if has_valid_reference {
+                                span { class: "text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-medium",
+                                    crate::components::icons::CheckMarkAltIcon { class: "w-4 h-4".to_string() }
+                                    "{current_detected.description()}"
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "px-4 py-2 bg-secondary hover:bg-secondary/80 text-secondary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 shrink-0",
-                                    disabled: !has_valid_reference || !supports_fetch || is_fetching,
-                                    onclick: handle_fetch,
-                                    if is_fetching {
-                                        span { class: "w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                                    } else {
-                                        svg {
-                                            "aria-hidden": "true",
-                                            class: "w-4 h-4",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            view_box: "0 0 24 24",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                stroke_width: "2",
-                                                d: "M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15",
-                                            }
-                                        }
-                                    }
-                                    "Fetch"
-                                }
-                            }
-                            div { class: "mt-2 flex items-center gap-2 text-sm",
-                                if has_valid_reference {
-                                    span { class: "text-green-600 dark:text-green-400 flex items-center gap-1",
-                                        crate::components::icons::CheckMarkAltIcon { class: "w-4 h-4".to_string() }
-                                        "{current_detected.description()}"
-                                    }
-                                    if let Some(ref ct) = inferred_type {
-                                        span { class: "px-2 py-0.5 bg-muted rounded text-xs",
-                                            "{ct.display_name()}"
-                                        }
-                                    }
-                                } else if !reference_input.read().is_empty() {
-                                    span { class: "text-muted-foreground",
-                                        "Enter a valid URL, nostr event (nevent/note), or address (naddr)"
+                                if let Some(ref ct) = inferred_type {
+                                    span { class: "px-2 py-0.5 bg-muted rounded-full text-xs text-muted-foreground",
+                                        "{ct.display_name()}"
                                     }
                                 }
-                            }
-                        }
-                        if fetch_succeeded {
-                            div { class: "p-4 bg-muted/50 rounded-lg border border-border",
-                                div { class: "flex items-center gap-2 mb-3",
-                                    span { class: "text-sm font-medium text-muted-foreground",
-                                        "Preview"
-                                    }
-                                    if !fetched_metadata.read().source_type.is_empty() {
-                                        span { class: "px-2 py-0.5 bg-primary/10 text-primary text-xs rounded",
-                                            "{fetched_metadata.read().source_type}"
-                                        }
-                                    }
-                                }
-                                div { class: "flex gap-4",
-                                    if let Some(ref img) = fetched_metadata.read().image {
-                                        div { class: "w-32 h-24 rounded-lg overflow-hidden bg-muted shrink-0",
-                                            img {
-                                                src: "{img}",
-                                                alt: "Preview",
-                                                class: "w-full h-full object-cover",
-                                                loading: "lazy",
-                                            }
-                                        }
-                                    }
-                                    div { class: "flex-1 min-w-0",
-                                        if let Some(ref meta_title) = fetched_metadata.read().title {
-                                            h4 { class: "font-medium text-sm line-clamp-2",
-                                                "{meta_title}"
-                                            }
-                                        }
-                                        if let Some(ref desc) = fetched_metadata.read().description {
-                                            p { class: "text-xs text-muted-foreground line-clamp-3 mt-1",
-                                                "{desc}"
-                                            }
-                                        }
-                                    }
+                            } else if !reference_input.read().is_empty() {
+                                span { class: "text-muted-foreground",
+                                    "Enter a valid URL, nostr event (nevent/note), or address (naddr)"
                                 }
                             }
                         }
-                        if let FetchState::Error(ref err) = *fetch_state.read() {
-                            div { class: "p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
-                                "Failed to fetch preview: {err}"
+                    }
+
+                    if fetch_succeeded {
+                        div { class: "p-4 bg-muted/40 rounded-xl border border-border",
+                            div { class: "flex items-center gap-2 mb-3",
+                                span { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                                    "Preview"
+                                }
+                                if !fetched_metadata.read().source_type.is_empty() {
+                                    span { class: "px-2 py-0.5 bg-blue-500/12 text-blue-500 text-xs rounded-full font-medium",
+                                        "{fetched_metadata.read().source_type}"
+                                    }
+                                }
+                            }
+                            div { class: "flex gap-4",
+                                if let Some(ref img) = fetched_metadata.read().image {
+                                    div { class: "w-32 h-24 rounded-xl overflow-hidden bg-muted shrink-0",
+                                        img {
+                                            src: "{img}",
+                                            alt: "Preview",
+                                            class: "w-full h-full object-cover",
+                                            loading: "lazy",
+                                        }
+                                    }
+                                }
+                                div { class: "flex-1 min-w-0",
+                                    if let Some(ref meta_title) = fetched_metadata.read().title {
+                                        h4 { class: "font-semibold text-sm line-clamp-2",
+                                            "{meta_title}"
+                                        }
+                                    }
+                                    if let Some(ref desc) = fetched_metadata.read().description {
+                                        p { class: "text-xs text-muted-foreground line-clamp-3 mt-1",
+                                            "{desc}"
+                                        }
+                                    }
+                                }
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2",
-                                "Pin Image "
-                                span { class: "text-muted-foreground font-normal", "(optional)" }
-                            }
+                    }
+
+                    if let FetchState::Error(ref err) = *fetch_state.read() {
+                        div { class: "p-3 bg-destructive/10 border border-destructive/25 text-destructive rounded-xl text-sm",
+                            "Failed to fetch preview: {err}"
+                        }
+                    }
+                }
+
+                ComposerCard {
+                    title: Some("Image & Details".to_string()),
+
+                    ComposerField { label: "Pin Image (optional)".to_string(),
+                        div { class: "space-y-2.5",
                             {
                                 let display_image = custom_image_url
                                     .read()
@@ -533,7 +534,7 @@ pub fn PinNew() -> Element {
                                     .or_else(|| fetched_metadata.read().image.clone());
                                 rsx! {
                                     if let Some(ref img_url) = display_image {
-                                        div { class: "relative w-full h-48 rounded-lg overflow-hidden mb-2 bg-muted",
+                                        div { class: "relative w-full h-48 rounded-xl overflow-hidden bg-muted border border-border",
                                             img {
                                                 src: "{img_url}",
                                                 alt: "Pin image",
@@ -541,13 +542,13 @@ pub fn PinNew() -> Element {
                                             }
                                             div { class: "absolute top-2 right-2 flex gap-2",
                                                 if custom_image_url.read().is_some() {
-                                                    span { class: "px-2 py-1 bg-black/60 text-white text-xs rounded", "Custom" }
+                                                    span { class: "px-2.5 py-1 bg-black/65 backdrop-blur-xs text-white text-xs rounded-full", "Custom" }
                                                 } else {
-                                                    span { class: "px-2 py-1 bg-black/60 text-white text-xs rounded", "Auto-fetched" }
+                                                    span { class: "px-2.5 py-1 bg-black/65 backdrop-blur-xs text-white text-xs rounded-full", "Auto-fetched" }
                                                 }
                                                 button {
                                                     r#type: "button",
-                                                    class: "p-1.5 rounded-full bg-red-500 text-white hover:bg-red-600 transition",
+                                                    class: "p-1.5 rounded-full bg-destructive text-destructive-foreground hover:opacity-90 transition cursor-pointer",
                                                     onclick: move |_| {
                                                         custom_image_url.set(None);
                                                         let mut meta = fetched_metadata.read().clone();
@@ -558,163 +559,136 @@ pub fn PinNew() -> Element {
                                                 }
                                             }
                                         }
-                                    } else {
-                                        div { class: "p-4 border-2 border-dashed border-border rounded-lg text-center text-muted-foreground mb-2",
-                                            p { class: "text-sm", "No image detected" }
-                                            p { class: "text-xs", "Upload an image to make your pin stand out" }
-                                        }
                                     }
                                 }
                             }
                             MediaUploader {
                                 accept: "image/*",
                                 on_upload: move |url: String| custom_image_url.set(Some(url)),
-                                button_label: if custom_image_url.read().is_some() || fetched_metadata.read().image.is_some() { "Replace image".to_string() } else { "Upload image".to_string() },
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2",
-                                "Title "
-                                if fetch_succeeded && fetched_metadata.read().title.is_some() {
-                                    span { class: "text-muted-foreground font-normal",
-                                        "(auto-filled)"
-                                    }
+                                button_label: if custom_image_url.read().is_some() || fetched_metadata.read().image.is_some() {
+                                    "Replace image".to_string()
                                 } else {
-                                    span { class: "text-muted-foreground font-normal",
-                                        "(optional)"
-                                    }
-                                }
-                            }
-                            input {
-                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "Give your pin a title",
-                                value: "{title}",
-                                oninput: move |evt| title.set(evt.value()),
+                                    "Upload image".to_string()
+                                },
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Comment (optional)" }
-                            textarea {
-                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                                rows: "3",
-                                placeholder: "Why are you pinning this?",
-                                value: "{comment}",
-                                oninput: move |evt| comment.set(evt.value()),
-                            }
+                    }
+
+                    ComposerField {
+                        label: if fetch_succeeded && fetched_metadata.read().title.is_some() {
+                            "Title (auto-filled)".to_string()
+                        } else {
+                            "Title (optional)".to_string()
+                        },
+                        input {
+                            class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            r#type: "text",
+                            placeholder: "Give your pin a title",
+                            value: "{title}",
+                            oninput: move |evt| title.set(evt.value()),
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Tags (optional)" }
-                            input {
-                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "travel, favorites, inspiration (comma separated)",
-                                value: "{tags_input}",
-                                oninput: move |evt| tags_input.set(evt.value()),
-                            }
+                    }
+
+                    ComposerField { label: "Comment (optional)".to_string(),
+                        textarea {
+                            class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y",
+                            rows: "3",
+                            placeholder: "Why are you pinning this?",
+                            value: "{comment}",
+                            oninput: move |evt| comment.set(evt.value()),
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Pin to boards (optional)" }
-                            p { class: "text-xs text-muted-foreground mb-3",
-                                "Leave unselected to save as a profile pin visible on your profile"
-                            }
-                            if *boards_loading.read() {
-                                div { class: "py-4 flex justify-center",
-                                    div { class: "w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                                }
-                            } else {
-                                div { class: "space-y-2",
-                                    if !boards.read().is_empty() {
-                                        div { class: "space-y-2 max-h-60 overflow-y-auto",
-                                            for board in boards.read().iter() {
-                                                BoardCheckbox {
-                                                    key: "{board.d_tag}",
-                                                    board: board.clone(),
-                                                    is_selected: selected_board_addrs.read().contains(&board.a_tag),
-                                                    on_toggle: move |a_tag: String| {
-                                                        let mut addrs = selected_board_addrs.read().clone();
-                                                        if addrs.contains(&a_tag) {
-                                                            addrs.retain(|a| a != &a_tag);
-                                                        } else {
-                                                            addrs.push(a_tag);
-                                                        }
-                                                        selected_board_addrs.set(addrs);
-                                                    },
+                    }
+
+                    ComposerField { label: "Tags (optional)".to_string(),
+                        ComposerTagChips {
+                            tags: tags_list,
+                            placeholder: "travel, favorites, inspiration…".to_string(),
+                        }
+                    }
+                }
+
+                ComposerCard {
+                    title: Some("Pin to Boards".to_string()),
+                    description: Some("Leave unselected to save as a profile pin visible on your profile.".to_string()),
+
+                    if *boards_loading.read() {
+                        div { class: "py-6 flex justify-center",
+                            div { class: "w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" }
+                        }
+                    } else {
+                        div { class: "space-y-2.5",
+                            if !boards.read().is_empty() {
+                                div { class: "space-y-2 max-h-60 overflow-y-auto",
+                                    for board in boards.read().iter() {
+                                        BoardCheckbox {
+                                            key: "{board.d_tag}",
+                                            board: board.clone(),
+                                            is_selected: selected_board_addrs.read().contains(&board.a_tag),
+                                            on_toggle: move |a_tag: String| {
+                                                let mut addrs = selected_board_addrs.read().clone();
+                                                if addrs.contains(&a_tag) {
+                                                    addrs.retain(|a| a != &a_tag);
+                                                } else {
+                                                    addrs.push(a_tag);
                                                 }
-                                            }
-                                        }
-                                    }
-                                    for (idx , board_addr) in other_boards.read().iter().enumerate() {
-                                        {
-                                            let board_addr_clone = board_addr.clone();
-                                            rsx! {
-                                                div {
-                                                    key: "other-{idx}",
-                                                    class: "flex items-center gap-2 p-3 bg-primary/5 border-2 border-primary rounded-lg",
-                                                    div { class: "w-5 h-5 rounded bg-primary flex items-center justify-center shrink-0",
-                                                        crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3 text-primary-foreground".to_string() }
-                                                    }
-                                                    span { class: "flex-1 text-xs font-mono truncate", "{board_addr_clone}" }
-                                                    button {
-                                                        r#type: "button",
-                                                        class: "p-1 text-muted-foreground hover:text-red-500 transition",
-                                                        onclick: move |_| {
-                                                            let mut boards_list = other_boards.read().clone();
-                                                            boards_list.retain(|b| b != &board_addr_clone);
-                                                            other_boards.set(boards_list);
-                                                        },
-                                                        crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    div { class: "flex gap-2 pt-2",
-                                        input {
-                                            class: "flex-1 px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary font-mono text-sm",
-                                            r#type: "text",
-                                            placeholder: "naddr1... or 30067:pubkey:d-tag",
-                                            value: "{other_board_input}",
-                                            oninput: move |evt| {
-                                                other_board_input.set(evt.value());
-                                                other_board_error.set(None);
+                                                selected_board_addrs.set(addrs);
                                             },
                                         }
-                                        button {
-                                            r#type: "button",
-                                            class: "px-4 py-2 bg-secondary hover:bg-secondary/80 text-secondary-foreground rounded-lg font-medium transition",
-                                            onclick: handle_add_other_board,
-                                            "Add"
-                                        }
                                     }
-                                    if let Some(ref err) = *other_board_error.read() {
-                                        p { class: "text-xs text-red-500", "{err}" }
-                                    }
-                                    if boards.read().is_empty() && other_boards.read().is_empty() {
-                                        div { class: "text-center py-2",
-                                            Link {
-                                                to: Route::PinBoardNew {},
-                                                class: "text-primary hover:underline text-sm",
-                                                "Create a board"
+                                }
+                            }
+                            for (idx , board_addr) in other_boards.read().iter().enumerate() {
+                                {
+                                    let board_addr_clone = board_addr.clone();
+                                    rsx! {
+                                        div {
+                                            key: "other-{idx}",
+                                            class: "flex items-center gap-2 p-3 bg-blue-500/8 border border-blue-500/40 rounded-xl",
+                                            div { class: "w-5 h-5 rounded bg-blue-500 flex items-center justify-center shrink-0",
+                                                crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3 text-white".to_string() }
+                                            }
+                                            span { class: "flex-1 text-xs font-mono truncate", "{board_addr_clone}" }
+                                            button {
+                                                r#type: "button",
+                                                class: "p-1 text-muted-foreground hover:text-destructive transition cursor-pointer",
+                                                onclick: move |_| {
+                                                    let mut boards_list = other_boards.read().clone();
+                                                    boards_list.retain(|b| b != &board_addr_clone);
+                                                    other_boards.set(boards_list);
+                                                },
+                                                crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        div { class: "pt-4",
-                            button {
-                                r#type: "submit",
-                                class: "w-full px-6 py-3 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                disabled: *is_submitting.read() || !has_valid_reference,
-                                if *is_submitting.read() {
-                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
-                                    "Creating Pin..."
-                                } else {
-                                    if total_boards_selected == 0 {
-                                        "Create Profile Pin"
-                                    } else {
-                                        "Create Pin"
+                            div { class: "flex gap-2 pt-1",
+                                input {
+                                    class: "flex-1 px-3 py-2 border border-border rounded-xl bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 font-mono text-xs",
+                                    r#type: "text",
+                                    placeholder: "Add collaborative board: naddr1... or 30067:pubkey:d-tag",
+                                    value: "{other_board_input}",
+                                    oninput: move |evt| {
+                                        other_board_input.set(evt.value());
+                                        other_board_error.set(None);
+                                    },
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 bg-secondary hover:bg-secondary/80 text-secondary-foreground rounded-xl text-sm font-medium transition cursor-pointer",
+                                    onclick: handle_add_other_board,
+                                    "Add"
+                                }
+                            }
+                            if let Some(ref err) = *other_board_error.read() {
+                                p { class: "text-xs text-destructive", "{err}" }
+                            }
+                            if boards.read().is_empty() && other_boards.read().is_empty() {
+                                div { class: "text-center py-2",
+                                    Link {
+                                        to: Route::PinBoardNew {},
+                                        class: "text-blue-500 hover:underline text-sm font-medium",
+                                        "Create a board"
                                     }
                                 }
                             }

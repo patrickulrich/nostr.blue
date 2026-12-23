@@ -228,7 +228,7 @@ fn decide_base(
 /// The event after `mutation` is applied to `base`: its tags, its content
 /// (carried over verbatim) and whether anything changed. An addressable
 /// event with no base yet gets its `d` tag.
-fn apply_mutation(
+pub(crate) fn apply_mutation(
     base: Option<&Event>,
     mutation: &ListMutation,
     d_tag: Option<&str>,
@@ -885,10 +885,11 @@ pub async fn publish_verified_replaceable_with_options(
             });
         }
 
+    let now_ts = Timestamp::from(crate::platform::timestamp::now_secs());
     let next_ts = base_event
         .as_ref()
-        .map(|b| Timestamp::now().max(b.created_at + 1))
-        .unwrap_or_else(Timestamp::now);
+        .map(|b| now_ts.max(b.created_at + 1))
+        .unwrap_or(now_ts);
     let builder = EventBuilder::new(kind, content)
         .tags(tags.clone())
         .custom_created_at(next_ts);
@@ -1131,10 +1132,11 @@ pub async fn publish_verified_private_list_mutation(
     if !crate::stores::auth_store::session_current(session_gen) {
         return Err(VerifiedPublishError::SessionChanged);
     }
+    let now_ts = Timestamp::from(crate::platform::timestamp::now_secs());
     let next_ts = base_event
         .as_ref()
-        .map(|b| Timestamp::now().max(b.created_at + 1))
-        .unwrap_or_else(Timestamp::now);
+        .map(|b| now_ts.max(b.created_at + 1))
+        .unwrap_or(now_ts);
     let builder = EventBuilder::new(kind, encrypted_content)
         .tags(public_tags.clone())
         .custom_created_at(next_ts);
@@ -1166,6 +1168,324 @@ pub async fn publish_verified_private_list_mutation(
         kind.as_u16(),
         event_id
     );
+    Ok(Published {
+        event_id,
+        changed: true,
+        rebased,
+        tags: public_tags,
+    })
+}
+
+/// Move a matching entry atomically between `public_tags` and `private_tags`,
+/// preserving the original tag's extra fields (such as relay hints) verbatim.
+///
+/// If the entry is not currently present in either bucket, `fallback_tag` is
+/// added to the destination bucket. All other tags remain untouched.
+pub(crate) fn apply_move_list_entry(
+    original_public: &[Tag],
+    original_private: &[Tag],
+    matches_entry: impl Fn(&Tag) -> bool,
+    fallback_tag: &Tag,
+    to_private: bool,
+    d_tag: Option<&str>,
+    has_base: bool,
+) -> (Vec<Tag>, Vec<Tag>, bool) {
+    let existing = original_public
+        .iter()
+        .chain(original_private.iter())
+        .find(|tag| matches_entry(tag))
+        .cloned()
+        .unwrap_or_else(|| fallback_tag.clone());
+    let mut public_tags: Vec<Tag> = original_public
+        .iter()
+        .filter(|tag| !matches_entry(tag))
+        .cloned()
+        .collect();
+    let mut private_tags: Vec<Tag> = original_private
+        .iter()
+        .filter(|tag| !matches_entry(tag))
+        .cloned()
+        .collect();
+    if to_private {
+        private_tags.push(existing);
+    } else {
+        public_tags.push(existing);
+    }
+    if !has_base
+        && let Some(d) = d_tag
+    {
+        public_tags.insert(0, Tag::identifier(d));
+    }
+    let changed = public_tags != original_public || private_tags != original_private;
+    (public_tags, private_tags, changed)
+}
+
+/// Apply separate mutations to public tags and private encrypted tags in one
+/// atomic verified NIP-51 publish.
+pub(crate) fn apply_dual_list_mutation(
+    original_public: &[Tag],
+    original_private: &[Tag],
+    public_mutation: &ListMutation,
+    private_mutation: &ListMutation,
+    d_tag: Option<&str>,
+    has_base: bool,
+) -> (Vec<Tag>, Vec<Tag>, bool) {
+    let mut public_tags: Vec<Tag> = original_public
+        .iter()
+        .filter(|tag| !public_mutation.remove.iter().any(|p| p(tag)))
+        .cloned()
+        .collect();
+    for tag in &public_mutation.add {
+        if !public_tags.contains(tag) {
+            public_tags.push(tag.clone());
+        }
+    }
+    for (tag, unless) in &public_mutation.add_unless {
+        if !public_tags.iter().any(unless) && !public_tags.contains(tag) {
+            public_tags.push(tag.clone());
+        }
+    }
+
+    let mut private_tags: Vec<Tag> = original_private
+        .iter()
+        .filter(|tag| !private_mutation.remove.iter().any(|p| p(tag)))
+        .cloned()
+        .collect();
+    for tag in &private_mutation.add {
+        if !private_tags.contains(tag) {
+            private_tags.push(tag.clone());
+        }
+    }
+    for (tag, unless) in &private_mutation.add_unless {
+        if !private_tags.iter().any(unless) && !private_tags.contains(tag) {
+            private_tags.push(tag.clone());
+        }
+    }
+
+    if !has_base
+        && let Some(d) = d_tag
+        && !public_tags.iter().any(|t| t.kind() == "d")
+    {
+        public_tags.insert(0, Tag::identifier(d));
+    }
+    let changed = public_tags != original_public || private_tags != original_private;
+    (public_tags, private_tags, changed)
+}
+
+/// Atomically move a list entry between public cleartext tags and NIP-44
+/// encrypted private tags in a single verified replaceable publish.
+pub async fn publish_verified_move_list_entry(
+    kind: Kind,
+    d_tag: Option<String>,
+    matches_entry: impl Fn(&Tag) -> bool + Send + Sync + 'static,
+    fallback_tag: Tag,
+    to_private: bool,
+    event_type: QueueEventType,
+) -> Result<Published, VerifiedPublishError> {
+    publish_verified_transform_buckets(
+        kind,
+        d_tag,
+        event_type,
+        move |original_public, original_private, d, has_base| {
+            apply_move_list_entry(
+                original_public,
+                original_private,
+                &matches_entry,
+                &fallback_tag,
+                to_private,
+                d,
+                has_base,
+            )
+        },
+    )
+    .await
+}
+
+/// Publish separate mutations to public tags and private encrypted tags in one
+/// atomic verified NIP-51 replaceable publish.
+pub async fn publish_verified_dual_list_mutation(
+    kind: Kind,
+    d_tag: Option<String>,
+    public_mutation: ListMutation,
+    private_mutation: ListMutation,
+    event_type: QueueEventType,
+) -> Result<Published, VerifiedPublishError> {
+    publish_verified_transform_buckets(
+        kind,
+        d_tag,
+        event_type,
+        move |original_public, original_private, d, has_base| {
+            apply_dual_list_mutation(
+                original_public,
+                original_private,
+                &public_mutation,
+                &private_mutation,
+                d,
+                has_base,
+            )
+        },
+    )
+    .await
+}
+
+async fn publish_verified_transform_buckets<F>(
+    kind: Kind,
+    d_tag: Option<String>,
+    event_type: QueueEventType,
+    transform: F,
+) -> Result<Published, VerifiedPublishError>
+where
+    F: FnOnce(&[Tag], &[Tag], Option<&str>, bool) -> (Vec<Tag>, Vec<Tag>, bool),
+{
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err(VerifiedPublishError::NotSignedIn);
+    }
+    let session_gen = crate::stores::auth_store::session_generation();
+    let client = nostr_client::get_client().ok_or(VerifiedPublishError::NotSignedIn)?;
+    let pubkey_hex = crate::stores::auth_store::get_pubkey()
+        .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
+        .ok_or(VerifiedPublishError::NotSignedIn)?;
+    let pubkey = PublicKey::parse(&pubkey_hex).map_err(|_| VerifiedPublishError::NotSignedIn)?;
+
+    let key = event_key(&pubkey, kind, d_tag.as_deref());
+    let serialization_lock = lock_for(&key);
+    let _serialization = serialization_lock.lock().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+
+    let mut filter = Filter::new().author(pubkey).kind(kind).limit(1);
+    if let Some(d) = &d_tag {
+        filter = filter.identifier(d.as_str());
+    }
+    let mut database = client
+        .database()
+        .query(filter.clone())
+        .await
+        .ok()
+        .and_then(|events| events.into_iter().max_by_key(|event| event.created_at));
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+    if let Some(published) = last_published(&key)
+        && database
+            .as_ref()
+            .map(|db| published.created_at > db.created_at)
+            .unwrap_or(true)
+    {
+        database = Some(published);
+    }
+    let pending_in_queue = database.as_ref().is_some_and(|db| {
+        still_queued(
+            &publish_queue::PUBLISH_QUEUE.resolve().events().read(),
+            &db.id.to_hex(),
+        )
+    });
+    let connected_read_relays = connected_read_relays(&client).await;
+    let relay = if connected_read_relays == 0 {
+        Err("No relay connected to verify the current list".to_string())
+    } else {
+        match nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(5)).await
+        {
+            Ok(Some(event)) => Ok(Some(event)),
+            Ok(None) if pending_in_queue => {
+                Err("Previous update still pending delivery in publish queue".to_string())
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+    let base = decide_base(relay, database)?;
+    let rebased = matches!(base, Base::Unverified(_));
+    let base_event: Option<Event> = match &base {
+        Base::Verified(event) | Base::Unverified(event) => Some((**event).clone()),
+        Base::VerifiedEmpty => None,
+    };
+
+    let original_public: Vec<Tag> = base_event
+        .as_ref()
+        .map(|event| event.tags.clone().to_vec())
+        .unwrap_or_default();
+    let original_private: Vec<Tag> = match &base_event {
+        Some(event) if !event.content.trim().is_empty() => {
+            let decrypted = crate::utils::list_encryption::decrypt_private_tags(event)
+                .await
+                .map_err(|e| {
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        VerifiedPublishError::SessionChanged
+                    } else {
+                        VerifiedPublishError::InvalidBase(format!(
+                            "Cannot modify list: failed to decrypt existing private entries ({e})"
+                        ))
+                    }
+                })?;
+            if !crate::stores::auth_store::session_current(session_gen) {
+                return Err(VerifiedPublishError::SessionChanged);
+            }
+            decrypted
+        }
+        _ => Vec::new(),
+    };
+
+    let (public_tags, private_tags, changed) = transform(
+        &original_public,
+        &original_private,
+        d_tag.as_deref(),
+        base_event.is_some(),
+    );
+    if !changed
+        && let Some(event) = &base_event
+    {
+        return Ok(Published {
+            event_id: event.id,
+            changed: false,
+            rebased,
+            tags: public_tags,
+        });
+    }
+
+    let encrypted_content =
+        crate::utils::list_encryption::encrypt_private_tags_for_pubkey(&private_tags, pubkey)
+            .await
+            .map_err(|e| {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    VerifiedPublishError::SessionChanged
+                } else {
+                    VerifiedPublishError::Sign(e)
+                }
+            })?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+    let now_ts = Timestamp::from(crate::platform::timestamp::now_secs());
+    let next_ts = base_event
+        .as_ref()
+        .map(|b| now_ts.max(b.created_at + 1))
+        .unwrap_or(now_ts);
+    let builder = EventBuilder::new(kind, encrypted_content)
+        .tags(public_tags.clone())
+        .custom_created_at(next_ts);
+    let event = publish_queue::signing::sign_event_builder_for_session(
+        builder,
+        Some(pubkey),
+        Some(session_gen),
+    )
+    .await
+    .map_err(|e| {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            VerifiedPublishError::SessionChanged
+        } else {
+            VerifiedPublishError::Sign(e)
+        }
+    })?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err(VerifiedPublishError::SessionChanged);
+    }
+    remember_published(&key, &event);
+    let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
     Ok(Published {
         event_id,
         changed: true,

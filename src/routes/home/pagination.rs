@@ -1,31 +1,34 @@
 use crate::error::NostrBlueError;
 use crate::hooks::use_stale_guard::StaleGuard;
 use crate::routes::home::feed_loaders::{
-    load_following_feed, load_following_feed_per_relay, load_following_with_replies,
-    load_following_with_replies_per_relay, load_paginated_global_feed, load_people_list_feed,
-    load_people_list_feed_per_relay, load_relay_feed, merge_paginated_feed_items,
-    prefetch_author_metadata, FeedPage, PerRelayPage,
+    following_authors, load_following_feed, load_following_feed_per_relay,
+    load_following_with_replies, load_following_with_replies_per_relay, load_paginated_global_feed,
+    load_people_list_feed, load_people_list_feed_per_relay, load_relay_feed,
+    merge_paginated_feed_items_ordered, prefetch_author_metadata, FeedPage, PerRelayPage,
+    PAGINATION_LIMIT,
 };
 use crate::routes::home::progressive_paint::{
-    enqueue_count_anchors, merge_onto_feed, paint_items_progressively, set_loaded_with_probe,
+    enqueue_count_anchors, merge_join_for, paint_items_progressively, set_loaded_with_probe,
     COUNT_FLUSH_DEBOUNCE_MS, COUNT_FLUSH_GATE, COUNT_FLUSH_MAX_ANCHORS,
     COUNT_FLUSH_MAX_BACKOFF_MS, PROGRESSIVE_MIN_BATCH,
 };
 use crate::routes::home::types::FeedType;
 use crate::stores::nostr_client;
+use crate::utils::list_encryption::get_all_list_members;
 use crate::utils::pagination::{BackwardPageCursor, RelayCursorSet};
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventId, Timestamp};
+use nostr_sdk::prelude::{EventId, PublicKey};
 use std::rc::Rc;
 
 /// Phase-1 union page for any feed type: one global `until` for the
-/// whole relay union. Used for Global (DB-merge) and RelayFeed pages,
+/// whole relay union. Used for Global (DB-merge), RelayFeed, and Custom pages,
 /// and as the fallback when the Phase-2 per-relay path fails before
 /// issuing pages.
 async fn union_page_for_feed(
     feed_type: &FeedType,
     until: Option<u64>,
+    open_wot_only: bool,
 ) -> Result<FeedPage, NostrBlueError> {
     match feed_type {
         FeedType::Following => match load_following_feed(until, None, 0).await {
@@ -42,10 +45,20 @@ async fn union_page_for_feed(
             )),
             Err(e) => Err(e),
         },
-        FeedType::Global => load_paginated_global_feed(until).await,
+        FeedType::Global => load_paginated_global_feed(until, open_wot_only).await,
         FeedType::PeopleList(list) => load_people_list_feed(list, until, None, 0).await,
         FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
-            load_relay_feed(feed_type.relay_urls(), until, None, 0).await
+            load_relay_feed(feed_type.relay_urls(), until, None, 0, open_wot_only).await
+        }
+        FeedType::Custom(def) => {
+            let page = crate::feeds::planner::fetch_custom_feed_page(def, until, PAGINATION_LIMIT)
+                .await
+                .map_err(NostrBlueError::Other)?;
+            Ok(FeedPage {
+                items: page.items,
+                raw_floor: page.raw_floor,
+                added_relays: page.added_relays,
+            })
         }
     }
 }
@@ -53,6 +66,7 @@ async fn union_page_for_feed(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn trigger_home_load_more(
     feed_type: Signal<FeedType>,
+    open_feed_wot_only: Signal<bool>,
     mut feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     mut has_more: Signal<bool>,
     mut oldest_timestamp: Signal<Option<u64>>,
@@ -61,8 +75,11 @@ pub(super) fn trigger_home_load_more(
     mut pending_count_flush: Signal<Vec<EventId>>,
     count_flush_nonce: StaleGuard,
     mut pagination_loading: Signal<bool>,
+    mut pagination_error: Signal<Option<String>>,
     stale: StaleGuard,
+    page_guard: StaleGuard,
     feed_reset_generation: StaleGuard,
+    mut relay_feed_ephemeral_urls: Signal<Vec<String>>,
 ) {
     log::info!(
         "load_more called - pagination_loading: {}, has_more: {}",
@@ -75,20 +92,33 @@ pub(super) fn trigger_home_load_more(
     }
     log::info!("load_more setting pagination_loading to true and spawning");
     pagination_loading.set(true);
+    pagination_error.set(None);
     let stale_guard = stale;
     let token = stale_guard.current();
+    let page_token = page_guard.bump();
     spawn(async move {
         let mut watchdog_loading = pagination_loading;
+        let mut watchdog_error = pagination_error;
         let stale_watchdog = stale_guard;
+        let page_watchdog = page_guard;
         spawn(async move {
             crate::platform::timer::sleep_ms(30_000).await;
-            if !stale_watchdog.is_stale(token) && *watchdog_loading.peek() {
-                log::warn!("load_more timed out after 30s, resetting pagination_loading");
+            if !stale_watchdog.is_stale(token)
+                && !page_watchdog.is_stale(page_token)
+                && *watchdog_loading.peek()
+            {
+                log::warn!("load_more timed out after 30s, retiring page token and resetting pagination_loading");
+                // Bump `page_guard` so the timed-out page cannot mutate cursors
+                // or overlap with the next triggered load when it eventually resolves.
+                page_watchdog.bump();
+                watchdog_error.set(Some("Loading older posts timed out.".to_string()));
                 watchdog_loading.set(false);
             }
         });
         let until = *oldest_timestamp.read();
         let current_feed_type = feed_type.read().clone();
+        let open_wot = *open_feed_wot_only.peek();
+        let sort_order = current_feed_type.sort_order();
         log::info!(
             "load_more spawn executing - until: {:?}, feed_type: {:?}",
             until,
@@ -102,14 +132,18 @@ pub(super) fn trigger_home_load_more(
             let fetched_count = new_items.len();
             let current_state = feed_state.read().clone();
             if let DataState::Loaded(current) = current_state {
-                let (updated, unique_items, _merge_cursor) =
-                    merge_paginated_feed_items(current.to_vec(), new_items);
+                let (updated, unique_items, existing_mutated, _merge_cursor) =
+                    merge_paginated_feed_items_ordered(current.to_vec(), new_items, sort_order);
                 log::info!(
-                    "Deduplication: {} total, {} unique items after filtering",
+                    "Deduplication: {} total, {} unique items after filtering (existing_mutated: {})",
                     fetched_count,
-                    unique_items.len()
+                    unique_items.len(),
+                    existing_mutated,
                 );
                 if unique_items.is_empty() {
+                    if existing_mutated {
+                        set_loaded_with_probe(&mut feed_state, feed_reset_generation, updated);
+                    }
                     return;
                 }
                 let prefetch_items = unique_items.clone();
@@ -120,7 +154,7 @@ pub(super) fn trigger_home_load_more(
                     unique_items.iter().map(|item| item.event().id).collect();
                 enqueue_count_anchors(&mut pending_count_flush, count_ids);
                 count_flush_nonce.bump();
-                if unique_items.len() < PROGRESSIVE_MIN_BATCH {
+                if unique_items.len() < PROGRESSIVE_MIN_BATCH || existing_mutated {
                     set_loaded_with_probe(&mut feed_state, feed_reset_generation, updated);
                     return;
                 }
@@ -128,7 +162,7 @@ pub(super) fn trigger_home_load_more(
                     &mut feed_state,
                     feed_reset_generation,
                     unique_items,
-                    merge_onto_feed,
+                    merge_join_for(sort_order),
                 );
             }
         };
@@ -164,6 +198,7 @@ pub(super) fn trigger_home_load_more(
             Settled,
             Fetch {
                 urls: Vec<nostr::types::url::RelayUrl>,
+                targets: Vec<(nostr::types::url::RelayUrl, Vec<PublicKey>, Option<u64>)>,
                 untils: Vec<(nostr::types::url::RelayUrl, Option<u64>)>,
             },
         }
@@ -171,34 +206,79 @@ pub(super) fn trigger_home_load_more(
             FeedType::Following | FeedType::FollowingWithReplies | FeedType::PeopleList(_) => {
                 match nostr_client::get_client() {
                     Some(client) => {
-                        let urls = nostr_client::connected_read_relay_urls(
-                            &client,
-                            "load_more_per_relay",
-                        )
-                        .await;
-                        if urls.is_empty() {
-                            PerRelayPlan::NotApplicable
-                        } else {
-                            let re_armed = relay_cursors.write().rearm_retired(
-                                Timestamp::now().as_secs(),
-                                crate::utils::pagination::STALL_RETIRE_COOLDOWN_SECS,
-                            );
-                            if re_armed > 0 {
-                                log::info!(
-                                    "Re-admitted {re_armed} strike-out retired relay(s) after cooldown"
-                                );
+                        let (authors_res, is_primary) = match &current_feed_type {
+                            FeedType::PeopleList(list) => (
+                                get_all_list_members(&list.event)
+                                    .await
+                                    .map_err(|e| NostrBlueError::Other(e.to_string())),
+                                false,
+                            ),
+                            _ => (following_authors().await, true),
+                        };
+                        match authors_res {
+                            Ok(authors) if !authors.is_empty() => {
+                                // Build reactive outbox plan (connected READ + active
+                                // GOSSIP outbox relays, each with its assigned author
+                                // subset) so page 2+ reaches every followed author's
+                                // write relays, not just the user's READ relays.
+                                let outbox =
+                                    crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+                                        &client, &authors, is_primary,
+                                    )
+                                    .await;
+                                let relay_assignments: Vec<(
+                                    nostr::types::url::RelayUrl,
+                                    Vec<PublicKey>,
+                                )> = if !outbox.relay_authors.is_empty() {
+                                    outbox.relay_authors
+                                } else {
+                                    nostr_client::connected_read_relay_urls(
+                                        &client,
+                                        "load_more_per_relay",
+                                    )
+                                    .await
+                                    .into_iter()
+                                    .map(|url| (url, authors.clone()))
+                                    .collect()
+                                };
+                                if relay_assignments.is_empty() {
+                                    PerRelayPlan::NotApplicable
+                                } else {
+                                    let re_armed = relay_cursors.write().rearm_retired(
+                                        crate::platform::timestamp::now_secs(),
+                                        crate::utils::pagination::STALL_RETIRE_COOLDOWN_SECS,
+                                    );
+                                    if re_armed > 0 {
+                                        log::info!(
+                                            "Re-admitted {re_armed} strike-out retired relay(s) after cooldown"
+                                        );
+                                    }
+                                    let snapshot = relay_cursors.read().clone();
+                                    let urls: Vec<nostr::types::url::RelayUrl> = relay_assignments
+                                        .iter()
+                                        .map(|(url, _)| url.clone())
+                                        .collect();
+                                    let mut targets = Vec::new();
+                                    let mut untils = Vec::new();
+                                    for (url, assigned) in relay_assignments {
+                                        if !snapshot.is_done(&url) {
+                                            let u = snapshot.until_for(&url, until);
+                                            untils.push((url.clone(), u));
+                                            targets.push((url, assigned, u));
+                                        }
+                                    }
+                                    if targets.is_empty() {
+                                        PerRelayPlan::Settled
+                                    } else {
+                                        PerRelayPlan::Fetch {
+                                            urls,
+                                            targets,
+                                            untils,
+                                        }
+                                    }
+                                }
                             }
-                            let snapshot = relay_cursors.read().clone();
-                            let untils: Vec<_> = urls
-                                .iter()
-                                .filter(|url| !snapshot.is_done(url))
-                                .map(|url| (url.clone(), snapshot.until_for(url, until)))
-                                .collect();
-                            if untils.is_empty() {
-                                PerRelayPlan::Settled
-                            } else {
-                                PerRelayPlan::Fetch { urls, untils }
-                            }
+                            _ => PerRelayPlan::NotApplicable,
                         }
                     }
                     None => PerRelayPlan::NotApplicable,
@@ -217,29 +297,40 @@ pub(super) fn trigger_home_load_more(
             PreSettled,
         }
         let fetch: PageFetch = match plan {
-            PerRelayPlan::NotApplicable => {
-                PageFetch::Union(union_page_for_feed(&current_feed_type, until).await)
-            }
+            PerRelayPlan::NotApplicable => PageFetch::Union(
+                union_page_for_feed(&current_feed_type, until, open_wot).await,
+            ),
             PerRelayPlan::Settled => PageFetch::PreSettled,
-            PerRelayPlan::Fetch { urls, untils } => {
+            PerRelayPlan::Fetch {
+                urls,
+                targets,
+                untils,
+            } => {
                 let loaded = match &current_feed_type {
-                    FeedType::Following => load_following_feed_per_relay(&untils).await,
+                    FeedType::Following => load_following_feed_per_relay(&targets).await,
                     FeedType::FollowingWithReplies => {
-                        load_following_with_replies_per_relay(&untils).await
+                        load_following_with_replies_per_relay(&targets).await
                     }
-                    FeedType::PeopleList(list) => {
-                        load_people_list_feed_per_relay(list, &untils).await
-                    }
+                    FeedType::PeopleList(_) => load_people_list_feed_per_relay(&targets).await,
                     _ => unreachable!("per-relay plan is only built for author feeds"),
                 };
                 PageFetch::PerRelay(loaded, urls, untils)
             }
         };
 
-        if stale_guard.is_stale(token) {
+        if stale_guard.is_stale(token) || page_guard.is_stale(page_token) {
+            if let PageFetch::Union(Ok(ref page)) = fetch
+                && !page.added_relays.is_empty()
+                && let Some(client) = nostr_client::get_client()
+            {
+                for url in &page.added_relays {
+                    let _ = client.remove_relay(url.as_str()).force().await;
+                }
+            }
             log::debug!(
-                "Discarding stale pagination result (token {}); feed switched mid-fetch",
-                token
+                "Discarding stale pagination result (token {}, page_token {}); feed switched or page timed out",
+                token,
+                page_token
             );
             return;
         }
@@ -252,9 +343,20 @@ pub(super) fn trigger_home_load_more(
                 pagination_loading.set(false);
             }
             PageFetch::Union(result) => match result {
-                Ok(page) => finish_union_page(page, until),
+                Ok(mut page) => {
+                    if !page.added_relays.is_empty() {
+                        let mut tracked = relay_feed_ephemeral_urls.write();
+                        for url in std::mem::take(&mut page.added_relays) {
+                            if !tracked.contains(&url) {
+                                tracked.push(url);
+                            }
+                        }
+                    }
+                    finish_union_page(page, until);
+                }
                 Err(e) => {
                     log::error!("Failed to load more events: {}", e);
+                    pagination_error.set(Some(e.to_string()));
                     pagination_loading.set(false);
                 }
             },
@@ -314,16 +416,39 @@ pub(super) fn trigger_home_load_more(
                     "Per-relay pagination failed ({}); falling back to the union loader",
                     e
                 );
-                match union_page_for_feed(&current_feed_type, until).await {
-                    Ok(page) => {
-                        if stale_guard.is_stale(token) {
-                            log::debug!("Discarding stale pagination fallback (token {})", token);
+                match union_page_for_feed(&current_feed_type, until, open_wot).await {
+                    Ok(mut page) => {
+                        if stale_guard.is_stale(token) || page_guard.is_stale(page_token) {
+                            if !page.added_relays.is_empty()
+                                && let Some(client) = nostr_client::get_client()
+                            {
+                                for url in &page.added_relays {
+                                    let _ = client.remove_relay(url.as_str()).force().await;
+                                }
+                            }
+                            log::debug!(
+                                "Discarding stale pagination fallback (token {}, page_token {})",
+                                token,
+                                page_token
+                            );
                             return;
+                        }
+                        if !page.added_relays.is_empty() {
+                            let mut tracked = relay_feed_ephemeral_urls.write();
+                            for url in std::mem::take(&mut page.added_relays) {
+                                if !tracked.contains(&url) {
+                                    tracked.push(url);
+                                }
+                            }
                         }
                         finish_union_page(page, until);
                     }
                     Err(e2) => {
+                        if stale_guard.is_stale(token) || page_guard.is_stale(page_token) {
+                            return;
+                        }
                         log::error!("Failed to load more events: {}", e2);
+                        pagination_error.set(Some(e2.to_string()));
                         pagination_loading.set(false);
                     }
                 }
@@ -333,11 +458,15 @@ pub(super) fn trigger_home_load_more(
 }
 
 /// Trailing-debounce flush for the idle-deferred pagination count queue.
+/// When `on_counts_merged` is provided (e.g. for `FeedSortOrder::Engagement`
+/// guarded top-of-feed re-ranking), it runs after new counts land in
+/// `INTERACTION_REGISTRY`.
 pub(super) fn spawn_count_flush_round(
     nonce: u64,
     nonce_signal: StaleGuard,
     mut pending: Signal<Vec<EventId>>,
     mut failures_signal: Signal<u32>,
+    on_counts_merged: Option<Rc<dyn Fn()>>,
 ) {
     spawn(async move {
         crate::platform::timer::sleep_ms(COUNT_FLUSH_DEBOUNCE_MS).await;
@@ -370,6 +499,9 @@ pub(super) fn spawn_count_flush_round(
                 }
                 if !new_counts.is_empty() {
                     crate::hooks::merge_global_interactions_batch(&new_counts);
+                    if let Some(ref cb) = on_counts_merged {
+                        cb();
+                    }
                 }
             }
             Err(e) => {

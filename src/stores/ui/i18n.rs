@@ -270,6 +270,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.publications", Locale::En), "Publications");
     m.insert(("nav.shop", Locale::En), "Marketplace");
     m.insert(("nav.blossom", Locale::En), "Blossom");
+    m.insert(("nav.sites", Locale::En), "Sites");
     m.insert(("nav.bible", Locale::En), "Bible");
     m.insert(("nav.quran", Locale::En), "Quran");
     m.insert(("nav.faith", Locale::En), "Faith");
@@ -480,6 +481,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.publications", Locale::Es), "Publicaciones");
     m.insert(("nav.shop", Locale::Es), "Mercado");
     m.insert(("nav.blossom", Locale::Es), "Blossom");
+    m.insert(("nav.sites", Locale::Es), "Sitios");
     m.insert(("nav.bible", Locale::Es), "Biblia");
     m.insert(("nav.quran", Locale::Es), "Corán");
     m.insert(("nav.faith", Locale::Es), "Fe");
@@ -684,6 +686,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.publications", Locale::It), "Pubblicazioni");
     m.insert(("nav.shop", Locale::It), "Mercato");
     m.insert(("nav.blossom", Locale::It), "Blossom");
+    m.insert(("nav.sites", Locale::It), "Siti");
     m.insert(("nav.bible", Locale::It), "Bibbia");
     m.insert(("nav.quran", Locale::It), "Corano");
     m.insert(("nav.faith", Locale::It), "Fede");
@@ -888,6 +891,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.publications", Locale::De), "Publikationen");
     m.insert(("nav.shop", Locale::De), "Marktplatz");
     m.insert(("nav.blossom", Locale::De), "Blossom");
+    m.insert(("nav.sites", Locale::De), "Seiten");
     m.insert(("nav.bible", Locale::De), "Bibel");
     m.insert(("nav.quran", Locale::De), "Koran");
     m.insert(("nav.faith", Locale::De), "Glaube");
@@ -1092,6 +1096,7 @@ fn build_strings() -> HashMap<(&'static str, Locale), &'static str> {
     m.insert(("nav.publications", Locale::Fr), "Publications");
     m.insert(("nav.shop", Locale::Fr), "Marché");
     m.insert(("nav.blossom", Locale::Fr), "Blossom");
+    m.insert(("nav.sites", Locale::Fr), "Sites");
     m.insert(("nav.bible", Locale::Fr), "Bible");
     m.insert(("nav.quran", Locale::Fr), "Coran");
     m.insert(("nav.faith", Locale::Fr), "Foi");

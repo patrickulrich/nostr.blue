@@ -45,10 +45,15 @@ pub mod git_worker;
 #[cfg(feature = "code_hosting")]
 pub mod pages;
 pub mod nip05;
+pub mod nsite;
 pub mod scheduler;
 pub mod sync;
 #[cfg(feature = "places")]
 pub mod places;
+#[cfg(feature="places")]
+pub mod places_directory;
+#[cfg(feature = "places")]
+pub mod btcmap_account;
 #[cfg(feature = "places")]
 pub mod deflock;
 #[cfg(feature = "mostro")]

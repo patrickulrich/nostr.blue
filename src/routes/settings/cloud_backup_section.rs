@@ -1,5 +1,7 @@
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-use crate::components::ConfirmModal;
+use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, CloudIcon};
+#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+use crate::components::{ConfirmModal, SettingsSectionCard, SettingsTone};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 use crate::services::cloud_backup::manager::{
     backup_to_cloud_with_passphrase, reencrypt_cloud_backup, restore_from_cloud_with_passphrase,
@@ -315,56 +317,55 @@ fn CloudBackupSection() -> Element {
     let current_state = state.read().clone();
 
     rsx! {
-        div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-            div { class: "flex items-center justify-between mb-4",
-                h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
-                    "☁️ Cloud Backup"
-                }
-                span { class: "text-xs text-gray-500 dark:text-gray-400", "Google Drive" }
-            }
-            p { class: "text-sm text-gray-600 dark:text-gray-400 mb-4",
-                "Back up your encrypted private key to Google Drive. Sign in to check, create, or manage your backup."
-            }
+        SettingsSectionCard {
+            title: "Cloud Backup".to_string(),
+            description: Some("Back up your passphrase-encrypted private key to Google Drive. Sign in to check, create, or manage your backup.".to_string()),
+            protocol_tag: Some("Google Drive".to_string()),
+            icon: Some(rsx! { CloudIcon { class: "w-5 h-5".to_string() } }),
+            tone: SettingsTone::Cyan,
             match &current_state {
                 CloudBackupSettingsState::Idle => rsx! {
                     button {
-                        class: "px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition",
+                        r#type: "button",
+                        class: "px-3.5 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition cursor-pointer",
                         onclick: check_status,
                         "Check Backup Status"
                     }
                 },
                 CloudBackupSettingsState::SigningIn => rsx! {
-                    div { class: "flex items-center gap-2 text-sm text-blue-600 dark:text-blue-400",
+                    div { class: "flex items-center gap-2 text-xs text-blue-600 dark:text-blue-400",
                         span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
                         "Signing in to Google..."
                     }
                 },
                 CloudBackupSettingsState::Checking => rsx! {
-                    div { class: "flex items-center gap-2 text-sm text-blue-600 dark:text-blue-400",
+                    div { class: "flex items-center gap-2 text-xs text-blue-600 dark:text-blue-400",
                         span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
                         "Checking Google Drive..."
                     }
                 },
                 CloudBackupSettingsState::HasBackup { .. } => rsx! {
                     div { class: "space-y-3",
-                        div { class: "p-3 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg",
-                            p { class: "text-sm font-medium text-green-800 dark:text-green-200",
-                                "✓ Backup exists for this account"
-                            }
+                        div { class: "p-3 bg-emerald-500/10 border border-emerald-500/25 rounded-xl flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300",
+                            CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            "Backup exists for this account"
                         }
                         div { class: "flex flex-wrap gap-2",
                             button {
-                                class: "px-4 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: prompt_backup,
                                 "Re-backup with passphrase"
                             }
                             button {
-                                class: "px-4 py-2 text-sm bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs border border-border bg-background hover:bg-accent text-foreground rounded-xl font-medium transition cursor-pointer",
                                 onclick: prompt_unlock,
                                 "Unlock Backup"
                             }
                             button {
-                                class: "px-4 py-2 text-sm bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-300 rounded-lg hover:bg-red-200 dark:hover:bg-red-900/50 transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs bg-destructive/10 text-destructive border border-destructive/25 rounded-xl hover:bg-destructive/15 font-medium transition cursor-pointer",
                                 onclick: delete_backup,
                                 "Delete Backup"
                             }
@@ -373,13 +374,12 @@ fn CloudBackupSection() -> Element {
                 },
                 CloudBackupSettingsState::NoBackup { .. } => rsx! {
                     div { class: "space-y-3",
-                        div { class: "p-3 bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg",
-                            p { class: "text-sm font-medium text-yellow-800 dark:text-yellow-200",
-                                "No backup found for this account"
-                            }
+                        div { class: "p-3 bg-amber-500/10 border border-amber-500/25 rounded-xl text-xs font-medium text-amber-800 dark:text-amber-200",
+                            "No backup found for this account"
                         }
                         button {
-                            class: "px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition",
+                            r#type: "button",
+                            class: "px-3.5 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-xl text-xs font-semibold transition cursor-pointer",
                             onclick: prompt_backup,
                             "Create Backup"
                         }
@@ -387,18 +387,20 @@ fn CloudBackupSection() -> Element {
                 },
                 CloudBackupSettingsState::BackupPrompt { .. } => rsx! {
                     div { class: "space-y-3",
-                        p { class: "text-sm text-gray-600 dark:text-gray-400",
+                        p { class: "text-xs text-muted-foreground",
                             "Choose a passphrase to encrypt your backup before it leaves this device."
                         }
                         {passphrase_fields(passphrase, passphrase_confirm, passphrase_error, "new-password")}
                         div { class: "flex gap-2",
                             button {
-                                class: "px-4 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: submit_backup,
                                 "Back up with passphrase"
                             }
                             button {
-                                class: "px-4 py-2 text-sm bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs border border-border bg-background hover:bg-accent text-foreground rounded-xl font-medium transition cursor-pointer",
                                 onclick: cancel_prompt,
                                 "Cancel"
                             }
@@ -407,18 +409,20 @@ fn CloudBackupSection() -> Element {
                 },
                 CloudBackupSettingsState::UnlockPrompt { .. } => rsx! {
                     div { class: "space-y-3",
-                        p { class: "text-sm text-gray-600 dark:text-gray-400",
+                        p { class: "text-xs text-muted-foreground",
                             "Enter the passphrase that protects this backup to unlock and verify it. If the backup predates passphrases, the one you enter here will be used to re-encrypt it."
                         }
                         {passphrase_fields(passphrase, passphrase_confirm, passphrase_error, "current-password")}
                         div { class: "flex gap-2",
                             button {
-                                class: "px-4 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: submit_unlock,
                                 "Unlock Backup"
                             }
                             button {
-                                class: "px-4 py-2 text-sm bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs border border-border bg-background hover:bg-accent text-foreground rounded-xl font-medium transition cursor-pointer",
                                 onclick: cancel_prompt,
                                 "Cancel"
                             }
@@ -427,23 +431,23 @@ fn CloudBackupSection() -> Element {
                 },
                 CloudBackupSettingsState::LegacyUnlocked { .. } => rsx! {
                     div { class: "space-y-3",
-                        div { class: "p-3 bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg",
-                            p { class: "text-sm font-medium text-yellow-800 dark:text-yellow-200",
-                                "This backup uses an old, weaker encryption — re-encrypt it with a passphrase"
-                            }
+                        div { class: "p-3 bg-amber-500/10 border border-amber-500/25 rounded-xl text-xs font-medium text-amber-800 dark:text-amber-200",
+                            "This backup uses an older format — re-encrypt it with a passphrase"
                         }
-                        p { class: "text-sm text-gray-600 dark:text-gray-400",
+                        p { class: "text-xs text-muted-foreground",
                             "The backup was decrypted without a passphrase. Set one now to re-encrypt and re-upload it; the old file is replaced."
                         }
                         {passphrase_fields(passphrase, passphrase_confirm, passphrase_error, "new-password")}
                         div { class: "flex gap-2",
                             button {
-                                class: "px-4 py-2 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs bg-blue-500 hover:bg-blue-600 text-white rounded-xl font-semibold transition cursor-pointer",
                                 onclick: reencrypt_backup,
                                 "Re-encrypt as V2"
                             }
                             button {
-                                class: "px-4 py-2 text-sm bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition",
+                                r#type: "button",
+                                class: "px-3.5 py-2 text-xs border border-border bg-background hover:bg-accent text-foreground rounded-xl font-medium transition cursor-pointer",
                                 onclick: cancel_prompt,
                                 "Later"
                             }
@@ -451,27 +455,26 @@ fn CloudBackupSection() -> Element {
                     }
                 },
                 CloudBackupSettingsState::Working => rsx! {
-                    div { class: "flex items-center gap-2 text-sm text-blue-600 dark:text-blue-400",
+                    div { class: "flex items-center gap-2 text-xs text-blue-600 dark:text-blue-400",
                         span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
                         "Working..."
                     }
                 },
                 CloudBackupSettingsState::Success(msg) => rsx! {
-                    div { class: "p-3 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg",
-                        p { class: "text-sm text-green-800 dark:text-green-200",
-                            "✅ {msg}"
-                        }
+                    div { class: "p-3 bg-emerald-500/10 border border-emerald-500/25 rounded-xl flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300",
+                        CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "{msg}" }
                     }
                 },
                 CloudBackupSettingsState::Error(msg) => rsx! {
                     div { class: "space-y-2",
-                        div { class: "p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg",
-                            p { class: "text-sm text-red-800 dark:text-red-200",
-                                "❌ {msg}"
-                            }
+                        div { class: "p-3 bg-destructive/10 border border-destructive/25 rounded-xl flex items-center gap-2 text-xs text-destructive",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "{msg}" }
                         }
                         button {
-                            class: "px-4 py-2 text-sm bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition",
+                            r#type: "button",
+                            class: "px-3.5 py-2 text-xs border border-border bg-background hover:bg-accent text-foreground rounded-xl font-medium transition cursor-pointer",
                             onclick: dismiss,
                             "Dismiss"
                         }

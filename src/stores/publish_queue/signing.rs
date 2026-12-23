@@ -48,7 +48,7 @@ async fn mine_unsigned_event(
     #[cfg(not(target_arch = "wasm32"))]
     {
         tokio::task::spawn_blocking(move || {
-            let started = instant::Instant::now();
+            let started = universal_time::Instant::now();
             let mut last_ts_refresh = started;
             let mut nonce: u128 = 0;
             unsigned.tags.push(nostr::event::Tag::pow(0, difficulty));
@@ -73,7 +73,7 @@ async fn mine_unsigned_event(
                     unsigned.created_at = nostr::types::Timestamp::from(
                         crate::platform::timestamp::now_secs(),
                     );
-                    last_ts_refresh = instant::Instant::now();
+                    last_ts_refresh = universal_time::Instant::now();
                 }
             }
         })
@@ -82,7 +82,7 @@ async fn mine_unsigned_event(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let started = instant::Instant::now();
+        let started = universal_time::Instant::now();
         let mut last_ts_refresh = started;
         let mut nonce: u128 = 0;
         unsigned.tags.push(nostr::event::Tag::pow(0, difficulty));
@@ -107,7 +107,7 @@ async fn mine_unsigned_event(
                 unsigned.created_at = nostr::types::Timestamp::from(
                     crate::platform::timestamp::now_secs(),
                 );
-                last_ts_refresh = instant::Instant::now();
+                last_ts_refresh = universal_time::Instant::now();
             }
             crate::platform::timer::sleep_ms(0).await;
         }

@@ -7,6 +7,7 @@ use std::time::Duration;
 /// Fetch events from local nostrdb first (instant), then refresh from relays in background.
 /// Only available on native builds. Follows the channel bridge pattern.
 #[cfg(feature = "native")]
+#[allow(dead_code)]
 pub async fn fetch_events_ndb_first(
     filter: Filter,
     timeout: std::time::Duration,
@@ -65,20 +66,26 @@ pub async fn fetch_event_targeted(
     let client = get_client().ok_or("Client not initialized")?;
     let event_id = parsed.event_id;
 
-    // Phase 0: Bridge cache check (instant, native only)
+    // Phase 0: Reactive memory cache (0 ms, all platforms) + native bridge cache.
+    if let Some(entity) = crate::stores::event_cache::peek_note(&event_id) {
+        log::debug!("fetch_event_targeted: Phase 0 event_cache hit for {:?}", event_id.to_hex());
+        return Ok(Some((*entity.event).clone()));
+    }
     #[cfg(feature = "native")]
     {
         let bridge_hit = crate::stores::ndb::get_cached_event(&event_id.to_bytes());
         log::debug!("fetch_event_targeted: Phase 0 bridge cache check for {:?} -> {}", event_id.to_hex(), if bridge_hit.is_some() { "HIT" } else { "MISS" });
         if let Some(event) = bridge_hit {
+            crate::stores::event_cache::ingest_event(&event);
             return Ok(Some(event));
         }
     }
 
-    // Phase 1: DB check (instant) — direct primary key lookup
+    // Phase 1: DB check (instant) — direct primary key lookup across all platforms
     match client.database().event_by_id(&event_id).await {
         Ok(Some(event)) => {
             log::debug!("fetch_event_targeted: Phase 1 DB hit for {:?}", event_id.to_hex());
+            crate::stores::event_cache::ingest_event(&event);
             return Ok(Some(event));
         }
         Ok(None) => {
@@ -89,43 +96,37 @@ pub async fn fetch_event_targeted(
         }
     }
 
-    // Phase 1.5: Feed cache fallback. The app-level feed cache (IndexedDB,
-    // web-only) holds full event JSON for items displayed in feeds, which can
-    // survive eviction from the bounded SDK DB. Seed the SDK DB with it so
-    // future lookups hit Phase 1, then return.
-    if let Some(event) = crate::stores::feed_cache::get_event_by_id(&event_id).await {
-        log::debug!(
-            "fetch_event_targeted: Phase 1.5 feed cache hit for {:?}",
-            event_id.to_hex()
-        );
-        let _ = client.database().save_event(&event).await;
-        return Ok(Some(event));
-    }
-
     let filter = Filter::new().id(event_id).limit(1);
 
-    // Phase 2: Broadcast to connected relays (fast)
-    match fetch_events_from_connected_relays_with_client(
-        &client,
-        filter.clone(),
-        Duration::from_secs(4),
-    )
-    .await
-    {
-        Ok(events) if !events.is_empty() => {
-            log::debug!("fetch_event_targeted: Phase 2 broadcast hit for {:?}", event_id.to_hex());
-            let event = events.into_iter().next();
-            #[cfg(feature = "native")]
-            if let Some(ref e) = event {
-                crate::stores::ndb::cache_event(e);
+    // Phase 2: Connected READ relays — fast-path returns on first verified match
+    // (`event.id == event_id`), cancelling slower relays immediately.
+    let connected_urls = connected_read_relay_urls(&client, "fetch_event_targeted").await;
+    if !connected_urls.is_empty() {
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = connected_urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        match fetch_single_event_by_id_from_relays(
+            &client,
+            event_id,
+            targets,
+            timeout.min(Duration::from_secs(4)),
+        )
+        .await
+        {
+            Ok(Some(event)) => {
+                log::debug!("fetch_event_targeted: Phase 2 fast hit for {:?}", event_id.to_hex());
+                #[cfg(feature = "native")]
+                crate::stores::ndb::cache_event(&event);
+                crate::stores::event_cache::ingest_event(&event);
+                return Ok(Some(event));
             }
-            return Ok(event);
-        }
-        Ok(events) => {
-            log::debug!("fetch_event_targeted: Phase 2 broadcast miss for {:?} ({} events)", event_id.to_hex(), events.len());
-        }
-        Err(e) => {
-            log::debug!("fetch_event_targeted: Phase 2 broadcast error for {:?}: {}", event_id.to_hex(), e);
+            Ok(None) => {
+                log::debug!("fetch_event_targeted: Phase 2 broadcast miss for {:?}", event_id.to_hex());
+            }
+            Err(e) => {
+                log::debug!("fetch_event_targeted: Phase 2 broadcast error for {:?}: {}", event_id.to_hex(), e);
+            }
         }
     }
 
@@ -139,21 +140,27 @@ pub async fn fetch_event_targeted(
         let ephemeral =
             relay::coverage::connect_ephemeral_relays_guarded(&client, &relay_urls).await;
         if !ephemeral.connected.is_empty() {
-            let result = relay::connection::fetch_events_from_relays(
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = ephemeral
+                .connected
+                .iter()
+                .filter_map(|u| RelayUrl::parse(u).ok())
+                .map(|u| (u, vec![filter.clone()]))
+                .collect();
+            let result = fetch_single_event_by_id_from_relays(
                 &client,
-                filter.clone(),
-                ephemeral.connected.clone(),
+                event_id,
+                targets,
                 timeout,
             )
             .await;
             ephemeral.cleanup().await;
-            if let Ok(events) = result
-                && let Some(event) = events.into_iter().next() {
-                    log::debug!("fetch_event_targeted: Phase 3 author relays hit for {:?}", event_id.to_hex());
-                    #[cfg(feature = "native")]
-                    crate::stores::ndb::cache_event(&event);
-                    return Ok(Some(event));
-                }
+            if let Ok(Some(event)) = result {
+                log::debug!("fetch_event_targeted: Phase 3 author relays hit for {:?}", event_id.to_hex());
+                #[cfg(feature = "native")]
+                crate::stores::ndb::cache_event(&event);
+                crate::stores::event_cache::ingest_event(&event);
+                return Ok(Some(event));
+            }
         } else {
             ephemeral.cleanup().await;
         }
@@ -170,21 +177,27 @@ pub async fn fetch_event_targeted(
         let ephemeral =
             relay::coverage::connect_ephemeral_relays_guarded(&client, &combined_hints).await;
         if !ephemeral.connected.is_empty() {
-            let result = relay::connection::fetch_events_from_relays(
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = ephemeral
+                .connected
+                .iter()
+                .filter_map(|u| RelayUrl::parse(u).ok())
+                .map(|u| (u, vec![filter.clone()]))
+                .collect();
+            let result = fetch_single_event_by_id_from_relays(
                 &client,
-                filter.clone(),
-                ephemeral.connected.clone(),
+                event_id,
+                targets,
                 timeout,
             )
             .await;
             ephemeral.cleanup().await;
-            if let Ok(events) = result
-                && let Some(event) = events.into_iter().next() {
-                    log::debug!("fetch_event_targeted: Phase 4 relay hints hit for {:?}", event_id.to_hex());
-                    #[cfg(feature = "native")]
-                    crate::stores::ndb::cache_event(&event);
-                    return Ok(Some(event));
-                }
+            if let Ok(Some(event)) = result {
+                log::debug!("fetch_event_targeted: Phase 4 relay hints hit for {:?}", event_id.to_hex());
+                #[cfg(feature = "native")]
+                crate::stores::ndb::cache_event(&event);
+                crate::stores::event_cache::ingest_event(&event);
+                return Ok(Some(event));
+            }
         } else {
             ephemeral.cleanup().await;
         }
@@ -192,32 +205,32 @@ pub async fn fetch_event_targeted(
 
     // Phase 5: Fallback — outbox (gossip model)
     let events = fetch_events_aggregated_outbox(filter, timeout).await?;
-    let event = events.into_iter().next();
-    #[cfg(feature = "native")]
+    let event = events.into_iter().find(|e| e.id == event_id);
     if let Some(ref e) = event {
+        #[cfg(feature = "native")]
         crate::stores::ndb::cache_event(e);
+        crate::stores::event_cache::ingest_event(e);
     }
     Ok(event)
 }
 
-/// Fetch a user's events by targeting their NIP-65 write relays.
+/// Fetch a user's events by targeting their NIP-65 relays for a given `purpose`
+/// (`RelayPurpose::Write` for authored events, `RelayPurpose::Read` for events
+/// addressed to them such as received NIP-57 zaps).
 ///
 /// Resolves the user's relay list via the three-tier resolver, connects to those
 /// relays (ephemerally), and fetches events. Falls back to the standard
 /// `fetch_profile_events_from_relays` (SDK gossip) if no NIP-65 data is available
 /// or the targeted fetch returns no results.
-pub async fn fetch_profile_events_targeted(
+pub async fn fetch_profile_events_targeted_for(
     pubkey_hex: &str,
+    purpose: relay::coverage::RelayPurpose,
     filter: Filter,
     timeout: Duration,
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     let client = get_client().ok_or("Client not initialized")?;
 
-    let relay_urls = relay::coverage::resolve_user_relays(
-        pubkey_hex,
-        relay::coverage::RelayPurpose::Write,
-    )
-    .await;
+    let relay_urls = relay::coverage::resolve_user_relays(pubkey_hex, purpose).await;
 
     if !relay_urls.is_empty() {
         let ephemeral =
@@ -234,7 +247,8 @@ pub async fn fetch_profile_events_targeted(
             if let Ok(events) = result
                 && !events.is_empty() {
                     log::debug!(
-                        "fetch_profile_events_targeted: got {} events from author relays",
+                        "fetch_profile_events_targeted_for({:?}): got {} events from author relays",
+                        purpose,
                         events.len()
                     );
                     return Ok(events);
@@ -245,6 +259,21 @@ pub async fn fetch_profile_events_targeted(
     }
 
     fetch_profile_events_from_relays(filter, timeout).await
+}
+
+/// Fetch a user's events by targeting their NIP-65 write relays.
+pub async fn fetch_profile_events_targeted(
+    pubkey_hex: &str,
+    filter: Filter,
+    timeout: Duration,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    fetch_profile_events_targeted_for(
+        pubkey_hex,
+        relay::coverage::RelayPurpose::Write,
+        filter,
+        timeout,
+    )
+    .await
 }
 
 /// Parse a kind-0 event's content into `Metadata`.

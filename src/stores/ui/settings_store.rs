@@ -27,6 +27,147 @@ pub enum LinkPreviewPolicy {
     Always,
 }
 
+/// 3-state NIP-36 sensitive content display policy.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SensitiveContentPolicy {
+    /// Blur behind a click-to-reveal veil (default).
+    #[default]
+    Blur,
+    /// Always render sensitive content without blurring.
+    Show,
+    /// Collapse sensitive content to a minimal 1-line disclosure bar.
+    Hide,
+}
+
+impl SensitiveContentPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blur => "Blur by default",
+            Self::Show => "Always show",
+            Self::Hide => "Collapse",
+        }
+    }
+}
+
+pub use nostrblue_protocol::notification_policy::NotificationAudience;
+
+/// Cross-device notification feed & alert preferences synced encrypted inside `UserPrefsBlob`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationPreferences {
+    /// Default audience scope on `/notifications` (`Everyone`, `Wot`, or `Following`).
+    pub default_audience: NotificationAudience,
+    /// Opt-in split tabs (`Following` | `Everyone`) on `/notifications`.
+    pub split_following_everyone: bool,
+    /// Bundle reactions, reposts, and zaps targeting the same post on the same day.
+    #[serde(default = "default_true")]
+    pub group_activity_bursts: bool,
+    /// Include reaction notifications in the `/notifications` feed.
+    #[serde(default = "default_true")]
+    pub show_reactions_in_feed: bool,
+    /// Route untrusted spam (hashtag stuffing, mention spraying, duplicate campaigns) out of the main inbox.
+    #[serde(default = "default_true")]
+    pub filter_untrusted_spam: bool,
+    /// Per-category OS / browser alert toggles.
+    #[serde(default = "default_true")]
+    pub alert_replies: bool,
+    #[serde(default = "default_true")]
+    pub alert_mentions: bool,
+    #[serde(default = "default_true")]
+    pub alert_zaps: bool,
+    #[serde(default = "default_true")]
+    pub alert_dms: bool,
+    #[serde(default = "default_true")]
+    pub alert_calendar: bool,
+    #[serde(default = "default_true")]
+    pub alert_trades: bool,
+    #[serde(default)]
+    pub alert_reactions: bool,
+    #[serde(default)]
+    pub alert_reposts: bool,
+    /// Audience filter for OS alerts (`Everyone`, `Wot`, or `Following`).
+    #[serde(default)]
+    pub alert_audience: NotificationAudience,
+    /// Allow verified zaps (meeting `min_zap_sats_alert`) to bypass the WoT/Following OS alert gate.
+    #[serde(default = "default_true")]
+    pub alert_zap_exempt: bool,
+    /// Minimum satoshis required for a zap to trigger an OS alert (`0` = all zaps).
+    #[serde(default)]
+    pub min_zap_sats_alert: u64,
+    /// Suppress OS banners during local quiet hours.
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub quiet_hours_start: u8,
+    #[serde(default = "default_quiet_end")]
+    pub quiet_hours_end: u8,
+    /// Mask sender names, note excerpts, and zap amounts on OS lock screens.
+    #[serde(default)]
+    pub hide_os_previews: bool,
+}
+
+fn default_quiet_start() -> u8 {
+    22
+}
+
+fn default_quiet_end() -> u8 {
+    7
+}
+
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            default_audience: NotificationAudience::Everyone,
+            split_following_everyone: false,
+            group_activity_bursts: true,
+            show_reactions_in_feed: true,
+            filter_untrusted_spam: true,
+            alert_replies: true,
+            alert_mentions: true,
+            alert_zaps: true,
+            alert_dms: true,
+            alert_calendar: true,
+            alert_trades: true,
+            alert_reactions: false,
+            alert_reposts: false,
+            alert_audience: NotificationAudience::Everyone,
+            alert_zap_exempt: true,
+            min_zap_sats_alert: 0,
+            quiet_hours_enabled: false,
+            quiet_hours_start: default_quiet_start(),
+            quiet_hours_end: default_quiet_end(),
+            hide_os_previews: false,
+        }
+    }
+}
+
+impl NotificationPreferences {
+    pub fn to_policy_config(
+        &self,
+        os_alerts_enabled: bool,
+    ) -> nostrblue_protocol::notification_policy::NotificationPolicyConfig {
+        nostrblue_protocol::notification_policy::NotificationPolicyConfig {
+            os_alerts_enabled,
+            alert_replies: self.alert_replies,
+            alert_mentions: self.alert_mentions,
+            alert_zaps: self.alert_zaps,
+            alert_dms: self.alert_dms,
+            alert_calendar: self.alert_calendar,
+            alert_trades: self.alert_trades,
+            alert_reactions: self.alert_reactions,
+            alert_reposts: self.alert_reposts,
+            alert_audience: self.alert_audience,
+            alert_zap_exempt: self.alert_zap_exempt,
+            min_zap_sats_alert: self.min_zap_sats_alert,
+            quiet_hours_enabled: self.quiet_hours_enabled,
+            quiet_hours_start: self.quiet_hours_start,
+            quiet_hours_end: self.quiet_hours_end,
+            hide_os_previews: self.hide_os_previews,
+        }
+    }
+}
+
 /// Supported scripture traditions inside the unified `/faith` section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +227,253 @@ fn default_faith_traditions() -> Vec<FaithTradition> {
     vec![FaithTradition::Bible]
 }
 
+/// Typography choice for `/articles` long-form reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticleFontFamily {
+    #[default]
+    EditorialSerif,
+    CleanSans,
+}
+
+/// Reading column measure for `/articles` detail reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticleMeasure {
+    Narrow,
+    #[default]
+    Balanced,
+    Wide,
+}
+
+/// Reading background surface for `/articles` detail reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticleSurface {
+    #[default]
+    Default,
+    Paper,
+}
+
+/// Preferred layout mode for the `/articles` discovery hub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArticlesViewMode {
+    #[default]
+    Editorial,
+    Stream,
+}
+
+/// Preferred view mode for `/photos` (Path-inspired Visual Journal vs Contact Sheet Grid).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotosViewMode {
+    #[default]
+    Journal,
+    Grid,
+}
+
+fn default_display_currency() -> String {
+    "USD".to_string()
+}
+
+fn default_enabled_payment_rails() -> Vec<String> {
+    use nostrblue_protocol::wallet_keys::rail_ids;
+    vec![
+        rail_ids::NWC.to_string(),
+        rail_ids::WEBLN.to_string(),
+        rail_ids::EXTERNAL_QR.to_string(),
+        rail_ids::NIP_A3_PAYTO.to_string(),
+    ]
+}
+
+/// Multi-rail user payment configuration synced encrypted in `UserPrefsBlob` (kind 30078).
+///
+/// Users are never locked into a single wallet: they can enable any combination
+/// of rails (e.g., Cashu + NWC + WebLN + QR + future funding-key coins), just one,
+/// or turn payments off completely (`enabled = false` or `enabled_rails = []`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaymentPreferences {
+    /// Master switch: users can turn payments completely on or off.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// True once explicitly configured via `/welcome` or `/settings/payments` so
+    /// one-time legacy preference migration never overrides a deliberate setup.
+    #[serde(default)]
+    pub configured: bool,
+    /// Independently toggled payment rails (string IDs from `wallet_keys::rail_ids`).
+    /// Stored as strings so feature-restricted builds (e.g. Play Store) never strip
+    /// rails authored on a full build when saving preferences.
+    #[serde(default = "default_enabled_payment_rails")]
+    pub enabled_rails: Vec<String>,
+    /// Optional preference ordering across enabled rails. First ready rail is
+    /// pre-highlighted at checkout/zaps, while all enabled rails stay selectable.
+    #[serde(default)]
+    pub spend_priority: Vec<String>,
+    /// When true, always display the multi-wallet picker before paying instead of
+    /// silently auto-firing the top rail.
+    #[serde(default = "default_true")]
+    pub ask_before_paying: bool,
+    /// Preferred fiat currency for secondary price conversion (e.g., `"USD"`, `"EUR"`).
+    #[serde(default = "default_display_currency")]
+    pub display_currency: String,
+}
+
+impl Default for PaymentPreferences {
+    fn default() -> Self {
+        let rails = default_enabled_payment_rails();
+        Self {
+            enabled: true,
+            configured: false,
+            spend_priority: rails.clone(),
+            enabled_rails: rails,
+            ask_before_paying: true,
+            display_currency: default_display_currency(),
+        }
+    }
+}
+
+impl PaymentPreferences {
+    /// Return true if a rail ID is supported by the current compile-time feature set.
+    pub fn is_rail_supported_in_build(rail_id: &str) -> bool {
+        use nostrblue_protocol::wallet_keys::rail_ids;
+        match rail_id {
+            rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => cfg!(feature = "cashu"),
+            rail_ids::NWC
+            | rail_ids::WEBLN
+            | rail_ids::EXTERNAL_QR
+            | rail_ids::NIP_A3_PAYTO
+            | rail_ids::PAY_LATER => true,
+            // Future funding-key rails are stored forward-compatibly but not executable yet.
+            _ => false,
+        }
+    }
+
+    /// Resolve the effective ordered list of enabled, build-supported rails,
+    /// honoring legacy `cashu_wallet_auto_load` / `payment_method_preference`
+    /// when `configured == false`.
+    pub fn effective_ordered_rails(&self, settings: &AppSettings) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        use nostrblue_protocol::wallet_keys::rail_ids;
+        let mut active: Vec<String> = if self.configured {
+            self.enabled_rails.clone()
+        } else {
+            let mut inferred = self.enabled_rails.clone();
+            if settings.cashu_wallet_auto_load {
+                for id in [rail_ids::CASHU_DIRECT, rail_ids::CASHU_LIGHTNING] {
+                    if !inferred.iter().any(|r| r == id) {
+                        inferred.insert(0, id.to_string());
+                    }
+                }
+            }
+            if settings.payment_method_preference == "manual_only" {
+                inferred.retain(|r| r == rail_ids::EXTERNAL_QR || r == rail_ids::NIP_A3_PAYTO);
+            }
+            inferred
+        };
+
+        active.retain(|id| Self::is_rail_supported_in_build(id));
+
+        // Sort according to `spend_priority` (with legacy preference boost if unconfigured).
+        let mut ordered: Vec<String> = Vec::with_capacity(active.len());
+        if !self.configured {
+            match settings.payment_method_preference.as_str() {
+                "cashu_first" => {
+                    for id in [rail_ids::CASHU_DIRECT, rail_ids::CASHU_LIGHTNING] {
+                        if active.iter().any(|r| r == id) && !ordered.iter().any(|r| r == id) {
+                            ordered.push(id.to_string());
+                        }
+                    }
+                }
+                "webln_first" if active.iter().any(|r| r == rail_ids::WEBLN) => {
+                    ordered.push(rail_ids::WEBLN.to_string());
+                }
+                _ => {}
+            }
+        }
+        for id in &self.spend_priority {
+            if active.iter().any(|r| r == id) && !ordered.iter().any(|r| r == id) {
+                ordered.push(id.clone());
+            }
+        }
+        for id in active {
+            if !ordered.contains(&id) {
+                ordered.push(id);
+            }
+        }
+        ordered
+    }
+
+    pub fn is_rail_enabled(&self, rail_id: &str) -> bool {
+        self.enabled && self.enabled_rails.iter().any(|r| r == rail_id)
+    }
+}
+
+/// Synced preferences for `/videos` and `/videos/verts` playback.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoSettings {
+    /// Persist muted preference across Verts playback sessions.
+    pub verts_muted: bool,
+    /// Auto-advance to the next short when a Vert ends (`false` = loop current short).
+    pub verts_auto_advance: bool,
+    /// Show closed captions (`<track>`) when a video provides caption tracks.
+    pub captions_enabled: bool,
+    /// Preferred default Verts feed source (`"following"`, `"discover"`, etc.; empty = smart default).
+    pub verts_default_source: String,
+}
+
+/// Preferred reading flow for multi-section NKBIP-01 publications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationReadingFlow {
+    /// Read one chapter/section at a time with Prev/Next navigation (default).
+    #[default]
+    Chapters,
+    /// Render all sections in a single continuous vertical scroll.
+    Continuous,
+}
+
+/// Synced preferences for `/articles` discovery and long-form reading.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticleReaderPrefs {
+    /// 0 = Compact (16px), 1 = Standard (18px, default), 2 = Large (20px), 3 = Extra Large (22px).
+    #[serde(default = "default_reader_font_size")]
+    pub font_size: u8,
+    #[serde(default)]
+    pub font_family: ArticleFontFamily,
+    #[serde(default)]
+    pub measure: ArticleMeasure,
+    #[serde(default)]
+    pub surface: ArticleSurface,
+    #[serde(default)]
+    pub drop_cap: bool,
+    #[serde(default = "default_true")]
+    pub show_inline_highlights: bool,
+    #[serde(default)]
+    pub view_mode: ArticlesViewMode,
+    #[serde(default)]
+    pub publication_reading_flow: PublicationReadingFlow,
+}
+
+impl Default for ArticleReaderPrefs {
+    fn default() -> Self {
+        Self {
+            font_size: default_reader_font_size(),
+            font_family: ArticleFontFamily::EditorialSerif,
+            measure: ArticleMeasure::Balanced,
+            surface: ArticleSurface::Default,
+            drop_cap: false,
+            show_inline_highlights: true,
+            view_mode: ArticlesViewMode::Editorial,
+            publication_reading_flow: PublicationReadingFlow::Chapters,
+        }
+    }
+}
+
 /// Reader typography & display preferences synced across devices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaithReaderPrefs {
@@ -109,6 +497,15 @@ pub struct FaithReaderPrefs {
     /// or publicly (NIP-84).
     #[serde(default)]
     pub default_highlight_private: bool,
+    /// Preferred Bible audio narrator (e.g. "hays", "gilbert").
+    #[serde(default)]
+    pub preferred_bible_reader: Option<String>,
+    /// Preferred Quran reciter edition identifier (e.g. "ar.alafasy").
+    #[serde(default)]
+    pub preferred_quran_reciter: Option<String>,
+    /// Opt-in: automatically navigate the Bible reader when prefetched audio advances chapters.
+    #[serde(default)]
+    pub auto_advance_reader_with_audio: bool,
 }
 
 impl Default for FaithReaderPrefs {
@@ -122,6 +519,9 @@ impl Default for FaithReaderPrefs {
             auto_follow_audio: true,
             quran_display_mode: default_quran_display_mode(),
             default_highlight_private: false,
+            preferred_bible_reader: None,
+            preferred_quran_reciter: None,
+            auto_advance_reader_with_audio: false,
         }
     }
 }
@@ -226,6 +626,18 @@ pub struct AppSettings {
     pub cashu_wallet_auto_load: bool,
     #[serde(default)]
     pub show_sensitive_content: bool,
+    /// 3-state NIP-36 sensitive content policy (`None` falls back to legacy `show_sensitive_content`).
+    #[serde(default)]
+    pub sensitive_content_policy: Option<SensitiveContentPolicy>,
+    /// Client-side anti-spam filtering for untrusted accounts (`anti_spam.rs`).
+    #[serde(default = "default_true")]
+    pub anti_spam_enabled: bool,
+    /// Display warning banners on posts/profiles reported by direct follows (NIP-56).
+    #[serde(default = "default_true")]
+    pub warn_follow_reports: bool,
+    /// Notification feed display, OS alert categories, quiet hours, and lock-screen privacy.
+    #[serde(default)]
+    pub notifications: NotificationPreferences,
     /// External link preview fetching policy (privacy control against IP leaks).
     #[serde(default)]
     pub link_preview_policy: LinkPreviewPolicy,
@@ -248,6 +660,10 @@ pub struct AppSettings {
     /// Enable Brainstorm Web-of-Trust ranking (ORE API & NIP-50 observer lens).
     #[serde(default = "default_enable_brainstorm_wot")]
     pub enable_brainstorm_wot: bool,
+    /// Minimum Web-of-Trust score (`0..=100`) required for a non-followed
+    /// account to be considered trusted in WoT filters and badges.
+    #[serde(default = "default_wot_min_score")]
+    pub wot_min_score: u8,
     /// Automatically mirror uploaded public media to backup Blossom servers
     /// via BUD-04 `/mirror` (only when using a local signer; never mirrors
     /// encrypted DM/MLS blobs).
@@ -259,16 +675,184 @@ pub struct AppSettings {
     pub faith: FaithSettings,
     #[serde(default)]
     pub maps: crate::stores::map_store::MapSettings,
+    /// Personal `/calendar` & `/events` preferences (week start, 12h/24h,
+    /// default view, reminder lead time, subscribed calendars, optional source
+    /// layers, event relays, and external `.ics` feeds).
+    #[serde(default)]
+    pub calendar: CalendarSettings,
+    /// Home feed content-type toggles & user-authored custom feeds.
+    #[serde(default)]
+    pub home_feed: crate::feeds::definition::HomeFeedSettings,
+    /// Long-form `/articles` reader typography, surface, and hub view preferences.
+    #[serde(default)]
+    pub articles: ArticleReaderPrefs,
+    /// Preferred `/photos` layout (`journal` or `grid`).
+    #[serde(default)]
+    pub photos_view_mode: PhotosViewMode,
+    /// Video & Verts playback preferences (auto-advance, mute, captions, default feed).
+    #[serde(default)]
+    pub video: VideoSettings,
+    /// Multi-rail user payment & wallet preferences (managed at `/settings/payments` & `/welcome`).
+    #[serde(default)]
+    pub payments: PaymentPreferences,
     #[serde(default)]
     pub version: u32,
+}
+
+/// Preferred `/calendar` view mode (remembers last chosen view).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CalendarViewPref {
+    Day,
+    #[default]
+    Week,
+    Month,
+    Agenda,
+}
+
+/// Subscribed Kind-31924 calendar collection preference (color + visibility).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubscribedCalendarPref {
+    pub coordinate: String,
+    pub label: Option<String>,
+    pub color: String,
+    pub visible: bool,
+}
+
+impl Default for SubscribedCalendarPref {
+    fn default() -> Self {
+        Self {
+            coordinate: String::new(),
+            label: None,
+            color: "#3b82f6".to_string(),
+            visible: true,
+        }
+    }
+}
+
+/// External read-only `.ics` calendar URL subscription preference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalIcsFeedPref {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub color: String,
+    pub enabled: bool,
+}
+
+impl Default for ExternalIcsFeedPref {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            url: String::new(),
+            color: "#0ea5e9".to_string(),
+            enabled: true,
+        }
+    }
+}
+
+/// Toggleable personal & optional event source layers on `/calendar`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarLayerVisibility {
+    #[serde(default = "default_true")]
+    pub hosting: bool,
+    #[serde(default = "default_true")]
+    pub going: bool,
+    #[serde(default = "default_true")]
+    pub maybe: bool,
+    #[serde(default = "default_true")]
+    pub pending_invites: bool,
+    #[serde(default = "default_true")]
+    pub saved: bool,
+    #[serde(default)]
+    pub nip29_groups: bool,
+    #[serde(default)]
+    pub marmot_groups: bool,
+    #[serde(default)]
+    pub following: bool,
+    #[serde(default)]
+    pub busy_blocks: bool,
+}
+
+impl Default for CalendarLayerVisibility {
+    fn default() -> Self {
+        Self {
+            hosting: true,
+            going: true,
+            maybe: true,
+            pending_invites: true,
+            saved: true,
+            nip29_groups: false,
+            marmot_groups: false,
+            following: false,
+            busy_blocks: false,
+        }
+    }
+}
+
+fn default_reminder_lead_minutes() -> Option<u32> {
+    Some(15)
+}
+
+/// Encrypted cross-device `/calendar` and `/events` settings stored in `UserPrefsBlob`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarSettings {
+    /// First day of the week (default: Monday; editable to Sunday / Saturday).
+    pub week_starts_on: crate::utils::calendar_time::WeekStart,
+    /// Clock format: `false` = 12-hour standard (default), `true` = 24-hour.
+    pub use_24h_time: bool,
+    /// Default / last-remembered `/calendar` view mode (default: Week).
+    pub default_view: CalendarViewPref,
+    /// Lead time in minutes before event start for OS reminders (`None` = off; default: 15m).
+    #[serde(default = "default_reminder_lead_minutes")]
+    pub reminder_lead_minutes: Option<u32>,
+    /// Subscribed Kind-31924 calendar collections with custom color & visibility.
+    #[serde(default)]
+    pub subscribed_calendars: Vec<SubscribedCalendarPref>,
+    /// Toggleable personal and optional source layers on `/calendar`.
+    #[serde(default)]
+    pub layer_visibility: CalendarLayerVisibility,
+    /// Query GOSSIP-only community event relays on `/events` Discover (default: `true`).
+    #[serde(default = "default_true")]
+    pub use_community_event_relays: bool,
+    /// Optional user-saved custom event relay URLs.
+    #[serde(default)]
+    pub custom_event_relays: Vec<String>,
+    /// Optional external read-only `.ics` URL feeds overlaid on `/calendar`.
+    #[serde(default)]
+    pub external_ics_feeds: Vec<ExternalIcsFeedPref>,
+}
+
+impl Default for CalendarSettings {
+    fn default() -> Self {
+        Self {
+            week_starts_on: crate::utils::calendar_time::WeekStart::Monday,
+            use_24h_time: false,
+            default_view: CalendarViewPref::Week,
+            reminder_lead_minutes: Some(15),
+            subscribed_calendars: Vec::new(),
+            layer_visibility: CalendarLayerVisibility::default(),
+            use_community_event_relays: true,
+            custom_event_relays: Vec::new(),
+            external_ics_feeds: Vec::new(),
+        }
+    }
 }
 fn default_enable_brainstorm_wot() -> bool {
     true
 }
+fn default_wot_min_score() -> u8 {
+    25
+}
 fn default_blossom_auto_mirror() -> bool {
     true
 }
-fn default_mempool_endpoint() -> String {
+pub fn default_mempool_endpoint() -> String {
     crate::services::mempool::DEFAULT_ENDPOINT.to_string()
 }
 fn default_publish_client_tag() -> bool {
@@ -296,15 +880,26 @@ impl Default for AppSettings {
             negentropy_sync_interval_minutes: default_negentropy_sync_interval_minutes(),
             cashu_wallet_auto_load: false,
             show_sensitive_content: false,
+            sensitive_content_policy: None,
+            anti_spam_enabled: true,
+            warn_follow_reports: true,
+            notifications: NotificationPreferences::default(),
             link_preview_policy: LinkPreviewPolicy::FollowsOnly,
             proxy_url: None,
             story_view_receipts: false,
             workout_units: String::new(),
             locale: None,
             enable_brainstorm_wot: default_enable_brainstorm_wot(),
+            wot_min_score: default_wot_min_score(),
             blossom_auto_mirror: default_blossom_auto_mirror(),
             faith: FaithSettings::default(),
             maps: Default::default(),
+            calendar: CalendarSettings::default(),
+            home_feed: crate::feeds::definition::HomeFeedSettings::default(),
+            articles: ArticleReaderPrefs::default(),
+            photos_view_mode: PhotosViewMode::default(),
+            video: VideoSettings::default(),
+            payments: PaymentPreferences::default(),
             version: 7,
         }
     }
@@ -316,6 +911,81 @@ const SETTINGS_D_TAG: &str = "nostr.blue/settings";
 /// Dedicated device-local storage key for the native SOCKS5/Tor proxy URL.
 /// Never synced to relays via NIP-78 and never cleared on account logout.
 const DEVICE_PROXY_URL_KEY: &str = "nostr_blue_device_proxy_url";
+/// Device-local master toggle for OS / browser alerts on this device.
+const DEVICE_OS_ALERTS_KEY: &str = "nostr_blue_device_os_alerts_enabled";
+/// Device-local opt-in for Android's background relay foreground service.
+const DEVICE_ANDROID_BG_RELAY_KEY: &str = "nostr_blue_android_bg_relay_service";
+/// Device-local flag remembering dismissal of the notification permission banner.
+const DEVICE_NOTIF_PERM_DISMISSED_KEY: &str = "nostr_blue_notif_perm_banner_dismissed";
+
+static DEVICE_OS_ALERTS_CACHE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static DEVICE_OS_ALERTS_LOADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl AppSettings {
+    /// Resolve the effective 3-state NIP-36 sensitive content policy, migrating
+    /// legacy `show_sensitive_content` transparently.
+    pub fn effective_sensitive_content_policy(&self) -> SensitiveContentPolicy {
+        self.sensitive_content_policy.unwrap_or(if self.show_sensitive_content {
+            SensitiveContentPolicy::Show
+        } else {
+            SensitiveContentPolicy::Blur
+        })
+    }
+}
+
+/// Whether OS / browser notifications are enabled on THIS device (default: `true`).
+pub fn load_device_os_alerts_enabled() -> bool {
+    use std::sync::atomic::Ordering;
+    if !DEVICE_OS_ALERTS_LOADED.load(Ordering::Acquire) {
+        let val = storage::get::<bool>(DEVICE_OS_ALERTS_KEY).unwrap_or(true);
+        DEVICE_OS_ALERTS_CACHE.store(val, Ordering::Release);
+        DEVICE_OS_ALERTS_LOADED.store(true, Ordering::Release);
+    }
+    DEVICE_OS_ALERTS_CACHE.load(Ordering::Acquire)
+}
+
+/// Persist the device-local master OS alert toggle.
+pub fn set_device_os_alerts_enabled(enabled: bool) {
+    use std::sync::atomic::Ordering;
+    DEVICE_OS_ALERTS_CACHE.store(enabled, Ordering::Release);
+    DEVICE_OS_ALERTS_LOADED.store(true, Ordering::Release);
+    let _ = storage::set(DEVICE_OS_ALERTS_KEY, &enabled);
+}
+
+/// Whether Android's opt-in background relay foreground service is enabled on this device.
+pub fn load_android_bg_relay_enabled() -> bool {
+    storage::get::<bool>(DEVICE_ANDROID_BG_RELAY_KEY).unwrap_or(false)
+}
+
+/// Toggle Android's background relay foreground service (device-local; starts/stops JNI service).
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+pub fn set_android_bg_relay_enabled(enabled: bool) {
+    let _ = storage::set(DEVICE_ANDROID_BG_RELAY_KEY, &enabled);
+    if enabled {
+        crate::platform::os_notify::start_background_relay_service();
+    } else {
+        crate::platform::os_notify::stop_background_relay_service();
+    }
+}
+
+/// Sync Android's background relay service state on boot/login/logout.
+pub fn sync_android_bg_relay_service(is_authenticated: bool) {
+    if is_authenticated && load_android_bg_relay_enabled() {
+        crate::platform::os_notify::start_background_relay_service();
+    } else {
+        crate::platform::os_notify::stop_background_relay_service();
+    }
+}
+
+pub fn is_notif_perm_banner_dismissed() -> bool {
+    storage::get::<bool>(DEVICE_NOTIF_PERM_DISMISSED_KEY).unwrap_or(false)
+}
+
+pub fn dismiss_notif_perm_banner() {
+    let _ = storage::set(DEVICE_NOTIF_PERM_DISMISSED_KEY, &true);
+}
 
 /// Load the device-local native SOCKS5/Tor proxy URL from local storage.
 pub fn load_device_proxy_url() -> Option<String> {
@@ -388,6 +1058,20 @@ pub fn apply_settings_granular(next: &AppSettings) {
             .show_sensitive_content()
             .set(next.show_sensitive_content);
     }
+    if cur.sensitive_content_policy != next.sensitive_content_policy {
+        store
+            .sensitive_content_policy()
+            .set(next.sensitive_content_policy);
+    }
+    if cur.anti_spam_enabled != next.anti_spam_enabled {
+        store.anti_spam_enabled().set(next.anti_spam_enabled);
+    }
+    if cur.warn_follow_reports != next.warn_follow_reports {
+        store.warn_follow_reports().set(next.warn_follow_reports);
+    }
+    if cur.notifications != next.notifications {
+        store.notifications().set(next.notifications.clone());
+    }
     if cur.link_preview_policy != next.link_preview_policy {
         store.link_preview_policy().set(next.link_preview_policy);
     }
@@ -408,14 +1092,35 @@ pub fn apply_settings_granular(next: &AppSettings) {
             .enable_brainstorm_wot()
             .set(next.enable_brainstorm_wot);
     }
+    if cur.wot_min_score != next.wot_min_score {
+        store.wot_min_score().set(next.wot_min_score);
+    }
     if cur.blossom_auto_mirror != next.blossom_auto_mirror {
         store.blossom_auto_mirror().set(next.blossom_auto_mirror);
     }
     if cur.maps != next.maps {
         store.maps().set(next.maps.clone());
     }
+    if cur.calendar != next.calendar {
+        store.calendar().set(next.calendar.clone());
+    }
+    if cur.home_feed != next.home_feed {
+        store.home_feed().set(next.home_feed.clone());
+    }
     if cur.faith != next.faith {
         store.faith().set(next.faith.clone());
+    }
+    if cur.articles != next.articles {
+        store.articles().set(next.articles.clone());
+    }
+    if cur.photos_view_mode != next.photos_view_mode {
+        store.photos_view_mode().set(next.photos_view_mode);
+    }
+    if cur.video != next.video {
+        store.video().set(next.video.clone());
+    }
+    if cur.payments != next.payments {
+        store.payments().set(next.payments.clone());
     }
     if cur.version != next.version {
         store.version().set(next.version);
@@ -550,6 +1255,21 @@ pub fn init_settings_from_cache() {
 /// calls it only when the unified `nostr.blue/prefs` blob was not applied,
 /// so it never runs alongside the blob it would otherwise race.
 pub async fn load_settings() -> Result<(), String> {
+    // Defense-in-depth: never let the frozen legacy plaintext `nostr.blue/settings`
+    // event overwrite settings once the authoritative encrypted `nostr.blue/prefs`
+    // blob has already been loaded or published in this session.
+    if matches!(
+        *crate::stores::user_prefs::USER_PREFS_STATE.peek(),
+        Nip78LoadState::Loaded
+    ) || crate::stores::user_prefs::USER_PREFS_CREATED_AT
+        .peek()
+        .is_some()
+    {
+        log::debug!("Skipping legacy nostr.blue/settings load: unified prefs blob is authoritative");
+        SETTINGS_LOADING.write().clone_from(&false);
+        *SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+        return Ok(());
+    }
     log::info!("Loading settings from Nostr (NIP-78)...");
     SETTINGS_LOADING.write().clone_from(&true);
     SETTINGS_ERROR.write().clone_from(&None);
@@ -593,10 +1313,18 @@ pub async fn load_settings() -> Result<(), String> {
         Duration::from_secs(6),
     )
     .await;
-    // A load that outlived its session must not apply the previous
-    // account's data under the next one.
-    if !auth_store::session_current(generation) {
-        log::info!("Settings load: session changed during fetch, not applying");
+    // A load that outlived its session, or completed after the authoritative
+    // encrypted `nostr.blue/prefs` blob settled, must not overwrite newer state.
+    if !auth_store::session_current(generation)
+        || matches!(
+            *crate::stores::user_prefs::USER_PREFS_STATE.peek(),
+            Nip78LoadState::Loaded
+        )
+        || crate::stores::user_prefs::USER_PREFS_CREATED_AT
+            .peek()
+            .is_some()
+    {
+        log::info!("Settings load: superseded by session change or unified prefs blob, not applying");
         SETTINGS_LOADING.write().clone_from(&false);
         return Ok(());
     }
@@ -662,6 +1390,15 @@ pub async fn load_settings() -> Result<(), String> {
 /// (no plaintext kind-30078 dual-publish).
 pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
     log::info!("Saving settings via encrypted NIP-78 preferences...");
+    let mut settings_to_save = settings.clone();
+    settings_to_save.blossom_servers = blossom_store::BLOSSOM_SERVERS.resolve().data().read().clone();
+    cache_settings(&settings_to_save);
+    // Write the store granularly FIRST, then sync the pubkey-scoped
+    // `UserPrefsBlob` localStorage cache synchronously so an immediate reload
+    // (before the 2s debounced relay publish completes) never restores a stale
+    // cached blob over the user's latest edit.
+    apply_settings_granular(&settings_to_save);
+    crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
     if !auth_store::is_authenticated() {
         log::info!("Not authenticated, skipping Nostr sync");
         return Ok(());
@@ -671,12 +1408,6 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
-    let mut settings_to_save = settings.clone();
-    settings_to_save.blossom_servers = blossom_store::BLOSSOM_SERVERS.resolve().data().read().clone();
-    cache_settings(&settings_to_save);
-    // Write the store granularly FIRST, then enqueue the encrypted unified-blob
-    // sidecar so `UserPrefsBlob::snapshot` reads the updated `SETTINGS`.
-    apply_settings_granular(&settings_to_save);
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
 }
@@ -716,11 +1447,124 @@ pub async fn update_notification_sync(enabled: bool) {
 }
 
 /// Update payment method preference and save to Nostr
+#[allow(dead_code)]
 pub async fn update_payment_method_preference(preference: String) {
     update_and_publish("the payment method preference", |settings| {
         settings.payment_method_preference = preference;
     })
     .await;
+}
+
+/// Save the full multi-rail `PaymentPreferences` struct and keep legacy fields
+/// synchronized for backward compatibility across older clients/zaps.
+pub async fn update_payment_preferences(mut prefs: PaymentPreferences) {
+    use nostrblue_protocol::wallet_keys::rail_ids;
+    prefs.configured = true;
+    // Ensure spend_priority covers all enabled rails without duplicates.
+    let mut dedup_priority = Vec::new();
+    for id in &prefs.spend_priority {
+        if prefs.enabled_rails.contains(id) && !dedup_priority.contains(id) {
+            dedup_priority.push(id.clone());
+        }
+    }
+    for id in &prefs.enabled_rails {
+        if !dedup_priority.contains(id) {
+            dedup_priority.push(id.clone());
+        }
+    }
+    prefs.spend_priority = dedup_priority;
+
+    update_and_publish("payment & wallet preferences", |settings| {
+        #[cfg(feature = "cashu")]
+        {
+            let cashu_on = prefs.enabled
+                && (prefs.enabled_rails.iter().any(|r| r == rail_ids::CASHU_DIRECT)
+                    || prefs
+                        .enabled_rails
+                        .iter()
+                        .any(|r| r == rail_ids::CASHU_LIGHTNING));
+            settings.cashu_wallet_auto_load = cashu_on;
+        }
+        // Mirror top priority / ask mode into legacy `payment_method_preference`.
+        if !prefs.enabled || prefs.enabled_rails.is_empty() {
+            settings.payment_method_preference = "manual_only".to_string();
+        } else if prefs.ask_before_paying {
+            settings.payment_method_preference = "always_ask".to_string();
+        } else {
+            settings.payment_method_preference = match prefs.spend_priority.first().map(String::as_str)
+            {
+                Some(rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING) => {
+                    "cashu_first".to_string()
+                }
+                Some(rail_ids::WEBLN) => "webln_first".to_string(),
+                Some(rail_ids::EXTERNAL_QR) => "manual_only".to_string(),
+                _ => "nwc_first".to_string(),
+            };
+        }
+        settings.payments = prefs;
+    })
+    .await;
+}
+
+/// Toggle the master payments switch on/off without discarding the user's selected rails.
+pub async fn set_payments_enabled(enabled: bool) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    prefs.enabled = enabled;
+    update_payment_preferences(prefs).await;
+}
+
+/// Independently enable or disable a single payment rail (users can enable 0, 1, or many).
+pub async fn toggle_payment_rail(rail_id: &str, enabled: bool) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    if enabled {
+        prefs.enabled = true;
+        if !prefs.enabled_rails.iter().any(|r| r == rail_id) {
+            prefs.enabled_rails.push(rail_id.to_string());
+        }
+        if !prefs.spend_priority.iter().any(|r| r == rail_id) {
+            prefs.spend_priority.push(rail_id.to_string());
+        }
+    } else {
+        prefs.enabled_rails.retain(|r| r != rail_id);
+        prefs.spend_priority.retain(|r| r != rail_id);
+    }
+    update_payment_preferences(prefs).await;
+}
+
+/// Reorder an enabled rail higher or lower in the user's spend priority list.
+pub async fn move_payment_rail_priority(rail_id: &str, move_up: bool) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    // Ensure priority list is initialized from enabled rails.
+    for id in &prefs.enabled_rails {
+        if !prefs.spend_priority.contains(id) {
+            prefs.spend_priority.push(id.clone());
+        }
+    }
+    if let Some(idx) = prefs.spend_priority.iter().position(|r| r == rail_id) {
+        if move_up && idx > 0 {
+            prefs.spend_priority.swap(idx, idx - 1);
+        } else if !move_up && idx + 1 < prefs.spend_priority.len() {
+            prefs.spend_priority.swap(idx, idx + 1);
+        }
+    }
+    update_payment_preferences(prefs).await;
+}
+
+/// Update whether checkout/zaps should always show the multi-wallet picker.
+pub async fn set_payments_ask_before_paying(ask: bool) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    prefs.ask_before_paying = ask;
+    update_payment_preferences(prefs).await;
+}
+
+/// Update preferred display currency for secondary conversions (`USD`, `EUR`, etc.).
+pub async fn set_payments_display_currency(currency: String) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    let clean = currency.trim().to_ascii_uppercase();
+    if !clean.is_empty() {
+        prefs.display_currency = clean;
+    }
+    update_payment_preferences(prefs).await;
 }
 
 /// Update client tag publishing setting and save to Nostr
@@ -741,6 +1585,16 @@ pub async fn update_brainstorm_wot_enabled(enabled: bool) {
         settings.enable_brainstorm_wot = enabled;
     })
     .await;
+}
+
+/// Update minimum Web-of-Trust score threshold (`0..=100`) and save to Nostr.
+pub async fn update_wot_min_score(score: u8) {
+    let clamped = score.min(100);
+    update_and_publish("the Web-of-Trust minimum score", move |settings| {
+        settings.wot_min_score = clamped;
+    })
+    .await;
+    crate::stores::social::wot_store::notify_threshold_changed();
 }
 
 /// Update negentropy sync enabled setting and save to Nostr
@@ -823,6 +1677,7 @@ pub async fn reset_mempool_endpoint() {
 }
 /// Update Cashu wallet auto-load setting and save to Nostr
 #[cfg(feature = "cashu")]
+#[allow(dead_code)]
 pub async fn update_cashu_wallet_auto_load(enabled: bool) {
     SETTINGS.resolve().cashu_wallet_auto_load().set(enabled);
     let settings = SETTINGS.peek().clone();
@@ -835,11 +1690,53 @@ pub async fn update_cashu_wallet_auto_load(enabled: bool) {
     }
 }
 
+#[allow(dead_code)]
 pub async fn update_show_sensitive_content(enabled: bool) {
-    update_and_publish("the sensitive-content setting", |settings| {
-        settings.show_sensitive_content = enabled;
+    let policy = if enabled {
+        SensitiveContentPolicy::Show
+    } else {
+        SensitiveContentPolicy::Blur
+    };
+    update_sensitive_content_policy(policy).await;
+}
+
+/// Update 3-state NIP-36 sensitive content policy (`Blur`, `Show`, `Hide`)
+/// while keeping legacy `show_sensitive_content` in sync.
+pub async fn update_sensitive_content_policy(policy: SensitiveContentPolicy) {
+    update_and_publish("the sensitive-content policy", |settings| {
+        settings.sensitive_content_policy = Some(policy);
+        settings.show_sensitive_content = policy == SensitiveContentPolicy::Show;
     })
     .await;
+}
+
+/// Update client-side untrusted anti-spam filtering toggle.
+pub async fn update_anti_spam_enabled(enabled: bool) {
+    update_and_publish("the anti-spam filtering setting", |settings| {
+        settings.anti_spam_enabled = enabled;
+    })
+    .await;
+}
+
+/// Update follow-authored NIP-56 report warning banner visibility.
+pub async fn update_warn_follow_reports(enabled: bool) {
+    update_and_publish("the follow-report warning setting", |settings| {
+        settings.warn_follow_reports = enabled;
+    })
+    .await;
+}
+
+/// Update notification feed & OS alert preferences (optimistic local cache + encrypted NIP-78 sync).
+pub async fn update_notification_prefs(change: impl FnOnce(&mut NotificationPreferences)) {
+    let mut next = SETTINGS.peek().clone();
+    change(&mut next.notifications);
+    next.notifications.quiet_hours_start %= 24;
+    next.notifications.quiet_hours_end %= 24;
+    cache_settings(&next);
+    apply_settings_granular(&next);
+    if let Err(err) = save_settings(&next).await {
+        log::warn!("Notification preference sync failed: {err}");
+    }
 }
 
 pub async fn update_story_view_receipts(enabled: bool) {
@@ -847,6 +1744,24 @@ pub async fn update_story_view_receipts(enabled: bool) {
         settings.story_view_receipts = enabled;
     })
     .await;
+}
+
+pub async fn update_photos_view_mode(mode: PhotosViewMode) {
+    update_and_publish("the photos view mode", |settings| {
+        settings.photos_view_mode = mode;
+    })
+    .await;
+}
+
+/// Update `/videos` and `/videos/verts` playback preferences (local cache + encrypted NIP-78 sync).
+pub async fn update_video_settings(change: impl FnOnce(&mut VideoSettings)) {
+    let mut next = SETTINGS.peek().clone();
+    change(&mut next.video);
+    cache_settings(&next);
+    apply_settings_granular(&next);
+    if let Err(err) = save_settings(&next).await {
+        log::warn!("Video preference sync failed: {err}");
+    }
 }
 
 pub async fn update_blossom_auto_mirror(enabled: bool) {
@@ -863,6 +1778,31 @@ pub async fn update_maps(change: impl FnOnce(&mut crate::stores::map_store::MapS
     apply_settings_granular(&next);
     if let Err(err) = save_settings(&next).await {
         log::warn!("Map preference sync failed: {err}");
+    }
+}
+
+pub async fn update_calendar_settings(change: impl FnOnce(&mut CalendarSettings)) {
+    let mut next = SETTINGS.peek().clone();
+    change(&mut next.calendar);
+    cache_settings(&next);
+    apply_settings_granular(&next);
+    if let Err(err) = save_settings(&next).await {
+        log::warn!("Calendar preference sync failed: {err}");
+    }
+}
+
+/// Update Home feed content-type toggles or custom feeds, persisting immediately
+/// to local cache (even for guests) and syncing via encrypted NIP-78 `UserPrefsBlob`.
+pub async fn update_home_feed_settings(
+    change: impl FnOnce(&mut crate::feeds::definition::HomeFeedSettings),
+) {
+    let mut next = SETTINGS.peek().clone();
+    change(&mut next.home_feed);
+    next.home_feed.content_types.ensure_non_empty();
+    cache_settings(&next);
+    apply_settings_granular(&next);
+    if let Err(err) = save_settings(&next).await {
+        log::warn!("Home feed preference sync failed: {err}");
     }
 }
 
@@ -893,6 +1833,17 @@ pub async fn update_faith_settings(mut faith: FaithSettings) {
     apply_settings_granular(&settings);
     if let Err(e) = save_settings(&settings).await {
         log::error!("Failed to save the Faith settings: {e}");
+    }
+}
+
+/// Update `/articles` reading display & hub preferences (optimistic local save + debounced NIP-78 sync).
+pub async fn update_article_reader_prefs(articles: ArticleReaderPrefs) {
+    let mut settings = SETTINGS.peek().clone();
+    settings.articles = articles;
+    cache_settings(&settings);
+    apply_settings_granular(&settings);
+    if let Err(e) = save_settings(&settings).await {
+        log::error!("Failed to save Article reader preferences: {e}");
     }
 }
 
@@ -1011,6 +1962,8 @@ mod tests {
         assert!(with_locale.enable_brainstorm_wot);
         assert!(!with_locale.faith.enabled);
         assert_eq!(with_locale.faith.traditions, vec![super::FaithTradition::Bible]);
+        assert!(with_locale.home_feed.content_types.is_default());
+        assert!(with_locale.home_feed.custom_feeds.is_empty());
     }
 
     #[test]
@@ -1048,5 +2001,29 @@ mod tests {
         assert!(!both.is_bible_only());
         assert!(!both.is_quran_only());
         assert_eq!(both.effective_primary(), FaithTradition::Quran);
+    }
+
+    #[tokio::test]
+    async fn legacy_load_settings_skips_when_unified_prefs_blob_is_loaded() {
+        use dioxus::prelude::*;
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+            let mut next = super::SETTINGS.peek().clone();
+            next.faith.enabled = true;
+            next.faith.configured = true;
+            next.faith.traditions = vec![super::FaithTradition::Quran];
+            super::apply_settings_granular(&next);
+            *crate::stores::user_prefs::USER_PREFS_STATE.write() =
+                crate::stores::ui::sidebar_store::Nip78LoadState::Loaded;
+        });
+        let res = super::load_settings().await;
+        assert!(res.is_ok());
+        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+            let faith = super::SETTINGS.peek().faith.clone();
+            assert!(faith.enabled, "legacy load_settings must not clear Faith selection");
+            assert_eq!(faith.traditions, vec![super::FaithTradition::Quran]);
+        });
     }
 }

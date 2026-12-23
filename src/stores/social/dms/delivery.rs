@@ -7,7 +7,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-use instant::Instant;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr::nips::nip17;
 use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};

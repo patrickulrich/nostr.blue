@@ -346,6 +346,12 @@ mod tests {
             note: None,
             download_url: None,
             license_key: None,
+            payment_method: None,
+            payment_proof: None,
+            payment_request: None,
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            fulfillment_mode: None,
         }
     }
 

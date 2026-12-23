@@ -11,7 +11,9 @@
 //! and an "Open in …" handoff button.
 use crate::components::icons::{BitcoinIcon, QrCodeIcon, WalletIcon, ZapIcon};
 use crate::hooks::use_long_press;
-use crate::hooks::use_payto_targets;use crate::platform::payto::open_payment_uri;
+use crate::hooks::use_payto_targets;
+#[cfg(feature = "external_payment_uris")]
+use crate::platform::payto::open_payment_uri;
 use crate::utils::nips::nipa3::{
     label_for, render_kind_for, short_address, uri_for, PayToTarget, RenderKind,
 };
@@ -36,26 +38,35 @@ async fn copy_address(address: String, label: String, toast: Toasts) {
 
 fn open_target(target: PayToTarget, toast: Toasts) {
     let label = label_for(&target);
-    let Some(uri) = uri_for(&target) else {
-        // No usable scheme (e.g. silent-payment codes): copy instead.
+    #[cfg(not(feature = "external_payment_uris"))]
+    {
         spawn(async move {
             copy_address(target.address, label, toast).await;
         });
-        return;
-    };
-    spawn(async move {
-        if let Err(e) = open_payment_uri(&uri).await {
-            let description = if e == "no_handler" {
-                format!("No payment app found for {label}")
-            } else {
-                e
-            };
-            toast.error(
-                "Could not open payment".to_string(),
-                ToastOptions::new().description(description).duration(Duration::from_secs(3)),
-            );
-        }
-    });
+    }
+    #[cfg(feature = "external_payment_uris")]
+    {
+        let Some(uri) = uri_for(&target) else {
+            // No usable scheme (e.g. silent-payment codes): copy instead.
+            spawn(async move {
+                copy_address(target.address, label, toast).await;
+            });
+            return;
+        };
+        spawn(async move {
+            if let Err(e) = open_payment_uri(&uri).await {
+                let description = if e == "no_handler" {
+                    format!("No payment app found for {label}")
+                } else {
+                    e
+                };
+                toast.error(
+                    "Could not open payment".to_string(),
+                    ToastOptions::new().description(description).duration(Duration::from_secs(3)),
+                );
+            }
+        });
+    }
 }
 
 /// Accent classes per canonical type; unknown types get the neutral chip.
@@ -233,9 +244,36 @@ pub fn PayToTargetPanel(target: PayToTarget) -> Element {
         });
     };
 
-    let open_target_value = target.clone();
-    let on_open = move |_| {
-        open_target(open_target_value.clone(), toast);
+    #[cfg(feature = "external_payment_uris")]
+    let handoff_section = if uri.is_some() {
+        let open_target_value = target.clone();
+        let on_open = move |_| {
+            open_target(open_target_value.clone(), toast);
+        };
+        rsx! {
+            button {
+                class: "w-full flex items-center justify-center gap-2 bg-primary text-primary-foreground px-4 py-2 rounded hover:bg-primary/90 transition",
+                r#type: "button",
+                onclick: on_open,
+                WalletIcon { class: "w-4 h-4".to_string() }
+                "Open in {label}"
+            }
+        }
+    } else {
+        rsx! {
+            p { class: "text-xs text-muted-foreground text-center",
+                "Copy or scan the {label} address to pay"
+            }
+        }
+    };
+    #[cfg(not(feature = "external_payment_uris"))]
+    let handoff_section = {
+        let _ = toast;
+        rsx! {
+            p { class: "text-xs text-muted-foreground text-center",
+                "Copy or scan the {label} address to pay"
+            }
+        }
     };
 
     rsx! {
@@ -265,19 +303,7 @@ pub fn PayToTargetPanel(target: PayToTarget) -> Element {
                 QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
                 span { class: "truncate", "{target.address}" }
             }
-            if uri.is_some() {
-                button {
-                    class: "w-full flex items-center justify-center gap-2 bg-primary text-primary-foreground px-4 py-2 rounded hover:bg-primary/90 transition",
-                    r#type: "button",
-                    onclick: on_open,
-                    WalletIcon { class: "w-4 h-4".to_string() }
-                    "Open in {label}"
-                }
-            } else {
-                p { class: "text-xs text-muted-foreground text-center",
-                    "Copy or scan the {label} address to pay"
-                }
-            }
+            {handoff_section}
         }
     }
 }

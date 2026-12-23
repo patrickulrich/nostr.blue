@@ -1,13 +1,26 @@
+use crate::components::icons::{
+    AlertTriangleIcon, CheckCircleIcon, KeyIcon, RefreshIcon, SearchIcon, ShieldIcon, XIcon,
+};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{Modal, UserAvatar, WotAuthorCue};
 use crate::stores::mostro::{
-    discover_daemons, switch_to_daemon, DiscoveredDaemon, MOSTRO_NODE_CONFIG,
+    self, discover_daemons, health_store, parse_node_pubkey, switch_active_daemon,
+    switch_to_daemon_with_force, DiscoveredDaemon, MostroNodeConfig, MOSTRO_NODE_CONFIG,
 };
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_mostro::health::HealthStatus;
 use std::time::Duration;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DaemonFilter {
+    All,
+    Trusted,
+    Cashu,
+    XslReady,
+    Healthy,
+}
 
 #[component]
 pub fn DaemonDiscoveryModal(
@@ -20,20 +33,38 @@ pub fn DaemonDiscoveryModal(
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut selected_pubkey = use_signal(|| Option::<String>::None);
     let mut is_switching = use_signal(|| false);
+    let mut confirm_force_switch = use_signal(|| false);
+    let mut active_filter = use_signal(|| DaemonFilter::All);
+    let mut search_query = use_signal(String::new);
+    let mut show_custom_connect = use_signal(|| false);
+    let mut custom_pubkey = use_signal(String::new);
+    let mut custom_relays = use_signal(|| crate::relay::p2p_urls::MOSTRO_DEFAULT_RELAYS.join(", "));
+    let stale = crate::hooks::use_stale_guard();
 
-    use_effect(move || {
+    let mut run_discovery = move || {
+        let stamp = stale.bump();
+        is_loading.set(true);
+        error_message.set(None);
         spawn(async move {
             match discover_daemons().await {
                 Ok(daemons) => {
-                    discovered_daemons.set(daemons);
-                    is_loading.set(false);
+                    if !stale.is_stale(stamp) {
+                        discovered_daemons.set(daemons);
+                        is_loading.set(false);
+                    }
                 }
                 Err(e) => {
-                    error_message.set(Some(format!("Failed to discover daemons: {}", e)));
-                    is_loading.set(false);
+                    if !stale.is_stale(stamp) {
+                        error_message.set(Some(format!("Failed to discover daemons: {e}")));
+                        is_loading.set(false);
+                    }
                 }
             }
         });
+    };
+
+    use_effect(move || {
+        run_discovery();
     });
 
     let current_pubkey = use_memo(move || {
@@ -43,8 +74,18 @@ pub fn DaemonDiscoveryModal(
             .map(|c| c.pubkey.clone())
             .unwrap_or_default()
     });
+    let active_trade_count = mostro::active_trades_for_daemon().len();
+    let unclaimed_bond_count = mostro::all_trades_for_daemon()
+        .into_iter()
+        .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
+        .count();
+    let has_active_guard = active_trade_count > 0 || unclaimed_bond_count > 0;
 
-    let mut on_switch = move |pk: String| {
+    let mut on_switch = move |pk: String, force: bool| {
+        if has_active_guard && !force {
+            confirm_force_switch.set(true);
+            return;
+        }
         is_switching.set(true);
         error_message.set(None);
         let pk_clone = pk.clone();
@@ -61,7 +102,7 @@ pub fn DaemonDiscoveryModal(
                     return;
                 }
             };
-            match switch_to_daemon(&daemon).await {
+            match switch_to_daemon_with_force(&daemon, force).await {
                 Ok(()) => {
                     let toast = consume_toast();
                     toast.info(
@@ -69,195 +110,538 @@ pub fn DaemonDiscoveryModal(
                         ToastOptions::new().duration(Duration::from_secs(2)),
                     );
                     is_switching.set(false);
+                    confirm_force_switch.set(false);
                     on_daemon_selected.call(());
                     on_close.call(());
                 }
                 Err(e) => {
-                    error_message.set(Some(format!("Failed to switch: {}", e)));
+                    error_message.set(Some(format!("Failed to switch: {e}")));
                     is_switching.set(false);
                 }
             }
         });
     };
 
+    let mut on_connect_custom = move |force: bool| {
+        let raw_pk = custom_pubkey.read().trim().to_string();
+        let parsed_pk = match parse_node_pubkey(&raw_pk) {
+            Ok(pk) => pk,
+            Err(e) => {
+                error_message.set(Some(format!("Invalid daemon pubkey: {e}")));
+                return;
+            }
+        };
+        let relays: Vec<String> = custom_relays
+            .read()
+            .split([',', '\n'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let relays = match mostro::discovery::validate_daemon_relays(&relays) {
+            Ok(valid) => valid,
+            Err(e) => {
+                error_message.set(Some(e));
+                return;
+            }
+        };
+        if has_active_guard && !force {
+            confirm_force_switch.set(true);
+            return;
+        }
+        let target = match MostroNodeConfig::new(
+            parsed_pk.to_hex(),
+            relays,
+            Some("Custom Daemon".to_string()),
+        ) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                error_message.set(Some(e));
+                return;
+            }
+        };
+        is_switching.set(true);
+        error_message.set(None);
+        spawn(async move {
+            match switch_active_daemon(target, None, force).await {
+                Ok(()) => {
+                    let toast = consume_toast();
+                    toast.info(
+                        "Connected to custom daemon".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                    is_switching.set(false);
+                    confirm_force_switch.set(false);
+                    on_daemon_selected.call(());
+                    on_close.call(());
+                }
+                Err(e) => {
+                    error_message.set(Some(format!("Failed to connect: {e}")));
+                    is_switching.set(false);
+                }
+            }
+        });
+    };
+
+    let query_lower = search_query.read().trim().to_ascii_lowercase();
+    let filter_mode = *active_filter.read();
+    let now_secs = crate::platform::timestamp::now_secs() as i64;
+    let filtered_daemons: Vec<DiscoveredDaemon> = discovered_daemons
+        .read()
+        .iter()
+        .filter(|d| {
+            let matches_filter = match filter_mode {
+                DaemonFilter::All => true,
+                DaemonFilter::Trusted => d.is_trusted,
+                DaemonFilter::Cashu => d
+                    .info
+                    .escrow_mode
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("cashu"))
+                    || !d.info.cashu_mint_urls.is_empty(),
+                DaemonFilter::XslReady => {
+                    d.info.fiat_currencies_accepted.is_empty()
+                        || d.info
+                            .fiat_currencies_accepted
+                            .iter()
+                            .any(|c| nostrblue_mostro::scruple::is_scruple_currency(c))
+                }
+                DaemonFilter::Healthy => health_store::get_health(&d.pubkey).is_some_and(|h| {
+                    !h.is_expired(now_secs) && !h.maintenance_mode && h.status == HealthStatus::Ok
+                }),
+            };
+            if !matches_filter {
+                return false;
+            }
+            if query_lower.is_empty() {
+                return true;
+            }
+            let profile_name = crate::stores::profiles::get_profile(&d.pubkey)
+                .and_then(|m| m.display_name.or(m.name))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let region = d.community_label.unwrap_or_default().to_ascii_lowercase();
+            let alias = d
+                .info
+                .lnd_node_alias
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let instance = d
+                .info
+                .instance_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let currencies_match = d
+                .info
+                .fiat_currencies_accepted
+                .iter()
+                .any(|c| c.to_ascii_lowercase().contains(&query_lower));
+            d.pubkey.to_ascii_lowercase().contains(&query_lower)
+                || profile_name.contains(&query_lower)
+                || region.contains(&query_lower)
+                || alias.contains(&query_lower)
+                || instance.contains(&query_lower)
+                || currencies_match
+        })
+        .cloned()
+        .collect();
+
     rsx! {
         Modal {
             open: open,
             size: ModalSize::Lg,
-            class: "max-h-[80vh] flex flex-col".to_string(),
+            class: "max-h-[85vh] flex flex-col".to_string(),
             on_close: Some(EventHandler::new(move |_| {
-                if !*is_loading.read() && !*is_switching.read() {
-                on_close.call(());
+                if !*is_switching.read() {
+                    let _ = stale.bump();
+                    on_close.call(());
                 }
             })),
-            div { class: "px-6 py-4 border-b border-border flex items-center justify-between shrink-0",
-                DialogTitle { class: "text-xl font-bold",
-                    "Discover Daemons"
+            // Modal header
+            div { class: "px-5 py-4 border-b border-border flex items-center justify-between gap-2 shrink-0",
+                div {
+                    DialogTitle { class: "text-base font-bold text-foreground",
+                        "Discover Mostro Daemons"
+                    }
+                    p { class: "text-xs text-muted-foreground mt-0.5",
+                        "Discovered via kind 38385 info & kind 38389 health heartbeats."
+                    }
                 }
-                if !*is_loading.read() && !*is_switching.read() {
+                div { class: "flex items-center gap-1.5 shrink-0",
                     button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| on_close.call(()),
-                        "\u{00d7}"
+                        r#type: "button",
+                        class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                        title: "Refresh discovery",
+                        aria_label: "Refresh daemon list",
+                        disabled: *is_loading.read(),
+                        onclick: move |_| run_discovery(),
+                        RefreshIcon { class: "w-4 h-4".to_string() }
+                    }
+                    if !*is_switching.read() {
+                        button {
+                            r#type: "button",
+                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                            aria_label: "Close modal",
+                            onclick: move |_| {
+                                let _ = stale.bump();
+                                on_close.call(());
+                            },
+                            XIcon { class: "w-4 h-4".to_string() }
+                        }
                     }
                 }
             }
-            div { class: "p-6 overflow-y-auto flex-1",
-                if let Some(msg) = error_message.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4 mb-4",
-                        p { class: "text-sm text-red-800 dark:text-red-200", "{msg}" }
+
+            // Search, Filter Pills & Custom Connect Toggle
+            div { class: "px-5 py-3 border-b border-border/70 bg-muted/20 space-y-2.5 shrink-0",
+                div { class: "flex items-center gap-2",
+                    div { class: "relative flex-1",
+                        SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                        input {
+                            r#type: "search",
+                            class: "w-full pl-9 pr-3 py-1.5 rounded-xl bg-background border border-border text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                            placeholder: "Filter by name, currency (USD, EUR, XSL), region, or pubkey…",
+                            value: "{search_query}",
+                            oninput: move |e| search_query.set(e.value()),
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: if *show_custom_connect.read() {
+                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-primary/12 text-primary border border-primary/35 transition cursor-pointer shrink-0"
+                        } else {
+                            "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-background hover:bg-accent text-foreground transition cursor-pointer shrink-0"
+                        },
+                        onclick: move |_| {
+                            let next = !*show_custom_connect.read();
+                            show_custom_connect.set(next);
+                            confirm_force_switch.set(false);
+                        },
+                        KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Custom npub"
                     }
                 }
-                if *is_loading.read() {
-                    div { class: "flex flex-col items-center justify-center py-12",
-                        p { class: "text-muted-foreground", "Discovering Mostro daemons on the network..." }
+                div { class: "flex items-center gap-1.5 flex-wrap",
+                    for (mode, label) in [
+                        (DaemonFilter::All, "All"),
+                        (DaemonFilter::Trusted, "Trusted"),
+                        (DaemonFilter::Healthy, "Healthy"),
+                        (DaemonFilter::Cashu, "Cashu Escrow"),
+                        (DaemonFilter::XslReady, "XSL Ready"),
+                    ] {
+                        {
+                            let is_active_pill = filter_mode == mode;
+                            rsx! {
+                                button {
+                                    key: "{label}",
+                                    r#type: "button",
+                                    class: if is_active_pill {
+                                        "px-2.5 py-1 rounded-full text-xs font-semibold bg-foreground text-background transition cursor-pointer"
+                                    } else {
+                                        "px-2.5 py-1 rounded-full text-xs font-medium bg-background border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                    },
+                                    onclick: move |_| active_filter.set(mode),
+                                    "{label}"
+                                }
+                            }
+                        }
                     }
-                } else if discovered_daemons.read().is_empty() {
-                    div { class: "text-center py-12",
-                        h4 { class: "text-lg font-semibold mb-2", "No daemons discovered" }
-                        p { class: "text-muted-foreground text-sm",
-                            "No Mostro daemon info events found on the network. Try configuring one manually."
+                }
+            }
+
+            // Scrollable Body
+            div { class: "p-5 overflow-y-auto flex-1 space-y-3",
+                if has_active_guard {
+                    div { class: "flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-800 dark:text-amber-300",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        span {
+                            "You currently have {active_trade_count} active trade(s) and {unclaimed_bond_count} unclaimed bond payout(s) on your current daemon. Switching pauses live monitoring for them until you switch back."
+                        }
+                    }
+                }
+                if let Some(msg) = error_message.read().as_ref() {
+                    div { class: "bg-destructive/10 border border-destructive/30 rounded-xl p-3.5 flex items-center justify-between gap-3",
+                        p { class: "text-xs text-destructive font-medium", "{msg}" }
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-1 text-xs font-medium rounded-lg border border-destructive/40 hover:bg-destructive/10 shrink-0 cursor-pointer",
+                            onclick: move |_| run_discovery(),
+                            "Retry"
+                        }
+                    }
+                }
+
+                // Direct Custom Daemon Entry
+                if *show_custom_connect.read() {
+                    div { class: "rounded-2xl border border-primary/35 bg-primary/5 p-4 space-y-3",
+                        div { class: "flex items-center justify-between gap-2",
+                            span { class: "text-xs font-semibold text-foreground",
+                                "Connect Directly to a Custom Mostro Daemon"
+                            }
+                            span { class: "text-[11px] text-muted-foreground", "npub or 64-hex" }
+                        }
+                        div { class: "space-y-2",
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                placeholder: "npub1... or 64-char hex daemon pubkey",
+                                value: "{custom_pubkey}",
+                                oninput: move |e| {
+                                    custom_pubkey.set(e.value());
+                                    error_message.set(None);
+                                },
+                                disabled: *is_switching.read(),
+                            }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                placeholder: "wss://relay.mostro.network, wss://nos.lol",
+                                value: "{custom_relays}",
+                                oninput: move |e| {
+                                    custom_relays.set(e.value());
+                                    error_message.set(None);
+                                },
+                                disabled: *is_switching.read(),
+                            }
+                            div { class: "flex justify-end gap-2",
+                                if *confirm_force_switch.read() && selected_pubkey.read().is_none() {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                                        disabled: *is_switching.read(),
+                                        onclick: move |_| on_connect_custom(true),
+                                        if *is_switching.read() { "Connecting…" } else { "Switch Anyway" }
+                                    }
+                                } else {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3.5 py-1.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                                        disabled: *is_switching.read() || custom_pubkey.read().trim().is_empty(),
+                                        onclick: move |_| {
+                                            selected_pubkey.set(None);
+                                            on_connect_custom(false);
+                                        },
+                                        if *is_switching.read() { "Connecting…" } else { "Connect Daemon" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if *is_loading.read() {
+                    div { class: "space-y-3 py-2",
+                        for i in 0..3 {
+                            div {
+                                key: "skel-{i}",
+                                class: "rounded-2xl border border-border bg-card p-4 animate-pulse space-y-2.5",
+                                div { class: "flex items-center gap-3",
+                                    div { class: "w-10 h-10 rounded-full bg-muted shrink-0" }
+                                    div { class: "space-y-1.5 flex-1",
+                                        div { class: "h-4 w-36 bg-muted rounded" }
+                                        div { class: "h-3 w-56 bg-muted rounded" }
+                                    }
+                                }
+                                div { class: "h-3 w-2/3 bg-muted rounded" }
+                            }
+                        }
+                    }
+                } else if filtered_daemons.is_empty() {
+                    div { class: "rounded-2xl border border-border bg-muted/20 text-center py-10 px-4 space-y-2.5",
+                        ShieldIcon { class: "w-8 h-8 text-muted-foreground/60 mx-auto".to_string() }
+                        h4 { class: "text-sm font-semibold text-foreground",
+                            if discovered_daemons.read().is_empty() {
+                                "No daemons discovered"
+                            } else {
+                                "No daemons match your filters"
+                            }
+                        }
+                        p { class: "text-muted-foreground text-xs max-w-sm mx-auto",
+                            if discovered_daemons.read().is_empty() {
+                                "No Mostro daemon kind-38385 events were found on current relays. Retry discovery or enter a custom daemon npub above."
+                            } else {
+                                "Try clearing your search or switching back to All daemons."
+                            }
+                        }
+                        if !discovered_daemons.read().is_empty() {
+                            button {
+                                r#type: "button",
+                                class: "px-3.5 py-1.5 text-xs font-semibold rounded-xl border border-border bg-background hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| {
+                                    search_query.set(String::new());
+                                    active_filter.set(DaemonFilter::All);
+                                },
+                                "Reset Filters"
+                            }
                         }
                     }
                 } else {
-                    div { class: "space-y-3",
-                        p { class: "text-sm text-muted-foreground mb-4",
-                            "Daemons discovered via kind 38385 info events. Trusted daemons shown first."
-                        }
-                        for daemon in discovered_daemons.read().iter() {
+                    div { class: "space-y-2.5",
+                        for daemon in filtered_daemons.iter() {
                             {
                                 let pk = daemon.pubkey.clone();
                                 let is_active = *current_pubkey.read() == daemon.pubkey;
                                 let is_selected = selected_pubkey.read().as_ref() == Some(&daemon.pubkey);
-                                // C4: try kind-0 profile metadata first
-                                // (enqueued for fetch in discovery.rs), then
-                                // fall back to community label, LND alias,
-                                // or truncated pubkey. Mirrors Mobile's
-                                // `MostroNodeAvatar` + name enrichment.
-                                let profile_name = crate::stores::profiles::get_profile(&daemon.pubkey)
-                                    .and_then(|m| m.name)
+                                let profile = crate::stores::profiles::get_profile_tracked(&daemon.pubkey);
+                                let profile_name = profile
+                                    .as_ref()
+                                    .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
                                     .filter(|n| !n.trim().is_empty());
                                 let display_name = profile_name
                                     .or_else(|| daemon.community_label.map(|s| s.to_string()))
+                                    .or_else(|| daemon.info.instance_name.clone())
                                     .or_else(|| daemon.info.lnd_node_alias.clone())
                                     .unwrap_or_else(|| truncate_pubkey(&daemon.pubkey));
-                                let profile_picture = crate::stores::profiles::get_profile(&daemon.pubkey)
-                                    .and_then(|m| m.picture)
-                                    .filter(|u| u.starts_with("https://"));
+                                let profile_picture = profile.and_then(|m| m.picture);
 
                                 let fee_str = daemon.info.fee
-                                    .map(|f| format!("{:.1}% fee", f * 100.0))
+                                    .map(|f| format!("{:.2}% fee", f * 100.0))
                                     .unwrap_or_else(|| "Unknown fee".to_string());
-
                                 let currencies_str = if daemon.info.fiat_currencies_accepted.is_empty() {
-                                    "Unknown currencies".to_string()
+                                    "All currencies".to_string()
                                 } else {
                                     daemon.info.fiat_currencies_accepted.join(", ")
                                 };
-
                                 let bond_str = if daemon.info.bond_enabled {
-                                    let mut parts = vec!["Bond required".to_string()];
+                                    let mut parts = vec!["Bond".to_string()];
                                     if let Some(pct) = daemon.info.bond_amount_pct {
-                                        parts.push(format!("{:.1}%", pct));
+                                        parts.push(format!("{:.1}%", pct * 100.0));
                                     }
                                     if let Some(base) = daemon.info.bond_base_amount_sats {
-                                        parts.push(format!("+ {} sats", base));
+                                        parts.push(format!("(min {base} sats)"));
                                     }
                                     parts.join(" ")
                                 } else {
                                     "No bond".to_string()
                                 };
 
+                                let is_legacy_v1 = daemon.has_info_event && daemon.info.is_legacy_v1();
+                                let xsl_ready = daemon.info.fiat_currencies_accepted.is_empty()
+                                    || daemon
+                                        .info
+                                        .fiat_currencies_accepted
+                                        .iter()
+                                        .any(|c| nostrblue_mostro::scruple::is_scruple_currency(c));
                                 let order_count = daemon.order_count;
                                 let order_suffix = if order_count == 1 { "" } else { "s" };
+
+                                let card_cls = if is_legacy_v1 {
+                                    "rounded-2xl border border-border bg-muted/30 p-4 opacity-60"
+                                } else if is_active {
+                                    "rounded-2xl border-2 border-primary/50 bg-primary/5 p-4"
+                                } else if is_selected {
+                                    "rounded-2xl border-2 border-primary bg-primary/8 p-4 cursor-pointer transition"
+                                } else {
+                                    "rounded-2xl border border-border bg-card hover:border-primary/45 hover:bg-accent/30 p-4 cursor-pointer transition"
+                                };
 
                                 rsx! {
                                     div {
                                         key: "{pk}",
-                                        class: if is_active {
-                                            "bg-accent/30 border border-border rounded-lg p-4 opacity-70"
-                                        } else if is_selected {
-                                            "bg-accent border-2 border-blue-500 rounded-lg p-4 cursor-pointer transition"
-                                        } else {
-                                            "bg-accent/50 border border-border rounded-lg p-4 cursor-pointer hover:border-blue-400 transition"
-                                        },
+                                        class: "{card_cls}",
                                         onclick: {
                                             let pk = pk.clone();
                                             move |_| {
-                                                if !is_active {
+                                                if !is_active && !is_legacy_v1 {
                                                     selected_pubkey.set(Some(pk.clone()));
+                                                    confirm_force_switch.set(false);
                                                 }
                                             }
                                         },
-                                        div { class: "flex items-start justify-between gap-2",
+                                        div { class: "flex items-start justify-between gap-2.5",
                                             div { class: "flex items-start gap-3 flex-1 min-w-0",
-                                                // C4: avatar from kind-0 metadata (https-only,
-                                                // per Mobile's URL-sanitization pattern).
-                                                if let Some(ref url) = profile_picture {
-                                                    img {
-                                                        src: "{url}",
-                                                        alt: "{display_name}",
-                                                        class: "w-10 h-10 rounded-full object-cover shrink-0",
-                                                        // Don't let a broken image break the layout.
-                                                        onerror: move |_| {},
-                                                    }
-                                                } else {
-                                                    div { class: "w-10 h-10 rounded-full bg-muted flex items-center justify-center text-lg shrink-0",
-                                                        "🧌"
-                                                    }
+                                                UserAvatar {
+                                                    picture: profile_picture,
+                                                    name: display_name.clone(),
+                                                    class: "w-10 h-10 rounded-full shrink-0".to_string(),
+                                                    author_pubkey: Some(daemon.pubkey.clone()),
                                                 }
                                                 div { class: "flex-1 min-w-0",
-                                                    h4 { class: "font-semibold truncate", "{display_name}" }
+                                                    div { class: "flex items-center gap-1.5 min-w-0",
+                                                        h4 { class: "text-sm font-semibold text-foreground truncate", "{display_name}" }
+                                                        if !daemon.is_trusted {
+                                                            WotAuthorCue { author_pubkey: daemon.pubkey.clone() }
+                                                        }
+                                                    }
                                                     p {
-                                                        class: "text-xs text-muted-foreground truncate font-mono",
+                                                        class: "text-[11px] text-muted-foreground truncate font-mono",
                                                         title: "{daemon.pubkey}",
-                                                        "{daemon.pubkey}"
+                                                        "{truncate_pubkey(&daemon.pubkey)}"
                                                     }
                                                 }
                                             }
-                                            div { class: "flex items-center gap-2 shrink-0 flex-wrap justify-end",
-                                                if daemon.is_trusted {
-                                                    span { class: "px-2 py-0.5 text-xs bg-green-500/20 text-green-600 dark:text-green-400 rounded",
-                                                        "Trusted"
-                                                    }
-                                                }
+                                            div { class: "flex items-center gap-1.5 shrink-0 flex-wrap justify-end",
                                                 if is_active {
-                                                    span { class: "px-2 py-0.5 text-xs bg-blue-500/20 text-blue-600 dark:text-blue-400 rounded",
+                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold bg-primary/15 text-primary rounded-full",
+                                                        CheckCircleIcon { class: "w-3 h-3".to_string() }
                                                         "Active"
                                                     }
                                                 }
+                                                if daemon.is_trusted {
+                                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 rounded-full",
+                                                        ShieldIcon { class: "w-3 h-3".to_string() }
+                                                        "Trusted"
+                                                    }
+                                                }
+                                                if xsl_ready {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-teal-500/15 text-teal-700 dark:text-teal-300 rounded-full font-medium",
+                                                        "XSL Ready"
+                                                    }
+                                                }
+                                                crate::components::mostro::daemon_health_badge::DaemonHealthBadge {
+                                                    daemon_pubkey: daemon.pubkey.clone(),
+                                                }
                                                 if let Some(ver) = &daemon.info.mostro_version {
-                                                    span { class: "px-2 py-0.5 text-xs bg-muted text-muted-foreground rounded",
+                                                    span { class: "px-2 py-0.5 text-[11px] font-mono bg-muted text-muted-foreground rounded-full",
                                                         "v{ver}"
                                                     }
                                                 }
-                                                // Phase 2e: protocol-version badge. `1` = gift-wrap
-                                                // (default), `2` = NIP-44 direct. Surfacing the
-                                                // transport lets users see which daemons are v2-capable.
-                                                if daemon.info.protocol_version >= 2 {
-                                                    span { class: "px-2 py-0.5 text-xs bg-purple-500/20 text-purple-600 dark:text-purple-400 rounded",
+                                                if daemon.info.maintenance_mode {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300 rounded-full font-medium",
+                                                        "Maintenance"
+                                                    }
+                                                }
+                                                if let Some(ref escrow) = daemon.info.escrow_mode {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-muted text-foreground rounded-full capitalize",
+                                                        "{escrow}"
+                                                    }
+                                                }
+                                                for net in daemon.info.lnd_networks.iter().filter(|n| !n.eq_ignore_ascii_case("mainnet")) {
+                                                    span {
+                                                        key: "{net}",
+                                                        class: "px-2 py-0.5 text-[11px] bg-amber-500/15 text-amber-700 dark:text-amber-300 rounded-full",
+                                                        "{net}"
+                                                    }
+                                                }
+                                                if is_legacy_v1 {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-destructive/15 text-destructive rounded-full font-medium",
+                                                        "v1 (Unsupported)"
+                                                    }
+                                                } else if daemon.has_info_event && daemon.info.protocol_version >= 2 {
+                                                    span { class: "px-2 py-0.5 text-[11px] bg-purple-500/15 text-purple-700 dark:text-purple-300 rounded-full",
                                                         "v2 · NIP-44"
                                                     }
                                                 }
                                             }
                                         }
-                                        div { class: "flex flex-wrap gap-x-4 gap-y-1 mt-2 text-xs text-muted-foreground",
-                                            span { "{fee_str}" }
-                                            span { "{currencies_str}" }
+                                        div { class: "flex flex-wrap gap-x-4 gap-y-1 mt-2.5 text-xs text-muted-foreground",
+                                            span { class: "font-mono tabular-nums", "{fee_str}" }
+                                            span { class: "truncate max-w-[260px]", "{currencies_str}" }
                                             span { "{bond_str}" }
                                         }
                                         if let (Some(min), Some(max)) = (daemon.info.min_order_amount, daemon.info.max_order_amount) {
-                                            div { class: "text-xs text-muted-foreground mt-1",
-                                                "Orders: {min} - {max} sats"
+                                            div { class: "text-[11px] text-muted-foreground mt-1 font-mono tabular-nums",
+                                                "Range: {crate::utils::format::format_sats_with_separator(min)} – {crate::utils::format::format_sats_with_separator(max)} sats"
                                             }
                                         }
-                                        div { class: "flex items-center justify-between mt-2 pt-2 border-t border-border/50",
-                                            span { class: "text-xs text-muted-foreground",
-                                                "{order_count} pending order{order_suffix}"
+                                        div { class: "flex items-center justify-between mt-2.5 pt-2 border-t border-border/50 text-xs text-muted-foreground",
+                                            span { class: "tabular-nums font-medium text-foreground/80",
+                                                "{order_count} open order{order_suffix}"
                                             }
                                             if let Some(alias) = &daemon.info.lnd_node_alias {
                                                 span {
-                                                    class: "text-xs text-muted-foreground",
+                                                    class: "text-[11px] truncate max-w-[200px]",
                                                     title: "{alias}",
                                                     "LND: {alias}"
                                                 }
@@ -270,26 +654,32 @@ pub fn DaemonDiscoveryModal(
                     }
                 }
             }
-            div { class: "px-6 py-4 border-t border-border flex gap-3 shrink-0",
+
+            // Footer
+            div { class: "px-5 py-3.5 border-t border-border flex gap-2.5 shrink-0 bg-background/95",
                 button {
-                    class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
+                    r#type: "button",
+                    class: "flex-1 px-4 py-2.5 rounded-xl border border-border bg-card hover:bg-accent text-sm font-medium transition cursor-pointer",
                     disabled: *is_switching.read(),
                     onclick: move |_| on_close.call(()),
-                    "Cancel"
+                    "Close"
                 }
                 if let Some(pk) = selected_pubkey.read().clone() {
-                    button {
-                        class: if *is_switching.read() {
-                            "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed"
-                        } else {
-                            "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition"
-                        },
-                        disabled: *is_switching.read(),
-                        onclick: move |_| on_switch(pk.clone()),
-                        if *is_switching.read() {
-                            "Switching..."
-                        } else {
-                            "Switch to this Daemon"
+                    if *confirm_force_switch.read() {
+                        button {
+                            r#type: "button",
+                            class: "flex-1 px-4 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold rounded-xl transition cursor-pointer disabled:opacity-50",
+                            disabled: *is_switching.read(),
+                            onclick: move |_| on_switch(pk.clone(), true),
+                            if *is_switching.read() { "Switching…" } else { "Switch Anyway" }
+                        }
+                    } else {
+                        button {
+                            r#type: "button",
+                            class: "flex-1 px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground text-sm font-semibold rounded-xl transition cursor-pointer disabled:opacity-50",
+                            disabled: *is_switching.read(),
+                            onclick: move |_| on_switch(pk.clone(), false),
+                            if *is_switching.read() { "Switching…" } else { "Switch to Daemon" }
                         }
                     }
                 }

@@ -201,6 +201,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let mut error_msg = use_signal(|| None::<String>);
     let mut invoice = use_signal(|| None::<String>);
     let mut split_invoices = use_signal(Vec::<(String, u64, String)>::new);
+    // Optional per-zap wallet override (`None` = use user's enabled rails in priority order).
+    let mut selected_wallet_override = use_signal(|| None::<String>);
     let webln_available = lightning::webln_available();
     let toast = consume_toast();
     #[cfg(feature = "cashu")]
@@ -606,12 +608,131 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 loading.set(false);
                 return;
             }
-            let payment_preference = settings_store::SETTINGS
-                .read()
-                .payment_method_preference
-                .clone();
+            let chosen_override = selected_wallet_override.read().clone();
+            let settings_snap = settings_store::SETTINGS.read().clone();
+            #[cfg_attr(not(feature = "cashu"), allow(unused_variables))]
+            let ordered_rails = settings_snap
+                .payments
+                .effective_ordered_rails(&settings_snap);
+            let payment_preference = settings_snap.payment_method_preference.clone();
             let nwc_available = nwc_store::is_connected();
-            match payment_preference.as_str() {
+
+            // Explicit per-zap wallet selection from inline multi-rail pills.
+            if let Some(ref forced_rail) = chosen_override {
+                use nostrblue_protocol::wallet_keys::rail_ids;
+                match forced_rail.as_str() {
+                    rail_ids::EXTERNAL_QR => {
+                        invoice.set(Some(inv_clone.clone()));
+                        loading.set(false);
+                        return;
+                    }
+                    rail_ids::NWC if nwc_available => {
+                        match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
+                            Ok(true) => {
+                                notify_success();
+                                return;
+                            }
+                            Ok(false) => {
+                                invoice.set(Some(inv));
+                                loading.set(false);
+                                return;
+                            }
+                            Err(e) => {
+                                error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    rail_ids::WEBLN if webln_available => {
+                        match lightning::pay_webln(&inv_clone).await {
+                            Ok(()) => {
+                                loading.set(false);
+                                zap_sent(&toast_api, "WebLN");
+                                notify_success();
+                                return;
+                            }
+                            Err(e) => {
+                                error_msg.set(Some(format!("WebLN payment failed: {e}")));
+                                invoice.set(Some(inv));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    #[cfg(feature = "cashu")]
+                    rail_ids::CASHU_LIGHTNING => {
+                        let target = crate::services::payments::coordinator::PaymentTarget {
+                            amount_sats: amount,
+                            bolt11: Some(inv_clone.clone()),
+                            ..Default::default()
+                        };
+                        match crate::services::payments::coordinator::pay_via_rail(
+                            rail_ids::CASHU_LIGHTNING,
+                            &target,
+                            None,
+                        )
+                        .await
+                        {
+                            crate::services::payments::coordinator::CoordinatorPayOutcome::Paid { .. } => {
+                                loading.set(false);
+                                zap_sent(&toast_api, "Cashu Lightning");
+                                notify_success();
+                                return;
+                            }
+                            crate::services::payments::coordinator::CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                error_msg.set(Some(reason));
+                                loading.set(false);
+                                return;
+                            }
+                            crate::services::payments::coordinator::CoordinatorPayOutcome::Failed { reason, .. } => {
+                                error_msg.set(Some(reason));
+                                invoice.set(Some(inv));
+                                loading.set(false);
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // If Cashu Lightning melt is top priority in user's multi-rail settings (and no direct nutzap ran)
+            #[cfg(feature = "cashu")]
+            if chosen_override.is_none()
+                && ordered_rails.first().map(String::as_str)
+                    == Some(nostrblue_protocol::wallet_keys::rail_ids::CASHU_LIGHTNING)
+                && crate::services::payments::coordinator::pick_cashu_mint(amount, &[])
+                    .is_some_and(|(_, bal)| bal >= amount)
+            {
+                let target = crate::services::payments::coordinator::PaymentTarget {
+                    amount_sats: amount,
+                    bolt11: Some(inv_clone.clone()),
+                    ..Default::default()
+                };
+                if let crate::services::payments::coordinator::CoordinatorPayOutcome::Paid { .. } =
+                    crate::services::payments::coordinator::pay_via_rail(
+                        nostrblue_protocol::wallet_keys::rail_ids::CASHU_LIGHTNING,
+                        &target,
+                        None,
+                    )
+                    .await
+                {
+                    loading.set(false);
+                    zap_sent(&toast_api, "Cashu Lightning");
+                    notify_success();
+                    return;
+                }
+            }
+
+            let effective_pref = if chosen_override.as_deref()
+                == Some(nostrblue_protocol::wallet_keys::rail_ids::CASHU_DIRECT)
+            {
+                "cashu_first"
+            } else {
+                payment_preference.as_str()
+            };
+            match effective_pref {
                 #[cfg(feature = "cashu")]
                 "cashu_first" if !lightning_only => {
                     // DIP-03 private/anonymous zaps can't ride nutzaps (kind 7374
@@ -1076,6 +1197,74 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     ZapVisibilitySelector {
                         visibility: zap_visibility,
                         recipient: props.recipient_name.clone(),
+                    }
+                    // Multi-rail inline wallet switcher (never locked to a single wallet)
+                    {
+                        use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids};
+                        let settings_snap = settings_store::SETTINGS.read().clone();
+                        let active_rails: Vec<String> = settings_snap
+                            .payments
+                            .effective_ordered_rails(&settings_snap)
+                            .into_iter()
+                            .filter(|r| {
+                                !matches!(r.as_str(), rail_ids::NIP_A3_PAYTO | rail_ids::PAY_LATER)
+                                    && (r != rail_ids::WEBLN || webln_available)
+                            })
+                            .collect();
+                        if !active_rails.is_empty() {
+                            rsx! {
+                                div { class: "space-y-1.5",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        span { class: "text-xs font-medium text-muted-foreground", "Pay with wallet" }
+                                        Link {
+                                            to: crate::routes::Route::SettingsPayments {},
+                                            onclick: move |_| props.on_close.call(()),
+                                            class: "text-xs text-primary hover:underline",
+                                            "Manage wallets"
+                                        }
+                                    }
+                                    div { class: "flex flex-wrap gap-1.5",
+                                        button {
+                                            r#type: "button",
+                                            class: if selected_wallet_override.read().is_none() {
+                                                "px-2.5 py-1 rounded-full text-xs font-medium bg-primary text-primary-foreground"
+                                            } else {
+                                                "px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-accent"
+                                            },
+                                            onclick: move |_| selected_wallet_override.set(None),
+                                            "Auto"
+                                        }
+                                        for rail_id in active_rails.iter() {
+                                            {
+                                                let rid = rail_id.clone();
+                                                let selected = selected_wallet_override
+                                                    .read()
+                                                    .as_deref()
+                                                    == Some(rail_id.as_str());
+                                                let label = find_rail_spec(rail_id)
+                                                    .map(|s| s.short_label)
+                                                    .unwrap_or(rail_id.as_str());
+                                                rsx! {
+                                                    button {
+                                                        key: "zap-rail-{rail_id}",
+                                                        r#type: "button",
+                                                        class: if selected {
+                                                            "px-2.5 py-1 rounded-full text-xs font-medium bg-primary text-primary-foreground"
+                                                        } else {
+                                                            "px-2.5 py-1 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground hover:bg-accent"
+                                                        },
+                                                        onclick: move |_| selected_wallet_override.set(Some(rid.clone())),
+                                                        "{label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            rsx! {}
+                        }
                     }
                     div { class: "space-y-2",
                         label { class: "block text-sm font-medium",

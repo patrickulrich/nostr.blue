@@ -133,13 +133,3 @@ pub async fn publish_note_tracked(
     log::info!("Note queued: {}", result.event_id);
     Ok(result)
 }
-/// Publish a text note (kind 1 event)
-/// For relay feedback, use publish_note_tracked instead
-pub async fn publish_note(
-    content: String,
-    tags: Vec<Vec<String>>,
-) -> std::result::Result<String, String> {
-    publish_note_tracked(content, tags, None, false)
-        .await
-        .map(|result| result.event_id)
-}

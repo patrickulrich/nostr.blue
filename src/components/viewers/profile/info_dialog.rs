@@ -183,6 +183,7 @@ pub(crate) fn ProfileDmDialog(
             open,
             dismissible: !*dm_sending.read(),
             on_close: Some(EventHandler::new(move |_| {
+                open.set(false);
                 dm_message.set(String::new());
                 dm_error.set(None);
             })),

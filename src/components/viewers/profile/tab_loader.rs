@@ -1,38 +1,68 @@
 use crate::components::viewers::profile::loader::{
-    build_tab_filter, load_likes_relays, load_tab_events, load_tab_events_db,
+    build_tab_filter, load_likes_relays, load_mutual_interactions_relays, load_profile_packs_and_lists,
+    load_profile_relays, load_tab_events, load_tab_events_db, merge_likes_preserving_order,
     prefetch_author_metadata, process_tab_events,
 };
-use crate::components::viewers::profile::types::{dedupe_articles_by_address, TabData};
+use crate::components::viewers::profile::types::{
+    dedupe_articles_by_address, ProfilePacksData, ProfileRelaysData, TabData,
+};
 use crate::components::viewers::profile::{MediaSubTab, ProfileTab};
 use crate::components::viewers::profile_viewer::spawn_profile_repost_hydration;
 use crate::hooks::use_stale_guard::StaleGuard;
-use crate::stores::{nostr_client, profiles};
+use crate::platform::timestamp::now_secs;
+use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::article_meta::get_published_at;
 use crate::utils::pagination::{clamped_cursor, is_likely_future, merge_page_events};
 use crate::utils::repost::expand_events_for_prefetch;
-use chrono::Utc;
 use dioxus::prelude::*;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
+
+fn extract_nip30_emojis_from_event(event: &NostrEvent) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for tag in event.tags.iter() {
+        let s = tag.as_slice();
+        if s.first().map(|v| v.as_str()) == Some("emoji")
+            && let (Some(shortcode), Some(url)) = (s.get(1), s.get(2))
+            && crate::utils::custom_emoji::is_valid_shortcode(shortcode)
+            && crate::utils::validation::is_valid_http_url(url)
+        {
+            map.insert(shortcode.clone(), url.clone());
+        }
+    }
+    map
+}
+
+async fn load_profile_emoji_map_from_db(
+    client: &Client,
+    public_key: PublicKey,
+) -> HashMap<String, String> {
+    let filter = Filter::new()
+        .author(public_key)
+        .kind(Kind::Metadata)
+        .limit(1);
+    if let Ok(events) = client.database().query(filter).await
+        && let Some(ev) = events
+            .into_iter()
+            .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
+        return extract_nip30_emojis_from_event(&ev);
+    }
+    HashMap::new()
+}
 
 /// Race the indexer fast path against the outbox (author write relays) for a
 /// profile's kind 0. First `Ok(Some)` wins; if the winner returns `None`/`Err`
-/// the remaining future is awaited as a fallback. Returns the metadata
-/// together with the source event's `created_at` for strictly-newer
-/// replacement decisions (kind 0 is replaceable; arrival order is not
-/// freshness).
+/// the remaining future is awaited as a fallback.
 pub(crate) async fn race_profile_metadata(
     hex_pubkey: &str,
 ) -> std::result::Result<Option<(nostr::nips::nip01::Metadata, u64)>, String> {
     use futures::future::{select, Either};
     use futures::pin_mut;
     let indexer_fut = async {
-        // Cold start: the indexers may still be handshaking. Wait (bounded)
-        // so the fast path isn't forfeited to the "no indexer connected yet"
-        // error — the outbox leg keeps racing in parallel, so this gate
-        // never delays a profile the outbox can find first (issue #374).
         if let Some(client) = nostr_client::get_client() {
             let _ = crate::stores::relay::nip65::wait_for_indexer_connected(
                 &client,
@@ -61,6 +91,7 @@ pub(crate) fn spawn_profile_metadata_load(
     pubkey_str: String,
     request_id: StaleGuard,
     mut profile_data: Signal<Option<nostr::nips::nip01::Metadata>>,
+    mut profile_emojis: Signal<HashMap<String, String>>,
     mut loading: Signal<bool>,
     mut error: Signal<Option<String>>,
     mut metadata_error: Signal<Option<String>>,
@@ -95,60 +126,58 @@ pub(crate) fn spawn_profile_metadata_load(
         }
         let hex_pubkey = public_key.to_hex();
 
-        // Tier 1: LRU cache — serve immediately (stale-while-
-        // revalidate). When the underlying kind-0 event is older
-        // than 24h, race indexers/outbox in the background and
-        // replace only on a strictly-newer result.
+        // Tier 1: LRU cache — serve immediately (stale-while-revalidate).
         if let Some(cached) = profiles::get_cached_profile(&hex_pubkey) {
             if rid.current() != current_id {
                 return;
             }
-            log::debug!("Loaded profile metadata from LRU cache");
             let displayed_created_at = cached
                 .event_created_at
                 .unwrap_or_else(|| cached.fetched_at.timestamp().max(0) as u64);
             let stale = cached.needs_revalidation();
-            if stale {
-                log::info!(
-                    "Profile {} cache stale (kind-0 created_at {}); revalidating in background",
-                    hex_pubkey,
-                    displayed_created_at
-                );
-            }
             profile_data.set(Some(profiles::profile_to_metadata(&cached)));
             loading.set(false);
+
+            // Hydrate NIP-30 bio custom emojis from DB in the background.
+            let client_emoji = client.clone();
+            spawn(async move {
+                let emojis = load_profile_emoji_map_from_db(&client_emoji, public_key).await;
+                if rid.current() == current_id && !emojis.is_empty() {
+                    profile_emojis.set(emojis);
+                }
+            });
+
             let hex_bg = hex_pubkey.clone();
-            let rid_bg = rid;
-            let cid_bg = current_id;
             spawn(async move {
                 let write_relays = crate::stores::relay::coverage::resolve_user_relays(
                     &hex_bg,
                     crate::stores::relay::coverage::RelayPurpose::Write,
                 )
                 .await;
-                if rid_bg.current() == cid_bg && !write_relays.is_empty() {
+                let write_relays = crate::stores::relay::coverage::append_supplementary_hints(
+                    &hex_bg,
+                    write_relays,
+                );
+                if rid.current() == current_id && !write_relays.is_empty() {
                     user_write_relays.set(write_relays);
                 }
             });
             if stale {
                 let hex_rv = hex_pubkey.clone();
-                let rid_rv = rid;
-                let cid_rv = current_id;
                 let mut profile_data_rv = profile_data;
+                let client_rv = client.clone();
                 spawn(async move {
                     match race_profile_metadata(&hex_rv).await {
                         Ok(Some((metadata, created_at)))
-                            if created_at > displayed_created_at
-                                && rid_rv.current() == cid_rv =>
+                            if created_at > displayed_created_at && rid.current() == current_id =>
                         {
-                            log::info!(
-                                "Profile {} revalidated: newer kind 0 (created_at {} > {})",
-                                hex_rv,
-                                created_at,
-                                displayed_created_at
-                            );
                             profiles::cache_profile(&hex_rv, &metadata, Some(created_at));
                             profile_data_rv.set(Some(metadata));
+                            let emojis =
+                                load_profile_emoji_map_from_db(&client_rv, public_key).await;
+                            if rid.current() == current_id && !emojis.is_empty() {
+                                profile_emojis.set(emojis);
+                            }
                         }
                         Ok(_) => {
                             profiles::mark_profile_revalidated(&hex_rv);
@@ -160,9 +189,7 @@ pub(crate) fn spawn_profile_metadata_load(
             return;
         }
 
-        // Tier 2: SDK database. Query the raw kind-0 event (not
-        // `database().metadata()`) so the event's `created_at` is
-        // available for freshness decisions.
+        // Tier 2: SDK database.
         let db_filter = Filter::new()
             .author(public_key)
             .kind(Kind::Metadata)
@@ -171,71 +198,61 @@ pub(crate) fn spawn_profile_metadata_load(
             if rid.current() != current_id {
                 return;
             }
-            if let Some(event) = db_events.into_iter().next() {
-                log::info!(
-                    "Profile {} tier-2 DB hit: kind-0 event {} created_at {}",
-                    hex_pubkey,
-                    event.id,
-                    event.created_at
-                );
-                if let Ok(metadata) = nostr_client::parse_metadata_content(&event) {
-                    let event_created_at = event.created_at.as_secs();
-                    let stale = (Utc::now().timestamp() - event_created_at as i64).max(0)
-                        >= crate::stores::profiles::CACHE_TTL_SECONDS;
-                    profiles::cache_profile(&hex_pubkey, &metadata, Some(event_created_at));
-                    profile_data.set(Some(metadata));
-                    loading.set(false);
-                    let hex_bg = hex_pubkey.clone();
-                    let rid_bg = rid;
-                    let cid_bg = current_id;
+            if let Some(event) = db_events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+                && let Ok(metadata) = nostr_client::parse_metadata_content(&event)
+            {
+                let emojis = extract_nip30_emojis_from_event(&event);
+                if !emojis.is_empty() {
+                    profile_emojis.set(emojis);
+                }
+                let event_created_at = event.created_at.as_secs();
+                let stale = now_secs().saturating_sub(event_created_at)
+                    >= crate::stores::profiles::CACHE_TTL_SECONDS as u64;
+                profiles::cache_profile(&hex_pubkey, &metadata, Some(event_created_at));
+                profile_data.set(Some(metadata));
+                loading.set(false);
+                let hex_bg = hex_pubkey.clone();
+                spawn(async move {
+                    let write_relays = crate::stores::relay::coverage::resolve_user_relays(
+                        &hex_bg,
+                        crate::stores::relay::coverage::RelayPurpose::Write,
+                    )
+                    .await;
+                    let write_relays = crate::stores::relay::coverage::append_supplementary_hints(
+                        &hex_bg,
+                        write_relays,
+                    );
+                    if rid.current() == current_id && !write_relays.is_empty() {
+                        user_write_relays.set(write_relays);
+                    }
+                });
+                if stale {
+                    let hex_rv = hex_pubkey.clone();
+                    let mut profile_data_rv = profile_data;
+                    let client_rv = client.clone();
                     spawn(async move {
-                        let write_relays = crate::stores::relay::coverage::resolve_user_relays(
-                            &hex_bg,
-                            crate::stores::relay::coverage::RelayPurpose::Write,
-                        )
-                        .await;
-                        if rid_bg.current() == cid_bg && !write_relays.is_empty() {
-                            user_write_relays.set(write_relays);
+                        match race_profile_metadata(&hex_rv).await {
+                            Ok(Some((metadata, created_at)))
+                                if created_at > event_created_at && rid.current() == current_id =>
+                            {
+                                profiles::cache_profile(&hex_rv, &metadata, Some(created_at));
+                                profile_data_rv.set(Some(metadata));
+                                let emojis =
+                                    load_profile_emoji_map_from_db(&client_rv, public_key).await;
+                                if rid.current() == current_id && !emojis.is_empty() {
+                                    profile_emojis.set(emojis);
+                                }
+                            }
+                            Ok(_) => {
+                                profiles::mark_profile_revalidated(&hex_rv);
+                            }
+                            Err(_) => {}
                         }
                     });
-                    if stale {
-                        log::info!(
-                            "Profile {} DB kind 0 stale (created_at {}); revalidating in background",
-                            hex_pubkey,
-                            event_created_at
-                        );
-                        let hex_rv = hex_pubkey.clone();
-                        let rid_rv = rid;
-                        let cid_rv = current_id;
-                        let mut profile_data_rv = profile_data;
-                        spawn(async move {
-                            match race_profile_metadata(&hex_rv).await {
-                                Ok(Some((metadata, created_at)))
-                                    if created_at > event_created_at
-                                        && rid_rv.current() == cid_rv =>
-                                {
-                                    log::info!(
-                                        "Profile {} revalidated: newer kind 0 (created_at {} > {})",
-                                        hex_rv,
-                                        created_at,
-                                        event_created_at
-                                    );
-                                    profiles::cache_profile(
-                                        &hex_rv,
-                                        &metadata,
-                                        Some(created_at),
-                                    );
-                                    profile_data_rv.set(Some(metadata));
-                                }
-                                Ok(_) => {
-                                    profiles::mark_profile_revalidated(&hex_rv);
-                                }
-                                Err(_) => {}
-                            }
-                        });
-                    }
-                    return;
                 }
+                return;
             }
         }
 
@@ -243,20 +260,21 @@ pub(crate) fn spawn_profile_metadata_load(
             return;
         }
 
-        // Resolve write relays in the background (non-blocking) so the
-        // metadata race isn't gated on a 5s kind-10002 network fetch.
+        // Resolve write relays in the background (non-blocking) with supplementary hints.
         {
             let hex_bg = hex_pubkey.clone();
             let mut uwr = user_write_relays;
-            let rid_bg = rid;
-            let cid_bg = current_id;
             spawn(async move {
                 let write_relays = crate::stores::relay::coverage::resolve_user_relays(
                     &hex_bg,
                     crate::stores::relay::coverage::RelayPurpose::Write,
                 )
                 .await;
-                if rid_bg.current() == cid_bg && !write_relays.is_empty() {
+                let write_relays = crate::stores::relay::coverage::append_supplementary_hints(
+                    &hex_bg,
+                    write_relays,
+                );
+                if rid.current() == current_id && !write_relays.is_empty() {
                     uwr.set(write_relays);
                 }
             });
@@ -270,12 +288,14 @@ pub(crate) fn spawn_profile_metadata_load(
         }
         match metadata_result {
             Ok(Some((metadata, created_at))) => {
-                log::debug!("Fetched profile metadata from race winner");
                 profiles::cache_profile(&hex_pubkey, &metadata, Some(created_at));
                 profile_data.set(Some(metadata));
+                let emojis = load_profile_emoji_map_from_db(&client, public_key).await;
+                if rid.current() == current_id && !emojis.is_empty() {
+                    profile_emojis.set(emojis);
+                }
             }
             Ok(None) => {
-                log::debug!("No metadata found from any source");
                 metadata_error.set(Some("No profile data found".to_string()));
                 profile_data.set(Some(nostr::nips::nip01::Metadata::new()));
             }
@@ -291,17 +311,74 @@ pub(crate) fn spawn_profile_metadata_load(
     });
 }
 
+fn set_has_more_if_active(
+    active_tab: Signal<ProfileTab>,
+    tab: &ProfileTab,
+    mut current_tab_has_more: Signal<bool>,
+    val: bool,
+) {
+    if *active_tab.peek() == *tab {
+        current_tab_has_more.set(val);
+    }
+}
+
+pub(crate) fn spawn_profile_relays_load(
+    pubkey_str: String,
+    request_id: StaleGuard,
+    mut relays_data: Signal<ProfileRelaysData>,
+) {
+    if relays_data.peek().loaded {
+        return;
+    }
+    let Some(public_key) = crate::utils::nips::nip19::parse_pubkey(&pubkey_str) else {
+        return;
+    };
+    let current_id = request_id.current();
+    spawn(async move {
+        let data = load_profile_relays(public_key).await;
+        if request_id.current() == current_id {
+            relays_data.set(data);
+        }
+    });
+}
+
+pub(crate) fn spawn_profile_packs_load(
+    pubkey_str: String,
+    request_id: StaleGuard,
+    mut packs_data: Signal<ProfilePacksData>,
+) {
+    if packs_data.peek().loaded {
+        return;
+    }
+    let Some(public_key) = crate::utils::nips::nip19::parse_pubkey(&pubkey_str) else {
+        return;
+    };
+    let current_id = request_id.current();
+    spawn(async move {
+        let data = load_profile_packs_and_lists(public_key).await;
+        if request_id.current() == current_id {
+            packs_data.set(data);
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_profile_tab_load(
     pubkey_str: String,
     tab: ProfileTab,
+    active_tab: Signal<ProfileTab>,
     request_id: StaleGuard,
     mut tab_data: Signal<HashMap<ProfileTab, TabData>>,
     mut loading_events: Signal<bool>,
-    mut current_tab_has_more: Signal<bool>,
+    current_tab_has_more: Signal<bool>,
     mut post_count: Signal<usize>,
-    user_write_relays: Signal<Vec<String>>,
+    mut user_write_relays: Signal<Vec<String>>,
 ) {
+    if matches!(tab, ProfileTab::Relays | ProfileTab::Packs) {
+        set_has_more_if_active(active_tab, &tab, current_tab_has_more, false);
+        loading_events.set(false);
+        return;
+    }
     let already_loaded = tab_data.read().get(&tab).map(|d| d.loaded).unwrap_or(false);
     if already_loaded {
         let has_more = tab_data
@@ -309,7 +386,7 @@ pub(crate) fn spawn_profile_tab_load(
             .get(&tab)
             .map(|d| d.has_more)
             .unwrap_or(true);
-        current_tab_has_more.set(has_more);
+        set_has_more_if_active(active_tab, &tab, current_tab_has_more, has_more);
         return;
     }
     loading_events.set(true);
@@ -332,33 +409,28 @@ pub(crate) fn spawn_profile_tab_load(
                     post_count.set(db_outcome.events.len());
                 }
                 if !db_outcome.events.is_empty() {
+                    let db_events_for_prefetch = expand_events_for_prefetch(&db_outcome.events);
+                    spawn_profile_repost_hydration(&db_outcome.events);
                     let mut data_map = tab_data.read().clone();
                     data_map.insert(
                         tab.clone(),
                         TabData {
-                            events: db_outcome.events.clone(),
+                            events: Rc::new(db_outcome.events),
+                            reaction_times: db_outcome.reaction_times,
                             oldest_timestamp: oldest_ts,
                             has_more,
                             loaded: true,
                         },
                     );
                     tab_data.set(data_map);
-                    current_tab_has_more.set(has_more);
+                    set_has_more_if_active(active_tab, &tab, current_tab_has_more, has_more);
                     loading_events.set(false);
-                    log::info!(
-                        "Phase 1 complete: showing {} events from DB instantly",
-                        db_outcome.events.len()
-                    );
-                    let db_events_for_metadata = expand_events_for_prefetch(&db_outcome.events);
                     spawn(async move {
                         crate::utils::profile_prefetch::prefetch_event_authors_with_relays(
-                            &db_events_for_metadata,
+                            &db_events_for_prefetch,
                         )
                         .await;
                     });
-                    spawn_profile_repost_hydration(&db_outcome.events);
-                } else {
-                    log::info!("Phase 1: DB returned 0 events, waiting for relay phase");
                 }
             }
             Err(e) => {
@@ -382,90 +454,206 @@ pub(crate) fn spawn_profile_tab_load(
                 loading_events.set(false);
                 return;
             }
-            let public_key_for_relay = match crate::utils::nips::nip19::parse_pubkey(&pubkey_for_relay) {
-                Some(pk) => pk,
-                None => {
-                    loading_events.set(false);
-                    return;
-                }
-            };
-            let known_relays = user_write_relays.read().clone();
+            let public_key_for_relay =
+                match crate::utils::nips::nip19::parse_pubkey(&pubkey_for_relay) {
+                    Some(pk) => pk,
+                    None => {
+                        loading_events.set(false);
+                        return;
+                    }
+                };
+            let hex_pk = public_key_for_relay.to_hex();
             if nostr_client::get_client().is_none() {
                 loading_events.set(false);
                 return;
             }
-            if matches!(
-                tab_for_relay,
-                ProfileTab::Media(MediaSubTab::Videos) | ProfileTab::Media(MediaSubTab::Verts)
-            )
-                && let Some(client) = nostr_client::get_client() {
-                    crate::stores::relay::ensure_video_relay_connected_bounded(
-                        &client,
-                        Duration::from_secs(5),
-                    )
-                    .await;
-                    if rid.current() != current_id {
-                        loading_events.set(false);
-                        return;
-                    }
-                }
-            let filter = build_tab_filter(public_key_for_relay, &tab_for_relay, None, 100);
 
-            if matches!(tab_for_relay, ProfileTab::Likes) {
-                match load_likes_relays(public_key_for_relay, None).await {
-                    Ok(relay_outcome) => {
-                        if rid.current() != current_id {
-                            loading_events.set(false);
-                            return;
-                        }
-                        let mut data_map = tab_data.read().clone();
-                        let existing_data = data_map
-                            .get(&tab_for_relay)
-                            .cloned()
-                            .unwrap_or_default();
-                        let existing_ids: std::collections::HashSet<_> =
-                            existing_data.events.iter().map(|e| e.id).collect();
-                        let new_events: Vec<_> = relay_outcome
-                            .events
-                            .into_iter()
-                            .filter(|e| !existing_ids.contains(&e.id))
-                            .collect();
-                        if !new_events.is_empty() {
-                            let mut merged = existing_data.events;
-                            merged.extend(new_events.clone());
+            // Mutual interactions tab: 2-way merge between viewer & profile.
+            if matches!(tab_for_relay, ProfileTab::Mutual) {
+                let viewer_pk = auth_store::get_pubkey()
+                    .and_then(|s| crate::utils::nips::nip19::parse_pubkey(&s));
+                let mut data_map = tab_data.read().clone();
+                let existing = data_map
+                    .get(&tab_for_relay)
+                    .cloned()
+                    .unwrap_or_default();
+                match viewer_pk {
+                    Some(vpk) => match load_mutual_interactions_relays(vpk, public_key_for_relay, None).await {
+                        Ok(outcome) => {
+                            if rid.current() != current_id {
+                                loading_events.set(false);
+                                return;
+                            }
+                            let (mut merged, _) =
+                                merge_page_events(existing.events.to_vec(), outcome.events.clone());
                             merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                            let cursor = merged
+                                .last()
+                                .map(|e| e.created_at.as_secs().saturating_sub(1))
+                                .or(outcome.oldest_cursor);
+                            let has_more = outcome.reached_end.map(|end| !end).unwrap_or(false)
+                                && cursor.is_some();
+                            let prefetch_evs = expand_events_for_prefetch(&merged);
                             data_map.insert(
                                 tab_for_relay.clone(),
                                 TabData {
-                                    events: merged,
-                                    oldest_timestamp: None,
-                                    has_more: false,
+                                    events: Rc::new(merged),
+                                    reaction_times: HashMap::new(),
+                                    oldest_timestamp: cursor,
+                                    has_more,
                                     loaded: true,
                                 },
                             );
                             tab_data.set(data_map);
+                            set_has_more_if_active(
+                                active_tab,
+                                &tab_for_relay,
+                                current_tab_has_more,
+                                has_more,
+                            );
+                            if !prefetch_evs.is_empty() {
+                                spawn(async move {
+                                    prefetch_author_metadata(&prefetch_evs).await;
+                                });
+                            }
                         }
+                        Err(e) => {
+                            log::warn!("Mutual interactions relay phase failed: {}", e);
+                            if rid.current() == current_id {
+                                data_map.insert(
+                                    tab_for_relay.clone(),
+                                    TabData {
+                                        events: existing.events,
+                                        reaction_times: HashMap::new(),
+                                        oldest_timestamp: existing.oldest_timestamp,
+                                        has_more: false,
+                                        loaded: true,
+                                    },
+                                );
+                                tab_data.set(data_map);
+                                set_has_more_if_active(
+                                    active_tab,
+                                    &tab_for_relay,
+                                    current_tab_has_more,
+                                    false,
+                                );
+                            }
+                        }
+                    },
+                    None => {
+                        data_map.insert(
+                            tab_for_relay.clone(),
+                            TabData {
+                                events: Rc::new(Vec::new()),
+                                reaction_times: HashMap::new(),
+                                oldest_timestamp: None,
+                                has_more: false,
+                                loaded: true,
+                            },
+                        );
+                        tab_data.set(data_map);
+                        set_has_more_if_active(
+                            active_tab,
+                            &tab_for_relay,
+                            current_tab_has_more,
+                            false,
+                        );
                     }
-                    Err(e) => log::warn!("Likes relay phase failed: {}", e),
                 }
                 if rid.current() == current_id {
                     loading_events.set(false);
                 }
                 return;
             }
+
+            if matches!(tab_for_relay, ProfileTab::Likes) {
+                let mut data_map = tab_data.read().clone();
+                let existing_data = data_map
+                    .get(&tab_for_relay)
+                    .cloned()
+                    .unwrap_or_default();
+                match load_likes_relays(public_key_for_relay, None).await {
+                    Ok(relay_outcome) => {
+                        if rid.current() != current_id {
+                            loading_events.set(false);
+                            return;
+                        }
+                        let (merged, reaction_times, _) = merge_likes_preserving_order(
+                            &existing_data.events,
+                            &existing_data.reaction_times,
+                            relay_outcome.events,
+                            relay_outcome.reaction_times,
+                        );
+                        let has_more =
+                            relay_outcome.relay_count >= 50 && relay_outcome.oldest_cursor.is_some();
+                        let prefetch_evs = expand_events_for_prefetch(&merged);
+                        data_map.insert(
+                            tab_for_relay.clone(),
+                            TabData {
+                                events: Rc::new(merged),
+                                reaction_times,
+                                oldest_timestamp: relay_outcome
+                                    .oldest_cursor
+                                    .or(existing_data.oldest_timestamp),
+                                has_more,
+                                loaded: true,
+                            },
+                        );
+                        tab_data.set(data_map);
+                        set_has_more_if_active(
+                            active_tab,
+                            &tab_for_relay,
+                            current_tab_has_more,
+                            has_more,
+                        );
+                        if !prefetch_evs.is_empty() {
+                            spawn(async move {
+                                prefetch_author_metadata(&prefetch_evs).await;
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Likes relay phase failed: {}", e);
+                        if rid.current() == current_id {
+                            data_map.insert(
+                                tab_for_relay.clone(),
+                                TabData {
+                                    events: existing_data.events,
+                                    reaction_times: existing_data.reaction_times,
+                                    oldest_timestamp: existing_data.oldest_timestamp,
+                                    has_more: false,
+                                    loaded: true,
+                                },
+                            );
+                            tab_data.set(data_map);
+                            set_has_more_if_active(
+                                active_tab,
+                                &tab_for_relay,
+                                current_tab_has_more,
+                                false,
+                            );
+                        }
+                    }
+                }
+                if rid.current() == current_id {
+                    loading_events.set(false);
+                }
+                return;
+            }
+
             if matches!(tab_for_relay, ProfileTab::Zaps(_)) {
-                match load_tab_events(&pubkey_for_relay, &tab_for_relay, None).await {
+                let mut data_map = tab_data.read().clone();
+                let existing = data_map
+                    .get(&tab_for_relay)
+                    .cloned()
+                    .unwrap_or_default();
+                match load_tab_events(&hex_pk, &tab_for_relay, None).await {
                     Ok(outcome) => {
                         if rid.current() != current_id {
                             loading_events.set(false);
                             return;
                         }
-                        let mut data_map = tab_data.read().clone();
-                        let existing = data_map
-                            .get(&tab_for_relay)
-                            .cloned()
-                            .unwrap_or_default();
-                        let existing_ids: std::collections::HashSet<_> =
+                        let existing_ids: HashSet<_> =
                             existing.events.iter().map(|e| e.id).collect();
                         let new_events: Vec<_> = outcome
                             .events
@@ -473,36 +661,80 @@ pub(crate) fn spawn_profile_tab_load(
                             .filter(|e| !existing_ids.contains(&e.id))
                             .collect();
                         if !new_events.is_empty() {
-                            let mut merged = existing.events;
+                            let mut merged = existing.events.to_vec();
                             merged.extend(new_events);
                             merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
-                            let zaps_cursor = merged.iter().map(|e| e.created_at.as_secs()).min();
+                            let zaps_cursor = merged
+                                .iter()
+                                .map(|e| e.created_at.as_secs())
+                                .min()
+                                .map(|ts| ts.saturating_sub(1));
+                            let has_more = outcome.relay_count >= 50 && zaps_cursor.is_some();
+                            let prefetch_evs = expand_events_for_prefetch(&merged);
                             data_map.insert(
                                 tab_for_relay.clone(),
                                 TabData {
-                                    events: merged,
+                                    events: Rc::new(merged),
+                                    reaction_times: HashMap::new(),
                                     oldest_timestamp: zaps_cursor,
-                                    has_more: true,
+                                    has_more,
                                     loaded: true,
                                 },
                             );
                             tab_data.set(data_map);
-                            current_tab_has_more.set(true);
+                            set_has_more_if_active(
+                                active_tab,
+                                &tab_for_relay,
+                                current_tab_has_more,
+                                has_more,
+                            );
+                            if !prefetch_evs.is_empty() {
+                                spawn(async move {
+                                    prefetch_author_metadata(&prefetch_evs).await;
+                                });
+                            }
                         } else {
                             data_map.insert(
                                 tab_for_relay.clone(),
                                 TabData {
                                     events: existing.events,
+                                    reaction_times: HashMap::new(),
                                     oldest_timestamp: existing.oldest_timestamp,
                                     has_more: false,
                                     loaded: true,
                                 },
                             );
                             tab_data.set(data_map);
-                            current_tab_has_more.set(false);
+                            set_has_more_if_active(
+                                active_tab,
+                                &tab_for_relay,
+                                current_tab_has_more,
+                                false,
+                            );
                         }
                     }
-                    Err(e) => log::warn!("Zaps relay phase failed: {}", e),
+                    Err(e) => {
+                        log::warn!("Zaps relay phase failed: {}", e);
+                        if rid.current() == current_id {
+                            data_map.insert(
+                                tab_for_relay.clone(),
+                                TabData {
+                                    events: existing.events,
+                                    reaction_times: HashMap::new(),
+                                    oldest_timestamp: existing.oldest_timestamp,
+                                    has_more: false,
+                                    loaded: true,
+                                },
+                            );
+                            tab_data.set(data_map);
+                            set_has_more_if_active(
+                                active_tab,
+                                &tab_for_relay,
+                                current_tab_has_more,
+                                false,
+                            );
+                        }
+                    }
                 }
                 if rid.current() == current_id {
                     loading_events.set(false);
@@ -510,12 +742,62 @@ pub(crate) fn spawn_profile_tab_load(
                 return;
             }
 
-            // Stream events from the author's outbox relays for
-            // progressive UI updates.
+            // Pre-resolve author write relays + supplementary `nprofile` hints
+            // BEFORE opening the relay stream so cold-start navigations hit
+            // the author's outbox on the very first REQ.
+            let mut known_relays = user_write_relays.peek().clone();
+            if known_relays.is_empty() {
+                known_relays = crate::stores::relay::coverage::resolve_user_relays(
+                    &hex_pk,
+                    crate::stores::relay::coverage::RelayPurpose::Write,
+                )
+                .await;
+                known_relays = crate::stores::relay::coverage::append_supplementary_hints(
+                    &hex_pk,
+                    known_relays,
+                );
+                if rid.current() != current_id {
+                    loading_events.set(false);
+                    return;
+                }
+                if !known_relays.is_empty() {
+                    user_write_relays.set(known_relays.clone());
+                }
+            } else {
+                known_relays = crate::stores::relay::coverage::append_supplementary_hints(
+                    &hex_pk,
+                    known_relays,
+                );
+            }
+
+            if matches!(
+                tab_for_relay,
+                ProfileTab::Media(MediaSubTab::Videos) | ProfileTab::Media(MediaSubTab::Verts)
+            ) && let Some(client) = nostr_client::get_client()
+            {
+                if let Some(video_url) = crate::stores::relay::ensure_video_relay_url(
+                    &client,
+                    Duration::from_secs(3),
+                )
+                .await
+                    && !known_relays
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(&video_url))
+                {
+                    known_relays.push(video_url);
+                }
+                if rid.current() != current_id {
+                    loading_events.set(false);
+                    return;
+                }
+            }
+            let filter = build_tab_filter(public_key_for_relay, &tab_for_relay, None, 100);
+
+            // Stream events from the author's outbox relays for progressive UI updates.
             let collector =
                 crate::utils::debounced_collector::DebouncedCollector::<NostrEvent>::new(50);
-            let all_streamed: std::rc::Rc<std::cell::RefCell<Vec<NostrEvent>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let all_streamed: Rc<std::cell::RefCell<Vec<NostrEvent>>> =
+                Rc::new(std::cell::RefCell::new(Vec::new()));
             let td_stream = tab_data;
             let tfr_stream = tab_for_relay.clone();
             let pc_stream = post_count;
@@ -553,7 +835,7 @@ pub(crate) fn spawn_profile_tab_load(
                                 let mut data_map = td.read().clone();
                                 let existing =
                                     data_map.get(&tfr).cloned().unwrap_or_default();
-                                let existing_ids: std::collections::HashSet<_> =
+                                let existing_ids: HashSet<_> =
                                     existing.events.iter().map(|e| e.id).collect();
                                 let new: Vec<_> = processed
                                     .into_iter()
@@ -562,27 +844,32 @@ pub(crate) fn spawn_profile_tab_load(
                                 if new.is_empty() {
                                     return;
                                 }
-                                let mut merged = existing.events;
+                                let mut merged = existing.events.to_vec();
                                 merged.extend(new);
                                 if matches!(tfr, ProfileTab::Articles) {
                                     merged = dedupe_articles_by_address(merged);
                                     merged.sort_by_key(|e| {
                                         std::cmp::Reverse(get_published_at(e))
                                     });
+                                } else if matches!(tfr, ProfileTab::Events) {
+                                    merged = dedupe_articles_by_address(merged);
+                                    crate::stores::calendar_store::cache_calendar_events(&merged);
+                                    merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
                                 } else {
                                     merged
                                         .sort_by_key(|e| std::cmp::Reverse(e.created_at));
                                 }
-                                let oldest_ts = if matches!(tfr, ProfileTab::Articles) {
-                                    merged.iter().map(get_published_at).min()
-                                } else {
-                                    merged.iter().map(|e| e.created_at.as_secs()).min()
-                                };
+                                let oldest_ts = merged
+                                    .iter()
+                                    .map(|e| e.created_at.as_secs())
+                                    .min()
+                                    .map(|ts| ts.saturating_sub(1));
                                 let merged_len = merged.len();
                                 data_map.insert(
                                     tfr.clone(),
                                     TabData {
-                                        events: merged,
+                                        events: Rc::new(merged),
+                                        reaction_times: HashMap::new(),
                                         oldest_timestamp: oldest_ts,
                                         has_more: true,
                                         loaded: true,
@@ -608,7 +895,6 @@ pub(crate) fn spawn_profile_tab_load(
                 return;
             }
 
-            // Flush any events buffered after the last debounce window.
             let tail = collector.drain();
             if !tail.is_empty() {
                 spawn_profile_repost_hydration(&tail);
@@ -618,31 +904,35 @@ pub(crate) fn spawn_profile_tab_load(
                     .get(&tab_for_relay)
                     .cloned()
                     .unwrap_or_default();
-                let existing_ids: std::collections::HashSet<_> =
-                    existing.events.iter().map(|e| e.id).collect();
+                let existing_ids: HashSet<_> = existing.events.iter().map(|e| e.id).collect();
                 let new: Vec<_> = processed
                     .into_iter()
                     .filter(|e| !existing_ids.contains(&e.id))
                     .collect();
                 if !new.is_empty() {
-                    let mut merged = existing.events;
+                    let mut merged = existing.events.to_vec();
                     merged.extend(new);
                     if matches!(tab_for_relay, ProfileTab::Articles) {
                         merged = dedupe_articles_by_address(merged);
                         merged.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                    } else if matches!(tab_for_relay, ProfileTab::Events) {
+                        merged = dedupe_articles_by_address(merged);
+                        crate::stores::calendar_store::cache_calendar_events(&merged);
+                        merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
                     } else {
                         merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
                     }
-                    let oldest_ts = if matches!(tab_for_relay, ProfileTab::Articles) {
-                        merged.iter().map(get_published_at).min()
-                    } else {
-                        merged.iter().map(|e| e.created_at.as_secs()).min()
-                    };
+                    let oldest_ts = merged
+                        .iter()
+                        .map(|e| e.created_at.as_secs())
+                        .min()
+                        .map(|ts| ts.saturating_sub(1));
                     let merged_len = merged.len();
                     data_map.insert(
                         tab_for_relay.clone(),
                         TabData {
-                            events: merged,
+                            events: Rc::new(merged),
+                            reaction_times: HashMap::new(),
                             oldest_timestamp: oldest_ts,
                             has_more: true,
                             loaded: true,
@@ -655,27 +945,70 @@ pub(crate) fn spawn_profile_tab_load(
                 }
             }
 
-            let total = all_streamed.borrow().len();
+            let raw_streamed = all_streamed.borrow();
+            let total = raw_streamed.len();
             let stream_has_more = total >= 100;
-            let mut final_has_more = stream_has_more;
+            let raw_floor = raw_streamed
+                .iter()
+                .map(|e| e.created_at.as_secs())
+                .min()
+                .map(|ts| ts.saturating_sub(1));
             {
                 let mut data_map = tab_data.read().clone();
-                if let Some(data) = data_map.get_mut(&tab_for_relay) {
-                    data.has_more = data.has_more || stream_has_more;
-                    data.loaded = true;
-                    final_has_more = data.has_more;
+                let entry = data_map.entry(tab_for_relay.clone()).or_default();
+                if let Some(floor) = raw_floor {
+                    entry.oldest_timestamp = Some(
+                        entry
+                            .oldest_timestamp
+                            .map(|prev| prev.min(floor))
+                            .unwrap_or(floor),
+                    );
+                }
+                entry.has_more = stream_has_more;
+                entry.loaded = true;
+
+                // Share the Kind-1 / Kind-1111 stream from `Posts` into `Replies`
+                // so switching Posts → Replies paints immediately without a duplicate REQ.
+                if matches!(tab_for_relay, ProfileTab::Posts)
+                    && !data_map
+                        .get(&ProfileTab::Replies)
+                        .is_some_and(|d| d.loaded)
+                {
+                    let mut shared_replies =
+                        process_tab_events(raw_streamed.clone(), &ProfileTab::Replies);
+                    shared_replies.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                    let mut seen_reply_ids = HashSet::new();
+                    shared_replies.retain(|e| seen_reply_ids.insert(e.id));
+                    if !shared_replies.is_empty() || !stream_has_more {
+                        data_map.insert(
+                            ProfileTab::Replies,
+                            TabData {
+                                events: Rc::new(shared_replies),
+                                reaction_times: HashMap::new(),
+                                oldest_timestamp: raw_floor,
+                                has_more: stream_has_more,
+                                loaded: true,
+                            },
+                        );
+                    }
                 }
                 tab_data.set(data_map);
             }
-            current_tab_has_more.set(final_has_more);
+            set_has_more_if_active(
+                active_tab,
+                &tab_for_relay,
+                current_tab_has_more,
+                stream_has_more,
+            );
             log::info!(
                 "Phase 2 stream: received {} events for {:?} (has_more: {})",
                 total,
                 tab_for_relay,
-                final_has_more
+                stream_has_more
             );
 
-            let events_for_prefetch = expand_events_for_prefetch(&all_streamed.borrow());
+            let events_for_prefetch = expand_events_for_prefetch(&raw_streamed);
+            drop(raw_streamed);
             if !events_for_prefetch.is_empty() {
                 spawn(async move {
                     prefetch_author_metadata(&events_for_prefetch).await;
@@ -693,13 +1026,17 @@ pub(crate) fn spawn_profile_tab_load(
 pub(crate) fn spawn_load_more_events(
     pubkey_str: String,
     tab: ProfileTab,
+    active_tab: Signal<ProfileTab>,
     until: Option<u64>,
     request_id: StaleGuard,
     mut tab_data: Signal<HashMap<ProfileTab, TabData>>,
     mut loading_events: Signal<bool>,
-    mut current_tab_has_more: Signal<bool>,
+    current_tab_has_more: Signal<bool>,
     mut post_count: Signal<usize>,
 ) {
+    if matches!(tab, ProfileTab::Relays | ProfileTab::Packs) {
+        return;
+    }
     let current_id = request_id.current();
     let rid = request_id;
     loading_events.set(true);
@@ -711,19 +1048,33 @@ pub(crate) fn spawn_load_more_events(
                 }
                 let mut post_count_next: Option<usize> = None;
                 let mut has_more_next: Option<bool> = None;
+                let outcome_events_for_post = outcome.events.clone();
                 tab_data.with_mut(|data_map| {
                     if let Some(data) = data_map.get_mut(&tab) {
-                        let (merged, appended) = merge_page_events(
-                            std::mem::take(&mut data.events),
-                            outcome.events.clone(),
-                        );
-                        data.events = merged;
-                        if matches!(tab, ProfileTab::Articles) {
-                            let prev = std::mem::take(&mut data.events);
-                            data.events = dedupe_articles_by_address(prev);
-                            data.events
-                                .sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
-                        }
+                        let appended = if matches!(tab, ProfileTab::Likes) {
+                            let (merged, times, added) = merge_likes_preserving_order(
+                                &data.events,
+                                &data.reaction_times,
+                                outcome.events,
+                                outcome.reaction_times,
+                            );
+                            data.events = Rc::new(merged);
+                            data.reaction_times = times;
+                            added
+                        } else {
+                            let (mut merged, added) =
+                                merge_page_events(data.events.to_vec(), outcome.events);
+                            if matches!(tab, ProfileTab::Articles) {
+                                merged = dedupe_articles_by_address(merged);
+                                merged.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                            } else if matches!(tab, ProfileTab::Events) {
+                                merged = dedupe_articles_by_address(merged);
+                                crate::stores::calendar_store::cache_calendar_events(&merged);
+                                merged.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+                            }
+                            data.events = Rc::new(merged);
+                            added
+                        };
                         data.oldest_timestamp =
                             clamped_cursor(data.oldest_timestamp, outcome.oldest_cursor);
                         let has_more_val = outcome
@@ -735,23 +1086,16 @@ pub(crate) fn spawn_load_more_events(
                             post_count_next = Some(data.events.len());
                         }
                         has_more_next = Some(has_more_val);
-                        log::info!(
-                            "load_more: got {} events ({} new, {} dupes), has_more={}",
-                            outcome.events.len(),
-                            appended,
-                            outcome.events.len() - appended,
-                            has_more_val
-                        );
                     }
                 });
                 if let Some(count) = post_count_next {
                     post_count.set(count);
                 }
                 if let Some(val) = has_more_next {
-                    current_tab_has_more.set(val);
+                    set_has_more_if_active(active_tab, &tab, current_tab_has_more, val);
                 }
-                spawn_profile_repost_hydration(&outcome.events);
-                let events_for_prefetch = expand_events_for_prefetch(&outcome.events);
+                spawn_profile_repost_hydration(&outcome_events_for_post);
+                let events_for_prefetch = expand_events_for_prefetch(&outcome_events_for_post);
                 spawn(async move {
                     prefetch_author_metadata(&events_for_prefetch).await;
                 });
@@ -761,7 +1105,7 @@ pub(crate) fn spawn_load_more_events(
                     return;
                 }
                 log::error!("Failed to load more events: {}", e);
-                current_tab_has_more.set(false);
+                set_has_more_if_active(active_tab, &tab, current_tab_has_more, false);
                 tab_data.with_mut(|data_map| {
                     if let Some(data) = data_map.get_mut(&tab) {
                         data.has_more = false;

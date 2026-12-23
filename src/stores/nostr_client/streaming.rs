@@ -211,6 +211,7 @@ where
 /// 3. Returns results much faster but may miss events from unconnected relays
 ///
 /// Use for initial feed load where speed is critical.
+#[allow(dead_code)]
 pub async fn stream_events_from_connected_relays_batched<F>(
     filter: Filter,
     timeout: std::time::Duration,
@@ -657,20 +658,89 @@ where
     log::info!("Profile multi-source stream completed: {} unique events", count);
     Ok(count)
 }
-/// Stream video events from connected relays with divine relay awareness
-///
-/// Ensures the video relay (relay.divine.video) is connected first,
-/// then delegates to `stream_events_from_connected_relays_batched`.
+/// Stream video events from connected `READ` relays plus the dedicated
+/// `GOSSIP`-only video specialty relay in a single targeted stream.
 pub async fn stream_video_events_from_connected_relays_batched<F>(
     filter: Filter,
     timeout: std::time::Duration,
     batch_size: usize,
-    on_batch: F,
+    mut on_batch: F,
 ) -> std::result::Result<usize, String>
 where
     F: FnMut(Vec<nostr::event::Event>),
 {
+    use futures::StreamExt;
+    use nostr_sdk::relay::RelayStatus as PoolRelayStatus;
+    if batch_size == 0 {
+        return Err("batch_size must be greater than 0".to_string());
+    }
     let client = get_client().ok_or("Client not initialized")?;
-    crate::stores::relay::ensure_video_relay_connected(&client).await;
-    stream_events_from_connected_relays_batched(filter, timeout, batch_size, on_batch).await
+    let (_, video_relay_url) = futures::join!(
+        ensure_relays_ready(&client),
+        crate::stores::relay::ensure_video_relay_url(&client, std::time::Duration::from_secs(3)),
+    );
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
+    let mut target_urls: Vec<nostr::types::url::RelayUrl> = relays
+        .iter()
+        .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
+        .filter_map(|(url, _)| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
+        .collect();
+    if let Some(video_url_str) = video_relay_url
+        && let Ok(video_url) = nostr::types::url::RelayUrl::parse(&video_url_str)
+        && !target_urls.contains(&video_url)
+    {
+        target_urls.push(video_url);
+    }
+    if target_urls.is_empty() {
+        log::warn!("No connected relays for video stream; falling back to gossip stream");
+        return stream_events_batched(filter, timeout, batch_size, on_batch).await;
+    }
+    let filter_authors = filter.authors.clone();
+    let author_set: Option<std::collections::HashSet<_>> = filter_authors
+        .as_ref()
+        .map(|authors| authors.iter().collect());
+    let targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = target_urls
+        .into_iter()
+        .map(|u| (u, vec![filter.clone()]))
+        .collect();
+    log::info!(
+        "Streaming video events from {} targeted relays",
+        targets.len()
+    );
+    let mut stream = client
+        .stream_events(targets)
+        .timeout(timeout)
+        .await
+        .map_err(|e| format!("Failed to create video stream: {}", e))?;
+    let mut accepted_count = 0;
+    let mut batch = Vec::with_capacity(batch_size);
+    let mut seen = std::collections::HashSet::new();
+    while let Some((_url, result)) = stream.next().await {
+        let Ok(event) = result else {
+            continue;
+        };
+        if let Some(ref authors) = author_set
+            && !authors.contains(&event.pubkey)
+        {
+            continue;
+        }
+        if !seen.insert(event.id) {
+            continue;
+        }
+        batch.push(event);
+        accepted_count += 1;
+        if batch.len() >= batch_size {
+            let items = std::mem::take(&mut batch);
+            batch.reserve(batch_size);
+            on_batch(items);
+        }
+    }
+    if !batch.is_empty() {
+        on_batch(batch);
+    }
+    log::info!("Video stream completed: {} unique events", accepted_count);
+    Ok(accepted_count)
 }

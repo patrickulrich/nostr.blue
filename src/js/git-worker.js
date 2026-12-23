@@ -479,38 +479,58 @@ function generateHunks(edits, oldLines, newLines, contextLines = 3) {
   return output;
 }
 
+async function deleteDirRecursive(path) {
+  const stat = await fs.promises.stat(path).catch(() => null);
+  if (!stat) return;
+  if (stat.isDirectory()) {
+    const files = await fs.promises.readdir(path);
+    for (const file of files) {
+      await deleteDirRecursive(`${path}/${file}`);
+    }
+    await fs.promises.rmdir(path).catch(() => {});
+  } else {
+    await fs.promises.unlink(path).catch(() => {});
+  }
+}
+
+function isLikelyCorsOrNetworkError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    err?.name === 'TypeError' ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('cors') ||
+    msg.includes('load failed')
+  );
+}
+
 /**
  * RPC methods exposed to main thread
  */
 const methods = {
   /**
-   * Clone a repository (shallow by default for browsing)
-   * @param {Object} options - Clone options
-   * @param {string} options.url - Repository URL
-   * @param {string} options.dir - Local directory path
-   * @param {number} [options.depth=1] - Clone depth (shallow clone)
-   * @param {number} [options.timeout=60000] - Timeout in milliseconds (default 60s)
+   * Clone a repository (shallow by default for browsing).
+   * Automatically retries via CORS proxy if a direct clone of a self-hosted forge fails with CORS,
+   * and cleans up any partial directory on failure/timeout.
    */
   async clone({ url, dir, depth = 1, timeout = 60000 }) {
-    // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
 
     console.log(`[GitWorker] Cloning ${url} to ${dir} (depth: ${depth}, timeout: ${timeout}ms)`);
 
-    // Set up abort controller for timeout
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       console.warn(`[GitWorker] Clone timed out after ${timeout}ms`);
       controller.abort();
     }, timeout);
 
-    try {
+    const runClone = async (corsProxy) => {
       await git.clone({
         fs,
         http,
         dir,
         url,
-        corsProxy: getCorsProxy(url),
+        corsProxy,
         depth,
         singleBranch: true,
         signal: controller.signal,
@@ -523,16 +543,79 @@ const methods = {
           });
         },
       });
+    };
+
+    try {
+      const initialProxy = getCorsProxy(url);
+      try {
+        await runClone(initialProxy);
+      } catch (firstErr) {
+        if (!initialProxy && isLikelyCorsOrNetworkError(firstErr) && firstErr?.name !== 'AbortError') {
+          console.warn(`[GitWorker] Direct clone failed (${firstErr.message}), retrying via CORS proxy`);
+          await deleteDirRecursive(dir).catch(() => {});
+          await runClone(CORS_PROXY);
+        } else {
+          throw firstErr;
+        }
+      }
 
       console.log(`[GitWorker] Clone complete: ${dir}`);
       return { success: true };
     } catch (e) {
+      await deleteDirRecursive(dir).catch(() => {});
       if (e.name === 'AbortError') {
         throw new Error(`Clone operation timed out after ${timeout / 1000}s`);
       }
       throw e;
     } finally {
       clearTimeout(timeoutId);
+    }
+  },
+
+  /**
+   * On-demand fetch of an additional branch/tag/ref or deeper commit history.
+   */
+  async fetchRef({ url, dir, ref, depth = 30 }) {
+    dir = validateRepoDir(dir);
+    const runFetch = async (corsProxy) => {
+      await git.fetch({
+        fs,
+        http,
+        dir,
+        url,
+        ref,
+        depth,
+        singleBranch: Boolean(ref),
+        corsProxy,
+      });
+    };
+    const initialProxy = getCorsProxy(url);
+    try {
+      await runFetch(initialProxy);
+    } catch (firstErr) {
+      if (!initialProxy && isLikelyCorsOrNetworkError(firstErr)) {
+        await runFetch(CORS_PROXY);
+      } else {
+        throw firstErr;
+      }
+    }
+    return { success: true };
+  },
+
+  /**
+   * List remote server refs (branches/tags) without full clone.
+   */
+  async listRemoteRefs({ url }) {
+    const runList = async (corsProxy) =>
+      await git.listServerRefs({ http, url, corsProxy });
+    const initialProxy = getCorsProxy(url);
+    try {
+      return await runList(initialProxy);
+    } catch (firstErr) {
+      if (!initialProxy && isLikelyCorsOrNetworkError(firstErr)) {
+        return await runList(CORS_PROXY);
+      }
+      throw firstErr;
     }
   },
 
@@ -666,39 +749,99 @@ const methods = {
       email: c.commit.author.email,
       timestamp: c.commit.author.timestamp,
       parent: c.commit.parent[0] || null,
+      parents: Array.isArray(c.commit.parent) ? c.commit.parent : [],
     }));
   },
 
   /**
-   * List branches
+   * List branches (local + remote origin deduplicated)
    */
   async branches({ dir }) {
-    // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
-    return await git.listBranches({ fs, dir });
+    const local = await git.listBranches({ fs, dir }).catch(() => []);
+    const remote = await git.listBranches({ fs, dir, remote: 'origin' }).catch(() => []);
+    const merged = new Set(local);
+    for (const r of remote) {
+      if (r && r !== 'HEAD') merged.add(r);
+    }
+    return Array.from(merged);
+  },
+
+  /**
+   * List tags
+   */
+  async tags({ dir }) {
+    dir = validateRepoDir(dir);
+    const tags = await git.listTags({ fs, dir }).catch(() => []);
+    return tags.reverse();
   },
 
   /**
    * Get current branch
    */
   async currentBranch({ dir }) {
-    // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
     return await git.currentBranch({ fs, dir });
   },
 
   /**
-   * Check if repo exists in cache
+   * Check if a valid cloned repo exists in cache (verifies resolvable HEAD/branch)
    */
   async status({ dir }) {
-    // Validate and normalize directory path to prevent path traversal attacks
     dir = validateRepoDir(dir);
     try {
-      await git.currentBranch({ fs, dir });
+      await resolveRefWithFallback(dir, 'HEAD');
       return { exists: true };
     } catch {
       return { exists: false };
     }
+  },
+
+  /**
+   * Get detailed commit info + unified diff against first parent (or empty tree)
+   */
+  async commitDetail({ dir, sha }) {
+    dir = validateRepoDir(dir);
+    const oid = await git.resolveRef({ fs, dir, ref: sha });
+    const { commit } = await git.readCommit({ fs, dir, oid });
+    const parents = Array.isArray(commit.parent) ? commit.parent : [];
+    let diff = '';
+    if (parents.length > 0) {
+      try {
+        diff = await methods.diff({ dir, base: parents[0], head: oid });
+      } catch (e) {
+        console.warn(`[GitWorker] Could not diff parent ${parents[0]}..${oid}:`, e);
+      }
+    } else {
+      // Root commit: emit added files
+      const files = await git.listFiles({ fs, dir, ref: oid });
+      const parts = [];
+      for (const filepath of files.slice(0, 60)) {
+        const safePath = sanitizeFilepath(filepath);
+        try {
+          const { blob } = await git.readBlob({ fs, dir, oid, filepath });
+          if (blob.byteLength <= 256 * 1024 && !isBinary(blob)) {
+            const lines = normalizeAndSplit(new TextDecoder().decode(blob));
+            parts.push(`diff --git a/${safePath} b/${safePath}`);
+            parts.push('new file mode 100644');
+            parts.push('--- /dev/null');
+            parts.push(`+++ b/${safePath}`);
+            parts.push(`@@ -0,0 +1,${lines.length} @@`);
+            for (const line of lines) parts.push(`+${line}`);
+          }
+        } catch {}
+      }
+      diff = parts.join('\n');
+    }
+    return {
+      oid,
+      message: commit.message,
+      author: commit.author.name,
+      email: commit.author.email,
+      timestamp: commit.author.timestamp,
+      parents,
+      diff,
+    };
   },
 
   /**
@@ -873,7 +1016,6 @@ const methods = {
    * Delete a cached repo
    */
   async deleteRepo({ dir }) {
-    // Validate and normalize directory path to prevent path traversal attacks
     try {
       dir = validateRepoDir(dir);
     } catch (e) {
@@ -881,23 +1023,7 @@ const methods = {
     }
 
     try {
-      // Recursively delete directory
-      const deleteRecursive = async (path) => {
-        const stat = await fs.promises.stat(path).catch(() => null);
-        if (!stat) return;
-
-        if (stat.isDirectory()) {
-          const files = await fs.promises.readdir(path);
-          for (const file of files) {
-            await deleteRecursive(`${path}/${file}`);
-          }
-          await fs.promises.rmdir(path);
-        } else {
-          await fs.promises.unlink(path);
-        }
-      };
-
-      await deleteRecursive(dir);
+      await deleteDirRecursive(dir);
       return { success: true };
     } catch (error) {
       return { success: false, error: error.message };
@@ -911,13 +1037,14 @@ self.onmessage = async (e) => {
 
   // Handle GRASP server updates (non-RPC message)
   if (data.type === 'updateGraspServers' && Array.isArray(data.servers)) {
-    // Hostname validation regex: domain labels separated by dots
     const hostnameRegex = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i;
     data.servers.forEach(server => {
-      if (server && typeof server === 'string' && hostnameRegex.test(server)) {
-        graspServers.add(server);
+      const lower = typeof server === 'string' ? server.trim().toLowerCase() : '';
+      const isCentralizedForge = NEEDS_PROXY.some(d => lower === d || lower.endsWith('.' + d));
+      if (lower && hostnameRegex.test(lower) && !isCentralizedForge) {
+        graspServers.add(lower);
       } else {
-        console.warn('[GitWorker] Invalid GRASP server ignored:', server);
+        console.warn('[GitWorker] Invalid or blocked GRASP server ignored:', server);
       }
     });
     console.log('[GitWorker] Updated GRASP servers:', [...graspServers]);

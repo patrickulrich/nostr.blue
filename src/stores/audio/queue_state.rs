@@ -1,4 +1,5 @@
 use crate::stores::music_player::{LoopMode, MusicTrack};
+use crate::utils::radio::PlaybackStreamCandidate;
 use serde::{Deserialize, Serialize};
 
 const STORAGE_KEY: &str = "music_player_queue";
@@ -20,6 +21,11 @@ pub struct PersistedQueueState {
     pub shuffle_enabled: bool,
     #[serde(default = "default_true")]
     pub is_visible: bool,
+    /// Persisted radio stream failover candidates (including `is_hls` MIME flags).
+    #[serde(default)]
+    pub available_streams: Vec<PlaybackStreamCandidate>,
+    #[serde(default)]
+    pub all_streams_http_only: bool,
 }
 
 impl Default for PersistedQueueState {
@@ -32,6 +38,8 @@ impl Default for PersistedQueueState {
             loop_mode: LoopMode::None,
             shuffle_enabled: false,
             is_visible: true,
+            available_streams: Vec::new(),
+            all_streams_http_only: false,
         }
     }
 }

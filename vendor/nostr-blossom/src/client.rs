@@ -14,16 +14,26 @@ use nostr::prelude::*;
 use nostr::types::Url;
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::header::LOCATION;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE};
+use reqwest::header::{
+    ACCEPT_RANGES, ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
+    RANGE,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::redirect::Policy;
-use reqwest::{Response, StatusCode};
+use reqwest::{ClientBuilder, Response, StatusCode};
 use serde::Serialize;
 
 use crate::bud01::{BlossomAuthorization, BlossomAuthorizationScope, BlossomAuthorizationVerb};
 use crate::bud02::BlobDescriptor;
+use crate::bud03::extract_sha256;
 use crate::bud10::BlossomUri;
 use crate::error::{Error, ErrorKind};
+
+// nostr.blue: per-request timeout for lightweight OPTIONS/HEAD capability probes.
+const BLOB_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// nostr.blue: syntactically valid placeholder sha256 used for BUD-01 OPTIONS /<sha256> discovery.
+const OPTIONS_PROBE_SHA256: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 // nostr.blue: hard ceiling for any single blob fetch (BUD-10 resolution and
 // GET /<sha256>). Guards against servers that omit or lie about
@@ -69,6 +79,133 @@ pub enum BlossomUploadOutcome {
     PaymentRequired(Vec<BlossomPaymentRequest>),
 }
 
+// nostr.blue: generic BUD-07 402 outcome shared across upload, media, mirror,
+// download, delete, and list endpoints.
+/// Outcome of any Blossom request that may surface an inline BUD-07 `402 Payment Required` challenge.
+#[derive(Debug, Clone)]
+pub enum BlossomTransferOutcome<T> {
+    /// Operation succeeded.
+    Ok(T),
+    /// Server responded with `402 Payment Required` and parsed BUD-07 payment requests.
+    PaymentRequired(Vec<BlossomPaymentRequest>),
+}
+
+// nostr.blue: BUD-01 OPTIONS feature discovery capability summary.
+/// Discovered endpoint capabilities for a Blossom server via BUD-01 `OPTIONS`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlossomServerCapabilities {
+    /// Whether the server answered at least one probe request.
+    pub reachable: bool,
+    /// `GET /<sha256>` (BUD-01)
+    pub get: bool,
+    /// `HEAD /<sha256>` (BUD-01)
+    pub head: bool,
+    /// `PUT /<sha256>` path-based upload (BUD-13)
+    pub bud13_put_hash: bool,
+    /// `POST /<sha256>` multi-source mirroring (BUD-13)
+    pub bud13_post_mirror: bool,
+    /// `DELETE /<sha256>` deletion (BUD-12)
+    pub delete: bool,
+    /// `PUT /upload` legacy upload (BUD-02)
+    pub bud02_put_upload: bool,
+    /// `HEAD /upload` upload preflight (BUD-06)
+    pub bud06_head_upload: bool,
+    /// `PUT /media` server-side optimization (BUD-05)
+    pub bud05_put_media: bool,
+    /// `HEAD /media` optimization preflight (BUD-05)
+    pub bud05_head_media: bool,
+    /// `PUT /mirror` legacy mirroring (BUD-04)
+    pub bud04_put_mirror: bool,
+    /// `PUT /report` blob reporting (BUD-09)
+    pub bud09_put_report: bool,
+    /// `GET /list/<pubkey>` blob listing (BUD-12)
+    pub bud12_list: bool,
+}
+
+// nostr.blue: BUD-01 HEAD /<sha256> metadata including advisory RFC 8594 Sunset and BUD-07 402.
+/// Metadata returned by `HEAD /<sha256>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlobHeadInfo {
+    /// Whether the blob exists (`200 OK`).
+    pub exists: bool,
+    /// Advertised `Content-Length`, if present and numeric.
+    pub content_length: Option<u64>,
+    /// Advertised `Content-Type`, if present.
+    pub content_type: Option<String>,
+    /// Whether the server advertises `Accept-Ranges: bytes`.
+    pub accept_ranges: bool,
+    /// Optional advisory RFC 8594 `Sunset` HTTP-date header (BUD-01).
+    pub sunset: Option<String>,
+    /// Optional BUD-07 payment requests when `HEAD /<sha256>` returned `402 Payment Required`.
+    pub payment_required: Option<Vec<BlossomPaymentRequest>>,
+    /// Optional human-readable `X-Reason` header.
+    pub reason: Option<String>,
+}
+
+// nostr.blue: BUD-01 OPTIONS method-list parser. When both `Allow` and
+// `Access-Control-Allow-Methods` are present, requires a method to appear in
+// BOTH lists (per BUD-01). When only one list is visible (e.g. WASM CORS
+// where a server omitted `Access-Control-Expose-Headers: Allow` or a non-CORS
+// server), falls back to the visible list.
+/// Parses advertised HTTP methods from a BUD-01 `OPTIONS` response.
+pub fn parse_options_methods(headers: &HeaderMap) -> Vec<String> {
+    let parse_list = |name: &str| -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut saw_any = false;
+        for val in headers.get_all(name) {
+            saw_any = true;
+            if let Ok(s) = val.to_str() {
+                for item in s.split(',') {
+                    let trimmed = item.trim().to_ascii_uppercase();
+                    if !trimmed.is_empty() && !out.contains(&trimmed) {
+                        out.push(trimmed);
+                    }
+                }
+            }
+        }
+        saw_any.then_some(out)
+    };
+
+    let allow = parse_list(ALLOW.as_str());
+    let cors = parse_list("access-control-allow-methods");
+    match (allow, cors) {
+        (Some(a), Some(c)) => a.into_iter().filter(|m| c.contains(m)).collect(),
+        (Some(a), None) => a,
+        (None, Some(c)) => c,
+        (None, None) => Vec::new(),
+    }
+}
+
+/// Builder for [`BlossomClient`] (ported from upstream `2f1cc3c9`).
+#[derive(Debug)]
+pub struct BlossomClientBuilder {
+    base_url: Url,
+    http_client_builder: Option<ClientBuilder>,
+}
+
+impl BlossomClientBuilder {
+    /// Construct a new client builder.
+    pub fn new(base_url: Url) -> Self {
+        Self {
+            base_url,
+            http_client_builder: None,
+        }
+    }
+
+    /// Set a custom `reqwest` [`ClientBuilder`].
+    #[inline]
+    pub fn http_client_builder(mut self, builder: ClientBuilder) -> Self {
+        self.http_client_builder = Some(builder);
+        self
+    }
+
+    /// Build the [`BlossomClient`].
+    #[inline]
+    pub fn build(self) -> Result<BlossomClient, Error> {
+        BlossomClient::from_builder(self)
+    }
+}
+
 /// A client for interacting with a Blossom server
 ///
 /// <https://github.com/hzrd149/blossom>
@@ -90,6 +227,26 @@ impl BlossomClient {
         }
     }
 
+    /// Creates a new [`BlossomClientBuilder`].
+    #[inline]
+    pub fn builder(base_url: Url) -> BlossomClientBuilder {
+        BlossomClientBuilder::new(base_url)
+    }
+
+    fn from_builder(builder: BlossomClientBuilder) -> Result<Self, Error> {
+        let mut base_url = builder.base_url;
+        base_url.set_path("/");
+        base_url.set_query(None);
+        base_url.set_fragment(None);
+        let client_builder = builder.http_client_builder.unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let client_builder = client_builder.redirect(Policy::none());
+        Ok(Self {
+            base_url,
+            client: client_builder.build()?,
+        })
+    }
+
     /// Creates a new `BlossomClient` using a caller-supplied `reqwest::Client`
     /// (e.g. a SOCKS5/Tor proxied client on native builds).
     pub fn with_client(mut base_url: Url, client: reqwest::Client) -> Self {
@@ -97,6 +254,303 @@ impl BlossomClient {
         base_url.set_query(None);
         base_url.set_fragment(None);
         Self { base_url, client }
+    }
+
+    /// Returns the normalized base URL of this Blossom server.
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    // nostr.blue: BUD-01 OPTIONS feature discovery on a single endpoint path.
+    /// Probes supported HTTP methods on `endpoint_path` via `OPTIONS`.
+    pub async fn probe_endpoint_methods(&self, endpoint_path: &str) -> Result<Vec<String>, Error> {
+        let url = self.base_url.join(endpoint_path.trim_start_matches('/'))?;
+        let response = self
+            .client
+            .request(reqwest::Method::OPTIONS, url)
+            .timeout(BLOB_PROBE_TIMEOUT)
+            .send()
+            .await?;
+        if response.status().is_success() {
+            Ok(parse_options_methods(response.headers()))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    // nostr.blue: BUD-01 concurrent OPTIONS capability discovery across all
+    // standard Blossom endpoints.
+    /// Probes all standard Blossom endpoints via `OPTIONS` concurrently.
+    pub async fn probe_capabilities(
+        &self,
+        probe_pubkey: Option<&PublicKey>,
+    ) -> BlossomServerCapabilities {
+        let list_path = probe_pubkey.map(|pk| format!("list/{}", pk.to_hex()));
+        let list_fut = async {
+            match list_path.as_deref() {
+                Some(path) => self.probe_endpoint_methods(path).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (((blob_res, upload_res), (media_res, mirror_res)), (report_res, list_res)) =
+            futures_util::future::join(
+                futures_util::future::join(
+                    futures_util::future::join(
+                        self.probe_endpoint_methods(OPTIONS_PROBE_SHA256),
+                        self.probe_endpoint_methods("upload"),
+                    ),
+                    futures_util::future::join(
+                        self.probe_endpoint_methods("media"),
+                        self.probe_endpoint_methods("mirror"),
+                    ),
+                ),
+                futures_util::future::join(self.probe_endpoint_methods("report"), list_fut),
+            )
+            .await;
+
+        let reachable = blob_res.is_ok()
+            || upload_res.is_ok()
+            || media_res.is_ok()
+            || mirror_res.is_ok()
+            || report_res.is_ok();
+        let has = |res: &Result<Vec<String>, Error>, method: &str| -> bool {
+            res.as_ref()
+                .is_ok_and(|methods| methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
+        };
+
+        BlossomServerCapabilities {
+            reachable,
+            get: has(&blob_res, "GET"),
+            head: has(&blob_res, "HEAD"),
+            bud13_put_hash: has(&blob_res, "PUT"),
+            bud13_post_mirror: has(&blob_res, "POST"),
+            delete: has(&blob_res, "DELETE"),
+            bud02_put_upload: has(&upload_res, "PUT"),
+            bud06_head_upload: has(&upload_res, "HEAD"),
+            bud05_put_media: has(&media_res, "PUT"),
+            bud05_head_media: has(&media_res, "HEAD"),
+            bud04_put_mirror: has(&mirror_res, "PUT"),
+            bud09_put_report: has(&report_res, "PUT"),
+            bud12_list: has(&list_res, "GET"),
+        }
+    }
+
+    // nostr.blue: BUD-11 reusable upload authorization token scoped to one or
+    // more lowercase server domains and one blob hash. A single signature can
+    // authorize PUT /<sha256> on the primary server AND POST /<sha256> / PUT /mirror
+    // across all mirror servers.
+    /// Signs a BUD-11 `upload` authorization header scoped to `domains` and `sha256`.
+    pub async fn sign_upload_authorization<T>(
+        signer: &T,
+        sha256: Sha256Hash,
+        domains: Vec<String>,
+        expiration: Timestamp,
+        content: impl Into<String>,
+    ) -> Result<HeaderValue, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let normalized: Vec<String> = domains
+            .into_iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let scope = if normalized.is_empty() {
+            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256])
+        } else {
+            BlossomAuthorizationScope::ServerDomainsAndBlobSha256Hashes {
+                domains: normalized,
+                hashes: vec![sha256],
+            }
+        };
+        let auth = BlossomAuthorization::new(
+            content.into(),
+            expiration,
+            BlossomAuthorizationVerb::Upload,
+            scope,
+        );
+        Self::build_auth_header(signer, auth).await
+    }
+
+    // nostr.blue: BUD-13 path-based blob upload (`PUT /<sha256>`) with zero-copy
+    // `Bytes` and inline BUD-07 `402 Payment Required` handling.
+    /// Uploads a blob via BUD-13 `PUT /<sha256>`, verifying local SHA-256 and
+    /// surfacing inline BUD-07 `402 Payment Required` challenges.
+    pub async fn upload_blob_at_hash_or_402<T>(
+        &self,
+        sha256: Sha256Hash,
+        data: Bytes,
+        content_type: Option<String>,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomUploadOutcome, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let computed = Sha256Hash::hash(&data);
+        if computed != sha256 {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                format!(
+                    "BUD-13 local hash mismatch: expected {sha256}, computed {computed}"
+                ),
+            ));
+        }
+        let url: Url = self.base_url.join(&sha256.to_string())?;
+        let data_len = data.len();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(data_len));
+        if let Some(ct) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_str(&ct)?);
+        }
+        Self::add_payment_header(&mut headers, payment)?;
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Upload,
+            "Blossom upload authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+            authorization_options,
+            signer,
+        )
+        .await?;
+
+        let response = self
+            .client
+            .put(url)
+            .headers(headers)
+            .body(data)
+            .send()
+            .await?;
+
+        match response.status() {
+            StatusCode::OK | StatusCode::CREATED => {
+                let descriptor: BlobDescriptor = response.json().await?;
+                if descriptor.sha256 != sha256 {
+                    return Err(Error::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "BUD-13 violation: server stored different bytes \
+                             (expected sha256 {sha256}, descriptor says {})",
+                            descriptor.sha256
+                        ),
+                    ));
+                }
+                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Ok(BlossomUploadOutcome::Uploaded(descriptor))
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomUploadOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to upload blob", response))
+                }
+            }
+            _ => Err(Error::response("Failed to upload blob", response)),
+        }
+    }
+
+    // nostr.blue: BUD-13 multi-source mirroring (`POST /<sha256>`) accepting
+    // newline-separated HTTP(S) URLs and/or matching BUD-10 `blossom:` URIs.
+    /// Mirrors a blob via BUD-13 `POST /<sha256>` with one or more HTTP(S) URLs
+    /// or matching BUD-10 `blossom:` URIs, surfacing inline BUD-07 `402` challenges.
+    pub async fn mirror_blob_at_hash_or_402<T>(
+        &self,
+        sha256: Sha256Hash,
+        sources: &[String],
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomTransferOutcome<BlobDescriptor>, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let mut cleaned = Vec::with_capacity(sources.len());
+        for raw in sources {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("blossom:") {
+                let parsed: BlossomUri = trimmed.parse()?;
+                if parsed.sha256 != sha256 {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "BUD-13 blossom URI sha256 does not match target path hash",
+                    ));
+                }
+                cleaned.push(trimmed.to_string());
+            } else {
+                let parsed = Url::parse(trimmed)?;
+                if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "BUD-13 mirror source must be http(s) URL or blossom: URI",
+                    ));
+                }
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        if cleaned.is_empty() {
+            return Err(Error::with_static_message(
+                ErrorKind::Invalid,
+                "BUD-13 mirror requires at least one valid source reference",
+            ));
+        }
+
+        let body = cleaned.join("\n");
+        let url: Url = self.base_url.join(&sha256.to_string())?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+        Self::add_payment_header(&mut headers, payment)?;
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Upload,
+            "Blossom mirror authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+            authorization_options,
+            signer,
+        )
+        .await?;
+
+        let response = self
+            .client
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await?;
+
+        match response.status() {
+            StatusCode::OK | StatusCode::CREATED => {
+                let descriptor: BlobDescriptor = response.json().await?;
+                if descriptor.sha256 != sha256 {
+                    return Err(Error::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "BUD-13 mirror hash mismatch: expected {sha256}, descriptor says {}",
+                            descriptor.sha256
+                        ),
+                    ));
+                }
+                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Ok(BlossomTransferOutcome::Ok(descriptor))
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomTransferOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to mirror blob", response))
+                }
+            }
+            _ => Err(Error::response("Failed to mirror blob", response)),
+        }
     }
 
     /// Builds the reqwest client
@@ -155,18 +609,15 @@ impl BlossomClient {
         }
         Self::add_payment_header(&mut headers, payment)?;
 
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::Upload,
-                "Blossom upload authorization",
-                BlossomAuthorizationScope::BlobSha256Hashes(file_hashes),
-            );
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
-        }
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Upload,
+            "Blossom upload authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(file_hashes),
+            authorization_options,
+            signer,
+        )
+        .await?;
 
         request = request.headers(headers);
 
@@ -229,18 +680,15 @@ impl BlossomClient {
         }
         Self::add_payment_header(&mut headers, payment)?;
 
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::Upload,
-                "Blossom upload authorization",
-                BlossomAuthorizationScope::BlobSha256Hashes(file_hashes),
-            );
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
-        }
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Upload,
+            "Blossom upload authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(file_hashes),
+            authorization_options,
+            signer,
+        )
+        .await?;
 
         request = request.headers(headers);
 
@@ -366,6 +814,32 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
+        match self
+            .list_blobs_page_or_402(pubkey, options, authorization_options, signer, payment)
+            .await?
+        {
+            BlossomTransferOutcome::Ok(page) => Ok(page),
+            BlossomTransferOutcome::PaymentRequired(_) => Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Failed to list blobs: 402 Payment Required",
+            )),
+        }
+    }
+
+    // nostr.blue: BUD-12 + BUD-07 cursor-paginated listing with inline 402 surfacing.
+    /// Lists one cursor-paginated page of blobs according to BUD-12, surfacing
+    /// inline BUD-07 `402 Payment Required` challenges.
+    pub async fn list_blobs_page_or_402<T>(
+        &self,
+        pubkey: &PublicKey,
+        options: BlossomListOptions,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomTransferOutcome<Vec<BlobDescriptor>>, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
         let mut url = self.base_url.join(&format!("list/{}", pubkey.to_hex()))?;
         {
             let mut query = url.query_pairs_mut();
@@ -395,10 +869,17 @@ impl BlossomClient {
         )
         .await?;
         let response = self.client.get(url).headers(headers).send().await?;
-        if response.status() == StatusCode::OK {
-            Ok(response.json().await?)
-        } else {
-            Err(Error::response("Failed to list blobs", response))
+        match response.status() {
+            StatusCode::OK => Ok(BlossomTransferOutcome::Ok(response.json().await?)),
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomTransferOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to list blobs", response))
+                }
+            }
+            _ => Err(Error::response("Failed to list blobs", response)),
         }
     }
 
@@ -431,6 +912,33 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
+        match self
+            .get_blob_with_payment_or_402(sha256, range, authorization_options, signer, payment)
+            .await?
+        {
+            BlossomTransferOutcome::Ok(bytes) => Ok(bytes),
+            BlossomTransferOutcome::PaymentRequired(_) => Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Failed to get blob: 402 Payment Required",
+            )),
+        }
+    }
+
+    // nostr.blue: BUD-01 + BUD-07 paid download with upstream 7163d31b redirect
+    // path-hash enforcement and sticky cross-origin/scheme-downgrade header stripping.
+    /// Retrieves a blob with an optional BUD-07 payment proof, surfacing inline
+    /// `402 Payment Required` payment requests.
+    pub async fn get_blob_with_payment_or_402<T>(
+        &self,
+        sha256: Sha256Hash,
+        range: Option<String>,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomTransferOutcome<Vec<u8>>, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
         let url: Url = self.base_url.join(sha256.to_string().as_str())?;
 
         // nostr.blue: bound every fetch (per-request timeout + capped body —
@@ -443,19 +951,15 @@ impl BlossomClient {
             headers.insert(RANGE, HeaderValue::from_str(&range_value)?);
         }
         Self::add_payment_header(&mut headers, payment)?;
-
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::Get,
-                "Blossom get authorization",
-                BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
-            );
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
-        }
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Get,
+            "Blossom get authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+            authorization_options,
+            signer,
+        )
+        .await?;
 
         request = request.headers(headers.clone());
 
@@ -463,37 +967,54 @@ impl BlossomClient {
         let mut response: Response = request.send().await?;
 
         #[cfg(not(target_arch = "wasm32"))]
-        for _ in 0..10 {
-            if !response.status().is_redirection() {
-                break;
-            }
+        {
+            // nostr.blue: upstream 7163d31b + c3bf1208 — require the blob SHA256
+            // inside the redirect URL's *path* (not query string), and permanently
+            // drop `Authorization` and BUD-07 payment headers once a redirect leaves
+            // the trusted origin or downgrades from HTTPS to plain HTTP.
+            let mut current_headers = headers;
+            let mut trusted_origin = Some(self.base_url.origin());
+            let initial_https = self.base_url.scheme() == "https";
+            for _ in 0..10 {
+                if !response.status().is_redirection() {
+                    break;
+                }
 
-            let location = response.headers().get(LOCATION).ok_or_else(|| {
-                Error::with_static_message(
-                    ErrorKind::Invalid,
-                    "Redirect response missing 'Location' header",
-                )
-            })?;
-            let next_url = response.url().join(location.to_str()?)?;
-            if !next_url.as_str().contains(&sha256.to_string()) {
-                return Err(Error::with_static_message(
-                    ErrorKind::Invalid,
-                    "Redirect URL does not contain SHA256",
-                ));
-            }
+                let location = response.headers().get(LOCATION).ok_or_else(|| {
+                    Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "Redirect response missing 'Location' header",
+                    )
+                })?;
+                let next_url = response.url().join(location.to_str()?)?;
+                if extract_sha256(next_url.path()) != Some(sha256) {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "Redirect path does not preserve blob SHA256",
+                    ));
+                }
 
-            let same_origin = next_url.origin() == response.url().origin();
-            let mut next_headers = headers.clone();
-            if !same_origin {
-                next_headers.remove(AUTHORIZATION);
+                let is_trusted = trusted_origin.as_ref() == Some(&next_url.origin())
+                    && (!initial_https || next_url.scheme() == "https");
+                if !is_trusted {
+                    current_headers.remove(AUTHORIZATION);
+                    if let Some(payment) = payment {
+                        if let Ok(name) = reqwest::header::HeaderName::from_bytes(
+                            format!("X-{}", payment.method).as_bytes(),
+                        ) {
+                            current_headers.remove(&name);
+                        }
+                    }
+                    trusted_origin = None;
+                }
+                response = self
+                    .client
+                    .get(next_url)
+                    .timeout(BLOB_FETCH_TIMEOUT)
+                    .headers(current_headers.clone())
+                    .send()
+                    .await?;
             }
-            response = self
-                .client
-                .get(next_url)
-                .timeout(BLOB_FETCH_TIMEOUT)
-                .headers(next_headers)
-                .send()
-                .await?;
         }
 
         if response.status().is_redirection() {
@@ -505,10 +1026,6 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
-                // nostr.blue: bound the download. `response.bytes()` used to
-                // buffer unbounded bodies; now the advertised Content-Length
-                // is checked before reading and the streamed read aborts the
-                // moment the hard cap is exceeded.
                 if response_content_length(&response).is_some_and(|len| len > BLOB_FETCH_HARD_CAP) {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -522,7 +1039,15 @@ impl BlossomClient {
                         "Downloaded blob does not match requested SHA256",
                     ));
                 }
-                Ok(data)
+                Ok(BlossomTransferOutcome::Ok(data))
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomTransferOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to get blob", response))
+                }
             }
             _ => Err(Error::response("Failed to get blob", response)),
         }
@@ -572,6 +1097,94 @@ impl BlossomClient {
             .flatten())
     }
 
+    // nostr.blue: BUD-01 HEAD /<sha256> metadata probe returning size, MIME,
+    // Accept-Ranges, advisory RFC 8594 Sunset, and BUD-07 402 payment requests.
+    /// Probes blob metadata via `HEAD /<sha256>`, including advisory `Sunset`
+    /// expiration headers and `402 Payment Required` download challenges.
+    pub async fn head_blob_metadata<T>(
+        &self,
+        sha256: Sha256Hash,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+    ) -> Result<BlobHeadInfo, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let url: Url = self.base_url.join(sha256.to_string().as_str())?;
+        let mut headers = HeaderMap::new();
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Get,
+            "Blossom get authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+            authorization_options,
+            signer,
+        )
+        .await?;
+
+        let response: Response = self
+            .client
+            .head(url)
+            .timeout(BLOB_PROBE_TIMEOUT)
+            .headers(headers)
+            .send()
+            .await?;
+
+        let reason = response
+            .headers()
+            .get("x-reason")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        match response.status() {
+            StatusCode::OK => {
+                let content_length = response_content_length(&response);
+                let content_type = response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let accept_ranges = response
+                    .headers()
+                    .get(ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+                let sunset = response
+                    .headers()
+                    .get("sunset")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                Ok(BlobHeadInfo {
+                    exists: true,
+                    content_length,
+                    content_type,
+                    accept_ranges,
+                    sunset,
+                    payment_required: None,
+                    reason,
+                })
+            }
+            StatusCode::NOT_FOUND | StatusCode::GONE => Ok(BlobHeadInfo {
+                exists: false,
+                reason,
+                ..Default::default()
+            }),
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, pay_reason) = parse_payment_request_headers(response.headers());
+                let valid = (!requests.is_empty() && requests.iter().all(|r| r.is_valid()))
+                    .then_some(requests);
+                Ok(BlobHeadInfo {
+                    exists: true,
+                    payment_required: valid,
+                    reason: pay_reason.or(reason),
+                    ..Default::default()
+                })
+            }
+            _ => Err(Error::response("Unexpected HTTP status code", response)),
+        }
+    }
+
     // nostr.blue: shared HEAD /<sha256> probe backing `has_blob` and
     // `has_blob_with_size`. Ok(Some(None)) = 200 without a readable
     // Content-Length, Ok(None) = 404.
@@ -584,34 +1197,18 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
-        let url: Url = self.base_url.join(sha256.to_string().as_str())?;
-
-        let mut request = self.client.head(url);
-
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::Get,
-                "Blossom get authorization",
-                BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
-            );
-
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-
-            let mut headers = HeaderMap::new();
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
-
-            request = request.headers(headers);
-        }
-
-        let response: Response = request.send().await?;
-
-        match response.status() {
-            StatusCode::OK => Ok(Some(response_content_length(&response))),
-            StatusCode::NOT_FOUND => Ok(None),
-            _ => Err(Error::response("Unexpected HTTP status code", response)),
+        let info = self
+            .head_blob_metadata(sha256, authorization_options, signer)
+            .await?;
+        if info.exists && info.payment_required.is_none() {
+            Ok(Some(info.content_length))
+        } else if !info.exists {
+            Ok(None)
+        } else {
+            Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Unexpected HTTP status code: 402 Payment Required",
+            ))
         }
     }
 
@@ -642,16 +1239,55 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
-        let url: Url = self.base_url.join(sha256.to_string().as_str())?;
+        match self
+            .delete_blob_with_payment_or_402(sha256, authorization_options, signer, payment)
+            .await?
+        {
+            BlossomTransferOutcome::Ok(()) => Ok(()),
+            BlossomTransferOutcome::PaymentRequired(_) => Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Failed to delete blob: 402 Payment Required",
+            )),
+        }
+    }
 
+    // nostr.blue: BUD-11/BUD-12 hardened delete — always scoped strictly to THIS
+    // server's domain + single `sha256` (never reuses multi-server tokens or
+    // unscoped delete tokens), and surfaces inline BUD-07 `402` challenges.
+    /// Deletes a blob with an optional BUD-07 payment proof, strictly scoping
+    /// the BUD-11 authorization token to this server domain and single `sha256`.
+    pub async fn delete_blob_with_payment_or_402<T>(
+        &self,
+        sha256: Sha256Hash,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: &T,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomTransferOutcome<()>, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let url: Url = self.base_url.join(sha256.to_string().as_str())?;
         let mut headers = HeaderMap::new();
+        let strict_scope = match self.base_url.host_str() {
+            Some(host) => BlossomAuthorizationScope::ServerDomainsAndBlobSha256Hashes {
+                domains: vec![host.to_ascii_lowercase()],
+                hashes: vec![sha256],
+            },
+            None => BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+        };
         let default_auth = self.default_auth(
             BlossomAuthorizationVerb::Delete,
             "Blossom delete authorization",
-            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+            strict_scope,
         );
-
-        let final_auth = authorization_options
+        // Never allow callers to widen a delete token's server scope or reuse
+        // a multi-server token (BUD-11 security consideration).
+        let sanitized_opts = authorization_options.map(|mut opts| {
+            opts.server_domains = None;
+            opts.pre_signed_auth = None;
+            opts
+        });
+        let final_auth = sanitized_opts
             .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
             .unwrap_or(default_auth);
 
@@ -662,7 +1298,14 @@ impl BlossomClient {
         let response: Response = self.client.delete(url).headers(headers).send().await?;
 
         if response.status().is_success() {
-            Ok(())
+            Ok(BlossomTransferOutcome::Ok(()))
+        } else if response.status() == StatusCode::PAYMENT_REQUIRED {
+            let (requests, _reason) = parse_payment_request_headers(response.headers());
+            if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                Ok(BlossomTransferOutcome::PaymentRequired(requests))
+            } else {
+                Err(Error::response("Failed to delete blob", response))
+            }
         } else {
             Err(Error::response("Failed to delete blob", response))
         }
@@ -679,6 +1322,32 @@ impl BlossomClient {
         signer: Option<&T>,
         payment: Option<&BlossomPaymentProof>,
     ) -> Result<BlobDescriptor, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        match self
+            .mirror_blob_or_402(blob, authorization_options, signer, payment)
+            .await?
+        {
+            BlossomTransferOutcome::Ok(desc) => Ok(desc),
+            BlossomTransferOutcome::PaymentRequired(_) => Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Failed to mirror blob: 402 Payment Required",
+            )),
+        }
+    }
+
+    // nostr.blue: BUD-04 mirror with inline BUD-07 402 surfacing and BUD-11
+    // single-sign upload token reuse.
+    /// Mirrors an existing blob via BUD-04 `PUT /mirror`, surfacing inline
+    /// BUD-07 `402 Payment Required` challenges.
+    pub async fn mirror_blob_or_402<T>(
+        &self,
+        blob: &BlobDescriptor,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomTransferOutcome<BlobDescriptor>, Error>
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
@@ -714,7 +1383,31 @@ impl BlossomClient {
             .json(&MirrorRequest { url: &blob.url })
             .send()
             .await?;
-        Self::descriptor_response("Failed to mirror blob", response).await
+        match response.status() {
+            StatusCode::OK | StatusCode::CREATED => {
+                let descriptor: BlobDescriptor = response.json().await?;
+                if descriptor.sha256 != blob.sha256 {
+                    return Err(Error::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "BUD-04 mirror hash mismatch: expected {}, descriptor says {}",
+                            blob.sha256, descriptor.sha256
+                        ),
+                    ));
+                }
+                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Ok(BlossomTransferOutcome::Ok(descriptor))
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomTransferOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to mirror blob", response))
+                }
+            }
+            _ => Err(Error::response("Failed to mirror blob", response)),
+        }
     }
 
     /// Uploads to the first BUD-03 server and mirrors to every remaining server.
@@ -789,6 +1482,32 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
+        match self
+            .upload_media_or_402(data, content_type, authorization_options, signer, payment)
+            .await?
+        {
+            BlossomTransferOutcome::Ok(desc) => Ok(desc),
+            BlossomTransferOutcome::PaymentRequired(_) => Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Failed to optimize media: 402 Payment Required",
+            )),
+        }
+    }
+
+    // nostr.blue: BUD-05 `PUT /media` with inline BUD-07 402 surfacing.
+    /// Uploads media for server-selected optimization according to BUD-05,
+    /// surfacing inline BUD-07 `402 Payment Required` challenges.
+    pub async fn upload_media_or_402<T>(
+        &self,
+        data: Bytes,
+        content_type: Option<String>,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomTransferOutcome<BlobDescriptor>, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
         let url = self.base_url.join("media")?;
         let sha256 = Sha256Hash::hash(&data);
         let mut headers = HeaderMap::new();
@@ -815,15 +1534,22 @@ impl BlossomClient {
             .body(data)
             .send()
             .await?;
-        let descriptor = Self::descriptor_response("Failed to optimize media", response).await?;
-        // nostr.blue: BUD-05 allows the server to transform the blob, so the
-        // descriptor hash/size legitimately describe the *optimized* bytes
-        // and are not compared here. The URL, however, must still be absolute
-        // http(s) and served by this server — the same origin-equality rule
-        // nostr.blue applies to list/mirror responses (rejects
-        // javascript:/data:/attacker-origin descriptors).
-        Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
-        Ok(descriptor)
+        match response.status() {
+            StatusCode::OK | StatusCode::CREATED => {
+                let descriptor: BlobDescriptor = response.json().await?;
+                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Ok(BlossomTransferOutcome::Ok(descriptor))
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomTransferOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to optimize media", response))
+                }
+            }
+            _ => Err(Error::response("Failed to optimize media", response)),
+        }
     }
 
     /// Submits a signed NIP-56 blob report according to BUD-09.
@@ -880,7 +1606,7 @@ impl BlossomClient {
                 continue;
             };
             if !response.status().is_success()
-                || !response.url().as_str().contains(&uri.sha256.to_string())
+                || extract_sha256(response.url().path()) != Some(uri.sha256)
             {
                 continue;
             }
@@ -971,6 +1697,16 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
+        // nostr.blue: allow reusing a pre-signed BUD-11 `upload` header across
+        // upload + mirror servers so multi-server uploads only prompt external
+        // signers (NIP-07/NIP-46/NIP-55) once per file.
+        if let Some(pre_signed) = authorization_options
+            .as_ref()
+            .and_then(|opts| opts.pre_signed_auth.clone())
+        {
+            headers.insert(AUTHORIZATION, pre_signed);
+            return Ok(());
+        }
         if let Some(signer) = signer {
             let default_auth = self.default_auth(verb, content, scope);
             let authorization = authorization_options
@@ -1001,16 +1737,6 @@ impl BlossomClient {
             headers.insert(name, HeaderValue::from_str(&payment.proof)?);
         }
         Ok(())
-    }
-
-    async fn descriptor_response(
-        error_message: &'static str,
-        response: Response,
-    ) -> Result<BlobDescriptor, Error> {
-        match response.status() {
-            StatusCode::OK | StatusCode::CREATED => Ok(response.json().await?),
-            _ => Err(Error::response(error_message, response)),
-        }
     }
 
     // nostr.blue: BUD-02/BUD-05 hardening — a server-returned descriptor
@@ -1114,11 +1840,31 @@ impl BlossomClient {
         default: &BlossomAuthorization,
         options: BlossomAuthorizationOptions,
     ) -> BlossomAuthorization {
+        // nostr.blue: BUD-11 explicit server domain scoping without widening
+        // endpoint-mandated hashes or actions.
+        let scope = match (&default.scope, options.server_domains) {
+            (BlossomAuthorizationScope::BlobSha256Hashes(hashes), Some(domains)) => {
+                let cleaned: Vec<String> = domains
+                    .into_iter()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                    .collect();
+                if cleaned.is_empty() {
+                    default.scope.clone()
+                } else {
+                    BlossomAuthorizationScope::ServerDomainsAndBlobSha256Hashes {
+                        domains: cleaned,
+                        hashes: hashes.clone(),
+                    }
+                }
+            }
+            _ => default.scope.clone(),
+        };
         BlossomAuthorization {
             content: options.content.unwrap_or(default.content.clone()),
             expiration: options.expiration.unwrap_or(default.expiration),
             action: default.action,
-            scope: default.scope.clone(),
+            scope,
         }
     }
 
@@ -1146,6 +1892,14 @@ pub struct BlossomAuthorizationOptions {
     pub content: Option<String>,
     /// A UNIX timestamp (in seconds) indicating when the authorization should be expired
     pub expiration: Option<Timestamp>,
+    // nostr.blue: BUD-11 explicit lowercase domain names to attach as `server`
+    // tags alongside endpoint-mandated `x` hashes.
+    /// Optional BUD-11 lowercase server domains to scope the token to.
+    pub server_domains: Option<Vec<String>>,
+    // nostr.blue: optional pre-signed `Authorization: Nostr ...` header for
+    // reusing one upload token across BUD-13 upload + mirror targets.
+    /// Optional pre-signed `Authorization` header (ignored on `delete`).
+    pub pre_signed_auth: Option<HeaderValue>,
     /// The type of action authorized by the user
     #[deprecated = "endpoint actions are fixed by BUD-11 and this field is ignored"]
     pub action: Option<BlossomAuthorizationVerb>,
@@ -1335,6 +2089,9 @@ mod tests {
             mime_type: "application/octet-stream".to_owned(),
             uploaded: Timestamp::from_secs(1),
             nip94: None,
+            magnet: None,
+            infohash: None,
+            ipfs: None,
         };
 
         BlossomClient::new(base_url)
@@ -1591,5 +2348,180 @@ mod tests {
 
         let script = Url::parse("javascript:alert(1)").unwrap();
         assert!(BlossomClient::validate_descriptor_url(&script, &server).is_err());
+    }
+
+    #[test]
+    fn options_method_parser_intersects_allow_and_cors() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ALLOW, HeaderValue::from_static("GET, HEAD, PUT, POST, DELETE, OPTIONS"));
+        headers.insert(
+            "Access-Control-Allow-Methods",
+            HeaderValue::from_static("GET, HEAD, PUT, DELETE, OPTIONS"),
+        );
+        let methods = parse_options_methods(&headers);
+        assert!(methods.contains(&"GET".to_string()));
+        assert!(methods.contains(&"PUT".to_string()));
+        assert!(!methods.contains(&"POST".to_string()));
+    }
+
+    #[tokio::test]
+    async fn head_blob_metadata_parses_sunset_ranges_and_402() {
+        let hash = Sha256Hash::hash(b"expiring");
+        let ok_resp = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nContent-Type: image/png\r\nAccept-Ranges: bytes\r\nSunset: Wed, 11 Nov 2026 11:11:11 GMT\r\nConnection: close\r\n\r\n";
+        let (base_url, _) = mock_server(ok_resp).await;
+        let info = BlossomClient::new(base_url)
+            .head_blob_metadata(hash, None, None::<&Keys>)
+            .await
+            .unwrap();
+        assert!(info.exists);
+        assert_eq!(info.content_length, Some(8));
+        assert_eq!(info.content_type.as_deref(), Some("image/png"));
+        assert!(info.accept_ranges);
+        assert_eq!(info.sunset.as_deref(), Some("Wed, 11 Nov 2026 11:11:11 GMT"));
+        assert!(info.payment_required.is_none());
+
+        let pay_resp = "HTTP/1.1 402 Payment Required\r\nX-Lightning: lnbc10n1test\r\nX-Reason: pay to download\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (pay_url, _) = mock_server(pay_resp).await;
+        let pay_info = BlossomClient::new(pay_url)
+            .head_blob_metadata(hash, None, None::<&Keys>)
+            .await
+            .unwrap();
+        assert!(pay_info.exists);
+        assert_eq!(pay_info.payment_required.as_ref().map(Vec::len), Some(1));
+        assert_eq!(pay_info.reason.as_deref(), Some("pay to download"));
+    }
+
+    #[tokio::test]
+    async fn redirect_rejects_query_string_only_sha256() {
+        let hash = Sha256Hash::hash(b"redirect-test");
+        let resp = Box::leak(
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://evil.example/file?sha256={hash}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_boxed_str(),
+        );
+        let (base_url, _) = mock_server(resp).await;
+        let err = BlossomClient::new(base_url)
+            .get_blob(hash, None, None, None::<&Keys>)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn bud13_put_hash_and_post_multi_source_mirror() {
+        let data = Bytes::from_static(b"hello bud13");
+        let hash = Sha256Hash::hash(&data);
+        let body = format!(
+            r#"{{"url":"https://cdn.example/{hash}.txt","sha256":"{hash}","size":{},"type":"text/plain","uploaded":10,"magnet":"magnet:?xt=urn:btih:abc"}}"#,
+            data.len()
+        );
+        let response = Box::leak(
+            format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+
+        let keys = Keys::generate();
+        let pre_signed = BlossomClient::sign_upload_authorization(
+            &keys,
+            hash,
+            vec!["127.0.0.1".to_string(), "backup.example".to_string()],
+            Timestamp::from_secs(2_000_000_000),
+            "Upload and mirror",
+        )
+        .await
+        .unwrap();
+
+        let (put_url, put_req) = mock_server(response).await;
+        let put_outcome = BlossomClient::new(put_url)
+            .upload_blob_at_hash_or_402(
+                hash,
+                data.clone(),
+                Some("text/plain".to_string()),
+                Some(BlossomAuthorizationOptions {
+                    pre_signed_auth: Some(pre_signed.clone()),
+                    ..Default::default()
+                }),
+                None::<&Keys>,
+                None,
+            )
+            .await
+            .unwrap();
+        match put_outcome {
+            BlossomUploadOutcome::Uploaded(desc) => {
+                assert_eq!(desc.sha256, hash);
+                assert_eq!(desc.magnet.as_deref(), Some("magnet:?xt=urn:btih:abc"));
+            }
+            _ => panic!("expected Uploaded"),
+        }
+        let put_raw = put_req.await.unwrap();
+        assert!(put_raw.starts_with(&format!("PUT /{hash} HTTP/1.1")));
+        assert!(put_raw.to_ascii_lowercase().contains("authorization: nostr "));
+
+        let (post_url, post_req) = mock_server(response).await;
+        let sources = vec![
+            format!("https://cdn.example/{hash}.txt"),
+            format!("blossom:{hash}.txt?xs=cdn.example"),
+        ];
+        let post_outcome = BlossomClient::new(post_url)
+            .mirror_blob_at_hash_or_402(
+                hash,
+                &sources,
+                Some(BlossomAuthorizationOptions {
+                    pre_signed_auth: Some(pre_signed),
+                    ..Default::default()
+                }),
+                None::<&Keys>,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(post_outcome, BlossomTransferOutcome::Ok(_)));
+        let post_raw = post_req.await.unwrap();
+        assert!(post_raw.starts_with(&format!("POST /{hash} HTTP/1.1")));
+        assert!(post_raw.to_ascii_lowercase().contains("content-type: text/plain; charset=utf-8"));
+        assert!(post_raw.contains(&format!("blossom:{hash}.txt?xs=cdn.example")));
+    }
+
+    #[tokio::test]
+    async fn bud13_mirror_rejects_mismatched_blossom_uri_hash() {
+        let hash = Sha256Hash::hash(b"target");
+        let other = Sha256Hash::hash(b"different");
+        let client = BlossomClient::new(Url::parse("http://127.0.0.1:1").unwrap());
+        let err = client
+            .mirror_blob_at_hash_or_402(
+                hash,
+                &[format!("blossom:{other}.bin?xs=cdn.example")],
+                None,
+                None::<&Keys>,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn get_and_delete_surface_inline_402_challenges() {
+        let hash = Sha256Hash::hash(b"paid");
+        let resp = "HTTP/1.1 402 Payment Required\r\nX-Cashu: creqApay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        let (get_url, _) = mock_server(resp).await;
+        let get_out = BlossomClient::new(get_url)
+            .get_blob_with_payment_or_402(hash, None, None, None::<&Keys>, None)
+            .await
+            .unwrap();
+        assert!(matches!(get_out, BlossomTransferOutcome::PaymentRequired(reqs) if reqs.len() == 1));
+
+        let (del_url, _) = mock_server(resp).await;
+        let keys = Keys::generate();
+        let del_out = BlossomClient::new(del_url)
+            .delete_blob_with_payment_or_402(hash, None, &keys, None)
+            .await
+            .unwrap();
+        assert!(matches!(del_out, BlossomTransferOutcome::PaymentRequired(reqs) if reqs.len() == 1));
     }
 }

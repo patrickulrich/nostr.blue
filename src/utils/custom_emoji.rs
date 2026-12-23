@@ -3,11 +3,11 @@ use crate::stores::emoji_store::{
 };
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 
-pub static CUSTOM_EMOJI_SHORTCODE_RE: Lazy<Regex> = Lazy::new(|| {
+pub static CUSTOM_EMOJI_SHORTCODE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r":([A-Za-z0-9_-]+):").expect("custom emoji shortcode regex should compile")
 });
 

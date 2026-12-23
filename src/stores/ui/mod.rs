@@ -7,6 +7,7 @@ pub mod ai_provider_store;
 #[cfg(feature = "ai_chat")]
 pub(crate) mod ai_web_db;
 pub mod back_navigation;
+pub mod create_menu_store;
 pub mod emoji_store;
 pub mod i18n;
 pub mod mention_mru;

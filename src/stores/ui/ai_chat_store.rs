@@ -33,11 +33,27 @@ pub struct PersistedChatImage {
     pub title: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PersistedAiContext {
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub excerpt: String,
+    #[serde(default)]
+    pub system_context: String,
+    #[serde(default)]
+    pub suggested_prompts: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct PersistedChatMessage {
     pub id: String,
     pub role: PersistedChatRole,
     pub content: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
     #[serde(default)]
     pub images: Vec<PersistedChatImage>,
     #[serde(default)]
@@ -50,6 +66,8 @@ pub struct PersistedConversation {
     pub title: String,
     #[serde(default)]
     pub messages: Vec<PersistedChatMessage>,
+    #[serde(default)]
+    pub context: Option<PersistedAiContext>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -96,6 +114,7 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
         id: format!("conversation-{timestamp}"),
         title: "New Chat".to_string(),
         messages,
+        context: None,
         created_at_ms: timestamp,
         updated_at_ms: timestamp,
     };
@@ -117,6 +136,7 @@ pub fn current_account_key() -> String {
     account_key_for_pubkey(current_pubkey.as_deref())
 }
 
+#[cfg(test)]
 pub fn has_saved_conversation_context(state: &PersistedChatState) -> bool {
     if let Some(active_id) = state.active_conversation_id.as_deref()
         && state
@@ -255,6 +275,7 @@ mod tests {
             id: "msg-1".to_string(),
             role: PersistedChatRole::User,
             content: "hello".to_string(),
+            reasoning: None,
             images: vec![],
             tool_calls: vec![],
         }]);
@@ -284,6 +305,7 @@ mod tests {
                 id: "conversation-1".to_string(),
                 title: "New Chat".to_string(),
                 messages: vec![],
+                context: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
             }],
@@ -300,6 +322,7 @@ mod tests {
                 id: "conversation-1".to_string(),
                 title: "New Chat".to_string(),
                 messages: vec![],
+                context: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
             }],

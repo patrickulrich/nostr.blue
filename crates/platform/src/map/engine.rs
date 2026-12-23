@@ -3,6 +3,16 @@ use dioxus::prelude::*;
 use nostrblue_protocol::places::{Bounds, Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+type OfflinePackResolver = fn(&str) -> Result<String, String>;
+static OFFLINE_PACK_RESOLVER: OnceLock<OfflinePackResolver> = OnceLock::new();
+
+/// Register the application callback that turns an offline map pack ID into a
+/// local loopback HTTP URL (native) or `nb-opfs://<id>` URI (web).
+pub fn register_offline_pack_resolver(resolver: OfflinePackResolver) {
+    let _ = OFFLINE_PACK_RESOLVER.set(resolver);
+}
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,21 +26,66 @@ pub enum BasemapStyle {
     Bright,
     Osm,
     Custom(String),
+    OfflinePack(String),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ResolvedWireStyle {
+    Dark,
+    Fiord,
+    Positron,
+    Liberty,
+    Bright,
+    Osm,
+    Custom(String),
+    #[serde(rename = "offline_url")]
+    OfflineUrl(String),
+}
+
 impl BasemapStyle {
-    fn resolve(&self, dark: bool) -> Result<Self, String> {
+    fn resolve_wire(&self, dark: bool) -> Result<ResolvedWireStyle, String> {
+        if let Self::OfflinePack(pack_id) = self {
+            let resolver = OFFLINE_PACK_RESOLVER
+                .get()
+                .ok_or_else(|| "Offline map storage is not initialized.".to_string())?;
+            let url = resolver(pack_id)?;
+            return Ok(ResolvedWireStyle::OfflineUrl(url));
+        }
         if crate::http::is_full_proxy_active() {
-            return Err("Online map tiles are disabled while the full proxy is active.".into());
+            return Err(
+                "Online map tiles are disabled while the full proxy is active. Select an offline map pack to browse offline."
+                    .into(),
+            );
         }
         match self {
-            Self::Auto => Ok(if dark { Self::Dark } else { Self::Liberty }),
+            Self::Auto => Ok(if dark {
+                ResolvedWireStyle::Dark
+            } else {
+                ResolvedWireStyle::Liberty
+            }),
+            Self::Dark => Ok(ResolvedWireStyle::Dark),
+            Self::Fiord => Ok(ResolvedWireStyle::Fiord),
+            Self::Positron => Ok(ResolvedWireStyle::Positron),
+            Self::Liberty => Ok(ResolvedWireStyle::Liberty),
+            Self::Bright => Ok(ResolvedWireStyle::Bright),
+            Self::Osm => Ok(ResolvedWireStyle::Osm),
             Self::Custom(url) => {
                 crate::http::validate_outbound_url(url, false)?;
-                Ok(self.clone())
+                Ok(ResolvedWireStyle::Custom(url.clone()))
             }
-            _ => Ok(self.clone()),
+            Self::OfflinePack(_) => unreachable!(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct WireMapConfig {
+    center: Point,
+    zoom: u8,
+    style: ResolvedWireStyle,
+    dark: bool,
+    interactive: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MapConfig {
@@ -101,11 +156,17 @@ impl MapHandle {
     }
     pub async fn listen(
         self,
-        mut cfg: MapConfig,
+        cfg: MapConfig,
         dark: bool,
         handler: EventHandler<MapJsEvent>,
     ) -> Result<(), String> {
-        cfg.style = cfg.style.resolve(dark)?;
+        let wire = WireMapConfig {
+            center: cfg.center,
+            zoom: cfg.zoom,
+            style: cfg.style.resolve_wire(dark)?,
+            dark,
+            interactive: cfg.interactive,
+        };
         let mut channel = document::eval(
             r#"
  const [id,config]=await dioxus.recv();
@@ -125,7 +186,7 @@ impl MapHandle {
  }catch(e){dioxus.send({type:"Error",message:String(e)})}
  "#,
         );
-        channel.send((self.id(), cfg)).map_err(|e| e.to_string())?;
+        channel.send((self.id(), wire)).map_err(|e| e.to_string())?;
         while let Ok(event) = channel.recv::<MapJsEvent>().await {
             handler.call(event)
         }
@@ -201,7 +262,10 @@ impl MapHandle {
         Ok(())
     }
     pub fn set_basemap_style(self, style: &BasemapStyle, dark: bool) -> Result<(), String> {
-        self.send("style", json!(style.resolve(dark)?));
+        self.send(
+            "style",
+            json!({ "style": style.resolve_wire(dark)?, "dark": dark }),
+        );
         Ok(())
     }
 }

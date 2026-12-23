@@ -24,11 +24,309 @@
   const osm = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
   const credit =
     '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>';
-  const xyz = (style) => (style.custom?.includes('{z}') ? style.custom : osm);
+  const xyz = (style) => (style?.custom?.includes('{z}') ? style.custom : osm);
   const pos = (p) => [p.lon, p.lat];
   const point = (p) => ({ lat: p.lat, lon: ((p.lng + 540) % 360) - 180 });
-  function vectorStyle(style) {
-    if (style === 'osm' || style.custom?.includes('{z}'))
+  const SAFE_PACK_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+  // Browser offline map pack storage: OPFS primary with IndexedDB Blob fallback.
+  const IDB_NAME = 'nostr-blue-map-packs';
+  const IDB_STORE = 'packs';
+  function openIdb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+          req.result.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || Error('IndexedDB unavailable'));
+    });
+  }
+  async function idbPut(id, blob) {
+    const db = await openIdb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(blob, id);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error || Error('IDB write failed')); };
+    });
+  }
+  async function idbGet(id) {
+    const db = await openIdb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(id);
+      req.onsuccess = () => { db.close(); resolve(req.result || null); };
+      req.onerror = () => { db.close(); reject(req.error || Error('IDB read failed')); };
+    });
+  }
+  async function idbDelete(id) {
+    try {
+      const db = await openIdb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(id);
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      });
+    } catch {}
+  }
+  async function openOpfsDir(create = false) {
+    if (!navigator.storage?.getDirectory) return null;
+    try {
+      const root = await navigator.storage.getDirectory();
+      return await root.getDirectoryHandle('nostr-blue-maps', { create });
+    } catch {
+      return null;
+    }
+  }
+  async function readStoredPackBlob(id) {
+    if (!SAFE_PACK_ID.test(id)) throw Error('Invalid offline pack ID');
+    const dir = await openOpfsDir(false);
+    if (dir) {
+      try {
+        const fh = await dir.getFileHandle(id + '.pmtiles');
+        return await fh.getFile();
+      } catch {}
+    }
+    const blob = await idbGet(id);
+    if (blob) return blob;
+    throw Error('Offline map pack not found on this device.');
+  }
+  function decodeBase64(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  const activeWriters = new Map();
+  window.nbMapStorage = {
+    async beginWrite(id) {
+      if (!SAFE_PACK_ID.test(id)) throw Error('Invalid pack ID');
+      try { await navigator.storage?.persist?.(); } catch {}
+      const dir = await openOpfsDir(true);
+      if (dir) {
+        try {
+          const fh = await dir.getFileHandle(id + '.pmtiles', { create: true });
+          if (typeof fh.createWritable === 'function') {
+            const writable = await fh.createWritable();
+            activeWriters.set(id, { kind: 'opfs', writable });
+            return 'opfs';
+          }
+        } catch {}
+      }
+      activeWriters.set(id, { kind: 'idb', chunks: [] });
+      return 'idb';
+    },
+    async appendChunk(id, b64) {
+      const w = activeWriters.get(id);
+      if (!w) throw Error('No active write for pack');
+      const bytes = decodeBase64(b64);
+      if (w.kind === 'opfs') await w.writable.write(bytes);
+      else w.chunks.push(bytes);
+    },
+    async finishWrite(id) {
+      const w = activeWriters.get(id);
+      if (!w) throw Error('No active write for pack');
+      activeWriters.delete(id);
+      if (w.kind === 'opfs') await w.writable.close();
+      else await idbPut(id, new Blob(w.chunks, { type: 'application/vnd.pmtiles' }));
+      window.nbTilesProtocol?.tiles?.delete('nb-opfs://' + id);
+    },
+    async abortWrite(id) {
+      const w = activeWriters.get(id);
+      activeWriters.delete(id);
+      if (w?.kind === 'opfs') {
+        try { await w.writable.abort(); } catch {}
+      }
+      await this.deletePack(id);
+    },
+    async deletePack(id) {
+      if (!SAFE_PACK_ID.test(id)) return;
+      window.nbTilesProtocol?.tiles?.delete('nb-opfs://' + id);
+      const dir = await openOpfsDir(false);
+      if (dir) {
+        try { await dir.removeEntry(id + '.pmtiles'); } catch {}
+      }
+      await idbDelete(id);
+    },
+  };
+
+  class OpfsSource {
+    constructor(id) {
+      this.id = id;
+      this.blobPromise = null;
+    }
+    getKey() {
+      return 'nb-opfs://' + this.id;
+    }
+    async getBlob() {
+      if (!this.blobPromise) this.blobPromise = readStoredPackBlob(this.id);
+      return this.blobPromise;
+    }
+    async getBytes(offset, length) {
+      const blob = await this.getBlob();
+      const end = Math.min(blob.size, offset + length);
+      return {
+        data: await blob.slice(offset, end).arrayBuffer(),
+        etag: String(blob.size),
+      };
+    }
+  }
+
+  function openPmtilesArchive(url) {
+    if (url.startsWith('nb-opfs://')) {
+      const id = url.slice('nb-opfs://'.length);
+      const archive = new pmtiles.PMTiles(new OpfsSource(id));
+      window.nbTilesProtocol?.add(archive);
+      return archive;
+    }
+    let archive = window.nbTilesProtocol?.get(url);
+    if (!archive) {
+      archive = new pmtiles.PMTiles(url);
+      window.nbTilesProtocol?.add(archive);
+    }
+    return archive;
+  }
+
+  // Zero-network style synthesizer for local/custom PMTiles archives (supports
+  // Raster, Protomaps vector schema, OpenMapTiles vector schema, and generic MVT).
+  async function offlinePmtilesStyle(pmtilesUrl, dark) {
+    const archive = openPmtilesArchive(pmtilesUrl);
+    const header = await archive.getHeader();
+    let meta = {};
+    try { meta = (await archive.getMetadata()) || {}; } catch {}
+    const attr = meta.attribution || credit;
+    const p = dark
+      ? {
+          bg: '#0f172a',
+          earth: '#111827',
+          water: '#0c2d48',
+          park: '#14332a',
+          landuse: '#1e293b',
+          building: '#1f2937',
+          buildingLine: '#334155',
+          roadMinor: '#334155',
+          roadMid: '#475569',
+          roadMajor: '#64748b',
+          highway: '#d97706',
+          boundary: '#64748b',
+          aeroway: '#334155',
+          fallback: '#38bdf8',
+        }
+      : {
+          bg: '#f1f5f9',
+          earth: '#f8fafc',
+          water: '#a5d8ff',
+          park: '#d3f9d8',
+          landuse: '#e9ecef',
+          building: '#dee2e6',
+          buildingLine: '#ced4da',
+          roadMinor: '#ffffff',
+          roadMid: '#f8f9fa',
+          roadMajor: '#ffd8a8',
+          highway: '#ffa94d',
+          boundary: '#868e96',
+          aeroway: '#e2e8f0',
+          fallback: '#0284c7',
+        };
+    if (header.tileType >= 2 && header.tileType <= 5) {
+      return {
+        version: 8,
+        sources: {
+          offline: {
+            type: 'raster',
+            url: 'pmtiles://' + pmtilesUrl,
+            tileSize: 256,
+            minzoom: header.minZoom,
+            maxzoom: header.maxZoom,
+            attribution: attr,
+          },
+        },
+        layers: [
+          { id: 'nb-bg', type: 'background', paint: { 'background-color': p.bg } },
+          { id: 'nb-offline-raster', type: 'raster', source: 'offline' },
+        ],
+      };
+    }
+    const vectorLayers = Array.isArray(meta.vector_layers) ? meta.vector_layers : [];
+    const ids = new Set(vectorLayers.map((l) => l.id));
+    const layers = [{ id: 'nb-bg', type: 'background', paint: { 'background-color': p.bg } }];
+    if (ids.has('earth') || ids.has('roads')) {
+      if (ids.has('earth'))
+        layers.push({ id: 'nb-earth', type: 'fill', source: 'offline', 'source-layer': 'earth', paint: { 'fill-color': p.earth } });
+      if (ids.has('landuse'))
+        layers.push({ id: 'nb-landuse', type: 'fill', source: 'offline', 'source-layer': 'landuse', paint: { 'fill-color': p.park, 'fill-opacity': 0.55 } });
+      if (ids.has('water'))
+        layers.push({ id: 'nb-water', type: 'fill', source: 'offline', 'source-layer': 'water', paint: { 'fill-color': p.water } });
+      if (ids.has('physical_line'))
+        layers.push({ id: 'nb-waterway', type: 'line', source: 'offline', 'source-layer': 'physical_line', paint: { 'line-color': p.water, 'line-width': 1.2 } });
+      if (ids.has('buildings'))
+        layers.push({ id: 'nb-buildings', type: 'fill', source: 'offline', 'source-layer': 'buildings', minzoom: 12, paint: { 'fill-color': p.building, 'fill-outline-color': p.buildingLine } });
+      if (ids.has('roads')) {
+        layers.push(
+          { id: 'nb-roads-minor', type: 'line', source: 'offline', 'source-layer': 'roads', paint: { 'line-color': p.roadMinor, 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.5, 14, 2.2] } },
+          { id: 'nb-roads-major', type: 'line', source: 'offline', 'source-layer': 'roads', filter: ['in', ['get', 'pmap:kind'], ['literal', ['major_road', 'medium_road']]], paint: { 'line-color': p.roadMajor, 'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.8, 14, 3.5] } },
+          { id: 'nb-roads-highway', type: 'line', source: 'offline', 'source-layer': 'roads', filter: ['==', ['get', 'pmap:kind'], 'highway'], paint: { 'line-color': p.highway, 'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.2, 14, 4.8] } },
+        );
+      }
+      if (ids.has('transit'))
+        layers.push({ id: 'nb-transit', type: 'line', source: 'offline', 'source-layer': 'transit', paint: { 'line-color': p.boundary, 'line-width': 1, 'line-dasharray': [2, 2] } });
+      if (ids.has('boundaries'))
+        layers.push({ id: 'nb-boundaries', type: 'line', source: 'offline', 'source-layer': 'boundaries', paint: { 'line-color': p.boundary, 'line-width': 1, 'line-dasharray': [3, 2] } });
+    } else if (ids.has('transportation') || ids.has('water') || ids.has('landcover')) {
+      if (ids.has('landcover'))
+        layers.push({ id: 'nb-landcover', type: 'fill', source: 'offline', 'source-layer': 'landcover', paint: { 'fill-color': p.park, 'fill-opacity': 0.45 } });
+      if (ids.has('landuse'))
+        layers.push({ id: 'nb-landuse', type: 'fill', source: 'offline', 'source-layer': 'landuse', paint: { 'fill-color': p.landuse, 'fill-opacity': 0.5 } });
+      if (ids.has('park'))
+        layers.push({ id: 'nb-park', type: 'fill', source: 'offline', 'source-layer': 'park', paint: { 'fill-color': p.park, 'fill-opacity': 0.65 } });
+      if (ids.has('water'))
+        layers.push({ id: 'nb-water', type: 'fill', source: 'offline', 'source-layer': 'water', paint: { 'fill-color': p.water } });
+      if (ids.has('waterway'))
+        layers.push({ id: 'nb-waterway', type: 'line', source: 'offline', 'source-layer': 'waterway', paint: { 'line-color': p.water, 'line-width': 1.2 } });
+      if (ids.has('aeroway'))
+        layers.push({ id: 'nb-aeroway', type: 'fill', source: 'offline', 'source-layer': 'aeroway', paint: { 'fill-color': p.aeroway } });
+      if (ids.has('building'))
+        layers.push({ id: 'nb-building', type: 'fill', source: 'offline', 'source-layer': 'building', minzoom: 12, paint: { 'fill-color': p.building, 'fill-outline-color': p.buildingLine } });
+      if (ids.has('transportation')) {
+        layers.push(
+          { id: 'nb-roads-minor', type: 'line', source: 'offline', 'source-layer': 'transportation', paint: { 'line-color': p.roadMinor, 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.5, 14, 2.2] } },
+          { id: 'nb-roads-major', type: 'line', source: 'offline', 'source-layer': 'transportation', filter: ['in', ['get', 'class'], ['literal', ['primary', 'secondary', 'tertiary', 'trunk']]], paint: { 'line-color': p.roadMajor, 'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.8, 14, 3.5] } },
+          { id: 'nb-roads-motorway', type: 'line', source: 'offline', 'source-layer': 'transportation', filter: ['==', ['get', 'class'], 'motorway'], paint: { 'line-color': p.highway, 'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1.2, 14, 4.8] } },
+        );
+      }
+      if (ids.has('boundary'))
+        layers.push({ id: 'nb-boundary', type: 'line', source: 'offline', 'source-layer': 'boundary', paint: { 'line-color': p.boundary, 'line-width': 1, 'line-dasharray': [3, 2] } });
+    } else {
+      for (const vl of vectorLayers) {
+        layers.push(
+          { id: 'nb-fill-' + vl.id, type: 'fill', source: 'offline', 'source-layer': vl.id, filter: ['==', ['geometry-type'], 'Polygon'], paint: { 'fill-color': p.landuse, 'fill-opacity': 0.5, 'fill-outline-color': p.boundary } },
+          { id: 'nb-line-' + vl.id, type: 'line', source: 'offline', 'source-layer': vl.id, filter: ['==', ['geometry-type'], 'LineString'], paint: { 'line-color': p.roadMajor, 'line-width': 1.5 } },
+          { id: 'nb-pt-' + vl.id, type: 'circle', source: 'offline', 'source-layer': vl.id, filter: ['==', ['geometry-type'], 'Point'], paint: { 'circle-color': p.fallback, 'circle-radius': 3 } },
+        );
+      }
+    }
+    return {
+      version: 8,
+      sources: {
+        offline: {
+          type: 'vector',
+          url: 'pmtiles://' + pmtilesUrl,
+          minzoom: header.minZoom,
+          maxzoom: header.maxZoom,
+          attribution: attr,
+        },
+      },
+      layers,
+    };
+  }
+
+  function vectorStyle(style, dark) {
+    if (style?.offline_url) return offlinePmtilesStyle(style.offline_url, dark);
+    if (style === 'osm' || style?.custom?.includes('{z}'))
       return {
         version: 8,
         sources: {
@@ -36,18 +334,9 @@
         },
         layers: [{ id: 'base', type: 'raster', source: 'base' }],
       };
-    if (!style.custom) return 'https://tiles.openfreemap.org/styles/' + style;
+    if (!style?.custom) return 'https://tiles.openfreemap.org/styles/' + style;
     if (!new URL(style.custom).pathname.endsWith('.pmtiles')) return style.custom;
-    return fetch('https://tiles.openfreemap.org/styles/liberty')
-      .then((r) => r.json())
-      .then((s) => {
-        for (const src of Object.values(s.sources))
-          if (src.type === 'vector') {
-            delete src.tiles;
-            src.url = 'pmtiles://' + style.custom;
-          }
-        return s;
-      });
+    return offlinePmtilesStyle(style.custom, dark);
   }
   window.nbMountMap = async (id, cfg, send) => {
     const node = document.getElementById(id);
@@ -60,10 +349,13 @@
       pin,
       timer,
       observer,
+      pendingFit = null,
+      pendingBounds = null,
       version = 0;
     let center = cfg.center,
       zoom = cfg.zoom,
-      style = cfg.style;
+      style = cfg.style,
+      dark = Boolean(cfg.dark);
     const layers = new Map(),
       rendered = new Map();
     const alive = () => instances.get(id) === instance && node.isConnected;
@@ -88,13 +380,21 @@
     };
     node.addEventListener('click', action, true);
     const ll = (p) => (gl ? pos(p) : [p.lat, p.lon]);
-    const fit = (b) =>
+    const fit = (b) => {
+      if (!map) {
+        pendingBounds = b;
+        return;
+      }
+      pendingBounds = null;
       map.fitBounds([ll({ lat: b.south, lon: b.west }), ll({ lat: b.north, lon: b.east })], {
         padding: gl ? 56 : [40, 40],
         maxZoom: 19,
         animate: false,
       });
+    };
     function viewport() {
+      // A deferred Leaflet resize can fire after the route has unmounted.
+      if (!alive() || !map) return;
       center = point(map.getCenter());
       zoom = map.getZoom();
       const b = map.getBounds(),
@@ -123,13 +423,24 @@
       for (const name of item) if (map.getLayer(name)) map.removeLayer(name);
       if (map.getSource(key)) map.removeSource(key);
     }
+    let hovered = '';
+    function clearHover() {
+      if (!hovered) return;
+      hovered = '';
+      emit('FeatureHover', { layer: '', id: '' });
+    }
     function feature(type, key, f) {
+      const raw = String(f.properties?.osm_id ?? f.properties?.id ?? f.id ?? '');
+      // Only the camera inspector expects a bare node number. Guides and POIs
+      // keep the element type so ways and nodes with the same number stay distinct.
+      const id = key === 'nb-deflock' ? raw.replace(/^(?:osm:)?node[:/]/, '') : raw;
+      if (type === 'FeatureHover') {
+        if (hovered === key + ':' + id) return;
+        hovered = key + ':' + id;
+      }
       emit(type, {
         layer: key.slice(3),
-        id: String(f.properties?.osm_id ?? f.properties?.id ?? f.id ?? '').replace(
-          /^(?:osm:)?node[:/]/,
-          '',
-        ),
+        id,
         props: {
           lon: f.geometry?.coordinates?.[0],
           lat: f.geometry?.coordinates?.[1],
@@ -193,6 +504,7 @@
               l.options.bubblingMouseEvents = false;
               l.on('click', () => feature('FeatureSelect', key, f));
               l.on('mouseover', () => feature('FeatureHover', key, f));
+              l.on('mouseout', clearHover);
             },
           });
           if (paint.cluster_radius)
@@ -304,7 +616,7 @@
     }
     function drawMarker(p, old, color) {
       old?.remove();
-      if (!p) return;
+      if (!p || !map) return;
       return gl
         ? new maplibregl.Marker({ color }).setLngLat(pos(p)).addTo(map)
         : L.circleMarker(ll(p), {
@@ -323,18 +635,27 @@
         version++;
         clearTimeout(timer);
         observer?.disconnect();
+        map?.off('moveend', viewport);
         map?.remove();
         return;
       }
       if (op === 'style') {
-        if (JSON.stringify(style) !== JSON.stringify(d)) {
-          style = d;
+        const nextStyle = d && typeof d === 'object' && 'style' in d ? d.style : d;
+        const nextDark = d && typeof d === 'object' && 'dark' in d ? Boolean(d.dark) : dark;
+        if (JSON.stringify(style) !== JSON.stringify(nextStyle) || dark !== nextDark) {
+          style = nextStyle;
+          dark = nextDark;
           changeStyle();
         }
         return;
       }
       if (op === 'fit') {
         if (d.length) {
+          if (!map) {
+            pendingFit = d;
+            return;
+          }
+          pendingFit = null;
           if (gl)
             map.fitBounds(
               d.reduce((bounds, p) => bounds.extend(p), new maplibregl.LngLatBounds()),
@@ -349,6 +670,9 @@
         return;
       }
       if (op === 'view') {
+        center = d[0];
+        zoom = d[1];
+        if (!map) return;
         if (gl) map.jumpTo({ center: pos(d[0]), zoom: d[1] });
         else map.setView(ll(d[0]), d[1]);
         return;
@@ -496,9 +820,13 @@
             .queryRenderedFeatures(e.point)
             .find(
               (f) =>
-                layers.has(f.source) && f.source.startsWith('nb-') && !layers.get(f.source)?.raster,
+                layers.has(f.source) &&
+                f.source.startsWith('nb-') &&
+                !layers.get(f.source)?.raster &&
+                !f.properties?.cluster,
             );
           if (f) feature('FeatureHover', f.source, f);
+          else clearHover();
         });
       observer = new ResizeObserver(() => {
         if (alive()) gl ? map.resize() : map.invalidateSize();
@@ -506,24 +834,50 @@
       observer.observe(node);
       command('pin', cfg.pin);
       command('user', cfg.user);
+      if (pendingFit) command('fit', pendingFit);
+      else if (pendingBounds) fit(pendingBounds);
       emit('Ready', { engine: gl ? 'MapLibre' : 'Leaflet' });
     }
     async function changeStyle() {
       const token = ++version;
       if (!gl) {
         base?.remove();
+        const pmUrl =
+          style?.offline_url ||
+          (style?.custom && !style.custom.includes('{z}') && style.custom.includes('.pmtiles')
+            ? style.custom
+            : null);
+        if (pmUrl) {
+          try {
+            await load('pmtiles.js');
+            const archive = openPmtilesArchive(pmUrl);
+            const hdr = await archive.getHeader();
+            if (!alive() || version !== token) return;
+            if (hdr.tileType >= 2 && hdr.tileType <= 5) {
+              base = pmtiles
+                .leafletRasterLayer(archive, { attribution: credit, maxZoom: 19 })
+                .addTo(map);
+              base.bringToBack();
+              return;
+            }
+            error('Offline vector map packs need WebGL. Use a raster .pmtiles pack in 2D mode.');
+          } catch {
+            error('Could not load offline map pack in 2D mode.');
+          }
+          if (!alive() || version !== token) return;
+        }
         base = L.tileLayer(xyz(style), {
           attribution: credit,
           referrerPolicy: 'origin',
           maxZoom: 19,
         }).addTo(map);
         base.bringToBack();
-        if (style.custom && !style.custom.includes('{z}'))
+        if (style?.custom && !style.custom.includes('{z}') && !pmUrl)
           error('2D mode needs raster tiles. Showing OpenStreetMap.');
         return;
       }
       try {
-        const next = await vectorStyle(style);
+        const next = await vectorStyle(style, dark);
         if (alive() && version === token) {
           ready = false;
           map.setStyle(next, { diff: false });
@@ -538,6 +892,7 @@
       ready = false;
       observer?.disconnect();
       clearTimeout(timer);
+      map?.off('moveend', viewport);
       map?.remove();
       map = null;
       pin = user = null;
@@ -574,7 +929,7 @@
         window.nbTilesProtocol = new pmtiles.Protocol();
         maplibregl.addProtocol('pmtiles', window.nbTilesProtocol.tile);
       }
-      const initial = await vectorStyle(style);
+      const initial = await vectorStyle(style, dark);
       if (!alive()) return;
       gl = true;
       map = new maplibregl.Map({

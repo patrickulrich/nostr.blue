@@ -32,6 +32,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
     let author_pubkey = board.pubkey.clone();
     let board_for_delete = board.clone();
     let board_a_tag = board.a_tag.clone();
+    let board_a_tag_for_pins = board.a_tag.clone();
     let mut pins = use_signal(Vec::<Pin>::new);
     let mut pins_loading = use_signal(|| true);
     let mut pins_error = use_signal(|| None::<String>);
@@ -364,6 +365,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                                             key: "{pin.event_id}",
                                             pin: pin.clone(),
                                             is_owner: pin_is_owner,
+                                            current_board_a_tag: Some(board_a_tag_for_pins.clone()),
                                             on_delete: handle_pin_deleted,
                                             on_pin_to_board: move |req: PinToBoardRequest| {
                                                 pin_to_board_request.set(Some(req));
@@ -420,6 +422,9 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                 reference: req.reference.clone(),
                 content_type: req.content_type.clone(),
                 title: req.title.clone(),
+                image: req.image.clone(),
+                geo: req.geo,
+                domain_preset: req.domain_preset,
                 on_close: move |_| pin_to_board_request.set(None),
             }
         }

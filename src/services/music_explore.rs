@@ -80,19 +80,27 @@ pub struct ListeningEntry {
 // blank the whole row).
 // ---------------------------------------------------------------------------
 
-async fn wavlake_ranking_tracks(limit: usize, genre: Option<&str>) -> Vec<WavlakeTrack> {
+async fn wavlake_ranking_tracks_page(
+    limit: usize,
+    genre: Option<&str>,
+    cursor: Option<&str>,
+) -> (Vec<WavlakeTrack>, Option<String>) {
     let api = WavlakeAPI::new();
     // Fresh music comes from the `/content/tracks` catalog listing (newest
     // first). The rankings endpoint only supports zap-sorted charts now
     // ("release_date" returns HTTP 400 "Invalid sort, must be one of: sats")
     // and is used by the Trending tab instead.
-    match api.get_tracks_page(genre, limit as u32, None).await {
-        Ok(page) => page.tracks,
+    match api.get_tracks_page(genre, limit as u32, cursor).await {
+        Ok(page) => (page.tracks, page.next_cursor),
         Err(e) => {
             log::error!("Explore: Wavlake tracks fetch failed: {e}");
-            Vec::new()
+            (Vec::new(), None)
         }
     }
+}
+
+async fn wavlake_ranking_tracks(limit: usize, genre: Option<&str>) -> Vec<WavlakeTrack> {
+    wavlake_ranking_tracks_page(limit, genre, None).await.0
 }
 
 async fn nostr_tracks_safe(
@@ -186,20 +194,10 @@ fn fallback_feed(item: &podcast_index::V4VMusicChartItem) -> PodcastFeed {
         id: item.feed_id,
         title: item.author.clone().unwrap_or_default(),
         url: item.feed_url.clone(),
-        original_url: None,
-        link: None,
-        description: None,
         author: item.author.clone(),
-        owner_name: None,
         image: item.image.clone(),
-        artwork: None,
-        language: None,
-        itunes_id: None,
         podcast_guid: Some(item.feed_guid.clone()),
-        episode_count: None,
-        categories: None,
-        trending_score: None,
-        value: None,
+        ..Default::default()
     }
 }
 
@@ -375,32 +373,54 @@ pub async fn fetch_explore_overview(limit: usize) -> ExploreOverview {
 }
 
 /// Full Songs list page-1 seed (all three sources, newest first) for
-/// `/music/tracks`. Wavlake/RSS contribute once; Nostr grows via
-/// `fetch_more_nostr_tracks`.
-pub async fn fetch_explore_songs(limit: usize, genre: Option<&str>) -> Vec<MusicTrack> {
-    let (wavlake, nostr, rss_songs) = futures::join!(
-        wavlake_ranking_tracks(limit, genre),
+/// `/music/tracks`, returning tracks plus the Wavlake pagination cursor.
+pub async fn fetch_explore_songs_page(
+    limit: usize,
+    genre: Option<&str>,
+) -> (Vec<MusicTrack>, Option<String>) {
+    let ((wavlake, wavlake_cursor), nostr, rss_songs) = futures::join!(
+        wavlake_ranking_tracks_page(limit, genre, None),
         nostr_tracks_safe(limit, genre, None),
         async {
             let chart_items = chart_items_safe().await;
             hydrate_chart_tracks(&chart_items, limit).await
         },
     );
-    merge_songs(wavlake, nostr, rss_songs, limit)
+    (merge_songs(wavlake, nostr, rss_songs, limit), wavlake_cursor)
 }
 
-/// Load more Songs — Nostr-only backward pagination (the only source that can
-/// grow). Used by the `/music/tracks` infinite-scroll sentinel.
-pub async fn fetch_more_nostr_tracks(
+/// Load more Songs — advances both Wavlake cursor pagination and Nostr `until`
+/// pagination in parallel. Used by the `/music/tracks` infinite-scroll sentinel.
+pub async fn fetch_more_explore_songs(
     limit: usize,
     genre: Option<&str>,
-    until: Timestamp,
-) -> Vec<MusicTrack> {
-    nostr_tracks_safe(limit, genre, Some(until))
-        .await
-        .into_iter()
-        .map(MusicTrack::from)
-        .collect()
+    nostr_until: Option<Timestamp>,
+    wavlake_cursor: Option<&str>,
+) -> (Vec<MusicTrack>, Option<String>, usize) {
+    let (wavlake_res, nostr_tracks) = futures::join!(
+        async {
+            if let Some(cur) = wavlake_cursor {
+                wavlake_ranking_tracks_page(limit, genre, Some(cur)).await
+            } else {
+                (Vec::new(), None)
+            }
+        },
+        async {
+            if let Some(until) = nostr_until {
+                nostr_tracks_safe(limit, genre, Some(until)).await
+            } else {
+                Vec::new()
+            }
+        }
+    );
+    let nostr_count = nostr_tracks.len();
+    let (wavlake_tracks, next_wavlake_cursor) = wavlake_res;
+    let mut combined: Vec<MusicTrack> =
+        Vec::with_capacity(wavlake_tracks.len() + nostr_tracks.len());
+    combined.extend(wavlake_tracks.into_iter().map(MusicTrack::from));
+    combined.extend(nostr_tracks.into_iter().map(MusicTrack::from));
+    combined.sort_by_key(|b| std::cmp::Reverse(b.created_at.unwrap_or(0)));
+    (combined, next_wavlake_cursor, nostr_count)
 }
 
 /// Full Albums list for `/music/albums`.
@@ -451,14 +471,14 @@ pub async fn fetch_listening_entries() -> Vec<ListeningEntry> {
     if nostr_client::get_client().is_none() {
         return Vec::new();
     }
-    let since = Timestamp::now().as_secs().saturating_sub(3600);
+    let now = crate::platform::timestamp::now_secs();
+    let since = now.saturating_sub(3600);
     let filter = Filter::new()
         .kind(Kind::UserStatus)
         .identifier("music")
         .since(Timestamp::from(since))
         .limit(500);
     let events = fetch_events(filter).await;
-    let now = Timestamp::now().as_secs();
     let mut seen: HashMap<String, ListeningEntry> = HashMap::new();
     for event in events {
         // Skip "clear" statuses (empty content per NIP-38).
@@ -497,8 +517,8 @@ async fn fetch_events(filter: Filter) -> Vec<nostr::event::Event> {
         .unwrap_or_default()
 }
 
-/// Resolve an optional track coordinate from a 30315 event: prefers an `a` tag
-/// (nostria-style), falls back to a `nostr:naddr` `r` tag (nostr.blue-style).
+/// Resolve an optional track coordinate from a 30315 event: prefers an `a` tag,
+/// falling back to a `nostr:naddr` `r` tag.
 fn coordinate_from_event(event: &nostr::event::Event) -> Option<String> {
     for tag in event.tags.iter() {
         let tag_vec: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();

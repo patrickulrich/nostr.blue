@@ -930,7 +930,7 @@ pub async fn create_history_event_with_type(
     let signed_event = sign_event_builder_with_signer(builder, signer_type).await?;
     // The publish queue owns delivery and retries: a history event is
     // queued exactly once (see `send_signed_builder`).
-    match nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
+    match nostr_client::get_client() {
         Some(client) => match send_signed_builder(&client, &signed_event).await {
             Ok(event_id) => log::info!("Queued history event: {}", event_id),
             Err(error) => log::warn!("Failed to queue history event: {}", error),

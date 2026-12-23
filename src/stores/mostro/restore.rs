@@ -72,6 +72,14 @@ impl Default for RestoreState {
 
 pub static RESTORE_STATE: GlobalSignal<RestoreState> = Signal::global(RestoreState::default);
 
+/// Cached reputation snapshot for our own Mostro identity, fetched via the
+/// `mostro-core 0.18.0` `Action::UserInfo` request/reply flow.
+pub static OWN_REPUTATION: GlobalSignal<Option<mostro_core::user::UserInfo>> = Signal::global(|| None);
+
+pub fn clear_own_reputation() {
+    *OWN_REPUTATION.write() = None;
+}
+
 pub fn init_from_cache() {
     if let Ok(state) = crate::platform::storage::get::<String>(RESTORE_STATE_KEY)
         && let Ok(mut parsed) = serde_json::from_str::<RestoreState>(&state) {
@@ -110,6 +118,7 @@ pub fn init_from_cache() {
 pub fn reset() {
     let _ = crate::platform::storage::delete(RESTORE_STATE_KEY);
     *RESTORE_STATE.write() = RestoreState::default();
+    *OWN_REPUTATION.write() = None;
 }
 
 /// E5: True if a restore is currently in flight (sending or waiting for
@@ -173,22 +182,218 @@ pub async fn request_restore() -> Result<(), String> {
     request_restore_with_retry(3).await
 }
 
+/// Query the configured Mostro daemon for our own identity's reputation
+/// snapshot (`Action::UserInfo`, `mostro-core 0.18.0`).
+///
+/// Uses a fresh ephemeral outer key (`event.sender != event.identity`) with a
+/// subscribe-before-send targeted `ReqWatcher` so the long-lived identity key
+/// is never exposed on public relays and the daemon's
+/// `ReputationIdentityRequired` check passes.
+pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String> {
+    let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
+    let node = node_config::try_get().ok_or("Mostro node not configured")?;
+    let daemon_pk = super::helpers::parse_node_pubkey(&node.pubkey)
+        .map_err(|e| format!("Invalid daemon pubkey: {e}"))?;
+    let Some(client) = crate::stores::nostr_client::get_client() else {
+        return Err("Nostr client not ready".to_string());
+    };
+    let urls: Vec<nostr::types::RelayUrl> = node
+        .relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
+    if urls.is_empty() {
+        return Err("No daemon relays configured".to_string());
+    }
+
+    super::client::ensure_node_relays_connected().await;
+
+    let expected_gen = crate::stores::auth_store::session_generation();
+    let ephemeral_keys = Keys::generate();
+    let ephemeral_pk = ephemeral_keys.public_key();
+    let reply_filter = Filter::new()
+        .kind(nostr::event::Kind::PrivateDirectMessage)
+        .author(daemon_pk)
+        .pubkey(ephemeral_pk)
+        .limit(0);
+    let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
+        .iter()
+        .map(|url| (url.clone(), vec![reply_filter.clone()]))
+        .collect();
+
+    let mut reply_watch = ReqWatcher::open(
+        client,
+        SubTarget::Targeted(targets),
+        None,
+        "mostro user_info",
+    )
+    .await?;
+
+    let message = flow::user_info();
+    let pow = resolve_effective_pow(&node, daemon_pk).await;
+    if let Err(e) = send_mostro_message(
+        &message,
+        &mostro_keys.identity_keys,
+        &ephemeral_keys,
+        daemon_pk,
+        &node.relays,
+        pow,
+    )
+    .await
+    {
+        reply_watch.close().await;
+        return Err(e);
+    }
+
+    let watch_keys = ephemeral_keys.clone();
+    let (reply, _end) = reply_watch
+        .wait(std::time::Duration::from_secs(15), move |event: nostr::event::Event| {
+            let watch_keys = watch_keys.clone();
+            async move {
+                if event.kind != nostr::event::Kind::PrivateDirectMessage
+                    && event.kind != nostr::event::Kind::GiftWrap
+                {
+                    return None;
+                }
+                if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
+                    return None;
+                }
+                match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
+                    Ok(Some(u)) => Some(u),
+                    _ => None,
+                }
+            }
+        })
+        .await;
+    reply_watch.close().await;
+
+    let Some(unwrapped) = reply else {
+        return Err("Daemon did not reply to user-info request within 15s".to_string());
+    };
+
+    let kind = unwrapped.message.get_inner_message_kind();
+    match &kind.action {
+        MostroAction::UserInfo => {
+            let info = match &kind.payload {
+                Some(MostroPayload::UserInfo(info)) => info.clone(),
+                _ => mostro_core::user::UserInfo::default(),
+            };
+            let current_daemon_matches = node_config::try_get()
+                .is_some_and(|c| c.pubkey.eq_ignore_ascii_case(&node.pubkey));
+            if crate::stores::auth_store::session_generation() == expected_gen
+                && current_daemon_matches
+            {
+                *OWN_REPUTATION.write() = Some(info.clone());
+            }
+            Ok(info)
+        }
+        MostroAction::CantDo => {
+            if matches!(
+                &kind.payload,
+                Some(MostroPayload::CantDo(Some(
+                    CantDoReason::ReputationIdentityRequired
+                )))
+            ) {
+                let empty = mostro_core::user::UserInfo::default();
+                if crate::stores::auth_store::session_generation() == expected_gen {
+                    *OWN_REPUTATION.write() = Some(empty.clone());
+                }
+                Ok(empty)
+            } else {
+                Err(format!("Daemon refused user-info: {:?}", kind.payload))
+            }
+        }
+        other => Err(format!("Unexpected user-info reply action: {other:?}")),
+    }
+}
+
 pub async fn request_last_trade_index() -> Result<(), String> {
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
     let node = node_config::try_get().ok_or("Mostro node not configured")?;
-    let node_pk = PublicKey::from_hex(&node.pubkey)
+    let node_pk = super::helpers::parse_node_pubkey(&node.pubkey)
         .map_err(|e| format!("Invalid node pubkey: {e}"))?;
+    let Some(client) = crate::stores::nostr_client::get_client() else {
+        return Err("Nostr client not ready".to_string());
+    };
+    let urls: Vec<nostr::types::RelayUrl> = node
+        .relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
+    if urls.is_empty() {
+        return Err("No daemon relays configured".to_string());
+    }
+
+    super::client::ensure_node_relays_connected().await;
+
+    let expected_gen = crate::stores::auth_store::session_generation();
+    let ephemeral_keys = Keys::generate();
+    let ephemeral_pk = ephemeral_keys.public_key();
+    let reply_filter = Filter::new()
+        .kind(nostr::event::Kind::PrivateDirectMessage)
+        .author(node_pk)
+        .pubkey(ephemeral_pk)
+        .limit(0);
+    let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
+        .iter()
+        .map(|url| (url.clone(), vec![reply_filter.clone()]))
+        .collect();
+
+    let mut reply_watch = ReqWatcher::open(
+        client,
+        SubTarget::Targeted(targets),
+        None,
+        "mostro last_trade_index",
+    )
+    .await?;
+
     let message = flow::last_trade_index();
     let pow = resolve_effective_pow(&node, node_pk).await;
-    send_mostro_message(
+    if let Err(e) = send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
-        &mostro_keys.identity_keys,
+        &ephemeral_keys,
         node_pk,
         &node.relays,
         pow,
     )
     .await
+    {
+        reply_watch.close().await;
+        return Err(e);
+    }
+
+    let watch_keys = ephemeral_keys.clone();
+    let (reply, _end) = reply_watch
+        .wait(std::time::Duration::from_secs(20), move |event: nostr::event::Event| {
+            let watch_keys = watch_keys.clone();
+            async move {
+                if event.kind != nostr::event::Kind::PrivateDirectMessage
+                    && event.kind != nostr::event::Kind::GiftWrap
+                {
+                    return None;
+                }
+                if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
+                    return None;
+                }
+                match unwrap_mostro_response_from(&event, &watch_keys, &node_pk).await {
+                    Ok(Some(u)) => Some(u),
+                    _ => None,
+                }
+            }
+        })
+        .await;
+    reply_watch.close().await;
+
+    if crate::stores::auth_store::session_generation() != expected_gen {
+        return Ok(());
+    }
+    if let Some(unwrapped) = reply
+        && unwrapped.message.inner_action() == Some(MostroAction::LastTradeIndex)
+    {
+        handle_last_trade_index(&unwrapped.message);
+    }
+    Ok(())
 }
 
 async fn request_restore_with_retry(max_retries: u32) -> Result<(), String> {
@@ -221,8 +426,23 @@ async fn request_restore_with_retry(max_retries: u32) -> Result<(), String> {
 async fn request_restore_inner() -> Result<(), String> {
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
     let node = node_config::try_get().ok_or("Mostro node not configured")?;
-    let node_pk = PublicKey::from_hex(&node.pubkey)
+    let node_pk = super::helpers::parse_node_pubkey(&node.pubkey)
         .map_err(|e| format!("Invalid node pubkey: {e}"))?;
+    let Some(client) = crate::stores::nostr_client::get_client() else {
+        return Err("Nostr client not ready".to_string());
+    };
+    let urls: Vec<nostr::types::RelayUrl> = node
+        .relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
+    if urls.is_empty() {
+        return Err("No daemon relays configured".to_string());
+    }
+
+    super::client::ensure_node_relays_connected().await;
+
+    let expected_gen = crate::stores::auth_store::session_generation();
 
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::SendingRequest,
@@ -232,41 +452,50 @@ async fn request_restore_inner() -> Result<(), String> {
     };
     persist_state();
 
-    let message = flow::restore_session();
+    // Use a fresh ephemeral outer keypair for v2 kind-14 restore traffic so
+    // our long-lived identity pubkey is never exposed on public relays. The
+    // daemon authenticates `identity` from the NIP-44-encrypted identity proof
+    // and replies to `event.sender` (this ephemeral key).
+    let ephemeral_keys = Keys::generate();
+    let ephemeral_pk = ephemeral_keys.public_key();
+    let reply_filter = Filter::new()
+        .kind(nostr::event::Kind::PrivateDirectMessage)
+        .author(node_pk)
+        .pubkey(ephemeral_pk)
+        .limit(0);
+    let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
+        .iter()
+        .map(|url| (url.clone(), vec![reply_filter.clone()]))
+        .collect();
 
-    let pow = resolve_effective_pow(&node, node_pk).await;
-
-    send_mostro_message(
-        &message,
-        &mostro_keys.identity_keys,
-        &mostro_keys.identity_keys,
-        node_pk,
-        &node.relays,
-        pow,
+    // Subscribe BEFORE sending so fast daemon replies are never missed.
+    let reply_watch = ReqWatcher::open(
+        client,
+        SubTarget::Targeted(targets),
+        None,
+        "mostro restore_session",
     )
     .await?;
 
-    // M5: defer LastTradeIndex until after RestoreSession has had time to
-    // process. The daemon processes messages in order, but if both arrive
-    // simultaneously the LTI response may reflect a stale trade index.
-    // A 3-second delay gives the daemon time to process the restore first.
-    crate::platform::timer::sleep(std::time::Duration::from_secs(3)).await;
+    let message = flow::restore_session();
+    let pow = resolve_effective_pow(&node, node_pk).await;
 
-    let lti_message = flow::last_trade_index();
-    let _ = send_mostro_message(
-        &lti_message,
+    if let Err(e) = send_mostro_message(
+        &message,
         &mostro_keys.identity_keys,
-        &mostro_keys.identity_keys,
+        &ephemeral_keys,
         node_pk,
         &node.relays,
         pow,
     )
-    .await;
+    .await
+    {
+        reply_watch.close().await;
+        return Err(e);
+    }
 
-    // Phase 3.2 (M6): capture the started_at timestamp so the watchdog can
-    // distinguish this attempt from a subsequent retry (the watchdog
-    // captures the value when spawned and only fails the restore if it
-    // still matches when the timeout fires).
+    // Capture started_at so the watcher/watchdog only updates state if no
+    // newer restore attempt or account switch superseded it.
     let now = crate::platform::timestamp::now_secs() as i64;
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::WaitingResponse,
@@ -276,9 +505,32 @@ async fn request_restore_inner() -> Result<(), String> {
     };
     persist_state();
 
-    // Spawn a 30s watchdog. If the daemon never replies, the user gets a
-    // retry CTA instead of an indefinite "Restoring..." spinner.
-    spawn_restore_timeout_watchdog(now);
+    // Defer LastTradeIndex slightly so the daemon processes RestoreSession
+    // first, while sharing the same ephemeral reply listener.
+    let identity_for_lti = mostro_keys.identity_keys.clone();
+    let ephemeral_for_lti = ephemeral_keys.clone();
+    let relays_for_lti = node.relays.clone();
+    dioxus_core::spawn_forever(async move {
+        crate::platform::timer::sleep(std::time::Duration::from_secs(2)).await;
+        if crate::stores::auth_store::session_generation() != expected_gen {
+            return;
+        }
+        let lti_message = flow::last_trade_index();
+        let _ = send_mostro_message(
+            &lti_message,
+            &identity_for_lti,
+            &ephemeral_for_lti,
+            node_pk,
+            &relays_for_lti,
+            pow,
+        )
+        .await;
+    });
+
+    // Spawn the ephemeral reply watcher + 35s timeout watchdog, guarded by
+    // `session_generation` so a logout or account switch never mutates the
+    // new session's restore state.
+    spawn_restore_watcher_and_watchdog(reply_watch, ephemeral_keys, node_pk, now, expected_gen);
 
     Ok(())
 }
@@ -303,7 +555,7 @@ const RESTORE_FALLBACK_LIMIT: usize = 50;
 /// idempotent: re-handling `RestoreData` re-upserts the same trades and
 /// flips the stage to `Done`.
 #[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
-async fn fetch_restore_reply_fallback(identity_pk: PublicKey) -> bool {
+async fn fetch_restore_reply_fallback(receiver_keys: &nostr::key::Keys) -> bool {
     let Some(client) = crate::stores::nostr_client::get_client() else {
         return false;
     };
@@ -321,17 +573,14 @@ async fn fetch_restore_reply_fallback(identity_pk: PublicKey) -> bool {
     if urls.is_empty() {
         return false;
     }
+    let receiver_pk = receiver_keys.public_key();
     let transport = node.transport();
     let filter = match transport {
         Transport::Nip44Direct => Filter::new()
             .kind(nostr::event::Kind::PrivateDirectMessage)
             .author(daemon_pk)
-            .pubkey(identity_pk)
+            .pubkey(receiver_pk)
             .limit(RESTORE_FALLBACK_LIMIT),
-    };
-    let identity_keys = match keys::try_get() {
-        Some(k) => k.identity_keys.clone(),
-        None => return false,
     };
     let restore_targets: Vec<_> = urls
         .iter()
@@ -348,14 +597,10 @@ async fn fetch_restore_reply_fallback(identity_pk: PublicKey) -> bool {
         Ok(events) => {
             let mut processed = false;
             for event in events.into_iter() {
-                // Early-exit: once restore has reached `Done`, skip the
-                // remaining (CPU-intensive NIP-44 gift-wrap decryptions).
-                // The reply has been found; later events can't advance the
-                // stage further and only burn WASM CPU.
                 if RESTORE_STATE.read().stage == RestoreStage::Done {
                     break;
                 }
-                if handle_restore_event(&event, &identity_keys).await {
+                if handle_restore_event(&event, receiver_keys).await {
                     processed = true;
                 }
             }
@@ -371,41 +616,124 @@ async fn fetch_restore_reply_fallback(identity_pk: PublicKey) -> bool {
     }
 }
 
-/// Phase 3.2 (M6): spawn a 30-second watchdog that transitions the restore
-/// state to `Failed` if it's still `WaitingResponse` with the same
-/// `started_at` value when the timeout fires.
+/// Listen on the ephemeral restore reply watcher for `RestoreSession` and
+/// `LastTradeIndex`, falling back to a targeted one-shot fetch and finally
+/// marking `Failed` after 35s if the daemon never replied.
 ///
-/// The `started_at` check prevents the watchdog from incorrectly failing
-/// a subsequent retry attempt (which would have a fresh `started_at`).
-///
-/// Before declaring `Failed`, the watchdog attempts a one-shot fetch for
-/// the reply (see `fetch_restore_reply_fallback`) to recover from a
-/// broadcast-lag drop in the notification dispatcher.
-fn spawn_restore_timeout_watchdog(expected_started_at: i64) {
+/// Guarded by both `expected_started_at` and `expected_gen` so a logout,
+/// account switch, or newer retry can never be clobbered by a stale watchdog.
+fn spawn_restore_watcher_and_watchdog(
+    mut reply_watch: ReqWatcher,
+    ephemeral_keys: nostr::key::Keys,
+    daemon_pk: PublicKey,
+    expected_started_at: i64,
+    expected_gen: u64,
+) {
     dioxus_core::spawn_forever(async move {
-        crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
+        let ephemeral_pk = ephemeral_keys.public_key();
+        let deadline = crate::platform::timestamp::now_secs().saturating_add(35);
+        let mut got_restore = false;
+        let mut got_lti = false;
+
+        loop {
+            if crate::stores::auth_store::session_generation() != expected_gen {
+                reply_watch.close().await;
+                return;
+            }
+            let now_secs = crate::platform::timestamp::now_secs();
+            if now_secs >= deadline {
+                break;
+            }
+            let remaining_secs = if got_restore {
+                // Restore already arrived; wait briefly for LastTradeIndex.
+                (deadline - now_secs).min(4)
+            } else {
+                deadline - now_secs
+            };
+            let watch_keys = ephemeral_keys.clone();
+            let (reply, end) = reply_watch
+                .wait(
+                    std::time::Duration::from_secs(remaining_secs.max(1)),
+                    move |event: nostr::event::Event| {
+                        let watch_keys = watch_keys.clone();
+                        async move {
+                            if event.kind != nostr::event::Kind::PrivateDirectMessage
+                                && event.kind != nostr::event::Kind::GiftWrap
+                            {
+                                return None;
+                            }
+                            if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
+                                return None;
+                            }
+                            match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await
+                            {
+                                Ok(Some(u)) => Some(u),
+                                _ => None,
+                            }
+                        }
+                    },
+                )
+                .await;
+
+            if crate::stores::auth_store::session_generation() != expected_gen {
+                reply_watch.close().await;
+                return;
+            }
+
+            if let Some(unwrapped) = reply {
+                let action = unwrapped
+                    .message
+                    .inner_action()
+                    .unwrap_or(MostroAction::CantDo);
+                if let Some(mostro_keys) = keys::try_get() {
+                    let _ = handle_restore_message(action.clone(), &unwrapped.message, &mostro_keys);
+                }
+                match action {
+                    MostroAction::RestoreSession => got_restore = true,
+                    MostroAction::LastTradeIndex | MostroAction::CantDo => got_lti = true,
+                    _ => {}
+                }
+                if got_restore && got_lti {
+                    break;
+                }
+            } else if end == WatchEnd::StreamClosed || got_restore {
+                break;
+            }
+        }
+
+        reply_watch.close().await;
+
+        if crate::stores::auth_store::session_generation() != expected_gen {
+            return;
+        }
+
         let current = RESTORE_STATE.read().clone();
         if current.stage == RestoreStage::WaitingResponse
             && current.started_at == expected_started_at
         {
-            // Try to recover the reply via a direct fetch before giving up.
-            // If found, `handle_restore_data` has already flipped the stage
-            // to `Done`.
-            if let Some(pk) = keys::try_get().map(|k| k.identity_keys.public_key()) {
-                let _ = fetch_restore_reply_fallback(pk).await;
+            // One-shot targeted fetch fallback on the ephemeral key (and
+            // identity key for legacy daemons) before declaring timeout.
+            let _ = fetch_restore_reply_fallback(&ephemeral_keys).await;
+            if RESTORE_STATE.read().stage == RestoreStage::WaitingResponse
+                && let Some(id_keys) = keys::try_get().map(|k| k.identity_keys)
+            {
+                let _ = fetch_restore_reply_fallback(&id_keys).await;
+            }
+            if crate::stores::auth_store::session_generation() != expected_gen {
+                return;
             }
             let after = RESTORE_STATE.read().clone();
             if after.stage == RestoreStage::WaitingResponse
                 && after.started_at == expected_started_at
             {
                 log::warn!(
-                    "Restore response timed out after 30s (+fallback); transitioning to Failed"
+                    "Restore response timed out after 35s (+fallback); transitioning to Failed"
                 );
                 *RESTORE_STATE.write() = RestoreState {
                     stage: RestoreStage::Failed,
                     restored_count: 0,
                     last_error: Some(
-                        "Restore timed out — the daemon did not reply within 30s. Tap retry."
+                        "Restore timed out — the daemon did not reply within 35s. Tap retry."
                             .to_string(),
                     ),
                     started_at: expected_started_at,
@@ -545,6 +873,19 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
     let kind = message.get_inner_message_kind();
     let payload = match &kind.payload {
         Some(MostroPayload::RestoreData(info)) => info,
+        None => {
+            log::warn!("Daemon returned empty RestoreSession (no data / daemon timeout)");
+            *RESTORE_STATE.write() = RestoreState {
+                stage: RestoreStage::Failed,
+                restored_count: 0,
+                last_error: Some(
+                    "Daemon could not complete session restore right now. Tap retry.".to_string(),
+                ),
+                started_at: 0,
+            };
+            persist_state();
+            return;
+        }
         _ => {
             log::debug!("RestoreSession response missing RestoreData payload");
             return;
@@ -608,15 +949,41 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
         // `_trade_key`), so restored trades lacked `my_trade_pubkey` and
         // were unreachable in privacy mode (where `trade_index` is None).
         let restored_trade_pubkey = trade_key.public_key().to_hex();
+        let restored_counterparty = order_info
+            .counterparty_trade_pubkey
+            .clone()
+            .filter(|s| !s.is_empty());
 
         let trade = if let Some(mut t) = existing {
             let updated = trade_store::apply_status(&t, status);
             t.status = updated.status;
             t.updated_at = updated.updated_at;
-            t.trade_index = Some(idx_u32);
-            // Backfill my_trade_pubkey if missing (Phase 3.3).
-            if t.my_trade_pubkey.is_none() {
-                t.my_trade_pubkey = Some(restored_trade_pubkey.clone());
+            // Preserve rotated maker trade key: `mostro/src/db.rs:1077-1080`
+            // (`cas_rotate_maker_trade_pubkey`) updates `seller_pubkey`/`buyer_pubkey`
+            // without updating `trade_index_*`, so RestoreSession reports the old
+            // pre-rotation index. If our existing `(trade_index, my_trade_pubkey)` is
+            // already a valid self-consistent rotated key (different from the stale
+            // daemon index), keep it instead of corrupting NIP-44 decryption!
+            let existing_key_is_valid_rotation = t
+                .my_trade_pubkey
+                .as_deref()
+                .zip(t.trade_index)
+                .is_some_and(|(cur_pk, cur_idx)| {
+                    !cur_pk.eq_ignore_ascii_case(&restored_trade_pubkey)
+                        && cur_idx > idx_u32
+                        && keys
+                            .get_trade_key_by_index(cur_idx)
+                            .ok()
+                            .is_some_and(|k| k.public_key().to_hex().eq_ignore_ascii_case(cur_pk))
+                });
+            if !existing_key_is_valid_rotation {
+                t.trade_index = Some(idx_u32);
+                if t.my_trade_pubkey.is_none() {
+                    t.my_trade_pubkey = Some(restored_trade_pubkey.clone());
+                }
+            }
+            if t.counterparty_pubkey.is_none() && restored_counterparty.is_some() {
+                t.counterparty_pubkey = restored_counterparty;
             }
             t
         } else {
@@ -625,7 +992,7 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 d_tag: String::new(),
                 maker_pubkey: String::new(),
                 my_trade_pubkey: Some(restored_trade_pubkey.clone()),
-                counterparty_pubkey: None,
+                counterparty_pubkey: restored_counterparty,
                 solver_pubkey: None,
                 last_request_id: None,
                 role: TradeRole::Taker,
@@ -643,6 +1010,14 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 my_payout_invoice: None,
                 needs_bond_invoice: false,
                 needs_bond_payout: false,
+                bond_payout_amount_sats: None,
+                bond_payout_accepted: false,
+                terminal_at: None,
+                counterparty_reputation: None,
+                payer_declaration_hash: None,
+                payer_declared_by_me: false,
+                payer_history: None,
+                cashu_escrow_locked: None,
                 note: None,
                 min_fiat: None,
                 max_fiat: None,
@@ -651,6 +1026,10 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 // by subsequent live events as the monitor catches up.
                 payment_failed_attempts: None,
                 payment_failed_retries_interval: None,
+                payment_failed_reason: None,
+                payout_proof: None,
+                privacy_mode: idx_u32 == 0,
+                rated: false,
                 fiat_was_sent: false,
                 is_bond_invoice: None,
                 bond_slashed_at: None,
@@ -664,6 +1043,12 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                     .map(|c| c.pubkey)
                     .unwrap_or_default(),
                 expires_at: None,
+                pending_rotation_pubkey: None,
+                pending_rotation_index: None,
+                cashu_mint_url: None,
+                cashu_pm_signatures: Vec::new(),
+                scruple_receive_address: None,
+                scruple_txid: None,
             }
         };
 
@@ -677,28 +1062,27 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
             if let Some(ref solver) = dispute_info.solver_pubkey {
                 t.solver_pubkey = Some(solver.clone());
             }
-            t.status = TradeStatus::Dispute;
-            t.updated_at = crate::platform::timestamp::now_secs() as i64;
+            // Enforce status monotonicity so a terminal trade (Success / Settled /
+            // CanceledByAdmin) is never regressed back to Dispute on restore.
+            let updated = trade_store::apply_status(&t, TradeStatus::Dispute);
+            t.status = updated.status;
+            t.updated_at = updated.updated_at;
             trade_store::upsert(t);
             count += 1;
         }
     }
 
-    // Bounds-check the i64 trade index before casting to u32 (mirrors the
-    // per-order guard above and the reference daemon's own check at
-    // `mostro/src/db.rs:934`). A negative value from the daemon would wrap to
-    // a huge `u32` via `as u32`, and `max()` would pick it — corrupting
-    // `sync_trade_index` and every subsequently-derived trade key.
+    // Bounds-check the i64 trade index before casting to u32, and sync under
+    // `TRADE_INDEX_LOCK` so concurrent create/take allocations never race.
     if let Some(max_idx) = payload
         .restore_orders
         .iter()
         .filter(|o| o.trade_index >= 0)
         .map(|o| o.trade_index as u32)
         .max()
-        && let Some(mut k) = keys::try_get() {
-            let _ = k.sync_trade_index(max_idx);
-            keys::write_back_trade_index(k.trade_index);
-        }
+    {
+        let _ = keys::sync_trade_index_locked(max_idx);
+    }
 
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::Done,
@@ -730,16 +1114,14 @@ fn handle_last_trade_index(message: &Message) {
     }
     let remote_index = remote_raw as u32;
 
-    if let Some(mut k) = keys::try_get() {
-        if let Err(e) = k.sync_trade_index(remote_index) {
-            log::warn!("Failed to sync trade index from LastTradeIndex: {e}");
-        } else {
-            keys::write_back_trade_index(k.trade_index);
-            log::info!(
-                "Synced trade index to {} (remote was {remote_index})",
-                k.trade_index
-            );
-        }
+    if let Err(e) = keys::sync_trade_index_locked(remote_index) {
+        log::warn!("Failed to sync trade index from LastTradeIndex: {e}");
+    } else if let Some(k) = keys::try_get() {
+        log::info!(
+            "Synced trade index to {} (remote was {remote_index})",
+            k.trade_index
+        );
+        super::pending_retry::mark_synced();
     }
 }
 
@@ -755,39 +1137,114 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
         Some(n) => n,
         None => return,
     };
-    let node_pk = match PublicKey::from_hex(&node.pubkey) {
+    let node_pk = match super::helpers::parse_node_pubkey(&node.pubkey) {
         Ok(pk) => pk,
         Err(_) => return,
     };
+    let Some(client) = crate::stores::nostr_client::get_client() else {
+        return;
+    };
+    let urls: Vec<nostr::types::RelayUrl> = node
+        .relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
+    if urls.is_empty() {
+        return;
+    }
 
-    let message = flow::request_orders(order_ids);
+    let chunk_size = node.max_orders_per_response.unwrap_or(10).max(1) as usize;
     let identity = mostro_keys.identity_keys.clone();
     let relays = node.relays.clone();
     let node_clone = node.clone();
+    let expected_gen = crate::stores::auth_store::session_generation();
 
-    spawn(async move {
+    dioxus_core::spawn_forever(async move {
         let pow = resolve_effective_pow(&node_clone, node_pk).await;
-        if let Err(e) = send_mostro_message(
-            &message,
-            &identity,
-            &identity,
-            node_pk,
-            &relays,
-            pow,
-        )
-        .await
-        {
-            log::warn!("Failed to send Stage 2 Orders request: {e}");
-            // Surface to the user via the background toast queue so they
-            // know enrichment failed and their restored trades may be
-            // missing fields (sats amount, payment methods, etc.).
-            super::enqueue_background_toast(
-                "Mostro restore".to_string(),
-                format!(
-                    "Could not fetch full order details: {e}. \
-                     Trades restored with limited info."
-                ),
-            );
+        for chunk in order_ids.chunks(chunk_size) {
+            if crate::stores::auth_store::session_generation() != expected_gen {
+                return;
+            }
+            let ephemeral_keys = Keys::generate();
+            let ephemeral_pk = ephemeral_keys.public_key();
+            let reply_filter = Filter::new()
+                .kind(nostr::event::Kind::PrivateDirectMessage)
+                .author(node_pk)
+                .pubkey(ephemeral_pk)
+                .limit(0);
+            let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
+                .iter()
+                .map(|url| (url.clone(), vec![reply_filter.clone()]))
+                .collect();
+
+            let mut reply_watch = match ReqWatcher::open(
+                client.clone(),
+                SubTarget::Targeted(targets),
+                None,
+                "mostro stage2 orders",
+            )
+            .await
+            {
+                Ok(w) => w,
+                Err(e) => {
+                    log::warn!("Failed to open Stage 2 Orders reply watcher: {e}");
+                    continue;
+                }
+            };
+
+            let message = flow::request_orders(chunk.to_vec());
+            if let Err(e) = send_mostro_message(
+                &message,
+                &identity,
+                &ephemeral_keys,
+                node_pk,
+                &relays,
+                pow,
+            )
+            .await
+            {
+                reply_watch.close().await;
+                log::warn!("Failed to send Stage 2 Orders request: {e}");
+                super::enqueue_background_toast(
+                    "Mostro restore".to_string(),
+                    format!(
+                        "Could not fetch full order details: {e}. \
+                         Trades restored with limited info."
+                    ),
+                );
+                continue;
+            }
+
+            let watch_keys = ephemeral_keys.clone();
+            let (reply, _end) = reply_watch
+                .wait(std::time::Duration::from_secs(20), move |event: nostr::event::Event| {
+                    let watch_keys = watch_keys.clone();
+                    async move {
+                        if event.kind != nostr::event::Kind::PrivateDirectMessage
+                            && event.kind != nostr::event::Kind::GiftWrap
+                        {
+                            return None;
+                        }
+                        if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
+                            return None;
+                        }
+                        match unwrap_mostro_response_from(&event, &watch_keys, &node_pk).await {
+                            Ok(Some(u)) => Some(u),
+                            _ => None,
+                        }
+                    }
+                })
+                .await;
+            reply_watch.close().await;
+
+            if crate::stores::auth_store::session_generation() != expected_gen {
+                return;
+            }
+            if let Some(unwrapped) = reply
+                && unwrapped.message.inner_action() == Some(MostroAction::Orders)
+            {
+                handle_orders_response(&unwrapped.message);
+            }
         }
     });
 }
@@ -876,7 +1333,7 @@ pub fn merge_small_orders(orders: &[mostro_core::prelude::SmallOrder]) -> usize 
             trade.payment_methods = vec![small_order.payment_method.clone()];
         }
         if trade.premium == 0.0 && small_order.premium != 0 {
-            trade.premium = small_order.premium as f64 / 100.0;
+            trade.premium = small_order.premium as f64;
         }
         if let Some(min) = small_order.min_amount {
             trade.min_fiat = Some(min as f64);
@@ -986,15 +1443,17 @@ fn derive_my_trade_index(
     mostro_keys: &keys::MostroKeys,
     order: &mostro_core::prelude::SmallOrder,
 ) -> Option<u32> {
-    if mostro_keys.privacy_mode {
-        return None;
-    }
     let buyer = order.buyer_trade_pubkey.as_deref();
     let seller = order.seller_trade_pubkey.as_deref();
-    for idx in 1..mostro_keys.trade_index {
+    // Scale dynamically past the user's known trade index so high-volume
+    // traders (>50 trades) still recover their trade key cleanly.
+    let scan_end = mostro_keys.trade_index.saturating_add(20).max(50);
+    for idx in 1..=scan_end {
         if let Ok(tk) = mostro_keys.get_trade_key_by_index(idx) {
             let pk = tk.public_key().to_hex();
-            if Some(pk.as_str()) == buyer || Some(pk.as_str()) == seller {
+            if buyer.is_some_and(|b| b.eq_ignore_ascii_case(&pk))
+                || seller.is_some_and(|s| s.eq_ignore_ascii_case(&pk))
+            {
                 return Some(idx);
             }
         }
@@ -1045,11 +1504,7 @@ fn create_trade_from_small_order(
         } else {
             None
         },
-        premium: if small_order.premium != 0 {
-            small_order.premium as f64 / 100.0
-        } else {
-            0.0
-        },
+        premium: small_order.premium as f64,
         payment_methods: vec![small_order.payment_method.clone()],
         status: status_from_daemon(&status_str, None),
         created_at: now,
@@ -1059,12 +1514,24 @@ fn create_trade_from_small_order(
         my_payout_invoice: None,
         needs_bond_invoice: false,
         needs_bond_payout: false,
+        bond_payout_amount_sats: None,
+        bond_payout_accepted: false,
+        terminal_at: None,
+        counterparty_reputation: None,
+        payer_declaration_hash: None,
+        payer_declared_by_me: false,
+        payer_history: None,
+        cashu_escrow_locked: None,
         note: None,
         min_fiat: small_order.min_amount.map(|m| m as f64),
         max_fiat: small_order.max_amount.map(|m| m as f64),
         dispute_id: None,
         payment_failed_attempts: None,
         payment_failed_retries_interval: None,
+        payment_failed_reason: None,
+        payout_proof: None,
+        privacy_mode: my_idx.is_none() || my_idx == Some(0),
+        rated: false,
         fiat_was_sent: false,
         is_bond_invoice: None,
         bond_slashed_at: None,
@@ -1078,6 +1545,12 @@ fn create_trade_from_small_order(
             .map(|c| c.pubkey)
             .unwrap_or_default(),
         expires_at: None,
+        pending_rotation_pubkey: None,
+        pending_rotation_index: None,
+        cashu_mint_url: small_order.cashu_mint_url.clone(),
+        cashu_pm_signatures: Vec::new(),
+        scruple_receive_address: None,
+        scruple_txid: None,
     };
     // maker_pubkey: the daemon records the maker's trade pubkey in
     // buyer_trade_pubkey (buy order) or seller_trade_pubkey (sell order).
@@ -1092,6 +1565,119 @@ fn create_trade_from_small_order(
         };
     }
     trade
+}
+
+/// Batch-recover multiple order UUIDs in a single `Action::Orders` request
+/// (avoids sequential 1-by-1 20s timeouts during `MostroMyTrades` self-heal).
+pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, String> {
+    if order_ids.is_empty() {
+        return Ok(0);
+    }
+    let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
+    let node = node_config::try_get().ok_or("Mostro node not configured")?;
+    let daemon_pk = super::helpers::parse_node_pubkey(&node.pubkey)
+        .map_err(|e| format!("Invalid daemon pubkey: {e}"))?;
+    let Some(client) = crate::stores::nostr_client::get_client() else {
+        return Err("Nostr client not ready".to_string());
+    };
+    let urls: Vec<nostr::types::RelayUrl> = node
+        .relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
+    if urls.is_empty() {
+        return Err("No daemon relays configured".to_string());
+    }
+
+    super::client::ensure_node_relays_connected().await;
+
+    let ephemeral_keys = Keys::generate();
+    let ephemeral_pk = ephemeral_keys.public_key();
+    let reply_filter = Filter::new()
+        .kind(nostr::event::Kind::PrivateDirectMessage)
+        .author(daemon_pk)
+        .pubkey(ephemeral_pk)
+        .limit(0);
+    let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
+        .iter()
+        .map(|url| (url.clone(), vec![reply_filter.clone()]))
+        .collect();
+    let mut reply_watch = ReqWatcher::open(
+        client,
+        SubTarget::Targeted(targets),
+        None,
+        "mostro recover_orders_batch",
+    )
+    .await?;
+
+    let message = flow::request_orders(order_ids);
+    let pow = super::client::resolve_effective_pow_for_action(
+        &node,
+        daemon_pk,
+        &MostroAction::Orders,
+    )
+    .await;
+    if let Err(e) = send_mostro_message(
+        &message,
+        &mostro_keys.identity_keys,
+        &ephemeral_keys,
+        daemon_pk,
+        &node.relays,
+        pow,
+    )
+    .await
+    {
+        reply_watch.close().await;
+        return Err(e);
+    }
+
+    let watch_keys = ephemeral_keys.clone();
+    let (reply, _end) = reply_watch
+        .wait(std::time::Duration::from_secs(20), move |event: nostr::event::Event| {
+            let watch_keys = watch_keys.clone();
+            async move {
+                if event.kind != nostr::event::Kind::GiftWrap
+                    && event.kind != nostr::event::Kind::PrivateDirectMessage
+                {
+                    return None;
+                }
+                if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
+                    return None;
+                }
+                match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
+                    Ok(Some(u)) => Some(u),
+                    _ => None,
+                }
+            }
+        })
+        .await;
+    reply_watch.close().await;
+
+    let Some(unwrapped) = reply else {
+        return Err("Daemon did not reply to batch order recovery within 20s".to_string());
+    };
+    let inner = unwrapped.message.get_inner_message_kind();
+    match &inner.action {
+        MostroAction::Orders => {
+            let orders = match &inner.payload {
+                Some(MostroPayload::Orders(list)) => list.as_slice(),
+                _ => &[],
+            };
+            let count = merge_small_orders(orders);
+            if count > 0 {
+                let _ = trade_store::publish().await;
+            }
+            Ok(count)
+        }
+        MostroAction::CantDo => {
+            if let Some(MostroPayload::CantDo(Some(reason))) = &inner.payload {
+                Err(super::helpers::cant_do_message(reason))
+            } else {
+                Err("Daemon refused batch order recovery".to_string())
+            }
+        }
+        other => Err(format!("Unexpected daemon response: {other:?}")),
+    }
 }
 
 /// Recover a single order by ID via the daemon's `Action::Orders`
@@ -1127,17 +1713,16 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     // Daemon relays must be pool members + connected for subscribe/send.
     super::client::ensure_node_relays_connected().await;
 
-    let identity_pk = mostro_keys.identity_keys.public_key();
+    let ephemeral_keys = Keys::generate();
+    let ephemeral_pk = ephemeral_keys.public_key();
     let transport = node.transport();
-    // Reply filter: transport-aware, #p=identity (matches the rumor author).
-    // NO authors pin on GiftWrap (the outer wrap is signed by a one-off
-    // ephemeral key, never the daemon); authors=daemon only for v2 kind-14
-    // (load-bearing — disambiguates from NIP-17 peer chat).
+    // Reply filter: transport-aware, #p=ephemeral (never exposes long-lived
+    // identity pubkey on public relays).
     let reply_filter = match transport {
         Transport::Nip44Direct => Filter::new()
             .kind(nostr::event::Kind::PrivateDirectMessage)
             .author(daemon_pk)
-            .pubkey(identity_pk)
+            .pubkey(ephemeral_pk)
             .limit(0),
     };
 
@@ -1156,14 +1741,14 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     )
     .await?;
 
-    // 2. Send Orders-by-ID (identity as rumor author → reply gift-wrapped to
-    //    the identity key).
+    // 2. Send Orders-by-ID (identity proven inside NIP-44 envelope, fresh
+    //    ephemeral outer key receives the daemon's reply).
     let message = flow::request_orders(vec![order_id]);
     let pow = resolve_effective_pow(&node, daemon_pk).await;
     if let Err(e) = send_mostro_message(
         &message,
         &mostro_keys.identity_keys,
-        &mostro_keys.identity_keys,
+        &ephemeral_keys,
         daemon_pk,
         &node.relays,
         pow,
@@ -1175,21 +1760,21 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     }
 
     // 3. Wait for the reply, racing the 20s timeout.
-    let identity_keys = mostro_keys.identity_keys.clone();
+    let watch_keys = ephemeral_keys.clone();
     let (reply, reply_end) = reply_watch
         .wait(std::time::Duration::from_secs(20), move |event: nostr::event::Event| {
-            let identity_keys = identity_keys.clone();
+            let watch_keys = watch_keys.clone();
             async move {
                 if event.kind != nostr::event::Kind::GiftWrap
                     && event.kind != nostr::event::Kind::PrivateDirectMessage
                 {
                     return None;
                 }
-                if !event.tags.public_keys().any(|pk| pk == identity_pk) {
+                if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
                     return None;
                 }
                 let unwrapped =
-                    match unwrap_mostro_response_from(&event, &identity_keys, &daemon_pk).await {
+                    match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
                         Ok(Some(u)) => u,
                         _ => return None,
                     };
@@ -1288,35 +1873,70 @@ fn enrich_from_order_events() {
     }
 
     let ids_for_spawn = order_ids;
-    spawn(async move {
+    let node = node_config::try_get();
+    let daemon_pk = node
+        .as_ref()
+        .and_then(|n| super::helpers::parse_node_pubkey(&n.pubkey).ok());
+    let daemon_urls: Vec<nostr::types::RelayUrl> = node
+        .as_ref()
+        .map(|n| {
+            n.relays
+                .iter()
+                .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let expected_gen = crate::stores::auth_store::session_generation();
+
+    dioxus_core::spawn_forever(async move {
         let mut enriched = 0;
 
-        // Phase 3.1 (C5): use `identifiers(vec)` (plural) instead of a loop
-        // of `.identifier(oid)` (singular). The nostr-sdk `Filter` builder
-        // returns a new `Self` on each call, so the loop form silently
-        // overwrites the d-tag value on each iteration — only the LAST
-        // order id survived in the filter, and multi-trade restores only
-        // enriched one trade per batch.
-        //
-        // Verified API surface: `Filter::identifiers<I, S>(self, I)` at
-        // `/home/patrick/nostr/crates/nostr/src/filter.rs:690`.
-        let filter = Filter::new()
+        let mut filter = Filter::new()
             .kind(nostr::event::Kind::Custom(38383))
             .identifiers(ids_for_spawn.clone())
             .limit(ids_for_spawn.len());
+        if let Some(pk) = daemon_pk {
+            filter = filter.author(pk);
+        }
 
-        let events = match crate::stores::nostr_client::fetch_events_from_relays(
-            filter,
-            std::time::Duration::from_secs(10),
-        )
-        .await
+        let events = if let Some(client) = crate::stores::nostr_client::get_client()
+            && !daemon_urls.is_empty()
         {
-            Ok(events) => events,
-            Err(e) => {
-                log::warn!("Failed to batch-fetch order events for enrichment: {e}");
-                return;
+            let targets: Vec<_> = daemon_urls
+                .into_iter()
+                .map(|url| (url, vec![filter.clone()]))
+                .collect();
+            match crate::stores::nostr_client::fetch_with_client(
+                &client,
+                crate::stores::nostr_client::FetchTarget::Targeted(targets),
+                crate::stores::nostr_client::FetchProfile::Std,
+            )
+            .await
+            {
+                Ok(events) => events.into_iter().collect::<Vec<_>>(),
+                Err(e) => {
+                    log::warn!("Failed to batch-fetch order events for enrichment: {e}");
+                    return;
+                }
+            }
+        } else {
+            match crate::stores::nostr_client::fetch_events_from_relays(
+                filter,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            {
+                Ok(events) => events,
+                Err(e) => {
+                    log::warn!("Failed to batch-fetch order events for enrichment: {e}");
+                    return;
+                }
             }
         };
+
+        if crate::stores::auth_store::session_generation() != expected_gen {
+            return;
+        }
 
         for event in events.iter() {
             if let Ok(order) = crate::utils::nip69::parse_p2p_order(event)

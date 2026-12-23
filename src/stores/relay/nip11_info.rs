@@ -45,6 +45,8 @@ pub struct Nip11RowInfo {
     /// verify NIP-29 relay-authored group metadata/admin/member/role events
     /// (`39000`–`39003`) before falling back to `pubkey`.
     pub self_pubkey: Option<String>,
+    /// Whether the relay advertises NIP-29 subgroup support (`"nip29": { "subgroups": true }`).
+    pub nip29_subgroups: bool,
     /// Unix timestamp (seconds) when this document was fetched.
     pub fetched_at: u64,
 }
@@ -73,6 +75,7 @@ impl Nip11RowInfo {
             nip50_extensions: Vec::new(),
             pubkey: doc.pubkey.as_ref().map(|pk| pk.to_hex()),
             self_pubkey: doc.self_pubkey.as_ref().map(|pk| pk.to_hex()),
+            nip29_subgroups: false,
             fetched_at: now_secs_safe(),
         }
     }
@@ -198,14 +201,27 @@ const MAX_CONCURRENT_FETCHES: usize = 5;
 /// claim list stays tiny.)
 static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Parse `"nip29": { "subgroups": true }` from raw NIP-11 JSON.
+fn parse_nip29_subgroups(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    val.get("nip29")
+        .and_then(|v| v.get("subgroups"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 /// Parse a NIP-11 document body into [`Nip11RowInfo`] with tolerant JSON
 /// fallback so a single malformed field (e.g. a non-URL `icon` or stringified
 /// `supported_nips`) does not discard the rest of the relay metadata.
 fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
     let nip50_extensions = parse_nip50_extensions(body);
+    let nip29_subgroups = parse_nip29_subgroups(body);
     if let Ok(doc) = RelayInformationDocument::from_json(body) {
         let mut info = Nip11RowInfo::from_document(&doc);
         info.nip50_extensions = nip50_extensions;
+        info.nip29_subgroups = nip29_subgroups;
         return Ok(info);
     }
     let value: serde_json::Value =
@@ -281,6 +297,7 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         min_pow_difficulty,
         supported_nips,
         nip50_extensions,
+        nip29_subgroups,
         fetched_at: now_secs_safe(),
     })
 }
@@ -495,6 +512,11 @@ pub fn lookup(relay_url: &str) -> Option<Nip11RowInfo> {
     let cache = NIP11_INFO.read();
     let key = normalize_known_relay_url(relay_url);
     cache.docs.get(&key).cloned()
+}
+
+/// Whether `relay_url`'s cached NIP-11 document advertises NIP-29 subgroup support.
+pub fn supports_nip29_subgroups(relay_url: &str) -> bool {
+    lookup(relay_url).is_some_and(|info| info.nip29_subgroups)
 }
 
 /// Whether a relay advertises support for a NIP (e.g. 50 for NIP-50 search).

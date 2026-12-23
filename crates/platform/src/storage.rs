@@ -7,10 +7,22 @@ static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Get a value from persistent key-value storage.
 #[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
 pub fn get<T: DeserializeOwned>(key: &str) -> Result<T, String> {
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
-        use gloo_storage::Storage;
-        gloo_storage::LocalStorage::get::<T>(key).map_err(|e| e.to_string())
+        let ls = web_sys::window()
+            .ok_or_else(|| "no window object".to_string())?
+            .local_storage()
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| "localStorage unavailable".to_string())?;
+        let raw = ls
+            .get_item(key)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| format!("key not found: {key}"))?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        Err(format!("key not found (localStorage requires wasm32): {key}"))
     }
     #[cfg(feature = "native")]
     {
@@ -25,10 +37,20 @@ pub fn get<T: DeserializeOwned>(key: &str) -> Result<T, String> {
 /// Set a value in persistent key-value storage.
 #[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
 pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
-        use gloo_storage::Storage;
-        gloo_storage::LocalStorage::set(key, value).map_err(|e| e.to_string())
+        let ls = web_sys::window()
+            .ok_or_else(|| "no window object".to_string())?
+            .local_storage()
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| "localStorage unavailable".to_string())?;
+        let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        ls.set_item(key, &json).map_err(|e| format!("{e:?}"))
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        let _ = (key, value);
+        Err("localStorage requires wasm32".to_string())
     }
     #[cfg(feature = "native")]
     {
@@ -44,10 +66,16 @@ pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
 #[allow(clippy::result_unit_err)]
 #[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
 pub fn delete(key: &str) -> Result<(), String> {
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
-        use gloo_storage::Storage;
-        gloo_storage::LocalStorage::delete(key);
+        if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = ls.remove_item(key);
+        }
+        Ok(())
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        let _ = key;
         Ok(())
     }
     #[cfg(feature = "native")]
@@ -112,6 +140,12 @@ pub(crate) fn get_raw_local_storage_item(key: &str) -> Option<String> {
 
 // --- Native file-based storage backend ---
 
+/// Get the platform config directory on native targets (delegates to `dirs::config_dir`).
+#[cfg(feature = "native")]
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    dirs::config_dir()
+}
+
 /// Get the platform-appropriate data directory.
 ///
 /// On Android, uses JNI to call `context.getFilesDir()` since `dirs::data_dir()` returns `None`.
@@ -134,6 +168,25 @@ pub fn data_dir() -> std::path::PathBuf {
             #[cfg(not(target_os = "android"))]
             {
                 dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+            }
+        })
+        .clone()
+}
+
+/// Get the platform-appropriate cache directory for ephemeral/evictable data
+/// (such as shallow bare Git repository clones).
+#[cfg(feature = "native")]
+pub fn cache_dir() -> std::path::PathBuf {
+    static CACHE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    CACHE_DIR
+        .get_or_init(|| {
+            #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+            {
+                data_dir().join("cache")
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                dirs::cache_dir().unwrap_or_else(|| data_dir().join("cache"))
             }
         })
         .clone()

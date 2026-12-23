@@ -185,15 +185,38 @@ pub fn initial_candidates(uri: &BlossomUri) -> Vec<String> {
 
 /// Pure core of [`initial_candidates`] (no signal reads — unit-testable).
 pub fn initial_candidates_with(uri: &BlossomUri, fallback_servers: &[String]) -> Vec<String> {
-    let fallback = fallback_servers
-        .iter()
+    let mut healthy = Vec::with_capacity(fallback_servers.len());
+    let mut offline = Vec::new();
+    for s in fallback_servers {
+        if crate::stores::media::blossom_store::servers::is_server_known_offline(s) {
+            offline.push(s);
+        } else {
+            healthy.push(s);
+        }
+    }
+    let fallback = healthy
+        .into_iter()
+        .chain(offline)
         .filter_map(|s| parse_server_url(s));
-    let urls: Vec<String> = uri
+    let mut urls: Vec<String> = uri
         .candidate_urls([], fallback)
         .into_iter()
         .filter(|u| !is_https_page() || u.scheme() == "https")
         .map(|u| u.to_string())
         .collect();
+    if crate::stores::media::blossom_store::is_local_cache_available() {
+        let xs: Vec<String> = uri.servers.iter().map(|s| s.to_string()).collect();
+        let authors: Vec<String> = uri.authors.iter().map(|a| a.to_hex()).collect();
+        let ext = (!uri.extension.is_empty()).then_some(uri.extension.as_str());
+        if let Some(local_url) = crate::stores::media::blossom_store::build_local_cache_url(
+            &uri.sha256.to_string(),
+            ext,
+            &xs,
+            &authors,
+        ) {
+            urls.insert(0, local_url);
+        }
+    }
     dedup_preserving_order(urls)
 }
 

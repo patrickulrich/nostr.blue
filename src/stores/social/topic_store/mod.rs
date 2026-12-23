@@ -59,11 +59,78 @@ pub struct TopicPost {
     pub pubkey: String,
     pub content: String,
     pub topic: String,
+    pub subject: Option<String>,
     pub parent_id: Option<String>,
     pub parent_pubkey: Option<String>,
     pub is_root: bool,
+    pub wire_kind: u16,
+    pub pow_bits: u8,
     pub created_at: u64,
     pub event: NostrEvent,
+}
+
+/// Summary metrics for a thread card / Catalog tile (hydrated from fetched posts & replies).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopicThreadSummary {
+    pub reply_count: usize,
+    pub image_count: usize,
+    pub last_bump_at: u64,
+    pub preview_image: Option<String>,
+}
+
+/// Anonymous posting identity mode (volatile RAM keys only — never persisted to disk).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnonMode {
+    #[default]
+    Off,
+    /// Stable ephemeral burner key per thread in volatile RAM (cleared on logout/reload).
+    SessionPerThread,
+    /// Brand-new single-use ephemeral burner key for this post only.
+    FreshBurner,
+}
+
+/// Options controlling anonymous identity, NIP-13 PoW, and wire format (`kind 11` vs `1111`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopicPublishOptions {
+    pub anon_mode: AnonMode,
+    pub pow_bits: u8,
+    pub subject: Option<String>,
+    /// When true on a new root thread, publishes a NIP-7D `kind 11` thread root instead of `kind 1111`.
+    pub use_nip7d_thread: bool,
+}
+
+/// Volatile RAM-only ephemeral burner keys keyed by `"thread:<root_id>"` or `"board:<topic>"`.
+/// NEVER written to `platform::storage` and wiped in `reset_account_state()`.
+static ANON_SESSION_KEYS: LazyLock<Mutex<HashMap<String, Keys>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn resolve_anon_keys(mode: AnonMode, scope_key: &str) -> Keys {
+    match mode {
+        AnonMode::FreshBurner | AnonMode::Off => Keys::generate(),
+        AnonMode::SessionPerThread => {
+            let mut guard = ANON_SESSION_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(scope_key.to_string())
+                .or_insert_with(Keys::generate)
+                .clone()
+        }
+    }
+}
+
+pub fn rotate_anon_session_key(scope_key: &str) -> Keys {
+    let fresh = Keys::generate();
+    ANON_SESSION_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(scope_key.to_string(), fresh.clone());
+    fresh
+}
+
+pub fn clear_anon_session_keys() {
+    ANON_SESSION_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 pub fn merge_pending_posts(
@@ -155,7 +222,7 @@ pub enum TimeRange {
 
 impl TimeRange {
     pub fn since_secs(&self) -> Option<u64> {
-        let now = Timestamp::now().as_secs();
+        let now = crate::platform::timestamp::now_secs();
         match self {
             TimeRange::All => None,
             TimeRange::Day => Some(now.saturating_sub(86400)),
@@ -185,9 +252,9 @@ pub static TOPIC_VOTES_CACHE: LazyLock<Mutex<LruCache<String, VoteCounts>>> =
 /// User's subscribed topics (whole-collection UI state rendered by TopicSidebar)
 pub static SUBSCRIBED_TOPICS: GlobalSignal<BTreeSet<String>> = GlobalSignal::new(BTreeSet::new);
 
-/// Discovered topics with metadata
-pub static DISCOVERED_TOPICS: GlobalSignal<LruCache<String, TopicInfo>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(DISCOVERED_TOPICS_CACHE_SIZE).unwrap()));
+/// Discovered topics with metadata (migrated off `GlobalSignal<LruCache>` to O(1) `GlobalEntityStore`).
+pub static DISCOVERED_TOPICS: GlobalEntityStore<String, TopicInfo> =
+    Global::new(|| EntityMap::new(DISCOVERED_TOPICS_CACHE_SIZE));
 
 /// Topic metadata cache (keyed by topic name, O(1) per-topic reactive)
 const TOPIC_METADATA_CACHE_SIZE: usize = 100;
@@ -208,9 +275,29 @@ pub static LOADING_SUBSCRIPTIONS: GlobalSignal<bool> = GlobalSignal::new(|| fals
 
 /// Reset account-scoped topic state (logout / account switch).
 pub fn reset_account_state() {
+    clear_anon_session_keys();
     if dioxus_core::Runtime::try_current().is_some() {
         SUBSCRIBED_TOPICS.write().clear();
     }
+}
+
+/// Snapshot all discovered topics sorted by post count descending.
+pub fn snapshot_discovered_topics(limit: usize) -> Vec<TopicInfo> {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return Vec::new();
+    }
+    let mut list: Vec<TopicInfo> = DISCOVERED_TOPICS
+        .resolve()
+        .snapshot_entries()
+        .into_values()
+        .collect();
+    list.sort_by(|a, b| {
+        b.post_count
+            .cmp(&a.post_count)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    list.truncate(limit);
+    list
 }
 
 // --- Cache Accessors ---
@@ -269,25 +356,63 @@ pub fn get_subscribed_topic_names() -> Vec<String> {
 
 // --- Parsing ---
 
-/// Parse a kind 1111 event with NIP-73 hashtag/URL tags into a TopicPost
+/// Parse a NIP-22 `kind 1111` topic post/reply OR a NIP-7D `kind 11` thread root into a `TopicPost`.
 pub fn parse_topic_post(event: &NostrEvent) -> Option<TopicPost> {
+    let kind_u16 = event.kind.as_u16();
+    let id_hex = event.id.to_hex();
+    let pow_bits = nostrblue_protocol::topics::leading_pow_zero_bits(&id_hex);
+
+    if kind_u16 == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+        let topic = nostrblue_protocol::topics::extract_nip7d_topic(event)?;
+        let subject = nostrblue_protocol::topics::extract_nip7d_subject(event);
+        return Some(TopicPost {
+            id: id_hex,
+            pubkey: event.pubkey.to_hex(),
+            content: event.content.clone(),
+            topic,
+            subject,
+            parent_id: None,
+            parent_pubkey: None,
+            is_root: true,
+            wire_kind: kind_u16,
+            pow_bits,
+            created_at: event.created_at.as_secs(),
+            event: event.clone(),
+        });
+    }
+
     if event.kind != Kind::Comment {
         return None;
     }
 
-    let topic = extract_topic_name(event)?;
+    // Check for NIP-7D reply (`K = 11` and `E = <root_id>`) OR NIP-22 `#topic` post/reply.
+    let is_nip7d_reply = event.tags.iter().any(|t| {
+        t.single_letter_tag() == Some(SingleLetterTag::from_char('K').unwrap())
+            && t.content() == Some("11")
+    });
+    let topic = extract_topic_name(event).or_else(|| {
+        if is_nip7d_reply {
+            nostrblue_protocol::topics::extract_nip7d_topic(event)
+                .or_else(|| Some("general".to_string()))
+        } else {
+            None
+        }
+    })?;
 
-    // Determine if this is a root post or reply
-    // Root posts have uppercase I/K tags; replies also have lowercase e/k tags
     let parent_id = event
         .tags
         .iter()
         .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('e').unwrap()))
+        .or_else(|| {
+            event
+                .tags
+                .iter()
+                .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap()))
+        })
         .and_then(|t| t.content())
         .map(|s| s.to_string());
 
     let parent_pubkey = if parent_id.is_some() {
-        // Get the p tag for the parent author
         event
             .tags
             .iter()
@@ -299,18 +424,55 @@ pub fn parse_topic_post(event: &NostrEvent) -> Option<TopicPost> {
     };
 
     let is_root = parent_id.is_none();
+    let subject = nostrblue_protocol::topics::extract_nip7d_subject(event);
 
     Some(TopicPost {
-        id: event.id.to_hex(),
+        id: id_hex,
         pubkey: event.pubkey.to_hex(),
         content: event.content.clone(),
         topic,
+        subject,
         parent_id,
         parent_pubkey,
         is_root,
+        wire_kind: kind_u16,
+        pow_bits,
         created_at: event.created_at.as_secs(),
         event: event.clone(),
     })
+}
+
+/// Compute real `TopicThreadSummary` metrics per root post from a mixed batch of roots + replies.
+pub fn summarize_threads(posts: &[TopicPost]) -> HashMap<String, TopicThreadSummary> {
+    let mut summaries: HashMap<String, TopicThreadSummary> = HashMap::new();
+    for p in posts {
+        let root_id = if p.is_root {
+            p.id.clone()
+        } else {
+            p.event
+                .tags
+                .iter()
+                .find(|t| t.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap()))
+                .and_then(|t| t.content())
+                .map(str::to_string)
+                .or_else(|| p.parent_id.clone())
+                .unwrap_or_else(|| p.id.clone())
+        };
+        let entry = summaries.entry(root_id).or_default();
+        if p.created_at > entry.last_bump_at {
+            entry.last_bump_at = p.created_at;
+        }
+        if !p.is_root {
+            entry.reply_count += 1;
+        }
+        if let Some(img) = nostrblue_protocol::topics::extract_first_image_url(&p.event) {
+            entry.image_count += 1;
+            if entry.preview_image.is_none() || p.is_root {
+                entry.preview_image = Some(img);
+            }
+        }
+    }
+    summaries
 }
 
 /// Parse kind 10073 subscription event into a list of topic names
@@ -422,8 +584,11 @@ pub fn parse_topic_metadata(events: &[NostrEvent], topic: &str) -> Option<TopicM
 
 // --- Helpers ---
 
-/// Check if a kind 1111 event is a topic post (has NIP-73 hashtag external content)
+/// Check if an event is a topic post (`kind 1111` NIP-22 hashtag or `kind 11` NIP-7D thread).
 pub fn is_topic_post(event: &NostrEvent) -> bool {
+    if event.kind.as_u16() == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+        return nostrblue_protocol::topics::extract_nip7d_topic(event).is_some();
+    }
     event.kind == Kind::Comment
         && event.tags.iter().any(|tag| {
             match Nip22Tag::try_from(tag) {

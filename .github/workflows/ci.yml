@@ -2,10 +2,8 @@ name: CI
 
 on:
   pull_request:
-    # `up/*` targets the upstream-sync integration branches (e.g. the
-    # sdk-0.45 migration PR into `up/0.8.24`) — without them here, PRs
-    # into those branches run zero checks (reviewer note, rounds 2–6).
-    branches: [main, "up/*"]
+    # Cover `up/*` integration branches, `release/*` staging branches, and `main`.
+    branches: [main, "up/*", "release/*"]
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +17,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
           components: clippy
@@ -62,6 +60,20 @@ jobs:
 
       - name: Clippy (lean core — web without vertical features)
         run: cargo clippy --no-default-features --features web --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Verify Android variant source & Cargo feature boundaries
+        run: ./scripts/verify-android-variants.sh --source-only
+
+      - name: Verify release changelog on release/* or main PRs
+        if: startsWith(github.base_ref, 'release/') || github.base_ref == 'main'
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
+          CHANGELOG="public/docs/changelogs/${VERSION}.md"
+          if [ ! -s "$CHANGELOG" ]; then
+            echo "ERROR: Release PR requires non-empty changelog at $CHANGELOG" >&2
+            exit 1
+          fi
+          echo "Verified changelog present: $CHANGELOG"
 
   wasm-conformance:
     name: Wasm IndexedDB Conformance
@@ -132,7 +144,7 @@ jobs:
           echo "== swap after =="; swapon --show; free -h
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
@@ -236,7 +248,7 @@ jobs:
           echo "== swap after =="; swapon --show; free -h
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
           components: clippy
@@ -292,7 +304,7 @@ jobs:
             libgdk-pixbuf-2.0-dev
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
       - name: Dioxus check
         run: dx check --platform linux --no-default-features --features desktop
@@ -345,28 +357,28 @@ jobs:
           CARGO_BUILD_JOBS=1 cargo test --features web --no-run
           cargo test --features web
 
-      # The Android APK builds with mobile+cashu_native via
-      # scripts/build-android.sh (the mobile feature list enables the
-      # native Cashu wallet). Keep that exact combo compiling and linted
-      # on the host — the android-build job below only produces the APK
-      # and would surface breakage much later in the pipeline.
-      - name: Cargo check (mobile + cashu_native)
-        run: cargo check --no-default-features --features mobile,cashu_native
+      # The FOSS / Zapstore Android APK builds with `mobile` (full feature
+      # parity including Cashu + Mostro, ZERO Play Services). Keep it compiling
+      # and linted on the host before the Android cross-build runs.
+      - name: Cargo check (mobile — FOSS APK)
+        run: cargo check --no-default-features --features mobile
 
-      - name: Clippy (mobile + cashu_native)
-        run: cargo clippy --no-default-features --features mobile,cashu_native -- -D warnings
+      - name: Clippy (mobile — FOSS APK)
+        run: cargo clippy --no-default-features --features mobile -- -D warnings
 
-      # The Play Store AAB builds with the plain `playstore` feature set —
-      # deliberately WITHOUT the cashu wallet (Google Play policy: wallets
-      # are removed from the Play version; the direct-download APK keeps
-      # them via mobile+cashu_native above). Keep the wallet-free config
-      # compiling and lint-clean so cashu-code drift can't break the AAB
-      # at deploy time.
-      - name: Check (playstore — wallet-free Play Store build)
+      # The Play Store AAB builds with `playstore` (Play Services + Android Auto,
+      # NWC-only, BYOK AI Chat, zero Cashu / Mostro / crypto URI intents).
+      - name: Check (playstore — Google Play AAB)
         run: cargo check --no-default-features --features playstore
 
-      - name: Clippy (playstore — wallet-free Play Store build)
+      - name: Clippy (playstore — Google Play AAB)
         run: cargo clippy --no-default-features --features playstore -- -D warnings
+
+      - name: Test (playstore — verify wallet/mostro-free build passes tests)
+        run: |
+          cargo build --no-default-features --features playstore
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features playstore --no-run
+          cargo test --no-default-features --features playstore
 
   android-build:
     name: Android APK Build
@@ -382,7 +394,7 @@ jobs:
           java-version: '17'
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
 
@@ -433,24 +445,38 @@ jobs:
         run: npm run build:all
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
-      - name: Build Android APK
+      - name: Build Android FOSS APK (mobile)
         run: |
           export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
           ./scripts/build-android.sh
 
-      - name: Verify APK metadata
+      - name: Verify FOSS APK metadata & zero-GMS compliance
         run: |
           APK=nostrblue-debug.apk
           VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
           AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
           "$AAPT" dump badging "$APK" > apk-metadata.txt
-          grep -q "package: name='com.nostr.blue'" apk-metadata.txt
+          grep -q "package: name='com.nostr.blue.foss'" apk-metadata.txt
           grep -q "versionName='$VERSION'" apk-metadata.txt
           grep -q "application-label:'nostr.blue'" apk-metadata.txt
+          ./scripts/verify-android-variants.sh --source-only --apk "$APK"
+
+      - name: Build Play Store dry-run AAB (playstore debug)
+        run: |
+          export GRADLE_USER_HOME="$GITHUB_WORKSPACE/.gradle-home"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.0.12077973"
+          export ANDROID_BUILD_MODE=debug
+          ./scripts/google-play.sh
+
+      - name: Verify Play Store AAB compliance
+        run: |
+          AAB=nostrblue-android-play-store-debug.aab
+          ./scripts/verify-android-variants.sh --no-cargo-tree --aab "$AAB"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v7
@@ -467,7 +493,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
@@ -494,7 +520,7 @@ jobs:
         run: npm ci
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
       - name: Install desktop libs for e2e_relay example
         run: |
@@ -527,7 +553,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
@@ -557,7 +583,7 @@ jobs:
         run: npm run build:all
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
 
       - name: Install twiggy (best-effort for symbol summary)
         run: |
@@ -573,7 +599,7 @@ jobs:
           fi
 
       - name: Build release WASM with Dioxus
-        # --debug-symbols=false: dx 0.7.11 defaults it to true, which makes
+        # --debug-symbols=false: dx 0.7.11+ defaults it to true, which makes
         # wasm-opt run with --debuginfo; binaryen then aborts parsing
         # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
         # silently ships the unoptimized wasm.

@@ -966,6 +966,11 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 }
             }
         }
+        SidebarItem::Sites => {
+            rsx! {
+                crate::components::icons::GlobeIcon { class: class.to_string() }
+            }
+        }
         SidebarItem::Faith => {
             use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
             let faith = SETTINGS.resolve().faith().cloned();

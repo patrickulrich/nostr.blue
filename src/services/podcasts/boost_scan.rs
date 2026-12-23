@@ -21,7 +21,7 @@ use crate::stores::nostr_client;
 use nostr::event::{Event, EventId};
 use nostr::filter::{Filter, SingleLetterTag};
 use nostr::prelude::{Kind, Tag, Timestamp};
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -99,13 +99,13 @@ pub struct BoosterRollup {
 }
 
 /// Scan cache shared by every boost rail (see module docs).
-static BOOST_CACHE: Mutex<Option<(instant::Instant, Vec<BoostRecord>)>> = Mutex::new(None);
+static BOOST_CACHE: Mutex<Option<(universal_time::Instant, Vec<BoostRecord>)>> = Mutex::new(None);
 
 /// Content sats fallbacks: a number next to "boost"/⚡ first, then any
 /// "<n> sats" figure. Numbers may carry thousands separators.
-static SATS_NEAR: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(?:boost\w*|⚡)[^\d]{0,6}([\d][\d,]{0,15})\s*sats").unwrap());
-static SATS_ANY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)([\d][\d,]{0,15})\s*sats\b").unwrap());
+static SATS_NEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:boost\w*|⚡)[^\d]{0,6}([\d][\d,]{0,15})\s*sats").unwrap());
+static SATS_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)([\d][\d,]{0,15})\s*sats\b").unwrap());
 
 fn tag_value(tag: &Tag, index: usize) -> Option<&str> {
     tag.as_slice().get(index).map(|s| s.as_str())
@@ -208,7 +208,10 @@ fn scan_filter() -> Filter {
             SingleLetterTag::from_char('k').expect("valid single-letter tag"),
             [K_TAG_FEED, K_TAG_ITEM],
         )
-        .since(Timestamp::now() - Duration::from_secs(SCAN_WINDOW_SECS))
+        .since(
+            Timestamp::from(crate::platform::timestamp::now_secs())
+                - Duration::from_secs(SCAN_WINDOW_SECS),
+        )
         .limit(SCAN_LIMIT)
 }
 
@@ -302,7 +305,7 @@ pub async fn cached_boosts() -> Result<Vec<BoostRecord>, String> {
     }
     let records = scan().await?;
     let mut guard = BOOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((instant::Instant::now(), records.clone()));
+    *guard = Some((universal_time::Instant::now(), records.clone()));
     Ok(records)
 }
 

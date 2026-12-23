@@ -1,10 +1,30 @@
-//! Code File Tree Component
+//! Code File Tree & Branch/Tag Selector Components
 //!
-//! Displays a repository file tree with expandable directories.
-//! Uses isomorphic-git Web Worker for git operations.
+//! Displays a repository file tree, breadcrumb navigation, and searchable
+//! branch/tag switcher with safe percent-encoding for slashed refs (`feature/foo`).
+use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_types::FileEntry;
-/// Split a slash-separated path string into route segments
+use dioxus::prelude::*;
+
+/// Encode a git ref name for safe single-segment URL routing (percent-encodes `/`, `#`, `?`, spaces, etc.).
+pub fn encode_git_ref_param(git_ref: &str) -> String {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() {
+        "HEAD".to_string()
+    } else {
+        urlencoding::encode(trimmed).into_owned()
+    }
+}
+
+/// Decode a URL-encoded git ref parameter back into its original git ref name.
+pub fn decode_git_ref_param(encoded: &str) -> String {
+    urlencoding::decode(encoded)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| encoded.to_string())
+}
+
+/// Split a slash-separated path string into safe route segments.
 pub fn split_path(path: &str) -> Vec<String> {
     if path.is_empty() {
         Vec::new()
@@ -15,9 +35,7 @@ pub fn split_path(path: &str) -> Vec<String> {
             .collect()
     }
 }
-use dioxus::prelude::*;
-/// Get static padding class for tree depth (Tailwind requires static classes)
-/// Clamps at depth 4 (pl-20) to prevent excessive indentation for deeply nested directories
+
 fn get_indent_class(depth: usize) -> &'static str {
     match depth {
         0 => "pl-0",
@@ -28,48 +46,42 @@ fn get_indent_class(depth: usize) -> &'static str {
         _ => "pl-20",
     }
 }
-/// File/folder icon based on entry type and extension
+
+/// File/folder icon based on entry type and extension.
 #[component]
 fn FileIcon(is_directory: bool, name: String) -> Element {
     if is_directory {
         rsx! {
-            svg {
-                "aria-hidden": "true",
-                class: "w-4 h-4 text-blue-400",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "currentColor",
-                stroke: "none",
-                path { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" }
-            }
+            icons::FolderIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
         }
     } else {
-        let extension = name.rsplit('.').next().unwrap_or("");
-        let icon_class = match extension {
-            "rs" => "text-orange-400",
-            "js" | "jsx" | "mjs" => "text-yellow-400",
-            "ts" | "tsx" => "text-blue-400",
-            "py" => "text-green-400",
-            "go" => "text-cyan-400",
-            "rb" => "text-red-400",
-            "java" | "kt" => "text-orange-500",
-            "c" | "cpp" | "h" | "hpp" => "text-blue-500",
-            "json" | "yaml" | "yml" | "toml" => "text-purple-400",
-            "md" | "mdx" => "text-gray-400",
-            "html" | "htm" => "text-orange-400",
-            "css" | "scss" | "sass" => "text-pink-400",
-            "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" => "text-green-400",
-            "sh" | "bash" | "zsh" => "text-green-500",
+        let extension = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let icon_class = match extension.as_str() {
+            "rs" => "text-orange-500 dark:text-orange-400",
+            "js" | "jsx" | "mjs" => "text-amber-600 dark:text-yellow-400",
+            "ts" | "tsx" => "text-blue-600 dark:text-blue-400",
+            "py" => "text-emerald-600 dark:text-green-400",
+            "go" => "text-cyan-600 dark:text-cyan-400",
+            "rb" => "text-red-500 dark:text-red-400",
+            "java" | "kt" => "text-orange-600 dark:text-orange-500",
+            "c" | "cpp" | "h" | "hpp" => "text-blue-600 dark:text-blue-500",
+            "json" | "yaml" | "yml" | "toml" => "text-purple-600 dark:text-purple-400",
+            "md" | "mdx" => "text-muted-foreground",
+            "html" | "htm" => "text-orange-500 dark:text-orange-400",
+            "css" | "scss" | "sass" => "text-pink-600 dark:text-pink-400",
+            "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" => {
+                "text-emerald-600 dark:text-green-400"
+            }
+            "sh" | "bash" | "zsh" => "text-emerald-600 dark:text-green-500",
             _ => "text-muted-foreground",
         };
         rsx! {
-            crate::components::icons::FileSheetIcon { class: format!("w-4 h-4 {icon_class}") }
+            icons::FileSheetIcon { class: format!("w-4 h-4 shrink-0 {icon_class}") }
         }
     }
 }
-/// Single file/directory entry row
+
+/// Single file/directory entry row.
 #[component]
 pub fn FileTreeEntry(
     entry: FileEntry,
@@ -79,49 +91,52 @@ pub fn FileTreeEntry(
 ) -> Element {
     let indent_class = get_indent_class(depth);
     let is_dir = entry.is_directory();
+    let encoded_ref = encode_git_ref_param(&git_ref);
     let route = if is_dir {
         Route::CodeRepoTree {
             naddr: naddr.clone(),
-            git_ref: git_ref.clone(),
+            git_ref: encoded_ref,
             path: split_path(&entry.path),
         }
     } else {
         Route::CodeRepoBlob {
             naddr: naddr.clone(),
-            git_ref: git_ref.clone(),
+            git_ref: encoded_ref,
             path: split_path(&entry.path),
         }
     };
     rsx! {
         Link {
             to: route,
-            class: "flex items-center gap-2 px-3 py-1.5 hover:bg-accent/50 transition rounded {indent_class}",
+            class: "flex items-center gap-2.5 px-3 py-2 hover:bg-accent/50 transition {indent_class}",
             FileIcon { is_directory: is_dir, name: entry.name.clone() }
-            span { class: "text-sm truncate", "{entry.name}" }
+            span { class: "text-sm truncate font-mono", "{entry.name}" }
             if is_dir {
-                crate::components::icons::ChevronRightAlt2Icon { class: "w-3 h-3 text-muted-foreground ml-auto".to_string() }
+                icons::ChevronRightAlt2Icon { class: "w-3.5 h-3.5 text-muted-foreground ml-auto shrink-0".to_string() }
             }
         }
     }
 }
-/// File tree loading skeleton
+
+/// File tree loading skeleton.
 #[component]
 pub fn FileTreeSkeleton() -> Element {
     rsx! {
-        div { class: "animate-pulse space-y-1",
+        div { class: "animate-pulse space-y-1 p-2",
             for i in 0..8 {
-                div { key: "{i}", class: "flex items-center gap-2 px-3 py-1.5",
+                div { key: "{i}", class: "flex items-center gap-2.5 px-3 py-2",
                     div { class: "w-4 h-4 bg-muted rounded" }
                     div {
                         class: "h-4 bg-muted rounded",
-                        style: "width: {60 + (i * 15) % 40}%",
+                        style: "width: {55 + (i * 13) % 35}%",
                     }
                 }
             }
         }
     }
 }
-/// File tree container component
+
+/// File tree container component.
 #[component]
 pub fn CodeFileTree(
     entries: Vec<FileEntry>,
@@ -129,9 +144,10 @@ pub fn CodeFileTree(
     git_ref: String,
     #[props(default = "".to_string())] current_path: String,
 ) -> Element {
+    let encoded_ref = encode_git_ref_param(&git_ref);
     if entries.is_empty() {
         return rsx! {
-            div { class: "text-sm text-muted-foreground text-center py-4", "No files found" }
+            div { class: "text-sm text-muted-foreground text-center py-6", "No files found" }
         };
     }
     rsx! {
@@ -146,26 +162,12 @@ pub fn CodeFileTree(
                         Link {
                             to: Route::CodeRepoTree {
                                 naddr: naddr.clone(),
-                                git_ref: git_ref.clone(),
+                                git_ref: encoded_ref.clone(),
                                 path: split_path(&parent_path),
                             },
-                            class: "flex items-center gap-2 px-3 py-1.5 hover:bg-accent/50 transition rounded text-muted-foreground",
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "m5 12 7-7 7 7" }
-                                path { d: "M12 19V5" }
-                            }
-                            span { class: "text-sm", ".." }
+                            class: "flex items-center gap-2.5 px-3 py-2 hover:bg-accent/50 transition text-muted-foreground",
+                            icons::ArrowUpIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { class: "text-sm font-mono", ".." }
                         }
                     }
                 }
@@ -181,19 +183,23 @@ pub fn CodeFileTree(
         }
     }
 }
-/// Breadcrumb navigation for file path
+
+/// Breadcrumb navigation for file path.
 #[component]
 pub fn FilePathBreadcrumb(naddr: String, git_ref: String, path: String) -> Element {
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let encoded_ref = encode_git_ref_param(&git_ref);
     rsx! {
-        nav { class: "flex items-center gap-1 text-sm overflow-x-auto scrollbar-hide",
+        nav {
+            aria_label: "File path",
+            class: "flex items-center gap-1 text-sm overflow-x-auto scrollbar-hide font-mono",
             Link {
                 to: Route::CodeRepoTree {
                     naddr: naddr.clone(),
-                    git_ref: git_ref.clone(),
+                    git_ref: encoded_ref.clone(),
                     path: vec![],
                 },
-                class: "text-blue-400 hover:underline shrink-0",
+                class: "text-primary hover:underline shrink-0",
                 "root"
             }
             for (i , part) in parts.iter().enumerate() {
@@ -203,16 +209,16 @@ pub fn FilePathBreadcrumb(naddr: String, git_ref: String, path: String) -> Eleme
                     rsx! {
                         span { key: "sep-{i}", class: "text-muted-foreground shrink-0", "/" }
                         if is_last {
-                            span { key: "part-{i}", class: "text-foreground font-medium truncate", "{part}" }
+                            span { key: "part-{i}", class: "text-foreground font-semibold truncate", "{part}" }
                         } else {
                             Link {
                                 key: "part-{i}",
                                 to: Route::CodeRepoTree {
                                     naddr: naddr.clone(),
-                                    git_ref: git_ref.clone(),
+                                    git_ref: encoded_ref.clone(),
                                     path: split_path(&accumulated_path),
                                 },
-                                class: "text-blue-400 hover:underline truncate",
+                                class: "text-primary hover:underline truncate",
                                 "{part}"
                             }
                         }
@@ -222,49 +228,153 @@ pub fn FilePathBreadcrumb(naddr: String, git_ref: String, path: String) -> Eleme
         }
     }
 }
-/// Branch/ref selector dropdown
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefTab {
+    Branches,
+    Tags,
+}
+
+/// Searchable branch & tag selector dropdown that preserves blob routes and
+/// safely encodes slashed branch names (`feature/foo`).
 #[component]
 pub fn BranchSelector(
     branches: Vec<String>,
     current_ref: String,
     naddr: String,
     path: String,
+    #[props(default = Vec::new())] tags: Vec<String>,
+    #[props(default = false)] is_blob: bool,
 ) -> Element {
     let mut is_open = use_signal(|| false);
+    let mut active_tab = use_signal(|| RefTab::Branches);
+    let mut query = use_signal(String::new);
+
+    let decoded_current = decode_git_ref_param(&current_ref);
+    let q_lower = query.read().trim().to_ascii_lowercase();
+    let visible_items: Vec<String> = match *active_tab.read() {
+        RefTab::Branches => branches
+            .iter()
+            .filter(|b| q_lower.is_empty() || b.to_ascii_lowercase().contains(&q_lower))
+            .cloned()
+            .collect(),
+        RefTab::Tags => tags
+            .iter()
+            .filter(|t| q_lower.is_empty() || t.to_ascii_lowercase().contains(&q_lower))
+            .cloned()
+            .collect(),
+    };
+
     rsx! {
         div { class: "relative",
             button {
-                class: "flex items-center gap-2 px-3 py-1.5 bg-muted rounded-lg hover:bg-accent transition text-sm",
-                onclick: move |_| is_open.set(!is_open()),
-                crate::components::icons::GitBranchIcon { class: "w-4 h-4".to_string() }
-                span { class: "max-w-[120px] truncate", "{current_ref}" }
-                crate::components::icons::ChevronDownIcon { class: "w-3 h-3".to_string() }
+                r#type: "button",
+                class: "flex items-center gap-2 px-3 py-1.5 bg-muted/80 border border-border/60 rounded-xl hover:bg-accent transition text-sm font-mono cursor-pointer",
+                aria_expanded: "{is_open()}",
+                onclick: move |_| {
+                    let next = !*is_open.peek();
+                    is_open.set(next);
+                    if !next {
+                        query.set(String::new());
+                    }
+                },
+                icons::GitBranchIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                span { class: "max-w-[140px] truncate", "{decoded_current}" }
+                icons::ChevronDownIcon { class: "w-3.5 h-3.5 text-muted-foreground shrink-0".to_string() }
             }
             if is_open() {
                 crate::components::ActionMenuPanel {
-                    label: "Select branch".to_string(),
+                    label: "Switch branch or tag".to_string(),
                     is_open,
-                    class: Some("absolute top-full left-0 mt-1 w-48 bg-card border border-border rounded-lg shadow-lg z-50 py-1".to_string()),
-                    for branch in branches.iter() {
-                        {
-                            rsx! {
-                                Link {
-                                    key: "{branch}",
-                                    to: Route::CodeRepoTree {
-                                        naddr: naddr.clone(),
-                                        git_ref: branch.clone(),
-                                        path: split_path(&path),
-                                    },
-                                    onclick: move |_| is_open.set(false),
-                                    class: if *branch == current_ref { "flex items-center gap-2 px-3 py-1.5 bg-accent text-accent-foreground" } else { "flex items-center gap-2 px-3 py-1.5 hover:bg-accent/50 transition" },
-                                    if *branch == current_ref {
-                                        crate::components::icons::CheckIcon { class: "w-4 h-4".to_string() }
+                    class: Some("absolute top-full left-0 mt-1.5 w-64 bg-card border border-border rounded-2xl shadow-xl z-50 overflow-hidden".to_string()),
+                    div { class: "p-2 border-b border-border/70 space-y-2",
+                        input {
+                            r#type: "text",
+                            class: "w-full px-2.5 py-1.5 bg-muted/60 border border-border/60 rounded-lg text-xs focus:outline-hidden focus:ring-1 focus:ring-primary",
+                            placeholder: "Filter branches or tags...",
+                            value: "{query}",
+                            oninput: move |e| query.set(e.value()),
+                        }
+                        if !tags.is_empty() {
+                            div { class: "grid grid-cols-2 p-0.5 rounded-lg bg-muted/70 text-xs font-medium",
+                                button {
+                                    r#type: "button",
+                                    class: if *active_tab.read() == RefTab::Branches {
+                                        "py-1 rounded-md bg-background text-foreground shadow-2xs"
                                     } else {
-                                        div { class: "w-4" }
-                                    }
-                                    span { class: "text-sm truncate", "{branch}" }
+                                        "py-1 text-muted-foreground hover:text-foreground"
+                                    },
+                                    onclick: move |_| active_tab.set(RefTab::Branches),
+                                    "Branches ({branches.len()})"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if *active_tab.read() == RefTab::Tags {
+                                        "py-1 rounded-md bg-background text-foreground shadow-2xs"
+                                    } else {
+                                        "py-1 text-muted-foreground hover:text-foreground"
+                                    },
+                                    onclick: move |_| active_tab.set(RefTab::Tags),
+                                    "Tags ({tags.len()})"
                                 }
                             }
+                        }
+                    }
+                    div { class: "max-h-60 overflow-y-auto scrollbar-styled py-1",
+                        if visible_items.is_empty() {
+                            div { class: "px-3 py-4 text-xs text-muted-foreground text-center",
+                                "No matching refs"
+                            }
+                        } else {
+                            for item in visible_items.iter() {
+                                {
+                                    let encoded = encode_git_ref_param(item);
+                                    let target_route = if is_blob && !path.is_empty() {
+                                        Route::CodeRepoBlob {
+                                            naddr: naddr.clone(),
+                                            git_ref: encoded,
+                                            path: split_path(&path),
+                                        }
+                                    } else {
+                                        Route::CodeRepoTree {
+                                            naddr: naddr.clone(),
+                                            git_ref: encoded,
+                                            path: split_path(&path),
+                                        }
+                                    };
+                                    let is_selected = *item == decoded_current;
+                                    rsx! {
+                                        Link {
+                                            key: "{item}",
+                                            to: target_route,
+                                            onclick: move |_| {
+                                                is_open.set(false);
+                                                query.set(String::new());
+                                            },
+                                            class: if is_selected {
+                                                "flex items-center gap-2 px-3 py-1.5 bg-primary/12 text-primary font-medium"
+                                            } else {
+                                                "flex items-center gap-2 px-3 py-1.5 hover:bg-accent/60 transition"
+                                            },
+                                            if is_selected {
+                                                icons::CheckIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                            } else {
+                                                div { class: "w-3.5 shrink-0" }
+                                            }
+                                            span { class: "text-xs font-mono truncate", "{item}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "border-t border-border/70 p-1.5",
+                        Link {
+                            to: Route::CodeRepoCompare { naddr: naddr.clone() },
+                            onclick: move |_| is_open.set(false),
+                            class: "flex items-center justify-center gap-1.5 w-full py-1.5 rounded-lg text-xs text-primary hover:bg-primary/10 transition font-medium",
+                            icons::GitBranchIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Compare branches"
                         }
                     }
                 }

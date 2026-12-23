@@ -183,7 +183,7 @@ mod quorum_termination_mock {
         client.add_relay(url.clone()).await.unwrap();
         client.relays().await.get(&url).cloned().unwrap().ban();
 
-        let started = instant::Instant::now();
+        let started = universal_time::Instant::now();
         let events = fetch_events_quorum_multi(
             &client,
             vec![Filter::new().kind(nostr::event::Kind::TextNote)],
@@ -207,7 +207,7 @@ mod quorum_termination_mock {
     #[tokio::test]
     async fn closed_relay_completes_the_fetch() {
         let client = refusing_relay_client().await;
-        let started = instant::Instant::now();
+        let started = universal_time::Instant::now();
         let events = fetch_events_quorum_multi(
             &client,
             vec![Filter::new().kind(nostr::event::Kind::TextNote)],

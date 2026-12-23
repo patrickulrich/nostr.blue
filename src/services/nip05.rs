@@ -1,6 +1,6 @@
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
-use instant::Instant;
+use universal_time::Instant;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 

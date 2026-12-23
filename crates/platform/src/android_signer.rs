@@ -10,7 +10,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::time::Duration;
 
-use instant::Instant;
+use universal_time::Instant;
 
 use jni::objects::{JObject, JString, JValue};
 use nostr::event::{AsyncSignEvent, Event, Signature, UnsignedEvent};

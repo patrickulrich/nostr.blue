@@ -225,6 +225,7 @@ pub enum AuthRelayPurpose {
     Indexer,
     Attestation,
     Radio,
+    Livestream,
     P2p,
     Ephemeral,
     #[default]
@@ -243,6 +244,7 @@ impl AuthRelayPurpose {
             Self::Indexer => "Profile / Relay Directory",
             Self::Attestation => "Attestations Relay",
             Self::Radio => "Internet Radio Relay",
+            Self::Livestream => "Livestream Specialty Relay",
             Self::P2p => "Mostro P2P Exchange",
             Self::Ephemeral => "On-Demand Event Lookup",
             Self::Unknown => "External Relay",
@@ -260,6 +262,7 @@ impl AuthRelayPurpose {
             Self::Search => 60,
             Self::Attestation => 55,
             Self::Radio => 55,
+            Self::Livestream => 55,
             Self::Indexer => 50,
             Self::Outbox => 40,
             Self::Ephemeral => 20,

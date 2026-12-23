@@ -1,6 +1,7 @@
 pub mod amenity_filter;
 pub mod location_prompt;
 pub mod editor;
+pub mod contributions;
 pub mod place_card;
 
 #[allow(unused_imports)]

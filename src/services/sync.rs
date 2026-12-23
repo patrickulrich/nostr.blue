@@ -22,6 +22,14 @@ const USER_RELAY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SYNC_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
+static MANUAL_SYNC_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Request an immediate background Negentropy sync cycle (used by Settings → Sync Now).
+pub fn trigger_manual_sync() {
+    MANUAL_SYNC_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+    SYNC_NOTIFY.notify_one();
+}
 
 pub fn use_sync_service() {
     // Event-driven wake: whenever any readiness, auth, connection, or settings
@@ -92,6 +100,8 @@ pub fn use_sync_service() {
             } else if !connected {
                 set_waiting_state("Waiting for relay connection", next_due_at);
                 None
+            } else if MANUAL_SYNC_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                Some("manual")
             } else if startup_attempted_for_pubkey.as_ref() != current_pubkey.as_ref() {
                 startup_attempted_for_pubkey = current_pubkey.clone();
                 Some("startup")

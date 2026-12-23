@@ -561,3 +561,92 @@ pub fn GitHubIcon(props: IconProps) -> Element {
         }
     }
 }
+
+/// Directory / folder icon for repository file trees.
+#[component]
+pub fn FolderIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" }
+        }
+    }
+}
+
+/// Tag / release icon.
+#[component]
+pub fn TagIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" }
+            line { x1: "7", y1: "7", x2: "7.01", y2: "7" }
+        }
+    }
+}
+
+/// Kanban board / project columns icon.
+#[component]
+pub fn KanbanIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            rect { x: "3", y: "3", width: "7", height: "18", rx: "1" }
+            rect { x: "14", y: "3", width: "7", height: "10", rx: "1" }
+        }
+    }
+}
+
+/// Git compare / diff arrows icon.
+#[component]
+pub fn GitCompareIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            circle { cx: "18", cy: "18", r: "3" }
+            circle { cx: "6", cy: "6", r: "3" }
+            path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
+            path { d: "M11 18H8a2 2 0 0 1-2-2V9" }
+        }
+    }
+}

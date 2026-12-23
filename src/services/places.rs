@@ -1,13 +1,9 @@
-use crate::utils::event::{build_naddr, tag_value};
 use crate::stores::nostr_client;
-use nostr_sdk::prelude::{Event, Filter, Kind, SingleLetterTag, Tag};
+use crate::utils::event::{build_naddr, tag_value};
+use nostr_sdk::prelude::{Event, Filter, Kind, SingleLetterTag};
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Duration;
-use instant::Instant;
 
 const PLACES_KIND: u16 = 37515;
 
@@ -75,14 +71,6 @@ pub fn place_naddr(pubkey: &str, d_tag: &str) -> String {
         .unwrap_or_else(|| format!("{}:{}:{}", PLACES_KIND, pubkey, d_tag))
 }
 
-pub fn geohash_prefix(lat: f64, lng: f64, precision: usize) -> String {
-    geohash::encode(geohash::Coord { x: lng, y: lat }, precision)
-        .unwrap_or_default()
-        .chars()
-        .take(precision)
-        .collect()
-}
-
 fn dedup_places(places: Vec<Place>) -> Vec<Place> {
     let mut seen = HashMap::<String, Place>::new();
     for place in places {
@@ -106,7 +94,7 @@ pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     R * 2.0 * a.sqrt().asin()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PlaceAddress {
     pub street: Option<String>,
     pub city: Option<String>,
@@ -115,7 +103,7 @@ pub struct PlaceAddress {
     pub country: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Place {
     pub id: String,
     pub pubkey: String,
@@ -138,163 +126,19 @@ pub struct Place {
     pub created_at: u64,
     pub deleted: bool,
     pub btcmap_match: Option<BtcMapPlace>,
+    #[serde(default)]
+    pub photos: Vec<Vec<String>>,
+    #[serde(default)]
+    pub lud16: Option<String>,
+    #[serde(default)]
+    pub cuisine: Option<String>,
+    #[serde(default)]
+    pub storefront_coord: Option<String>,
+    #[serde(default)]
+    pub payment_methods: Vec<String>,
 }
 
 pub use nostrblue_services_api::btcmap::Merchant as BtcMapPlace;
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct OsmEnrichment {
-    pub name: Option<String>,
-    pub phone: Option<String>,
-    pub website: Option<String>,
-    pub opening_hours: Option<String>,
-    pub street: Option<String>,
-    pub city: Option<String>,
-    pub state: Option<String>,
-    pub postcode: Option<String>,
-    pub country: Option<String>,
-    pub amenity: Option<String>,
-}
-
-impl OsmEnrichment {
-}
-
-static OSM_CACHE: Lazy<Mutex<HashMap<String, (OsmEnrichment, Instant)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-const OSM_CACHE_TTL: Duration = Duration::from_secs(3600);
-const MAX_OSM_CACHE_ENTRIES: usize = 200;
-
-/// Clear the in-memory OSM enrichment cache (used on memory pressure).
-pub fn clear_osm_cache() {
-    if let Ok(mut cache) = OSM_CACHE.lock() {
-        cache.clear();
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct OsmApiResponse {
-    elements: Vec<OsmElement>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct OsmElement {
-    tags: Option<HashMap<String, String>>,
-}
-
-pub async fn fetch_osm_enrichment(osm_ref: &str) -> Option<OsmEnrichment> {
-    if osm_ref.is_empty() {
-        return None;
-    }
-
-    let legacy;
-    let osm_ref=if let Some(id)=osm_ref.strip_prefix("osm:node:"){
-        legacy=format!("N{id}"); &legacy
-    }else{osm_ref};
-    let first = osm_ref.chars().next()?;
-    if first != 'N' {
-        log::debug!("Places: skipping non-node OSM ref '{}'", osm_ref);
-        return None;
-    }
-
-    let numeric_id = &osm_ref[1..];
-    if numeric_id.parse::<u64>().is_err() {
-        log::warn!("Places: invalid OSM ref format '{}'", osm_ref);
-        return None;
-    }
-
-    {
-        let cache = OSM_CACHE.lock().ok()?;
-        if let Some((enrichment, fetched_at)) = cache.get(osm_ref)
-            && fetched_at.elapsed() < OSM_CACHE_TTL {
-                log::debug!("Places: OSM cache hit for '{}'", osm_ref);
-                return Some(enrichment.clone());
-            }
-    }
-
-    let url = format!(
-        "https://api.openstreetmap.org/api/0.6/node/{}.json",
-        numeric_id
-    );
-
-    let client = match crate::platform::http::http_client() {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("Places: OSM HTTP client error: {}", e);
-            return None;
-        }
-    };
-
-    let response = match client.get(&url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("Places: OSM fetch failed for '{}': {}", osm_ref, e);
-            return None;
-        }
-    };
-
-    if !response.status().is_success() {
-        log::warn!(
-            "Places: OSM API returned {} for '{}'",
-            response.status(),
-            osm_ref
-        );
-        return None;
-    }
-
-    let api_resp: OsmApiResponse = match response.json().await {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("Places: OSM parse failed for '{}': {}", osm_ref, e);
-            return None;
-        }
-    };
-
-    let element = api_resp.elements.into_iter().next()?;
-    let tags = element.tags.unwrap_or_default();
-
-    let amenity = ["amenity", "shop", "tourism", "leisure", "office"]
-        .iter()
-        .find_map(|key| tags.get(*key).cloned());
-
-    let enrichment = OsmEnrichment {
-        name: tags.get("name").cloned(),
-        phone: tags.get("phone").cloned(),
-        website: tags.get("website").cloned(),
-        opening_hours: tags.get("opening_hours").cloned(),
-        street: tags.get("addr:street").cloned(),
-        city: tags.get("addr:city").cloned(),
-        state: tags.get("addr:state").cloned(),
-        postcode: tags.get("addr:postcode").cloned(),
-        country: tags.get("addr:country").cloned(),
-        amenity,
-    };
-
-    if let Ok(mut cache) = OSM_CACHE.lock() {
-        cache.retain(|_, (_, fetched_at)| fetched_at.elapsed() < OSM_CACHE_TTL);
-        while cache.len() >= MAX_OSM_CACHE_ENTRIES {
-            let Some(oldest_key) = cache
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            cache.remove(&oldest_key);
-        }
-        cache.insert(osm_ref.to_string(), (enrichment.clone(), Instant::now()));
-    }
-
-    log::info!(
-        "Places: OSM enrichment for '{}' → name={:?}, amenity={:?}, phone={:?}",
-        osm_ref,
-        enrichment.name,
-        enrichment.amenity,
-        enrichment.phone
-    );
-
-    Some(enrichment)
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct GeoJsonFeature {
@@ -316,43 +160,45 @@ struct GeoJsonGeometry {
     coordinates: Option<serde_json::Value>,
 }
 
-
 pub fn parse_place(event: &Event) -> Option<Place> {
     let content = &event.content;
     let mut coordinates = None::<[f64; 2]>;
 
     if let Ok(fc) = serde_json::from_str::<GeoJsonFeatureCollection>(content)
-        && let Some(features) = &fc.features {
-            for feature in features {
-                if let Some(geom) = &feature.geometry
-                    && let Some(coords) = &geom.coordinates {
-                        if let Some(arr) = coords.as_array() {
-                            if arr.len() >= 2 {
-                                let lng = arr[0].as_f64()?;
-                                let lat = arr[1].as_f64()?;
-                                coordinates = Some([lng, lat]);
-                                break;
-                            }
-                        } else if let Some(obj) = coords.as_object() {
-                            let lng = obj.get("lng")?.as_f64()?;
-                            let lat = obj.get("lat")?.as_f64()?;
-                            coordinates = Some([lng, lat]);
-                            break;
-                        }
+        && let Some(features) = &fc.features
+    {
+        for feature in features {
+            if let Some(geom) = &feature.geometry
+                && let Some(coords) = &geom.coordinates
+            {
+                if let Some(arr) = coords.as_array() {
+                    if arr.len() >= 2 {
+                        let lng = arr[0].as_f64()?;
+                        let lat = arr[1].as_f64()?;
+                        coordinates = Some([lng, lat]);
+                        break;
                     }
+                } else if let Some(obj) = coords.as_object() {
+                    let lng = obj.get("lng")?.as_f64()?;
+                    let lat = obj.get("lat")?.as_f64()?;
+                    coordinates = Some([lng, lat]);
+                    break;
+                }
             }
         }
+    }
 
     if coordinates.is_none()
         && let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content)
-            && let Some(geom) = &feature.geometry
-                && let Some(coords) = &geom.coordinates
-                    && let Some(arr) = coords.as_array()
-                        && arr.len() >= 2 {
-                            let lng = arr[0].as_f64()?;
-                            let lat = arr[1].as_f64()?;
-                            coordinates = Some([lng, lat]);
-                        }
+        && let Some(geom) = &feature.geometry
+        && let Some(coords) = &geom.coordinates
+        && let Some(arr) = coords.as_array()
+        && arr.len() >= 2
+    {
+        let lng = arr[0].as_f64()?;
+        let lat = arr[1].as_f64()?;
+        coordinates = Some([lng, lat]);
+    }
 
     coordinates?;
 
@@ -377,10 +223,18 @@ pub fn parse_place(event: &Event) -> Option<Place> {
     let mut opening_hours = non_empty_tag_value(event, "opening_hours");
     let mut logo_url = non_empty_tag_value(event, "logo_url");
     let wheelchair = non_empty_tag_value(event, "wheelchair");
-    let mut osm_ref = event.tags.iter().filter_map(|tag| {
-        let t=tag.as_slice();
-        (t.first()?.as_str()=="i").then_some(t.get(1)?)?.parse::<nostrblue_protocol::places::OsmId>().ok()
-    }).next().map(|id|id.to_string());
+    let mut osm_ref = event
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let t = tag.as_slice();
+            (t.first()?.as_str() == "i")
+                .then_some(t.get(1)?)?
+                .parse::<nostrblue_protocol::places::OsmId>()
+                .ok()
+        })
+        .next()
+        .map(|id| id.to_string());
     if osm_ref.is_none() {
         osm_ref = get_tag_value_with_third(event, "r", "osm_ref");
     }
@@ -406,42 +260,78 @@ pub fn parse_place(event: &Event) -> Option<Place> {
 
     if name.is_empty()
         && let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content)
-            && let Some(props) = &feature.properties {
-                if let Some(n) = props.get("name").and_then(|v| v.as_str()) {
-                    name = n.to_string();
-                }
-                if amenity.is_none() {
-                    amenity = props.get("type").and_then(|v| v.as_str()).map(|s| s.to_string());
-                }
-                if phone.is_none() {
-                    phone = props.get("phone").and_then(|v| v.as_str()).map(|s| s.to_string());
-                }
-                if website.is_none() {
-                    website = props.get("website").and_then(|v| v.as_str()).map(|s| s.to_string());
-                }
-                if opening_hours.is_none() {
-                    opening_hours = props.get("hours").and_then(|v| v.as_str()).map(|s| s.to_string());
-                }
-                if logo_url.is_none() {
-                    logo_url = props.get("logo_url").and_then(|v| v.as_str()).map(|s| s.to_string());
-                }
-                if (street.is_none() || city.is_none())
-                    && let Some(addr) = props.get("address") {
-                        if street.is_none() {
-                            street = addr.get("street-address").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        }
-                        if city.is_none() {
-                            city = addr.get("locality").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        }
-                    }
+        && let Some(props) = &feature.properties
+    {
+        if let Some(n) = props.get("name").and_then(|v| v.as_str()) {
+            name = n.to_string();
+        }
+        if amenity.is_none() {
+            amenity = props
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        if phone.is_none() {
+            phone = props
+                .get("phone")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        if website.is_none() {
+            website = props
+                .get("website")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        if opening_hours.is_none() {
+            opening_hours = props
+                .get("hours")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        if logo_url.is_none() {
+            logo_url = props
+                .get("logo_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+        if (street.is_none() || city.is_none())
+            && let Some(addr) = props.get("address")
+        {
+            if street.is_none() {
+                street = addr
+                    .get("street-address")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
             }
+            if city.is_none() {
+                city = addr
+                    .get("locality")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+    }
 
-    let address = if street.is_some() || city.is_some() || state.is_some() || postcode.is_some() || country.is_some() {
-        Some(PlaceAddress { street, city, state, postcode, country })
+    let address = if street.is_some()
+        || city.is_some()
+        || state.is_some()
+        || postcode.is_some()
+        || country.is_some()
+    {
+        Some(PlaceAddress {
+            street,
+            city,
+            state,
+            postcode,
+            country,
+        })
     } else {
         None
     };
 
+    let [lon, lat] = coordinates?;
+    nostrblue_protocol::places::Point::new(lat, lon)?;
     Some(Place {
         id: event.id.to_hex(),
         pubkey: event.pubkey.to_hex(),
@@ -463,6 +353,17 @@ pub fn parse_place(event: &Event) -> Option<Place> {
         created_at: event.created_at.as_secs(),
         deleted: false,
         btcmap_match: None,
+        photos: event
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .filter(|t| t.first().is_some_and(|v| v == "imeta"))
+            .map(|t| t[1..].to_vec())
+            .collect(),
+        lud16: non_empty_tag_value(event, "lud16"),
+        cuisine: non_empty_tag_value(event, "cuisine"),
+        storefront_coord: nostrblue_protocol::places::extract_storefront_coordinate(event),
+        payment_methods: nostrblue_protocol::places::extract_payment_methods(event),
     })
 }
 
@@ -477,118 +378,103 @@ fn get_tag_value_with_third(event: &Event, key: &str, _third: &str) -> Option<St
         .iter()
         .find(|t| {
             let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(key) && slice.get(2).map(|s| s.as_str()) == Some(_third)
+            slice.first().map(|s| s.as_str()) == Some(key)
+                && slice.get(2).map(|s| s.as_str()) == Some(_third)
         })
         .and_then(|t| t.as_slice().get(1).cloned())
 }
 
-
-pub async fn fetch_places_for_geohash(prefix: &str) -> Result<Vec<Place>, String> {
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
+pub async fn fetch_places_for_cells(cells: Vec<String>) -> Result<Vec<Place>, String> {
     let filter = Filter::new()
         .kind(Kind::Custom(PLACES_KIND))
-        .custom_tag(SingleLetterTag::from_char('g').unwrap(), prefix)
-        .limit(5000);
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Slow,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch places for geohash {}: {}", prefix, e))?;
-
-    let count = events.len();
-    let places: Vec<Place> = events.into_iter().filter_map(|e| parse_place(&e)).collect();
-    log::info!(
-        "Places: fetched {} events → {} valid places for geohash '{}'",
-        count,
-        places.len(),
-        prefix
-    );
-    Ok(dedup_places(places))
+        .custom_tags(SingleLetterTag::from_char('g').unwrap(), cells.clone())
+        .limit(1500);
+    let events = nostr_client::fetch(filter, nostr_client::FetchProfile::Ui)
+        .await
+        .map_err(|e| e.to_string())?;
+    if events.len() < 1500 {
+        for cell in cells {
+            crate::stores::places_store::mark_geohash_fetched(&cell)
+        }
+    }
+    Ok(dedup_places(
+        events.iter().filter_map(parse_place).collect(),
+    ))
 }
 
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_place_event_builder(
-    d_tag: &str,
-    name: &str,
-    description: Option<&str>,
-    amenity: Option<&str>,
-    phone: Option<&str>,
-    website: Option<&str>,
-    logo_url: Option<&str>,
-    opening_hours: Option<&str>,
-    wheelchair: Option<&str>,
-    address: Option<&PlaceAddress>,
-    lat: f64,
-    lng: f64,
-) -> nostr::event::EventBuilder {
-    let geojson = format!(
-        r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":[{},{}]}}}}]}}"#,
-        lng, lat
-    );
-
-    let geohash = geohash::encode(geohash::Coord { x: lng, y: lat }, 8usize).unwrap_or_default();
-
-    let mut tags: Vec<Tag> = Vec::new();
-
-    tags.push(Tag::identifier(d_tag));
-    tags.push(Tag::custom("name", [name]));
-
-    if let Some(desc) = description {
-        tags.push(Tag::custom("alt", [desc]));
-    }
-    if let Some(am) = amenity {
-        tags.push(Tag::custom("amenity", [am]));
-    }
-    if let Some(ph) = phone {
-        tags.push(Tag::custom("phone", [ph]));
-    }
-    if let Some(ws) = website {
-        tags.push(Tag::custom("website", [ws]));
-    }
-    if let Some(lo) = logo_url {
-        tags.push(Tag::custom("logo_url", [lo]));
-    }
-    if let Some(oh) = opening_hours {
-        tags.push(Tag::custom("opening_hours", [oh]));
-    }
-    if let Some(wc) = wheelchair {
-        tags.push(Tag::custom("wheelchair", [wc]));
-    }
-
-    if let Some(addr) = address {
-        if let Some(ref s) = addr.street {
-            tags.push(Tag::custom("addr:street", [s.as_str()]));
-        }
-        if let Some(ref c) = addr.city {
-            tags.push(Tag::custom("addr:city", [c.as_str()]));
-        }
-        if let Some(ref s) = addr.state {
-            tags.push(Tag::custom("addr:state", [s.as_str()]));
-        }
-        if let Some(ref p) = addr.postcode {
-            tags.push(Tag::custom("addr:postcode", [p.as_str()]));
-        }
-        if let Some(ref c) = addr.country {
-            tags.push(Tag::custom("addr:country", [c.as_str()]));
-        }
-    }
-
-    for i in (1..=geohash.len()).rev() {
-        tags.push(Tag::custom("g", [&geohash[..i]]));
-    }
-
-    nostr::event::EventBuilder::new(Kind::Custom(PLACES_KIND), &geojson).tags(tags)
+pub fn open_now(p: &Place) -> Option<bool> {
+    open_at_offset(p, 0)
 }
 
-pub fn open_now(p:&Place)->Option<bool>{
-    let local = p.timezone.as_deref().and_then(|zone| {
-        let tz = zone.parse::<chrono_tz::Tz>().ok()?;
-        let now = chrono::DateTime::from_timestamp(crate::platform::timestamp::now_secs() as i64, 0)?;
-        Some(now.with_timezone(&tz).naive_local())
-    });
-    p.opening_hours.as_deref()
-        .and_then(|hours| nostrblue_protocol::places::is_place_open(hours, local))
+/// Evaluate whether `p` is open at `now + offset_secs` in the place's local timezone.
+pub fn open_at_offset(p: &Place, offset_secs: i64) -> Option<bool> {
+    let hours = p.opening_hours.as_deref()?;
+    if hours.trim() == "24/7" {
+        return Some(true);
+    }
+    let target_ts = (crate::platform::timestamp::now_secs() as i64).saturating_add(offset_secs);
+    let target_utc = chrono::DateTime::from_timestamp(target_ts, 0)?;
+    let local = p
+        .timezone
+        .as_deref()
+        .and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
+        .map(|tz| target_utc.with_timezone(&tz).naive_local())
+        .unwrap_or_else(|| target_utc.with_timezone(&chrono::Local).naive_local());
+    nostrblue_protocol::places::is_place_open(hours, Some(local))
+}
+
+/// Build a canonical NBIP-01 [`PinReference`] for any place (signed Nostr `37515` or OSM POI).
+pub fn place_pin_reference(p: &Place) -> Option<crate::stores::pin_boards_store::PinReference> {
+    if let Some(coord) = p.coordinate() {
+        return Some(crate::stores::pin_boards_store::PinReference::Coordinate {
+            address: coord,
+            relay_hint: None,
+        });
+    }
+    if let Some(osm) = p.osm() {
+        let raw = osm.to_string();
+        if let Some(suffix) = raw.strip_prefix("osm:") {
+            let url_str = format!("https://www.openstreetmap.org/{}", suffix.replace(':', "/"));
+            if let Ok(url) = nostr_sdk::prelude::Url::parse(&url_str) {
+                return Some(crate::stores::pin_boards_store::PinReference::External {
+                    content: crate::utils::nip73::ExternalContentId::Url(url),
+                    hint: None,
+                });
+            }
+        }
+    }
+    p.point().hash(8).map(|gh| {
+        crate::stores::pin_boards_store::PinReference::External {
+            content: crate::utils::nip73::ExternalContentId::Geohash(gh),
+            hint: None,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_place(hours: Option<&str>, tz: Option<&str>) -> Place {
+        Place {
+            name: "Test".into(),
+            opening_hours: hours.map(String::from),
+            timezone: tz.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn open_now_falls_back_to_local_time_when_timezone_missing() {
+        assert_eq!(open_now(&sample_place(Some("24/7"), None)), Some(true));
+        assert_eq!(
+            open_now(&sample_place(Some("Mo-Su 00:00-24:00"), None)),
+            Some(true)
+        );
+        assert_eq!(
+            open_now(&sample_place(Some("Mo-Su off"), None)),
+            Some(false)
+        );
+        assert_eq!(open_now(&sample_place(None, None)), None);
+    }
 }

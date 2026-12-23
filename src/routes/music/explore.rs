@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// Number of cards shown per row in the Explore preview grid.
 const PREVIEW_COUNT: usize = 6;
 
-/// Explore tab: nostria-style stacked discovery rows (Songs / Albums /
+/// Explore tab: stacked discovery rows (Songs / Albums /
 /// Playlists / Artists), merging Wavlake + Nostr + Podcasting 2.0. Each row
 /// previews a handful of cards and links to a full-list sub-route.
 #[component]

@@ -97,43 +97,57 @@ pub fn EncryptedChat(
     on_upload_file: EventHandler<(String, Vec<u8>, String)>,
     #[props(default)]
     shared_key_hex: Option<String>,
+    #[props(default)]
+    uploading: bool,
+    #[props(default)]
+    upload_error: Option<String>,
+    #[props(default)]
+    title_override: Option<String>,
+    #[props(default)]
+    header_badge: Option<String>,
 ) -> Element {
     let mut input = use_signal(String::new);
-    let uploading = use_signal(|| false);
-    let upload_error = use_signal(|| Option::<String>::None);
+    let local_error = use_signal(|| Option::<String>::None);
     let picker = use_file_picker();
 
-    // A file chosen, by either picker: hand it over as it is.
-    // Each writes the signals through its own copy of them, so both are plain
-    // `Fn` closures and every handler can hold them.
+    // A file chosen, by either picker: hand it off to the async upload
+    // handler; `props.uploading` reflects actual in-flight Blossom upload state.
     let picked = move |answer: FilePicked| {
-        let mut uploading = uploading;
-        let mut upload_error = upload_error;
+        let mut local_error = local_error;
         match answer {
             Ok(file) => {
-                uploading.set(true);
+                local_error.set(None);
                 on_upload_file.call((file.name, file.bytes, file.mime_type));
-                uploading.set(false);
             }
-            Err(reason) => upload_error.set(Some(reason)),
+            Err(reason) => local_error.set(Some(reason)),
         }
     };
     let send = move || {
         let mut input = input;
         let text = input.read().trim().to_string();
-        if !text.is_empty() && !locked && !*uploading.read() {
+        if !text.is_empty() && !locked && !uploading {
             input.set(String::new());
             on_send.call(text);
         }
     };
 
+    let active_error = upload_error.or_else(|| local_error.read().clone());
+    let heading = title_override.as_deref().unwrap_or_else(|| flavor.title());
+
     rsx! {
-        div { class: "p-4 bg-card border {flavor.border_class()} rounded-lg",
-            h3 { class: "{flavor.title_class()}", "{flavor.title()}" }
+        div { class: "p-4 bg-card border {flavor.border_class()} rounded-lg flex flex-col",
+            div { class: "flex items-center justify-between gap-2 mb-3",
+                h3 { class: "{flavor.title_class()} !mb-0", "{heading}" }
+                if let Some(badge) = header_badge.as_deref() {
+                    span { class: "text-[11px] font-medium px-2 py-0.5 rounded bg-muted text-muted-foreground",
+                        "{badge}"
+                    }
+                }
+            }
             if locked {
                 p { class: "text-xs text-muted-foreground mb-3", "{flavor.locked_text()}" }
             }
-            div { class: "max-h-64 overflow-y-auto space-y-2 mb-3",
+            div { class: "max-h-72 overflow-y-auto space-y-2 mb-3",
                 for msg in &messages {
                     {
                         // One's own messages are the page's colour; everyone else keeps theirs.
@@ -146,7 +160,7 @@ pub fn EncryptedChat(
                                     {crate::utils::time::format_time_ago(msg.timestamp as u64)}
                                 }
                                 if !msg.content.is_empty() {
-                                    p { class: "text-foreground mt-0.5", "{msg.content}" }
+                                    p { class: "text-foreground mt-0.5 break-words", "{msg.content}" }
                                 }
                                 for att in &msg.attachments {
                                     div { class: "mt-1 p-2 bg-accent/50 rounded text-xs",
@@ -180,7 +194,7 @@ pub fn EncryptedChat(
                     p { class: "text-xs text-muted-foreground text-center py-4", "{flavor.empty_text()}" }
                 }
             }
-            if let Some(reason) = upload_error.read().as_ref() {
+            if let Some(reason) = active_error.as_ref() {
                 p { class: "text-xs text-red-500 mb-2", "{reason}" }
             }
             div { class: "flex gap-2",
@@ -195,8 +209,8 @@ pub fn EncryptedChat(
                 input {
                     class: "flex-1 p-2 border border-border rounded-lg bg-background text-sm disabled:opacity-50",
                     r#type: "text",
-                    placeholder: if *uploading.read() { "Uploading file..." } else if locked { "Locked" } else { "Type a message..." },
-                    disabled: locked || *uploading.read(),
+                    placeholder: if uploading { "Uploading file..." } else if locked { "Locked" } else { "Type a message..." },
+                    disabled: locked || uploading,
                     value: "{input}",
                     oninput: move |event| input.set(event.value()),
                     onkeydown: move |event: KeyboardEvent| {
@@ -208,11 +222,11 @@ pub fn EncryptedChat(
                 button {
                     class: "p-2 hover:bg-accent rounded-lg text-sm disabled:opacity-50",
                     r#type: "button",
-                    disabled: locked || *uploading.read(),
+                    disabled: locked || uploading,
                     title: "Attach file",
                     "aria-label": "Attach file",
                     onclick: move |_| picker.pick(ATTACHMENT_SPEC, picked),
-                    if *uploading.read() {
+                    if uploading {
                         span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin text-muted-foreground" }
                     } else {
                         crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
@@ -221,7 +235,7 @@ pub fn EncryptedChat(
                 button {
                     class: "px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
                     r#type: "button",
-                    disabled: locked || *uploading.read() || input.read().trim().is_empty(),
+                    disabled: locked || uploading || input.read().trim().is_empty(),
                     onclick: move |_| send(),
                     "Send"
                 }

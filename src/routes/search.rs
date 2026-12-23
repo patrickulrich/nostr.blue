@@ -17,6 +17,7 @@ use std::collections::HashSet;
 enum SearchTab {
     TextNotes,
     Articles,
+    Events,
     Photos,
     Videos,
     People,
@@ -26,6 +27,7 @@ impl SearchTab {
         match self {
             SearchTab::TextNotes => "Posts",
             SearchTab::Articles => "Articles",
+            SearchTab::Events => "Events",
             SearchTab::Photos => "Photos",
             SearchTab::Videos => "Videos",
             SearchTab::People => "People",
@@ -35,6 +37,7 @@ impl SearchTab {
         match self {
             SearchTab::TextNotes => "posts",
             SearchTab::Articles => "articles",
+            SearchTab::Events => "events",
             SearchTab::Photos => "photos",
             SearchTab::Videos => "videos",
             SearchTab::People => "people",
@@ -323,6 +326,7 @@ pub fn Search(q: String) -> Element {
     let tabs = [
         SearchTab::TextNotes,
         SearchTab::Articles,
+        SearchTab::Events,
         SearchTab::Photos,
         SearchTab::Videos,
         SearchTab::People,
@@ -640,6 +644,40 @@ pub fn Search(q: String) -> Element {
                                                 cached_muted_posts: cached_muted_posts.read().clone(),
                                                 cached_blocked_users: cached_blocked_users.read().clone(),
                                                 cached_muted_words: cached_muted_words.read().clone(),
+                                            }
+                                        },
+                                        SearchTab::Events => rsx! {
+                                            div { class: "px-4 py-1",
+                                                if event_clone.kind.as_u16() == nostrblue_protocol::nip52::KIND_CALENDAR {
+                                                    if let Ok(cal) = crate::utils::nip52::parse_calendar(&event_clone) {
+                                                        crate::components::calendar::CalendarCollectionCard {
+                                                            calendar: cal,
+                                                        }
+                                                    } else {
+                                                        NoteCard {
+                                                            event: event_clone,
+                                                            collapsible: true,
+                                                            cached_muted_posts: cached_muted_posts.read().clone(),
+                                                            cached_blocked_users: cached_blocked_users.read().clone(),
+                                                            cached_muted_words: cached_muted_words.read().clone(),
+                                                        }
+                                                    }
+                                                } else if let Ok(cal_ev) = crate::utils::nip52::parse_calendar_event(&event_clone) {
+                                                    crate::components::calendar::CalendarEventEmbedCard {
+                                                        event: cal_ev,
+                                                        compact: false,
+                                                        show_rsvp_row: true,
+                                                        show_save: true,
+                                                    }
+                                                } else {
+                                                    NoteCard {
+                                                        event: event_clone,
+                                                        collapsible: true,
+                                                        cached_muted_posts: cached_muted_posts.read().clone(),
+                                                        cached_blocked_users: cached_blocked_users.read().clone(),
+                                                        cached_muted_words: cached_muted_words.read().clone(),
+                                                    }
+                                                }
                                             }
                                         },
                                         SearchTab::Photos => rsx! {

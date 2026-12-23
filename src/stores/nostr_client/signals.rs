@@ -82,9 +82,9 @@ fn increment_cache_generation() -> u64 {
 pub(crate) struct CachedContacts {
     pub pubkey: String,
     pub contacts: Vec<EnrichedContact>,
-    pub cached_at: instant::Instant,
+    pub cached_at: universal_time::Instant,
     /// nostr-sdk pattern: Track last refresh spawn to prevent spam
-    pub last_refresh_spawned: Option<instant::Instant>,
+    pub last_refresh_spawned: Option<universal_time::Instant>,
     /// Dioxus pattern: Track cache generation for staleness (freshness.rs)
     /// Stored for debugging; staleness checks use get_cache_generation()
     #[expect(dead_code)]

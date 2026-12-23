@@ -84,15 +84,15 @@ pub async fn publish_poll_vote(
         .await
         .map(|result| result.event_id)
 }
-/// Publish a poll (Kind 1068) with relay feedback
-/// NIP-88: https://github.com/nostr-protocol/nips/blob/master/88.md
-pub async fn publish_poll_tracked(
+/// Publish a poll (Kind 1068) with relay feedback and optional [`PublishOptions`].
+pub async fn publish_poll_with_options(
     title: String,
     poll_type: nostr::nips::nip88::PollType,
     options: Vec<nostr::nips::nip88::PollOption>,
     relays: Vec<String>,
     ends_at: Option<nostr::types::time::Timestamp>,
     hashtags: Vec<String>,
+    publish_opts: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -125,8 +125,12 @@ pub async fn publish_poll_tracked(
         ends_at,
     };
     use nostr::event::Tag;
-    let hashtag_tags: Vec<Tag> = hashtags.into_iter().map(Tag::hashtag).collect();
-    let builder = poll.into_event_builder().tags(hashtag_tags);
+    let clean_tags = super::publish_options::normalize_hashtags(hashtags);
+    let mut extra_tags: Vec<Tag> = clean_tags.iter().cloned().map(Tag::hashtag).collect();
+    extra_tags.extend(super::publish_options::extract_text_enrichment_tags(&title));
+    extra_tags.extend(publish_opts.to_nostr_tags());
+    super::publish_options::dedupe_p_tags(&mut extra_tags);
+    let builder = poll.into_event_builder().tags(extra_tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign poll: {}", e))?;
@@ -148,18 +152,52 @@ pub async fn publish_poll_tracked(
         None
     };
     let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+        event.clone(),
         crate::stores::publish_queue::types::QueueEventType::Poll,
         target_relays,
         metadata,
     ).await;
+    if publish_opts.promote_to_feed
+        && let Ok(bech) = nostr::nips::nip19::Nip19Event::new(event.id)
+            .author(event.pubkey)
+            .to_bech32()
+    {
+        let _ = super::publish_options::promote_event_to_feed(
+            &title,
+            &bech,
+            &clean_tags,
+            publish_opts.content_warning.clone(),
+        )
+        .await;
+    }
     log::info!(
         "Poll '{}' enqueued: {} (queue: {})",
         title,
         event_id,
         queue_id
     );
-    Ok(PublishResult::queued(queue_id, event_id))
+    Ok(PublishResult::queued_with_event(queue_id, event))
+}
+/// Publish a poll (Kind 1068) with relay feedback
+/// NIP-88: https://github.com/nostr-protocol/nips/blob/master/88.md
+pub async fn publish_poll_tracked(
+    title: String,
+    poll_type: nostr::nips::nip88::PollType,
+    options: Vec<nostr::nips::nip88::PollOption>,
+    relays: Vec<String>,
+    ends_at: Option<nostr::types::time::Timestamp>,
+    hashtags: Vec<String>,
+) -> std::result::Result<PublishResult, String> {
+    publish_poll_with_options(
+        title,
+        poll_type,
+        options,
+        relays,
+        ends_at,
+        hashtags,
+        super::publish_options::PublishOptions::default(),
+    )
+    .await
 }
 /// Publish a poll (Kind 1068) following NIP-88
 /// For relay feedback, use publish_poll_tracked instead
@@ -176,15 +214,22 @@ pub async fn publish_poll(
         .map(|result| result.event_id)
 }
 
-/// Publish a zap poll (Kind 6969) with relay feedback.
-pub async fn publish_zap_poll_tracked(
+/// Publish a zap poll (Kind 6969) with optional [`PublishOptions`].
+pub async fn publish_zap_poll_with_options(
     params: crate::utils::nips::zap_poll::ZapPollBuildParams,
     relays: Vec<String>,
+    publish_opts: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
-    let builder = crate::utils::nips::zap_poll::build_zap_poll_event(&params)?;
+    let question_for_promote = params.question.clone();
+    let hashtags_for_promote = params.hashtags.clone();
+    let mut builder = crate::utils::nips::zap_poll::build_zap_poll_event(&params)?;
+    let extra_tags = publish_opts.to_nostr_tags();
+    if !extra_tags.is_empty() {
+        builder = builder.tags(extra_tags);
+    }
     let relay_urls: Vec<nostr::types::url::RelayUrl> = relays
         .into_iter()
         .filter_map(|r| match nostr::types::url::RelayUrl::parse(&r) {
@@ -205,19 +250,45 @@ pub async fn publish_zap_poll_tracked(
         None
     };
     let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+        event.clone(),
         crate::stores::publish_queue::types::QueueEventType::Poll,
         target_relays,
         std::collections::HashMap::new(),
     )
     .await;
+    if publish_opts.promote_to_feed
+        && let Ok(bech) = nostr::nips::nip19::Nip19Event::new(event.id)
+            .author(event.pubkey)
+            .to_bech32()
+    {
+        let _ = super::publish_options::promote_event_to_feed(
+            &question_for_promote,
+            &bech,
+            &hashtags_for_promote,
+            publish_opts.content_warning.clone(),
+        )
+        .await;
+    }
     log::info!(
         "Zap poll '{}' enqueued: {} (queue: {})",
         params.question,
         event_id,
         queue_id
     );
-    Ok(PublishResult::queued(queue_id, event_id))
+    Ok(PublishResult::queued_with_event(queue_id, event))
+}
+
+/// Publish a zap poll (Kind 6969) with relay feedback.
+pub async fn publish_zap_poll_tracked(
+    params: crate::utils::nips::zap_poll::ZapPollBuildParams,
+    relays: Vec<String>,
+) -> std::result::Result<PublishResult, String> {
+    publish_zap_poll_with_options(
+        params,
+        relays,
+        super::publish_options::PublishOptions::default(),
+    )
+    .await
 }
 
 /// Publish a zap poll (Kind 6969).

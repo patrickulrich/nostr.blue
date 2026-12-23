@@ -1,78 +1,451 @@
-//! Mostro trade detail screen — full live view
+//! Mostro trade detail workspace — reactive 2-column flat layout
 //!
-//! `/p2p/trade/:order_id` — the primary trade interaction page.
-//!
-//! Two relay subscriptions run concurrently:
-//! 1. **Protocol**: GiftWraps addressed to the user's trade pubkey → daemon messages
-//! 2. **Chat**: GiftWraps addressed to the SharedKey's public key → P2P chat
+//! `/mostro/trade/:order_id` — single-source-of-truth view backed directly by
+//! `TRADES` (updated by the always-mounted `use_mostro_session` hook), with
+//! memoized ECDH chat keys, isolated leaf countdowns, verifiable `PayoutProof`
+//! receipts (`mostro-core 0.18.0`), and a 2-column desktop split workspace.
 
+use crate::components::icons::{
+    AlertTriangleIcon, BoltIcon, CheckCircleIcon, ClockIcon, RefreshIcon, StarFilledIcon,
+};
 use crate::components::mostro::hold_invoice_panel::HoldInvoicePanel;
 use crate::components::mostro::trade_action_panel::{TradeAction, TradeActionPanel};
-use crate::components::{ChatFlavor, EncryptedChat};
-use crate::hooks::use_mostro_chat_channel;
-use crate::stores::mostro::chat_log::ChatHistory;
 use crate::components::mostro::trade_status_badge::TradeStatusBadge;
 use crate::components::mostro::trade_timeline::TradeTimeline;
-use crate::components::ClientInitializing;
+use crate::components::{ChatFlavor, ClientInitializing, ConfirmModal, EncryptedChat};
+use crate::hooks::use_mostro_chat_channel;
+use crate::routes::mostro::header::MostroHeader;
 use crate::routes::Route;
-use crate::stores::mostro::{
-    self, cant_do_message, trade_store::{Trade, TradeRole, TradeStatus},
-};
-use crate::stores::mostro::client::{active_trade_filter, unwrap_mostro_response, ensure_node_relays_connected};
+use crate::stores::mostro::chat_log::ChatHistory;
+use crate::stores::mostro::client::ensure_node_relays_connected;
+use crate::stores::mostro::trade_store::{PayoutProofRecord, Trade, TradeRole, TradeStatus};
+use crate::stores::mostro::{self, parse_node_pubkey};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use mostro_core::chat::SharedKey;
 use nostr::prelude::*;
 use std::time::Duration;
 
-type MostroAction = mostro_core::prelude::Action;
-type MostroPayload = mostro_core::prelude::Payload;
-use mostro_core::chat::SharedKey;
+#[derive(Clone)]
+struct MemoSharedKey {
+    cache_key: String,
+    shared: SharedKey,
+}
+
+impl PartialEq for MemoSharedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cache_key == other.cache_key
+    }
+}
+
+#[derive(Clone)]
+struct PlaceholderHint {
+    order_id: String,
+    trade_pubkey: Option<String>,
+    last_request_id: Option<u64>,
+    privacy_mode: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobilePane {
+    Trade,
+    Chat,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatTab {
+    Peer,
+    Solver,
+}
+
+/// Isolated 1-second leaf component for active order expiration countdown so
+/// ticking never re-renders the trade detail workspace or chat panels.
+#[component]
+fn OrderExpirationBanner(expires_at: i64, created_at: i64) -> Element {
+    let mut now_secs = use_signal(|| crate::platform::timestamp::now_secs() as i64);
+    use_future(move || async move {
+        loop {
+            crate::platform::timer::sleep(Duration::from_secs(1)).await;
+            let now = crate::platform::timestamp::now_secs() as i64;
+            now_secs.set(now);
+            if now >= expires_at {
+                break;
+            }
+        }
+    });
+
+    let now = *now_secs.read();
+    let remaining = (expires_at - now).max(0);
+    let total = expires_at - created_at;
+    let fraction = if total > 0 {
+        remaining as f64 / total as f64
+    } else {
+        0.0
+    };
+    let (color_cls, bg_cls) = if remaining == 0 || fraction < 0.25 {
+        ("text-red-500", "bg-red-500/10 border-red-500/20")
+    } else if fraction < 0.5 {
+        (
+            "text-amber-600 dark:text-amber-400",
+            "bg-amber-500/10 border-amber-500/20",
+        )
+    } else {
+        (
+            "text-emerald-600 dark:text-emerald-400",
+            "bg-emerald-500/10 border-emerald-500/20",
+        )
+    };
+    let label = if remaining == 0 {
+        "Order expired".to_string()
+    } else {
+        let d = remaining / 86400;
+        let h = (remaining % 86400) / 3600;
+        let m = (remaining % 3600) / 60;
+        let s = remaining % 60;
+        if d > 0 {
+            format!("Expires in {d}d {h}h {m}m {s}s")
+        } else if h > 0 {
+            format!("Expires in {h}h {m}m {s}s")
+        } else {
+            format!("Expires in {m}m {s}s")
+        }
+    };
+
+    rsx! {
+        div { class: "p-3 {bg_cls} border rounded-lg",
+            p { class: "text-xs font-medium tabular-nums {color_cls}", "{label}" }
+        }
+    }
+}
+
+/// Verifiable Lightning payout proof receipt card (`mostro-core 0.18.0`
+/// `Action::PurchaseCompleted` + `Payload::PayoutProof`).
+///
+/// Cryptographically verifies `SHA-256(preimage) == bolt11.payment_hash()`
+/// and amount consistency before claiming verification.
+#[component]
+fn PayoutProofCard(proof: PayoutProofRecord) -> Element {
+    use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
+    use nostrblue_mostro::payout_verify::{verify_payout_proof, PayoutVerificationStatus};
+
+    let mut copied_field = use_signal(|| Option::<&'static str>::None);
+    let preimage_for_copy = proof.preimage.clone();
+    let pr_for_copy = proof.payment_request.clone();
+    let claimed_sats = (proof.amount > 0).then_some(proof.amount as u64);
+    let verification = verify_payout_proof(&proof.payment_request, &proof.preimage, claimed_sats);
+
+    let (border_bg, title_cls, badge_cls, heading, subtitle) = match &verification {
+        PayoutVerificationStatus::Verified {
+            amount_matches: true,
+            ..
+        } => (
+            "bg-emerald-500/5 border-emerald-500/30",
+            "text-emerald-600 dark:text-emerald-400",
+            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+            "Cryptographically Verified (SHA-256 match)".to_string(),
+            "SHA-256(preimage) matches this BOLT-11 invoice's payment hash and settlement amount."
+                .to_string(),
+        ),
+        PayoutVerificationStatus::Verified {
+            amount_matches: false,
+            invoice_sats,
+            ..
+        } => (
+            "bg-amber-500/10 border-amber-500/40",
+            "text-amber-700 dark:text-amber-300",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+            "Unverified Proof (Amount Mismatch)".to_string(),
+            format!(
+                "Preimage matches payment hash, but invoice encodes {} sats while receipt reports {} sats.",
+                invoice_sats.unwrap_or(0),
+                proof.amount.max(0)
+            ),
+        ),
+        PayoutVerificationStatus::HashMismatch { .. } => (
+            "bg-amber-500/10 border-amber-500/40",
+            "text-amber-700 dark:text-amber-300",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+            "Unverified Proof (SHA-256 Mismatch)".to_string(),
+            "The supplied preimage does NOT hash to this invoice's payment hash. Verify settlement directly in your wallet."
+                .to_string(),
+        ),
+        PayoutVerificationStatus::InvalidPreimage(err)
+        | PayoutVerificationStatus::InvalidInvoice(err) => (
+            "bg-amber-500/10 border-amber-500/40",
+            "text-amber-700 dark:text-amber-300",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+            "Unverified Payout Proof".to_string(),
+            format!("Could not verify proof locally: {err}"),
+        ),
+    };
+
+    rsx! {
+        div { class: "p-4 {border_bg} border rounded-2xl space-y-3",
+            div { class: "flex items-center justify-between gap-2 flex-wrap",
+                div { class: "flex items-center gap-2",
+                    if verification.is_verified() {
+                        CheckCircleIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0".to_string() }
+                    } else {
+                        AlertTriangleIcon { class: "w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0".to_string() }
+                    }
+                    span { class: "{title_cls} font-semibold text-sm", "{heading}" }
+                }
+                span { class: "text-xs font-semibold px-2 py-0.5 rounded-full {badge_cls} tabular-nums",
+                    "{crate::utils::format::format_sats_with_separator(proof.amount.max(0) as u64)} sats"
+                }
+            }
+            p { class: "text-xs text-muted-foreground", "{subtitle}" }
+            div { class: "space-y-2 text-xs",
+                div { class: "space-y-1",
+                    div { class: "flex items-center justify-between",
+                        span { class: "text-muted-foreground font-medium", "Payment Preimage" }
+                        button {
+                            class: "text-primary hover:underline text-[11px] font-medium cursor-pointer",
+                            r#type: "button",
+                            onclick: move |_| {
+                                let val = preimage_for_copy.clone();
+                                spawn(async move {
+                                    if crate::platform::clipboard::copy_to_clipboard(&val).await.is_ok() {
+                                        copied_field.set(Some("preimage"));
+                                    }
+                                });
+                            },
+                            if *copied_field.read() == Some("preimage") { "Copied" } else { "Copy" }
+                        }
+                    }
+                    div { class: "p-2 rounded-lg bg-muted/70 font-mono text-[11px] break-all select-all",
+                        "{proof.preimage}"
+                    }
+                }
+                div { class: "space-y-1",
+                    div { class: "flex items-center justify-between",
+                        span { class: "text-muted-foreground font-medium", "Paid Invoice" }
+                        button {
+                            class: "text-primary hover:underline text-[11px] font-medium cursor-pointer",
+                            r#type: "button",
+                            onclick: move |_| {
+                                let val = pr_for_copy.clone();
+                                spawn(async move {
+                                    if crate::platform::clipboard::copy_to_clipboard(&val).await.is_ok() {
+                                        copied_field.set(Some("invoice"));
+                                    }
+                                });
+                            },
+                            if *copied_field.read() == Some("invoice") { "Copied" } else { "Copy" }
+                        }
+                    }
+                    div { class: "p-2 rounded-lg bg-muted/70 font-mono text-[11px] break-all max-h-20 overflow-y-auto select-all",
+                        "{proof.payment_request}"
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[component]
 pub fn MostroTradeDetail(order_id: String) -> Element {
-    let mut trade_signal: Signal<Option<Trade>> = use_signal(|| mostro::find_by_order_id(&order_id));
+    let nav = navigator();
     let mut action_busy = use_signal(|| false);
     let mut action_error = use_signal(|| Option::<String>::None);
-    let countdown_tick = use_signal(|| 0u64);
-    let recovering = use_signal(|| false);
-    let nav = navigator();
+    let mut recovering = use_signal(|| false);
+    let mut rotating_key = use_signal(|| false);
+    let mut switching_daemon = use_signal(|| false);
+    let mut orphan_tick = use_signal(|| 0u32);
+    let mut syncing_state = use_signal(|| false);
+    let mut show_share_chat_confirm = use_signal(|| false);
+    let mut scruple_guard = use_signal(|| {
+        crate::components::mostro::scruple_settlement_panel::ScrupleReleaseGuard::Unverified
+    });
+    let mut mobile_pane = use_signal(|| MobilePane::Trade);
+    let mut active_chat_tab = use_signal(|| ChatTab::Peer);
 
-    let trade = trade_signal.read().clone();
+    // Track which trade is actively open so background session/chat listeners
+    // never double-count unread badges for the open trade. Store our mounted
+    // order_id so `use_drop` only clears `ACTIVE_TRADE_VIEW_ID` if another
+    // `MostroTradeDetail` instance hasn't already superseded it.
+    let mut mounted_order_id = use_signal(|| order_id.clone());
+    {
+        let oid = order_id.clone();
+        use_effect(use_reactive!(|oid| {
+            mounted_order_id.set(oid.clone());
+            *mostro::ACTIVE_TRADE_VIEW_ID.write() = Some(oid);
+        }));
+    }
+    use_drop(move || {
+        let mine = mounted_order_id.peek().clone();
+        let mut guard = mostro::ACTIVE_TRADE_VIEW_ID.write();
+        if guard.as_deref() == Some(mine.as_str()) {
+            *guard = None;
+        }
+    });
 
-    // Derive trade keys and shared key for subscriptions
+    // Track placeholder metadata so if `use_mostro_session` migrates the
+    // placeholder ID to a real UUID while this page is open, we smoothly
+    // replace the URL instead of flashing "Trade not found".
+    let mut placeholder_hint: Signal<Option<PlaceholderHint>> = use_signal(|| None);
+
+    // Reset transient UI state inside an effect (never mutating signals during render)
+    // when navigating between trades.
+    {
+        let oid = order_id.clone();
+        let mut last_order_id = use_signal(|| order_id.clone());
+        use_effect(use_reactive!(|oid| {
+            if *last_order_id.peek() != oid {
+                last_order_id.set(oid);
+                action_busy.set(false);
+                action_error.set(None);
+                recovering.set(false);
+                rotating_key.set(false);
+                switching_daemon.set(false);
+                show_share_chat_confirm.set(false);
+                scruple_guard.set(
+                    crate::components::mostro::scruple_settlement_panel::ScrupleReleaseGuard::Unverified,
+                );
+                mobile_pane.set(MobilePane::Trade);
+                active_chat_tab.set(ChatTab::Peer);
+            }
+        }));
+    }
+
+    // O(1) per-trade reactive lookup backed by `TRADE_REGISTRY` so unrelated
+    // trade updates never re-render this workspace.
+    let trade_memo = {
+        let oid = order_id.clone();
+        use_memo(use_reactive!(|oid| {
+            mostro::trade_store::get_trade_tracked(&oid)
+        }))
+    };
+    let trade: Option<Trade> = trade_memo.read().clone();
+
+    // Capture placeholder identity while visible, and redirect if migrated to real UUID.
+    {
+        let oid = order_id.clone();
+        use_effect(use_reactive!(|oid| {
+            let trades_snapshot = mostro::TRADES.read().clone();
+            if let Some(found) = trades_snapshot.iter().find(|t| t.order_id == oid) {
+                if found.is_placeholder() {
+                    placeholder_hint.set(Some(PlaceholderHint {
+                        order_id: found.order_id.clone(),
+                        trade_pubkey: found.my_trade_pubkey.clone(),
+                        last_request_id: found.last_request_id,
+                        privacy_mode: found.privacy_mode,
+                    }));
+                } else {
+                    placeholder_hint.set(None);
+                }
+                return;
+            }
+            let hint_opt = placeholder_hint.peek().clone();
+            if let Some(hint) = hint_opt
+                && hint.order_id == oid
+            {
+                let migrated = trades_snapshot.iter().find(|t| {
+                    !t.is_placeholder()
+                        && ((hint.last_request_id.is_some()
+                            && t.last_request_id == hint.last_request_id)
+                            || (!hint.privacy_mode
+                                && hint.trade_pubkey.is_some()
+                                && t.my_trade_pubkey == hint.trade_pubkey))
+                });
+                if let Some(real_trade) = migrated {
+                    placeholder_hint.set(None);
+                    nav.replace(Route::MostroTradeDetail {
+                        order_id: real_trade.order_id.clone(),
+                    });
+                }
+            }
+        }));
+    }
+
+    let node_cfg = mostro::MOSTRO_NODE_CONFIG.read().clone();
+    let node_relays: Vec<String> = node_cfg
+        .as_ref()
+        .map(|n| n.relays.clone())
+        .unwrap_or_default();
+    let serbero_pubkey = node_cfg.as_ref().and_then(|n| n.serbero.clone());
+    let active_daemon_pk = node_cfg
+        .as_ref()
+        .map(|n| n.pubkey.clone())
+        .unwrap_or_default();
+    let daemon_mismatch = trade.as_ref().is_some_and(|t| {
+        !t.daemon_pubkey.is_empty()
+            && !active_daemon_pk.is_empty()
+            && !t.daemon_pubkey.eq_ignore_ascii_case(&active_daemon_pk)
+    });
+
+    // Reactive 30-second wake-up timer so the orphan-placeholder discard banner
+    // appears automatically without requiring another unrelated state change.
+    {
+        let placeholder_created = trade
+            .as_ref()
+            .filter(|t| t.status == TradeStatus::Pending && t.is_placeholder())
+            .map(|t| (t.order_id.clone(), t.created_at));
+        use_effect(use_reactive!(|placeholder_created| {
+            if let Some((_oid, created_at)) = placeholder_created {
+                let now = crate::platform::timestamp::now_secs() as i64;
+                let remaining = (created_at + 31 - now).max(0) as u64;
+                if remaining > 0 {
+                    spawn(async move {
+                        crate::platform::timer::sleep(Duration::from_secs(remaining)).await;
+                        let next = orphan_tick.peek().wrapping_add(1);
+                        orphan_tick.set(next);
+                    });
+                }
+            }
+        }));
+    }
+
+    // Derive trade key for this specific trade (respecting its recorded privacy_mode).
     let trade_keys = trade.as_ref().and_then(|t| {
         let keys = mostro::try_get()?;
-        let idx = t.trade_index.unwrap_or(0);
-        keys.get_trade_key_by_index(idx).ok()
+        keys.get_trade_key_for_trade(t.trade_index, t.privacy_mode).ok()
     });
     let trade_pubkey = trade_keys.as_ref().map(|k| k.public_key());
-    let trade_keys_for_proto = trade_keys.clone();
-
-    let node_relays = mostro::try_get_node_config()
-        .map(|n| n.relays)
-        .unwrap_or_default();
+    let my_pubkey_hex = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
 
     let counterparty = trade.as_ref().and_then(|t| t.counterparty_pubkey.clone());
-    let shared_key = match (&trade_keys, &counterparty) {
-        (Some(tk), Some(cp_hex)) => PublicKey::from_hex(cp_hex)
-            .ok()
-            .and_then(|cp| SharedKey::derive(tk.secret_key(), &cp).ok()),
-        _ => None,
-    };
-
     let solver_pubkey = trade.as_ref().and_then(|t| t.solver_pubkey.clone());
-    let admin_shared_key = match (&trade_keys, &solver_pubkey) {
-        (Some(tk), Some(sp_hex)) => PublicKey::from_hex(sp_hex)
-            .ok()
-            .and_then(|sp| SharedKey::derive(tk.secret_key(), &sp).ok()),
-        _ => None,
-    };
     let dispute_id = trade.as_ref().and_then(|t| t.dispute_id.clone());
 
-    // Both chats: with the counterparty, and with the dispute's solver once
-    // one is assigned. Each reads the live envelope and the legacy one, keeps
-    // its history, and sends.
-    let my_pubkey_hex = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
+    // Memoize ECDH shared-key derivation so secp256k1 point multiplication
+    // runs only when `(trade_pubkey, peer_pubkey)` actually changes.
+    let shared_key_memo = {
+        let tk = trade_keys.clone();
+        let cp = counterparty.clone();
+        use_memo(use_reactive!(|(tk, cp)| {
+            let tk = tk?;
+            let cp_hex = cp?;
+            let cp_pk = PublicKey::from_hex(&cp_hex).ok()?;
+            let shared = SharedKey::derive(tk.secret_key(), &cp_pk).ok()?;
+            Some(MemoSharedKey {
+                cache_key: format!("{}:{cp_hex}", tk.public_key().to_hex()),
+                shared,
+            })
+        }))
+    };
+    let admin_shared_key_memo = {
+        let tk = trade_keys.clone();
+        let sp = solver_pubkey.clone();
+        use_memo(use_reactive!(|(tk, sp)| {
+            let tk = tk?;
+            let sp_hex = sp?;
+            let sp_pk = PublicKey::from_hex(&sp_hex).ok()?;
+            let shared = SharedKey::derive(tk.secret_key(), &sp_pk).ok()?;
+            Some(MemoSharedKey {
+                cache_key: format!("{}:{sp_hex}", tk.public_key().to_hex()),
+                shared,
+            })
+        }))
+    };
+
+    let shared_key = shared_key_memo.read().as_ref().map(|m| m.shared.clone());
+    let admin_shared_key = admin_shared_key_memo
+        .read()
+        .as_ref()
+        .map(|m| m.shared.clone());
+
+    // Peer chat & solver dispute chat channels (always called unconditionally).
     let chat = use_mostro_chat_channel(
         trade_keys.clone(),
         shared_key.clone(),
@@ -92,587 +465,119 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         false,
     );
 
-    // Ensure daemon relays are in the client pool before subscribing
+    // Ensure daemon relays are connected on mount/change.
     {
-        let node_relays_clone = node_relays.clone();
-        use_future(move || {
-            let r = node_relays_clone.clone();
-            async move {
-                if !r.is_empty() {
+        let relays = node_relays.clone();
+        use_effect(use_reactive!(|relays| {
+            if !relays.is_empty() {
+                spawn(async move {
                     ensure_node_relays_connected().await;
-                }
+                });
             }
-        });
+        }));
     }
 
-    // Clear the pending subscription from create_order if it matches this trade.
-    // Unsubscribe from the relay to avoid leaking the dead subscription.
+    // Clear any legacy PENDING_CREATE_SUB handle matching this trade.
     {
         let my_trade_pk = trade_pubkey.map(|p| p.to_hex());
-        let pending = mostro::PENDING_CREATE_SUB.write().take();
-        if let (Some((old_sub_id, pending_pk)), Some(ref my_pk)) = (pending, my_trade_pk) {
-            if pending_pk.to_hex() == *my_pk {
-                spawn(async move {
-                    if let Some(client) = crate::stores::nostr_client::get_client() {
-                        let _ = client.unsubscribe(&old_sub_id).await;
-                    }
-                });
-            } else {
-                *mostro::PENDING_CREATE_SUB.write() = Some((old_sub_id, pending_pk));
+        use_effect(use_reactive!(|my_trade_pk| {
+            let Some(my_pk) = my_trade_pk else { return };
+            let pending = mostro::PENDING_CREATE_SUB.write().take();
+            if let Some((old_sub_id, pending_pk)) = pending {
+                if pending_pk.to_hex() == my_pk {
+                    spawn(async move {
+                        if let Some(client) = crate::stores::nostr_client::get_client() {
+                            let _ = client.unsubscribe(&old_sub_id).await;
+                        }
+                    });
+                } else {
+                    *mostro::PENDING_CREATE_SUB.write() = Some((old_sub_id, pending_pk));
+                }
             }
-        }
+        }));
     }
 
-    // Backfill: poll for missed GiftWraps when trade is still Pending.
-    // Retries every 5 seconds for up to 30 seconds to handle the case where
-    // the daemon ACK was missed (e.g. timeout during order creation).
+    // Targeted one-shot backfill when opening a non-terminal trade (covers any
+    // messages that arrived while the app was closed or offline). Live updates
+    // are driven solely by the root `use_mostro_session` hook.
     {
-        let tp = trade_pubkey;
-        let trade_status = trade.as_ref().map(|t| t.status);
-        let trade_created = trade.as_ref().map(|t| t.created_at);
+        let oid = order_id.clone();
+        use_effect(use_reactive!(|oid| {
+            let _ = oid;
+            spawn(async move {
+                mostro::backfill_active_trades().await;
+            });
+        }));
+    }
+
+    // Reactive one-shot counterparty rating fetch (kind 38384) when
+    // `counterparty_pubkey` first becomes known and no fresh inline `Payload::Peer`
+    // reputation snapshot was delivered with the trade.
+    let mut fetched_rating_for = use_signal(|| Option::<String>::None);
+    {
+        let cp = counterparty.clone();
+        let has_inline_rep = trade
+            .as_ref()
+            .is_some_and(|t| t.counterparty_reputation.is_some());
         let relays = node_relays.clone();
-        let mut ts = trade_signal;
-        let order_id_for_bf = order_id.clone();
-        let nav_for_bf = navigator();
-        use_future(move || {
-            let relays = relays.clone();
-            let order_id_for_bf = order_id_for_bf.clone();
-            async move {
-            let (pk, created) = match (tp, trade_status, trade_created) {
-                (Some(pk), Some(TradeStatus::Pending), Some(c)) => (pk, c),
-                _ => return,
-            };
-            let urls: Vec<nostr::types::url::Url> = relays.iter().filter_map(|u| nostr::types::url::Url::parse(u).ok()).collect();
-            if urls.is_empty() {
+        let daemon_hex = node_cfg.as_ref().map(|n| n.pubkey.clone());
+        use_effect(use_reactive!(|(cp, has_inline_rep, daemon_hex)| {
+            if has_inline_rep {
                 return;
             }
-            let deadline = created as u64 + 30;
-            let mut attempts = 0u32;
-            loop {
-                let current_trade = mostro::find_by_order_id(&order_id_for_bf);
-                let still_pending = current_trade
-                    .as_ref()
-                    .map(|t| t.status == TradeStatus::Pending)
-                    .unwrap_or(false);
-                if !still_pending {
+            let Some(cpk) = cp else { return };
+            let Some(d_hex) = daemon_hex else { return };
+            if fetched_rating_for.peek().as_deref() == Some(cpk.as_str()) {
+                return;
+            }
+            let Ok(daemon_pk) = parse_node_pubkey(&d_hex) else {
+                return;
+            };
+            fetched_rating_for.set(Some(cpk.clone()));
+            let relays = relays.clone();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let filter = crate::stores::mostro::ratings::rating_filter(daemon_pk, &cpk);
+                let targets: Vec<_> = relays
+                    .iter()
+                    .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+                    .map(|u| (u, vec![filter.clone()]))
+                    .collect();
+                if targets.is_empty() {
                     return;
                 }
-                let now = crate::platform::timestamp::now_secs();
-                if now >= deadline {
-                    let is_placeholder = current_trade
-                        .as_ref()
-                        .map(|t| t.is_placeholder())
-                        .unwrap_or(true);
-                    if is_placeholder {
-                        let node_cfg = mostro::try_get_node_config();
-                        let node_pk_hex = node_cfg.as_ref().map(|c| c.pubkey.clone());
-                        let node_pow = node_cfg.as_ref().map(|c| c.pow).unwrap_or(0);
-                        let relay_urls = relays.clone();
-                        let order_id_for_remove = order_id_for_bf.clone();
-                        spawn(async move {
-                            if let Some(pk_hex) = node_pk_hex
-                                && let Ok(npk_parsed) = nostr::key::PublicKey::from_hex(&pk_hex)
-                                    && let Some(required_pow) = mostro::client::fetch_daemon_pow(npk_parsed, &relay_urls).await
-                                        && required_pow > node_pow {
-                                            let toast = consume_toast();
-                                            toast.error(
-                                                "PoW too low".to_string(),
-                                                ToastOptions::new()
-                                                    .description(format!(
-                                                        "Daemon requires PoW of {required_pow}, we sent {node_pow}. Update daemon settings."
-                                                    ))
-                                                    .duration(Duration::from_secs(10)),
-                                            );
-                                        }
-                        });
-
-                        let toast = consume_toast();
-                        toast.error(
-                            "Trade did not confirm".to_string(),
-                            ToastOptions::new()
-                                .description(
-                                    "The daemon did not acknowledge this trade within 30 seconds. \
-                                     It may have been rejected or the relays may be slow. \
-                                     Please try again.".to_string(),
-                                )
-                                .duration(Duration::from_secs(8)),
-                        );
-                        mostro::remove_trade(&order_id_for_remove);
-                        nav_for_bf.replace(Route::MostroHome {});
-                        return;
-                    } else {
-                        // Real-UUID Pending trade: stop aggressive polling but
-                        // keep the trade. The always-mounted use_mostro_session
-                        // hook and the periodic reconciler (every 300s) will
-                        // continue catching daemon events at a slower cadence.
-                        log::info!(
-                            "Trade {} still Pending after 30s with real UUID — transitioning to slow reconcile",
-                            order_id_for_bf
-                        );
-                        return;
-                    }
-                }
-
-                let client = match crate::stores::nostr_client::get_client() {
-                    Some(c) => c,
-                    None => {
-                        crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
-                        continue;
-                    }
-                };
-
-                if attempts > 0 {
-                    crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
-                }
-                attempts += 1;
-
-                // Phase 3.4 (F14): widen the backfill `since` window from
-                // 5 minutes (`created - 300`) to 3 DAYS, to account for
-                // NIP-59's gift-wrap envelope `created_at` randomization
-                // (`nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK =
-                // 0..172800`, i.e. up to 2 days back), plus 1 day of
-                // margin for relay propagation delay.
-                //
-                // Without this, the backfill silently missed most gift
-                // wraps because their randomized `created_at` falls before
-                // the 5-min window — leaving the trade-detail page stuck
-                // on an older step than the daemon actually is in. The
-                // wider window will re-fetch some already-seen events,
-                // which the `dedup::SEEN_EVENTS` LRU handles transparently.
-                let now_secs = crate::platform::timestamp::now_secs() as i64;
-                let since_secs = now_secs.saturating_sub(3 * 86_400).max(created.saturating_sub(3 * 86_400));
-                let since = Timestamp::from(since_secs as u64);
-                let backfill_filter = crate::stores::mostro::client::active_trade_backfill_filter(pk, since);
-                let backfill_targets: Vec<_> = urls
-                    .iter()
-                    .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-                    .map(|u| (u, vec![backfill_filter.clone()]))
-                    .collect();
-                let events = match crate::stores::nostr_client::fetch_with_client(
+                if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
                     &client,
-                    crate::stores::nostr_client::FetchTarget::Targeted(backfill_targets),
+                    crate::stores::nostr_client::FetchTarget::Targeted(targets),
                     crate::stores::nostr_client::FetchProfile::Std,
                 )
                 .await
                 {
-                    Ok(events) => events,
-                    Err(e) => {
-                        log::debug!("Mostro backfill attempt {attempts} failed: {e}");
-                        continue;
-                    }
-                };
-                if events.is_empty() {
-                    continue;
-                }
-                log::info!("Mostro backfill attempt {attempts}: received {} events", events.len());
-                let keys = match mostro::try_get() {
-                    Some(k) => k,
-                    None => return,
-                };
-                let idx = mostro::find_by_order_id(&order_id_for_bf)
-                    .and_then(|t| t.trade_index)
-                    .unwrap_or(0);
-                let trade_keys = match keys.get_trade_key_by_index(idx).ok() {
-                    Some(k) => k,
-                    None => return,
-                };
-                for event in events {
-                    let unwrapped = match unwrap_mostro_response(&event, &trade_keys).await {
-                        Ok(Some(u)) => u,
-                        _ => continue,
-                    };
-                    let action = unwrapped.message.inner_action().unwrap_or(MostroAction::CantDo);
-                    let mut current = match mostro::find_by_order_id(&order_id_for_bf) {
-                        Some(t) => t,
-                        None => continue,
-                    };
-                    match action {
-                        MostroAction::NewOrder => {
-                            if let Some(MostroPayload::Order(order)) = &unwrapped.message.get_inner_message_kind().payload
-                                && let Some(real_id) = order.id {
-                                    current.order_id = real_id.to_string();
-                                    nav_for_bf.replace(Route::MostroTradeDetail {
-                                        order_id: real_id.to_string(),
-                                    });
-                                }
-                        }
-                        MostroAction::CantDo => {
-                            if let Some(MostroPayload::CantDo(reason)) = &unwrapped.message.get_inner_message_kind().payload {
-                                let msg = reason
-                                    .as_ref()
-                                    .map(cant_do_message)
-                                    .unwrap_or_else(|| "Unknown reason".to_string());
-                                let toast = consume_toast();
-                                toast.error(
-                                    "Cannot proceed".to_string(),
-                                    ToastOptions::new()
-                                        .description(msg)
-                                        .duration(Duration::from_secs(5)),
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                    mostro::upsert_trade(current.clone());
-                    ts.set(Some(current));
-                    let _ = mostro::publish_trades().await;
-                }
-                let after = mostro::find_by_order_id(&order_id_for_bf);
-                if after.as_ref().map(|t| t.status != TradeStatus::Pending).unwrap_or(false) {
-                    return;
-                }
-            }
-        }
-        });
-    }
-
-    // Periodic reconciliation: fetch missed GiftWraps for non-terminal trades
-    {
-        let tp = trade_pubkey;
-        let trade_status = trade.as_ref().map(|t| t.status);
-        let trade_updated = trade.as_ref().map(|t| t.updated_at);
-        let relays = node_relays.clone();
-        let mut ts = trade_signal;
-        let oid = order_id.clone();
-        use_future(move || {
-            let relays = relays.clone();
-            let oid = oid.clone();
-            async move {
-                let (pk, updated) = match (tp, trade_status, trade_updated) {
-                    (Some(pk), Some(s), Some(u)) if !s.is_terminal() && s != TradeStatus::Pending => (pk, u),
-                    _ => return,
-                };
-                loop {
-                    crate::platform::timer::sleep(std::time::Duration::from_secs(300)).await;
-                    let current = mostro::find_by_order_id(&oid);
-                    let pk = match current {
-                        Some(ref t) if !t.status.is_terminal() => pk,
-                        _ => return,
-                    };
-                    // Phase 3.4 (F14): same 3-day skew-tolerant window as
-                    // the initial backfill. Reconciliation runs every 5 min,
-                    // so most calls will return zero new events; the wider
-                    // window only matters on the first call after app start
-                    // (covers events that arrived while the page was
-                    // unmounted).
-                    let now_secs = crate::platform::timestamp::now_secs() as i64;
-                    let since_secs = now_secs.saturating_sub(3 * 86_400).max(updated.saturating_sub(3 * 86_400));
-                    let since = Timestamp::from(since_secs as u64);
-                    let bf = crate::stores::mostro::client::active_trade_backfill_filter(pk, since);
-                    let urls: Vec<nostr::types::url::Url> = relays.iter().filter_map(|u| nostr::types::url::Url::parse(u).ok()).collect();
-                    if urls.is_empty() {
-                        continue;
-                    }
-                    let client = match crate::stores::nostr_client::get_client() {
-                        Some(c) => c,
-                        None => continue,
-                    };
-                    let bf_targets: Vec<_> = urls
-                        .iter()
-                        .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-                        .map(|u| (u, vec![bf.clone()]))
-                        .collect();
-                    let events = match crate::stores::nostr_client::fetch_with_client(
-                        &client,
-                        crate::stores::nostr_client::FetchTarget::Targeted(bf_targets),
-                        crate::stores::nostr_client::FetchProfile::Std,
-                    )
-                    .await
-                    {
-                        Ok(evs) => evs,
-                        Err(e) => {
-                            log::debug!("Mostro reconciliation fetch failed: {e}");
-                            continue;
-                        }
-                    };
-                    if events.is_empty() {
-                        continue;
-                    }
-                    let keys = match mostro::try_get() {
-                        Some(k) => k,
-                        None => continue,
-                    };
-                    let idx = mostro::find_by_order_id(&oid)
-                        .and_then(|t| t.trade_index)
-                        .unwrap_or(0);
-                    let trade_keys = match keys.get_trade_key_by_index(idx).ok() {
-                        Some(k) => k,
-                        None => continue,
-                    };
-                    for event in events {
-                        let unwrapped = match unwrap_mostro_response(&event, &trade_keys).await {
-                            Ok(Some(u)) => u,
-                            _ => continue,
-                        };
-                        let action = unwrapped.message.inner_action().unwrap_or(MostroAction::CantDo);
-                        let mut cur = match mostro::find_by_order_id(&oid) {
-                            Some(t) => t,
-                            None => continue,
-                        };
-                        let kind = unwrapped.message.get_inner_message_kind();
-                        let my_pk_hex = trade_keys.public_key().to_hex();
-                        let (new_status, _toast) = mostro::apply_mostro_action(
-                            &mut cur,
-                            action,
-                            &kind.payload,
-                            unwrapped.sender,
-                            &my_pk_hex,
-                        );
-                        if let Some(ns) = new_status {
-                            cur = mostro::apply_status(&cur, ns);
-                        }
-                        mostro::upsert_trade(cur.clone());
-                        ts.set(Some(cur));
-                        let _ = mostro::publish_trades().await;
-                    }
-                }
-            }
-        });
-    }
-
-    // Auto-tick for countdown timer (1-second interval)
-    {
-        let mut tick = countdown_tick;
-        use_future(move || async move {
-            loop {
-                crate::platform::timer::sleep(std::time::Duration::from_secs(1)).await;
-                let now = tick.read().wrapping_add(1);
-                tick.set(now);
-            }
-        });
-    }
-
-    // Phase 8.3: fetch counterparty reputation from kind 38384 when the
-    // counterparty pubkey becomes available. One-shot fetch (ratings
-    // don't change in real-time during a trade).
-    {
-        let trade_signal_for_rating = trade_signal;
-        let node_relays_for_rating = node_relays.clone();
-        let daemon_pk_hex = mostro::try_get_node_config().map(|n| n.pubkey);
-        use_future(move || {
-            let node_relays = node_relays_for_rating.clone();
-            let daemon_hex = daemon_pk_hex.clone();
-            let trade_signal = trade_signal_for_rating;
-            async move {
-                loop {
-                    let trade = trade_signal.read().clone();
-                    let cpk = match trade.and_then(|t| t.counterparty_pubkey) {
-                        Some(pk) => pk,
-                        None => {
-                            crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
-                            continue;
-                        }
-                    };
-                    let daemon_hex = match &daemon_hex {
-                        Some(pk) => pk.clone(),
-                        None => return,
-                    };
-                    let daemon_pk = match PublicKey::from_hex(&daemon_hex) {
-                        Ok(pk) => pk,
-                        Err(_) => return,
-                    };
-                    let filter = crate::stores::mostro::ratings::rating_filter(
-                        daemon_pk,
-                        &cpk,
-                    );
-                    let urls: Vec<nostr::types::url::Url> = node_relays
-                        .iter()
-                        .filter_map(|u| nostr::types::url::Url::parse(u).ok())
-                        .collect();
-                    if urls.is_empty() {
-                        return;
-                    }
-                    let client = match crate::stores::nostr_client::get_client() {
-                        Some(c) => c,
-                        None => return,
-                    };
-                    let rating_targets: Vec<_> = urls
-                        .iter()
-                        .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-                        .map(|u| (u, vec![filter.clone()]))
-                        .collect();
-                    match crate::stores::nostr_client::fetch_with_client(
-                        &client,
-                        crate::stores::nostr_client::FetchTarget::Targeted(rating_targets),
-                        crate::stores::nostr_client::FetchProfile::Std,
-                    )
-                    .await
-                    {
-                        Ok(events) => {
-                            for event in events.into_iter() {
-                                if let Some((pubkey, rating)) =
-                                    crate::stores::mostro::ratings::parse_rating_event(&event)
-                                {
-                                    crate::stores::mostro::ratings::upsert_rating(
-                                        pubkey, rating,
-                                    );
-                                }
-                            }
-                            return; // One-shot — don't poll.
-                        }
-                        Err(e) => {
-                            log::debug!("Rating fetch failed: {e}");
-                            crate::platform::timer::sleep(std::time::Duration::from_secs(15)).await;
+                    for event in events.into_iter() {
+                        if let Some((pubkey, rating)) =
+                            crate::stores::mostro::ratings::parse_rating_event(&event)
+                        {
+                            crate::stores::mostro::ratings::upsert_rating(pubkey, rating);
                         }
                     }
                 }
-            }
-        });
-    }
-
-    // Protocol subscription: GiftWraps to trade pubkey
-    let proto_filter = trade_pubkey.map(|pk| active_trade_filter(&[pk]));
-    let order_id_for_proto = order_id.clone();
-    let trade_pubkey_for_proto = trade_pubkey.map(|p| p.to_hex());
-    let relays_for_proto = node_relays.clone();
-    crate::hooks::use_relay_subscription_to(
-        proto_filter,
-        None,
-        relays_for_proto,
-        move |event: &nostr::event::Event| {
-            let event = event.clone();
-            let keys = trade_keys_for_proto.clone();
-            let oid = order_id_for_proto.clone();
-            let my_pk = trade_pubkey_for_proto.clone();
-            spawn(async move {
-                if mostro::is_seen(&event.id) {
-                    return;
-                }
-                mostro::mark_seen(event.id);
-
-                let tk = match keys {
-                    Some(k) => k,
-                    None => return,
-                };
-                let unwrapped = match unwrap_mostro_response(&event, &tk).await {
-                    Ok(Some(u)) => u,
-                    Ok(None) => return,
-                    Err(e) => {
-                        log::debug!("mostro proto unwrap: {e}");
-                        return;
-                    }
-                };
-
-                let action = unwrapped.message.inner_action().unwrap_or(MostroAction::CantDo);
-                let kind = unwrapped.message.get_inner_message_kind();
-                let request_id = kind.request_id;
-                mostro::waiter::try_satisfy_waiter(
-                    &oid,
-                    request_id,
-                    unwrapped.message.clone(),
-                );
-                let mut current = match mostro::find_by_order_id(&oid) {
-                    Some(t) => t,
-                    None => {
-                        log::warn!("mostro: received {action:?} for unknown order {oid}, skipping");
-                        return;
-                    }
-                };
-
-                // Single source of truth: delegate field mutations + toast
-                // production to `apply_mostro_action`. The caller retains
-                // only side effects that require async/nav/trade_signal
-                // access (NewOrder navigation, CantDo trade removal).
-                let original_order_id = current.order_id.clone();
-                let payload = unwrapped.message.get_inner_message_kind().payload.clone();
-                let my_pk_hex = my_pk.as_deref().unwrap_or("");
-                let action_for_side_effects = action.clone();
-                let (new_status, toasts) = mostro::apply_mostro_action(
-                    &mut current,
-                    action,
-                    &payload,
-                    unwrapped.sender,
-                    my_pk_hex,
-                );
-                mostro::emit_toasts(&toasts);
-
-                // Caller-specific side effects that cannot live in the pure
-                // state machine (require nav, trade_signal, async, etc.).
-                match action_for_side_effects {
-                    MostroAction::NewOrder => {
-                        if let Some(MostroPayload::Order(order)) = &payload
-                            && let Some(real_id) = order.id {
-                                let was_placeholder = original_order_id.starts_with("maker-")
-                                    || original_order_id.starts_with("taker-");
-                                if was_placeholder {
-                                    nav.replace(Route::MostroTradeDetail {
-                                        order_id: real_id.to_string(),
-                                    });
-                                } else if current.is_range_order()
-                                    && current.child_order_id.is_none()
-                                {
-                                    current.child_order_id = Some(real_id.to_string());
-                                    let mut child = Trade::new_pending(
-                                        real_id.to_string(),
-                                        real_id.to_string(),
-                                        current.maker_pubkey.clone(),
-                                        TradeRole::Maker,
-                                        current.kind.clone(),
-                                        String::new(),
-                                        current.fiat_code.clone(),
-                                        None,
-                                        current.premium,
-                                        current.payment_methods.clone(),
-                                        current.next_trade_index,
-                                    );
-                                    child.parent_order_id = Some(current.order_id.clone());
-                                    if let Some(nxt_pk) = &current.next_trade_pubkey {
-                                        child.my_trade_pubkey = Some(nxt_pk.clone());
-                                    }
-                                    mostro::upsert_trade(child);
-                                    let toast = consume_toast();
-                                    toast.info(
-                                        "Range order continued".to_string(),
-                                        ToastOptions::new()
-                                            .description(format!("Child order created: {real_id}"))
-                                            .duration(Duration::from_secs(5)),
-                                    );
-                                }
-                            }
-                    }
-                    MostroAction::CantDo => {
-                        if let Some(MostroPayload::CantDo(Some(r))) = &payload {
-                            use mostro_core::prelude::CantDoReason;
-                            match r {
-                                CantDoReason::PendingOrderExists | CantDoReason::NotFound => {
-                                    mostro::remove_trade(&current.order_id);
-                                    trade_signal.set(None);
-                                    let _ = mostro::publish_trades().await;
-                                    return;
-                                }
-                                CantDoReason::InvalidTradeIndex => {
-                                    let oid = oid.clone();
-                                    spawn(async move {
-                                        log::info!("Triggering trade index sync for {oid}");
-                                        let _ = mostro::request_restore().await;
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                if let Some(ns) = new_status {
-                    if mostro::is_status_transition_allowed(&current.status, &ns) {
-                        current = mostro::apply_status(&current, ns);
-                        if current.status.is_terminal() {
-                            mostro::waiter::prune_waiters_for_order(&current.order_id);
-                        }
-                    } else {
-                        log::debug!(
-                            "Blocked status transition {:?} → {:?} on trade {}",
-                            current.status, ns, current.order_id
-                        );
-                    }
-                }
-                mostro::upsert_trade(current.clone());
-                trade_signal.set(Some(current));
-                let _ = mostro::publish_trades().await;
             });
-        },
-    );
+        }));
+    }
+
+    // Auto-switch right chat tab to Solver when a dispute becomes active and a solver joins.
+    {
+        let is_disputed_with_solver = trade.as_ref().is_some_and(|t| {
+            t.status == TradeStatus::Dispute && t.solver_pubkey.is_some()
+        });
+        use_effect(use_reactive!(|is_disputed_with_solver| {
+            if is_disputed_with_solver {
+                active_chat_tab.set(ChatTab::Solver);
+            }
+        }));
+    }
 
     let on_action = {
         let order_id = order_id.clone();
@@ -703,7 +608,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     }
                 };
                 let idx = t.trade_index.unwrap_or(0);
-                let trade_keys = match keys.get_trade_key_by_index(idx) {
+                let trade_keys = match keys.get_trade_key_for_trade(t.trade_index, t.privacy_mode) {
                     Ok(k) => k,
                     Err(e) => {
                         action_error.set(Some(format!("Key derivation failed: {e}")));
@@ -719,32 +624,15 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         return;
                     }
                 };
-                let node_pk = if node.pubkey.starts_with("npub1") {
-                    match PublicKey::from_bech32(&node.pubkey) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            action_error.set(Some(format!("Bad node pubkey: {e}")));
-                            action_busy.set(false);
-                            return;
-                        }
-                    }
-                } else {
-                    match PublicKey::from_hex(&node.pubkey) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            action_error.set(Some(format!("Bad node pubkey: {e}")));
-                            action_busy.set(false);
-                            return;
-                        }
+                let node_pk = match parse_node_pubkey(&node.pubkey) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        action_error.set(Some(format!("Bad node pubkey: {e}")));
+                        action_busy.set(false);
+                        return;
                     }
                 };
 
-                // Bug #11 fix: short-circuit ALL outbound actions when
-                // the order_id is still a placeholder (`maker-N` / `taker-N`).
-                // Only Cancel/Discard are valid on placeholders. Previously
-                // a non-UUID order_id would silently fall through to
-                // `Uuid::new_v4()`, sending a random UUID to the daemon
-                // which would `CantDo::NotFound`.
                 if t.is_placeholder()
                     && !matches!(action, TradeAction::Cancel | TradeAction::Discard)
                 {
@@ -753,8 +641,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         "Order not yet confirmed".to_string(),
                         ToastOptions::new()
                             .description(
-                                "The daemon hasn't acknowledged this order yet. \
-                                 Wait for the NewOrder confirmation before performing actions."
+                                "Wait for the daemon's confirmation before performing actions."
                                     .to_string(),
                             )
                             .duration(Duration::from_secs(5)),
@@ -771,12 +658,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     let toast = consume_toast();
                     toast.info(
                         "Trade discarded".to_string(),
-                        ToastOptions::new()
-                            .description(
-                                "The unconfirmed trade has been removed from your list."
-                                    .to_string(),
-                            )
-                            .duration(Duration::from_secs(3)),
+                        ToastOptions::new().duration(Duration::from_secs(3)),
                     );
                     let _ = nav.push(Route::MostroMyTrades {});
                     action_busy.set(false);
@@ -786,9 +668,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 let order_uuid = match uuid::Uuid::parse_str(&t.order_id) {
                     Ok(u) => u,
                     Err(_) => {
-                        // Non-placeholder but non-UUID — corrupted local
-                        // state. Log and abort rather than sending a random
-                        // UUID to the daemon.
                         log::error!(
                             "mostro: order_id is neither placeholder nor UUID: {}",
                             t.order_id
@@ -798,184 +677,189 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     }
                 };
 
-                let next_trade = if t.should_send_next_trade() {
-                    if let Some(mut mk) = mostro::try_get() {
-                        mk.get_next_trade_key()
-                            .ok()
-                            .map(|k| {
-                                let pk = k.public_key().to_hex();
-                                let nidx = mk.trade_index.saturating_sub(1);
-                                mostro::write_back_trade_index(mk.trade_index);
-                                t.next_trade_pubkey = Some(pk.clone());
-                                t.next_trade_index = Some(nidx);
-                                (pk, nidx)
-                            })
-                    } else {
-                        None
+                // Allocate a range child `NextTrade` key ONLY on the specific
+                // maker action that spawns the remainder slice (Buy maker →
+                // FiatSent, Sell maker → Release) — NEVER on Cancel, Dispute,
+                // Rate, or AddInvoice.
+                let triggers_range_child = t.should_send_next_trade()
+                    && !t.privacy_mode
+                    && ((t.kind.eq_ignore_ascii_case("buy")
+                        && matches!(action, TradeAction::FiatSent))
+                        || (t.kind.eq_ignore_ascii_case("sell")
+                            && matches!(action, TradeAction::Release)));
+
+                let next_trade = if triggers_range_child {
+                    match mostro::keys::allocate_next_protocol_trade_keys() {
+                        Ok((k, Some(nidx))) => {
+                            let pk = k.public_key().to_hex();
+                            t.next_trade_pubkey = Some(pk.clone());
+                            t.next_trade_index = Some(nidx);
+                            Some((pk, nidx))
+                        }
+                        _ => None,
                     }
                 } else {
                     None
                 };
 
-                if next_trade.is_some() {
+                let mut inserted_range_child_id: Option<String> = None;
+                let prev_trade_snapshot = t.clone();
+                if let Some((ref next_pk, next_idx)) = next_trade {
                     mostro::upsert_trade(t.clone());
-                    // C6: pre-register a placeholder trade for the next
-                    // slice of this range order. The daemon will create
-                    // a child order and address its `NewOrder` ACK to
-                    // `next_trade.0`. Without a placeholder, the
-                    // background trade monitor wouldn't know to derive
-                    // a key for that pubkey and route the ACK. When the
-                    // ACK arrives, `trade_store::upsert`'s
-                    // `my_trade_pubkey` match replaces the placeholder
-                    // order_id with the real one (placeholder→UUID
-                    // migration path at trade_store.rs:610-611).
-                    if let Some((ref next_pk, next_idx)) = next_trade {
-                        crate::stores::mostro::trade_store::insert_range_child_placeholder(
-                            &t,
-                            next_pk.clone(),
-                            next_idx,
-                        );
-                    }
+                    crate::stores::mostro::trade_store::insert_range_child_placeholder(
+                        &t,
+                        next_pk.clone(),
+                        next_idx,
+                    );
+                    inserted_range_child_id = Some(format!("range-child-pending-{next_idx}"));
                 }
 
+                let now_secs = crate::platform::timestamp::now_secs();
+                let trade_privacy = t.privacy_mode;
                 let message = match &action {
                     TradeAction::AddInvoice(input) => {
-                        let bolt11 = {
-                            let lower = input.trim().to_ascii_lowercase();
-                            if lower.contains('@') && lower.contains('.') {
-                                let sats = t.sats_amount.unwrap_or(0) as u64;
-                                if sats == 0 {
-                                    action_error.set(Some("Cannot resolve Lightning Address: sats amount unknown".to_string()));
-                                    action_busy.set(false);
-                                    return;
-                                }
-                                if let Err(e) = crate::services::payments::lnurl::check_lud16_reachable(input.trim()).await {
-                                    action_error.set(Some(format!(
-                                        "Lightning Address {} appears unreachable: {e}. Try a direct invoice instead.",
-                                        input.trim()
-                                    )));
-                                    action_busy.set(false);
-                                    return;
-                                }
-                                match crate::services::payments::lnurl::get_invoice_from_lud16(
-                                    input.trim(),
-                                    sats,
-                                    None,
-                                ).await {
-                                    Ok(invoice) => invoice,
-                                    Err(e) => {
-                                        action_error.set(Some(format!("Failed to resolve Lightning Address: {e}")));
-                                        action_busy.set(false);
-                                        return;
-                                    }
-                                }
-                            } else {
-                                input.clone()
-                            }
-                        };
-                        if let Err(e) = mostro::validate_invoice_with_amount(
-                            &bolt11,
+                        let trimmed = input.trim().to_string();
+                        let lower = trimmed.to_ascii_lowercase();
+                        // Per `mostro/src/lightning/invoice.rs:293-297`, Mostro accepts
+                        // Lightning Addresses (`user@domain`) and Bech32 LNURL (`lnurl1...`)
+                        // natively and resolves them at payout time for the exact net amount.
+                        // Never pre-resolve to a short-lived BOLT-11 with gross sats.
+                        if lower.contains('@')
+                            && lower.contains('.')
+                            && let Err(e) =
+                                crate::services::payments::lnurl::check_lud16_reachable(&trimmed)
+                                    .await
+                        {
+                            action_error.set(Some(format!(
+                                "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
+                            )));
+                            action_busy.set(false);
+                            return;
+                        }
+                        if let Err(e) = mostro::flow::validate_invoice_for_node_full(
+                            &trimmed,
                             t.sats_amount.map(|s| s as u64),
+                            node.fee,
+                            &node.lnd_networks,
+                            node.invoice_expiration_window,
+                            node.min_order_amount,
+                            now_secs,
                         ) {
                             action_error.set(Some(e));
                             action_busy.set(false);
                             return;
                         }
-                        mostro::add_invoice(&keys, order_uuid, idx, bolt11)
+                        mostro::add_invoice(trade_privacy, order_uuid, idx, trimmed)
                     }
-                    TradeAction::AddBondInvoice(bolt11) => {
-                        if let Err(e) = mostro::validate_invoice(bolt11) {
+                    TradeAction::AddBondInvoice(input) => {
+                        let trimmed = input.trim().to_string();
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.contains('@')
+                            && lower.contains('.')
+                            && let Err(e) =
+                                crate::services::payments::lnurl::check_lud16_reachable(&trimmed)
+                                    .await
+                        {
+                            action_error.set(Some(format!(
+                                "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
+                            )));
+                            action_busy.set(false);
+                            return;
+                        }
+                        // Per `mostro/src/lightning/invoice.rs:279-284`, bond payout invoices
+                        // have `min_amount_sats = 0` (payouts can be below `min_payment_amount`)
+                        // and must match `bond_payout_amount_sats` (no split fee) or be amountless.
+                        if let Err(e) = mostro::flow::validate_invoice_for_node_full(
+                            &trimmed,
+                            t.bond_payout_amount_sats.and_then(|s| u64::try_from(s).ok()),
+                            None,
+                            &node.lnd_networks,
+                            node.invoice_expiration_window,
+                            Some(0),
+                            now_secs,
+                        ) {
                             action_error.set(Some(e));
                             action_busy.set(false);
                             return;
                         }
-                        mostro::add_bond_invoice(&keys, order_uuid, idx, bolt11.clone())
+                        mostro::add_bond_invoice(trade_privacy, order_uuid, idx, trimmed)
                     }
-                    TradeAction::FiatSent => mostro::fiat_sent(&keys, order_uuid, idx, next_trade),
-                    TradeAction::Release => mostro::release(&keys, order_uuid, idx, next_trade),
+                    TradeAction::FiatSent => {
+                        mostro::fiat_sent(trade_privacy, order_uuid, idx, next_trade)
+                    }
+                    TradeAction::Release => {
+                        mostro::release(trade_privacy, order_uuid, idx, next_trade)
+                    }
                     TradeAction::Cancel | TradeAction::AcceptCancel => {
-                        // Phase 3.5 (F15): stamp User-initiated cancel so
-                        // cleanup_expired can delete the trade quickly (no
-                        // slash is expected from a cancel the user
-                        // themselves triggered or accepted from the peer).
-                        if let Some(mut trade) = mostro::find_by_order_id(&order_uuid.to_string())
-                            && trade.cancel_initiator.is_none() {
-                                trade.cancel_initiator =
-                                    Some(crate::stores::mostro::trade_store::CancelInitiator::User);
-                                mostro::upsert_trade(trade);
-                            }
+                        // Mutate `t` directly so the subsequent `t.last_request_id` upsert
+                        // preserves `cancel_initiator = Some(User)` instead of clobbering it.
+                        if t.cancel_initiator.is_none() {
+                            t.cancel_initiator =
+                                Some(crate::stores::mostro::trade_store::CancelInitiator::User);
+                        }
                         if action == TradeAction::Cancel {
-                            mostro::cancel(&keys, order_uuid, idx)
+                            mostro::cancel(trade_privacy, order_uuid, idx)
                         } else {
-                            mostro::accept_cancel(&keys, order_uuid, idx)
+                            mostro::accept_cancel(trade_privacy, order_uuid, idx)
                         }
                     }
-                    TradeAction::Dispute => mostro::dispute(&keys, order_uuid, idx),
-                    TradeAction::Rate(r) => match mostro::rate_user(&keys, order_uuid, idx, *r) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            action_error.set(Some(e));
-                            action_busy.set(false);
-                            return;
+                    TradeAction::Dispute => mostro::dispute(trade_privacy, order_uuid, idx),
+                    TradeAction::Rate(r) => {
+                        match mostro::rate_user(trade_privacy, order_uuid, idx, *r) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                action_error.set(Some(e));
+                                action_busy.set(false);
+                                return;
+                            }
                         }
-                    },
+                    }
                     TradeAction::Discard => unreachable!("Discard handled above"),
                 };
 
+                let sent_req_id = message.get_inner_message_kind().request_id;
                 let mut waiter_registered = false;
-                {
-                    let rid = message.get_inner_message_kind().request_id;
-                    if let Some(rid) = rid {
-                        t.last_request_id = Some(rid);
-                        mostro::upsert_trade(t.clone());
-                        // Wire the waiter: keep the action button busy until
-                        // the daemon acks (any action with matching
-                        // request_id), a CantDo arrives, or a 15s timeout
-                        // expires. The live event handler at ~line 497 calls
-                        // try_satisfy_waiter, which resolves the channel.
-                        let rx = mostro::waiter::register_waiter(oid.clone(), rid);
-                        waiter_registered = true;
-                        let mut busy_signal = action_busy;
-                        let log_oid = oid.clone();
-                        spawn(async move {
-                            match tokio::time::timeout(
-                                std::time::Duration::from_secs(15),
-                                rx,
-                            )
-                            .await
-                            {
-                                Ok(Ok(_response)) => {
-                                    // Ack received. The live handler already
-                                    // applied apply_mostro_action and surfaced
-                                    // any CantDo toast.
-                                    busy_signal.set(false);
-                                }
-                                Ok(Err(_)) => {
-                                    // Channel dropped (pruned via
-                                    // prune_waiters_for_order on terminal
-                                    // status).
-                                    busy_signal.set(false);
-                                }
-                                Err(_) => {
-                                    log::warn!(
-                                        "mostro: timed out after 15s waiting \
-                                         for ack on order {log_oid} \
-                                         (request_id {rid}), clearing busy"
-                                    );
-                                    // Remove the leaked waiter entry so the
-                                    // WAITERS HashMap doesn't grow unboundedly.
-                                    mostro::waiter::prune_waiter(&log_oid, rid);
-                                    busy_signal.set(false);
-                                }
+                // When rating a Full-Privacy counterparty, `mostrod` accepts the
+                // `RateUser` DM with `Ok(())` without emitting `RateReceived`.
+                // Skip the 15s blocking waiter on `TradeAction::Rate` so the UX
+                // resolves cleanly without a false timeout.
+                let register_ack_waiter = !matches!(action, TradeAction::Rate(_));
+                if register_ack_waiter && let Some(rid) = sent_req_id {
+                    t.last_request_id = Some(rid);
+                    mostro::upsert_trade(t.clone());
+                    let rx = mostro::waiter::register_waiter(oid.clone(), rid);
+                    waiter_registered = true;
+                    let mut busy_signal = action_busy;
+                    let log_oid = oid.clone();
+                    spawn(async move {
+                        use futures::future::{select, Either};
+                        use futures::pin_mut;
+
+                        let sleep_fut = crate::platform::timer::sleep(Duration::from_secs(15));
+                        pin_mut!(rx, sleep_fut);
+                        match select(rx, sleep_fut).await {
+                            Either::Left(_) => busy_signal.set(false),
+                            Either::Right(_) => {
+                                log::warn!(
+                                    "mostro: timed out after 15s waiting for ack on {log_oid} (request_id {rid})"
+                                );
+                                mostro::waiter::prune_waiter(&log_oid, rid);
+                                busy_signal.set(false);
                             }
-                        });
-                    }
+                        }
+                    });
+                } else {
+                    t.last_request_id = sent_req_id;
+                    mostro::upsert_trade(t.clone());
                 }
 
-                let pow = mostro::resolve_effective_pow(&node, node_pk).await;
+                let sent_action = message.get_inner_message_kind().action.clone();
+                let pow =
+                    mostro::resolve_effective_pow_for_action(&node, node_pk, &sent_action).await;
+                let signing_identity = keys.signing_identity_keys(&trade_keys, trade_privacy);
                 if let Err(e) = mostro::send_mostro_message(
                     &message,
-                    &keys.identity_keys,
+                    signing_identity,
                     &trade_keys,
                     node_pk,
                     &relays,
@@ -983,12 +867,20 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 )
                 .await
                 {
+                    // Roll back speculative local mutations on send failure.
+                    mostro::upsert_trade(prev_trade_snapshot);
+                    if let Some(child_id) = inserted_range_child_id {
+                        mostro::remove_trade(&child_id);
+                    }
+                    if let Some(rid) = sent_req_id {
+                        mostro::waiter::prune_waiter(&oid, rid);
+                    }
                     let err_msg = if let Some(required_pow) =
                         mostro::client::fetch_daemon_pow(node_pk, &relays).await
                     {
                         if required_pow > pow {
                             format!(
-                                "Send failed: daemon requires PoW of {required_pow} bits but we sent {pow}. Try again or switch daemons.",
+                                "Send failed: daemon requires PoW of {required_pow} bits but we sent {pow}. Try again or switch daemons."
                             )
                         } else {
                             format!("Send failed: {e}")
@@ -999,6 +891,15 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     action_error.set(Some(err_msg));
                     action_busy.set(false);
                     return;
+                }
+
+                // Mark trade rated immediately once the RateUser DM is sent.
+                if matches!(action, TradeAction::Rate(_))
+                    && let Some(mut updated) = mostro::find_by_order_id(&order_uuid.to_string())
+                {
+                    updated.rated = true;
+                    mostro::upsert_trade(updated);
+                    let _ = mostro::publish_trades().await;
                 }
 
                 let toast = consume_toast();
@@ -1017,10 +918,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     label.to_string(),
                     ToastOptions::new().duration(Duration::from_secs(2)),
                 );
-                // Only clear busy immediately if no waiter was registered
-                // (i.e., the action had no request_id). When a waiter IS
-                // registered, busy clears when the spawned task resolves
-                // (on ack, CantDo, or 15s timeout).
                 if !waiter_registered {
                     action_busy.set(false);
                 }
@@ -1028,381 +925,811 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         }
     };
 
+    let peer_msgs_count = chat.messages.read().len();
+    let solver_msgs_count = dispute_chat.messages.read().len();
+    let short_order_id = if order_id.len() > 14 {
+        format!("{}…{}", &order_id[..8], &order_id[order_id.len() - 4..])
+    } else {
+        order_id.clone()
+    };
+    let requires_payer_decl = node_cfg
+        .as_ref()
+        .and_then(|c| c.payer_declaration_required)
+        .unwrap_or(false);
+    let oid_for_sync = order_id.clone();
+    let trade_for_sync_meta = trade.as_ref().map(|t| (t.privacy_mode, t.is_placeholder()));
+    let header_status_badge = trade.as_ref().map(|t| t.status);
+
+    let right_extra = rsx! {
+        div { class: "flex items-center gap-1.5",
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                title: "Sync latest trade state and messages from Mostro daemon",
+                disabled: *syncing_state.read() || daemon_mismatch,
+                onclick: move |_| {
+                    if *syncing_state.peek() {
+                        return;
+                    }
+                    syncing_state.set(true);
+                    let oid = oid_for_sync.clone();
+                    let meta = trade_for_sync_meta;
+                    spawn(async move {
+                        mostro::backfill_active_trades().await;
+                        if let Some((privacy, is_placeholder)) = meta
+                            && !privacy
+                            && !is_placeholder
+                            && let Ok(uuid) = uuid::Uuid::parse_str(&oid)
+                        {
+                            let _ = mostro::recover_order_by_id(uuid).await;
+                        }
+                        let toast = consume_toast();
+                        toast.info(
+                            "Trade state synced".to_string(),
+                            ToastOptions::new().duration(Duration::from_secs(2)),
+                        );
+                        syncing_state.set(false);
+                    });
+                },
+                RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                span { class: "hidden sm:inline",
+                    if *syncing_state.read() { "Syncing…" } else { "Sync" }
+                }
+            }
+            if let Some(st) = header_status_badge {
+                TradeStatusBadge { status: st }
+            }
+        }
+    };
+
     rsx! {
-        div { class: "min-h-screen p-4 max-w-3xl mx-auto",
+        div { class: "min-h-screen bg-background pb-24",
+            MostroHeader {
+                back_to: Some(Route::MostroMyTrades {}),
+                title: Some("Trade Workspace".to_string()),
+                subtitle: Some(short_order_id),
+                right_extra: Some(right_extra),
+            }
+
+            div { class: "max-w-5xl mx-auto px-3 sm:px-4 py-4",
             if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}
             } else {
                 div { class: "space-y-4",
-                    // Header
-                    div { class: "flex items-center gap-3",
-                        button {
-                            class: "p-2 hover:bg-accent rounded-lg",
-                            title: "Back",
-                            onclick: move |_| {
-                                let _ = nav.push(Route::MostroMyTrades {});
-                            },
-                            crate::components::icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
-                        }
-                        h1 { class: "text-xl font-bold", "Trade Detail" }
-                    }
-
                     if let Some(t) = trade {
-                        // Summary card
-                        div { class: "p-4 bg-card border border-border rounded-lg",
-                            div { class: "flex items-center justify-between mb-2",
-                                span { class: "text-sm text-muted-foreground", "Order" }
-                                TradeStatusBadge { status: t.status }
+                        // Mobile Trade / Chat tab switcher
+                        div { class: "lg:hidden flex rounded-xl border border-border overflow-hidden text-sm bg-card",
+                            button {
+                                r#type: "button",
+                                class: if *mobile_pane.read() == MobilePane::Trade {
+                                    "flex-1 py-2 font-semibold bg-primary text-primary-foreground cursor-pointer"
+                                } else {
+                                    "flex-1 py-2 text-muted-foreground hover:text-foreground cursor-pointer"
+                                },
+                                onclick: move |_| mobile_pane.set(MobilePane::Trade),
+                                "Trade"
                             }
-                            div { class: "grid grid-cols-2 gap-2 text-sm",
-                                div {
-                                    span { class: "text-muted-foreground", "Kind: " }
-                                    span { class: "font-medium", "{t.kind}" }
-                                }
-                                div {
-                                    span { class: "text-muted-foreground", "Role: " }
-                                    span { class: "font-medium", "{t.role.as_str()}" }
-                                }
-                                div {
-                                    span { class: "text-muted-foreground", "Fiat: " }
-                                    span { class: "font-medium", "{t.fiat_amount} {t.fiat_code}" }
-                                }
-                                if let Some(sats) = t.sats_amount {
-                                    div {
-                                        span { class: "text-muted-foreground", "Sats: " }
-                                        span { class: "font-medium", "{sats}" }
-                                    }
-                                }
+                            button {
+                                r#type: "button",
+                                class: if *mobile_pane.read() == MobilePane::Chat {
+                                    "flex-1 py-2 font-semibold bg-primary text-primary-foreground border-l border-border cursor-pointer"
+                                } else {
+                                    "flex-1 py-2 text-muted-foreground hover:text-foreground border-l border-border cursor-pointer"
+                                },
+                                onclick: move |_| mobile_pane.set(MobilePane::Chat),
+                                "Chat ({peer_msgs_count + solver_msgs_count})"
                             }
-                            if !t.payment_methods.is_empty() {
-                                div { class: "mt-2 text-xs text-muted-foreground",
-                                    "Payment: {t.payment_methods.join(\", \")}"
-                                }
-                            }
-                            if let Some(ref cpk) = t.counterparty_pubkey {
+                        }
+
+                        // 2-column flat desktop split workspace
+                        div { class: "grid grid-cols-1 lg:grid-cols-12 gap-5 items-start",
+                            // LEFT COLUMN: Next-Step Hero, Trade Details, Active Escrow/Actions, Payout Proof, Progress
+                            div {
+                                class: if *mobile_pane.read() == MobilePane::Trade {
+                                    "lg:col-span-7 space-y-4"
+                                } else {
+                                    "hidden lg:block lg:col-span-7 space-y-4"
+                                },
+
+                                // Hero Next-Step Guidance Banner (canonical state machine)
                                 {
-                                    let profile = crate::stores::profiles::get_profile(cpk);
-                                    if profile.is_none() {
-                                        crate::stores::profiles::queue_profile_request(cpk.clone());
-                                    }
-                                    let display_name = profile
-                                        .as_ref()
-                                        .and_then(crate::stores::profiles::display_name_or_name)
-                                        .unwrap_or_else(|| {
-                                            let hex = cpk.as_str();
-                                            format!("{}...", &hex[..hex.len().min(12)])
-                                        });
+                                    use nostrblue_mostro::next_step::NextStepTone;
+                                    let now_s = crate::platform::timestamp::now_secs() as i64;
+                                    let step = t.next_step(now_s, requires_payer_decl);
+                                    let step_title = step.short_label();
+                                    let step_guidance = step.guidance();
+                                    let (hero_cls, icon_cls, tone) = match step.tone() {
+                                        NextStepTone::ActionRequired => (
+                                            "border-primary/40 bg-primary/8 text-foreground",
+                                            "bg-primary/15 text-primary",
+                                            NextStepTone::ActionRequired,
+                                        ),
+                                        NextStepTone::Urgent => (
+                                            "border-amber-500/45 bg-amber-500/10 text-foreground",
+                                            "bg-amber-500/20 text-amber-700 dark:text-amber-300",
+                                            NextStepTone::Urgent,
+                                        ),
+                                        NextStepTone::Dispute => (
+                                            "border-destructive/45 bg-destructive/10 text-foreground",
+                                            "bg-destructive/15 text-destructive",
+                                            NextStepTone::Dispute,
+                                        ),
+                                        NextStepTone::Completed => (
+                                            "border-emerald-500/40 bg-emerald-500/10 text-foreground",
+                                            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+                                            NextStepTone::Completed,
+                                        ),
+                                        NextStepTone::Waiting => (
+                                            "border-border bg-card text-foreground",
+                                            "bg-muted text-muted-foreground",
+                                            NextStepTone::Waiting,
+                                        ),
+                                        NextStepTone::Closed => (
+                                            "border-border/80 bg-muted/30 text-foreground",
+                                            "bg-muted text-muted-foreground",
+                                            NextStepTone::Closed,
+                                        ),
+                                    };
                                     rsx! {
-                                        div { class: "mt-2 pt-2 border-t border-border",
-                                            span { class: "text-xs text-muted-foreground", "Counterparty: " }
-                                            span { class: "text-xs font-medium", "{display_name}" }
-                                            // Phase 8.5: counterparty reputation card.
-                                            div { class: "mt-1",
-                                                crate::components::mostro::reputation_card::ReputationCard {
-                                                    pubkey_hex: cpk.clone(),
+                                        div { class: "p-4 rounded-2xl border {hero_cls} flex items-start gap-3",
+                                            div { class: "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 {icon_cls}",
+                                                match tone {
+                                                    NextStepTone::Dispute | NextStepTone::Urgent => rsx! {
+                                                        AlertTriangleIcon { class: "w-4.5 h-4.5".to_string() }
+                                                    },
+                                                    NextStepTone::ActionRequired => rsx! {
+                                                        BoltIcon { class: "w-4.5 h-4.5".to_string() }
+                                                    },
+                                                    NextStepTone::Completed => rsx! {
+                                                        CheckCircleIcon { class: "w-4.5 h-4.5".to_string() }
+                                                    },
+                                                    NextStepTone::Waiting | NextStepTone::Closed => rsx! {
+                                                        ClockIcon { class: "w-4.5 h-4.5".to_string() }
+                                                    },
+                                                }
+                                            }
+                                            div { class: "min-w-0 space-y-0.5",
+                                                p { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
+                                                    if step.is_user_action() { "Your Turn" } else { "Current Step" }
+                                                }
+                                                h2 { class: "text-sm font-bold text-foreground", "{step_title}" }
+                                                p { class: "text-xs text-muted-foreground leading-relaxed", "{step_guidance}" }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Flat Summary Card
+                                div { class: "p-4 sm:p-5 bg-card border border-border rounded-2xl space-y-3",
+                                    div { class: "grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm tabular-nums",
+                                        div {
+                                            p { class: "text-[11px] uppercase tracking-wider text-muted-foreground", "Side" }
+                                            p { class: "font-semibold capitalize mt-0.5",
+                                                if t.is_buyer() { "Buying BTC" } else { "Selling BTC" }
+                                            }
+                                        }
+                                        div {
+                                            p { class: "text-[11px] uppercase tracking-wider text-muted-foreground",
+                                                if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
+                                                    "Scruple"
+                                                } else {
+                                                    "Fiat"
+                                                }
+                                            }
+                                            p { class: "font-semibold mt-0.5",
+                                                if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
+                                                    "{nostrblue_mostro::scruple::format_xsl_display(&t.fiat_amount)}"
+                                                } else {
+                                                    "{t.fiat_amount} {t.fiat_code}"
+                                                }
+                                            }
+                                        }
+                                        div {
+                                            p { class: "text-[11px] uppercase tracking-wider text-muted-foreground", "Bitcoin" }
+                                            p { class: "font-semibold mt-0.5",
+                                                if let Some(sats) = t.sats_amount {
+                                                    "{crate::utils::format::format_sats_with_separator(sats.max(0) as u64)} sats"
+                                                } else {
+                                                    "Market quote"
+                                                }
+                                            }
+                                        }
+                                        div {
+                                            p { class: "text-[11px] uppercase tracking-wider text-muted-foreground", "Role" }
+                                            p { class: "font-semibold capitalize mt-0.5", "{t.role.as_str()}" }
+                                        }
+                                    }
+                                    if !t.payment_methods.is_empty() {
+                                        div { class: "flex flex-wrap gap-1.5 pt-2 border-t border-border/60",
+                                            for pm in &t.payment_methods {
+                                                span { class: "px-2 py-0.5 text-xs bg-muted rounded", "{pm}" }
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref cpk) = t.counterparty_pubkey {
+                                        {
+                                            let profile = crate::stores::profiles::get_profile(cpk);
+                                            if profile.is_none() {
+                                                crate::stores::profiles::queue_profile_request(cpk.clone());
+                                            }
+                                            let display_name = profile
+                                                .as_ref()
+                                                .and_then(crate::stores::profiles::display_name_or_name)
+                                                .unwrap_or_else(|| {
+                                                    let hex = cpk.as_str();
+                                                    format!("{}…", &hex[..hex.len().min(12)])
+                                                });
+                                            rsx! {
+                                                div { class: "pt-2 border-t border-border/60 flex items-center justify-between gap-2 flex-wrap",
+                                                    div { class: "text-xs",
+                                                        span { class: "text-muted-foreground", "Counterparty: " }
+                                                        span { class: "font-medium", "{display_name}" }
+                                                    }
+                                                    if let Some(ref rep) = t.counterparty_reputation {
+                                                        div { class: "inline-flex items-center gap-1.5 px-2.5 py-1 bg-accent/40 rounded-xl text-xs tabular-nums",
+                                                            if rep.reviews > 0 {
+                                                                StarFilledIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0".to_string() }
+                                                                span { class: "font-semibold", "{rep.rating:.2}" }
+                                                                span { class: "text-muted-foreground", "({rep.reviews} reviews · {rep.days}d)" }
+                                                            } else {
+                                                                span { class: "text-muted-foreground", "New trader (0 reviews · {rep.days}d)" }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        crate::components::mostro::reputation_card::ReputationCard {
+                                                            pubkey_hex: cpk.clone(),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if t.child_order_id.is_some() || t.parent_order_id.is_some() {
+                                        div { class: "pt-2 border-t border-border/60 flex flex-wrap gap-4 text-xs",
+                                            if let Some(ref parent_id) = t.parent_order_id {
+                                                div {
+                                                    span { class: "text-muted-foreground", "Parent: " }
+                                                    Link {
+                                                        to: Route::MostroTradeDetail { order_id: parent_id.clone() },
+                                                        class: "text-primary hover:underline font-mono",
+                                                        "{parent_id}"
+                                                    }
+                                                }
+                                            }
+                                            if let Some(ref child_id) = t.child_order_id {
+                                                div {
+                                                    span { class: "text-muted-foreground", "Next slice: " }
+                                                    Link {
+                                                        to: Route::MostroTradeDetail { order_id: child_id.clone() },
+                                                        class: "text-primary hover:underline font-mono",
+                                                        "{child_id}"
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            if let Some(ref child_id) = t.child_order_id {
-                                div { class: "mt-2 pt-2 border-t border-border",
-                                    span { class: "text-xs text-muted-foreground", "Child order: " }
-                                    Link {
-                                        to: Route::MostroTradeDetail { order_id: child_id.clone() },
-                                        class: "text-xs text-blue-500 hover:underline",
-                                        "{child_id}"
-                                    }
-                                }
-                            }
-                            if let Some(ref parent_id) = t.parent_order_id {
-                                div { class: "mt-2 pt-2 border-t border-border",
-                                    span { class: "text-xs text-muted-foreground", "Parent order: " }
-                                    Link {
-                                        to: Route::MostroTradeDetail { order_id: parent_id.clone() },
-                                        class: "text-xs text-blue-500 hover:underline",
-                                        "{parent_id}"
-                                    }
-                                }
-                            }
-                        }
 
-                        // Timeline
-                        TradeTimeline { trade: t.clone() }
-
-                        // Maker waiting banner
-                        if t.status == TradeStatus::Pending && t.role == TradeRole::Maker {
-                            div { class: "p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg",
-                                p { class: "text-sm text-blue-600 dark:text-blue-400",
-                                    "Your order is live on the order book. You'll be notified when a taker is found."
-                                }
-                            }
-                        }
-
-                        // Cancel pending banner
-                        if t.status == TradeStatus::CancelPending {
-                            div { class: "p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg",
-                                p { class: "text-sm text-amber-600 dark:text-amber-400",
-                                    if t.fiat_was_sent {
-                                        "A cancel request is pending. Fiat was already sent — accepting will NOT reverse the transfer."
-                                    } else {
-                                        "A cancel request is pending. The trade will be canceled once both parties agree."
-                                    }
-                                }
-                            }
-                        }
-
-                        // Order expiration countdown
-                        if let Some(expires) = t.expires_at {
-                            if !t.status.is_terminal() {
-                                {
-                                    let _ = *countdown_tick.read();
-                                    let now = crate::platform::timestamp::now_secs() as i64;
-                                    let remaining = (expires - now).max(0);
-                                    let total = expires - t.created_at;
-                                    let fraction = if total > 0 {
-                                        remaining as f64 / total as f64
-                                    } else {
-                                        0.0
-                                    };
-                                    let (color_cls, bg_cls) = if remaining == 0 || fraction < 0.25 {
-                                        ("text-red-500", "bg-red-500/10 border-red-500/20")
-                                    } else if fraction < 0.5 {
-                                        ("text-amber-600 dark:text-amber-400", "bg-amber-500/10 border-amber-500/20")
-                                    } else {
-                                        ("text-green-600 dark:text-green-400", "bg-green-500/10 border-green-500/20")
-                                    };
-                                    let label = if remaining == 0 {
-                                        "Order expired".to_string()
-                                    } else {
-                                        let d = remaining / 86400;
-                                        let h = (remaining % 86400) / 3600;
-                                        let m = (remaining % 3600) / 60;
-                                        let s = remaining % 60;
-                                        if d > 0 {
-                                            format!("Expires in {d}d {h}h {m}m {s}s")
-                                        } else if h > 0 {
-                                            format!("Expires in {h}h {m}m {s}s")
-                                        } else {
-                                            format!("Expires in {m}m {s}s")
-                                        }
-                                    };
-                                    rsx! {
-                                        div { class: "p-3 {bg_cls} border rounded-lg",
-                                            p { class: "text-sm {color_cls}", "{label}" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Orphan trade warning (placeholder ID still pending after 30s)
-                        if t.status == TradeStatus::Pending
-                            && (t.order_id.starts_with("maker-") || t.order_id.starts_with("taker-"))
-                        {
-                            {
-                                let elapsed = crate::platform::timestamp::now_secs() as i64 - t.created_at;
-                                if elapsed > 30 {
-                                    rsx! {
-                                        div { class: "p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg",
-                                            p { class: "text-sm text-amber-600 dark:text-amber-400",
-                                                "The daemon has not confirmed this trade yet. It may have been rejected or the relay connection is slow."
+                                // Multi-daemon mismatch guard: prevent sending actions to the wrong daemon.
+                                if daemon_mismatch {
+                                    {
+                                        let target_pk = t.daemon_pubkey.clone();
+                                        let short_target = crate::utils::format::truncate_pubkey(&target_pk);
+                                        let fallback_relays = node_relays.clone();
+                                        rsx! {
+                                            div { class: "p-3.5 bg-amber-500/10 border border-amber-500/40 rounded-lg space-y-2.5 text-xs text-amber-800 dark:text-amber-300",
+                                                div { class: "space-y-1",
+                                                    p { class: "font-semibold", "Different Mostro Daemon Active" }
+                                                    p {
+                                                        "This trade belongs to daemon "
+                                                        code { class: "font-mono", "{short_target}" }
+                                                        ", which is not your currently active daemon. Actions are locked until you switch back to this trade's daemon."
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50",
+                                                    disabled: *switching_daemon.read(),
+                                                    onclick: move |_| {
+                                                        let pk = target_pk.clone();
+                                                        let relays = crate::stores::mostro::communities::COMMUNITIES
+                                                            .iter()
+                                                            .find(|c| c.pubkey.eq_ignore_ascii_case(&pk))
+                                                            .map(|c| c.relays.iter().map(|r| r.to_string()).collect::<Vec<_>>())
+                                                            .filter(|r| !r.is_empty())
+                                                            .unwrap_or_else(|| {
+                                                                if fallback_relays.is_empty() {
+                                                                    vec!["wss://relay.mostro.network".to_string()]
+                                                                } else {
+                                                                    fallback_relays.clone()
+                                                                }
+                                                            });
+                                                        let label = crate::stores::mostro::communities::COMMUNITIES
+                                                            .iter()
+                                                            .find(|c| c.pubkey.eq_ignore_ascii_case(&pk))
+                                                            .map(|c| c.region.to_string());
+                                                        switching_daemon.set(true);
+                                                        action_error.set(None);
+                                                        spawn(async move {
+                                                            match mostro::MostroNodeConfig::new(pk, relays, label) {
+                                                                Ok(cfg) => {
+                                                                    if let Err(e) = mostro::switch_active_daemon(cfg, None, true).await {
+                                                                        action_error.set(Some(format!("Failed to switch daemon: {e}")));
+                                                                    } else {
+                                                                        let toast = consume_toast();
+                                                                        toast.info(
+                                                                            "Switched daemon".to_string(),
+                                                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                Err(e) => action_error.set(Some(e)),
+                                                            }
+                                                            switching_daemon.set(false);
+                                                        });
+                                                    },
+                                                    if *switching_daemon.read() { "Switching…" } else { "Switch to this trade's daemon" }
+                                                }
                                             }
-                                            button {
-                                                class: "mt-2 px-3 py-1.5 text-xs font-medium border border-amber-500/40 text-amber-600 dark:text-amber-400 rounded-lg hover:bg-amber-500/20 transition",
-                                                onclick: {
-                                                    let mut on_action = on_action.clone();
-                                                    move |_| (on_action)(TradeAction::Discard)
-                                                },
-                                                "Discard Trade"
+                                        }
+                                    }
+                                }
+
+                                // Order expiration countdown (isolated ticking leaf, keyed by order_id)
+                                if let Some(expires) = t.expires_at {
+                                    if !t.status.is_terminal() {
+                                        OrderExpirationBanner {
+                                            key: "{t.order_id}",
+                                            expires_at: expires,
+                                            created_at: t.created_at,
+                                        }
+                                    }
+                                }
+
+                                // Phase 10.3: Hold-invoice guardian deadline safety warning on active/disputed Lightning trades.
+                                if matches!(t.status, TradeStatus::Active | TradeStatus::FiatSent | TradeStatus::Dispute)
+                                    && !node_cfg.as_ref().is_some_and(|n| n.is_cashu_escrow())
+                                {
+                                    if let Some(margin) = node_cfg.as_ref().and_then(|n| n.escrow_deadline_margin_blocks) {
+                                        if margin > 0 {
+                                            {
+                                                let approx_mins = margin.saturating_mul(10);
+                                                rsx! {
+                                                    div { class: "p-2.5 bg-muted/40 border border-border rounded-lg text-[11px] text-muted-foreground",
+                                                        "Escrow guardian margin: {margin} Bitcoin blocks (~{approx_mins}m before HTLC expiry). Complete fiat settlement or dispute resolution well ahead of the hold-invoice deadline."
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Maker waiting banner
+                                if t.status == TradeStatus::Pending && t.role == TradeRole::Maker {
+                                    div { class: "p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg",
+                                        p { class: "text-xs text-blue-600 dark:text-blue-400",
+                                            "Your order is live on the order book. You'll be notified as soon as a counterparty takes it."
+                                        }
+                                    }
+                                }
+
+                                // Orphan trade discard banner (placeholder still unconfirmed after 30s)
+                                if t.status == TradeStatus::Pending && t.is_placeholder() {
+                                    {
+                                        let _tick = *orphan_tick.read();
+                                        let elapsed =
+                                            crate::platform::timestamp::now_secs() as i64 - t.created_at;
+                                        if elapsed > 30 {
+                                            rsx! {
+                                                div { class: "p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg space-y-2",
+                                                    p { class: "text-xs text-amber-700 dark:text-amber-300",
+                                                        "The daemon has not confirmed this trade yet. It may have been rejected or relays may be slow."
+                                                    }
+                                                    button {
+                                                        class: "px-3 py-1.5 text-xs font-medium border border-amber-500/40 text-amber-700 dark:text-amber-300 rounded-lg hover:bg-amber-500/20 transition",
+                                                        onclick: {
+                                                            let mut on_action = on_action.clone();
+                                                            move |_| (on_action)(TradeAction::Discard)
+                                                        },
+                                                        "Discard Unconfirmed Trade"
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
+                                }
+
+                                // Range order info banner (maker only)
+                                if t.is_range_order() && t.role == TradeRole::Maker {
+                                    {
+                                        let (min, max) = (t.min_fiat.unwrap_or(0.0), t.max_fiat.unwrap_or(0.0));
+                                        let taken: f64 = t.fiat_amount.parse().unwrap_or(0.0);
+                                        let remaining = (max - taken).max(0.0);
+                                        let has_more = remaining >= min;
+                                        rsx! {
+                                            div { class: "p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg text-xs text-blue-700 dark:text-blue-300",
+                                                p { class: "font-medium",
+                                                    "Range order: {min:.0} – {max:.0} {t.fiat_code}"
+                                                }
+                                                if has_more {
+                                                    p { class: "opacity-85 mt-0.5",
+                                                        "Remaining capacity: {remaining:.0} {t.fiat_code}. A fresh child trade key rotates automatically when this slice completes."
+                                                    }
+                                                } else {
+                                                    p { class: "opacity-85 mt-0.5",
+                                                        "Fully filled ({taken:.0} {t.fiat_code} taken)."
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Cashu 2-of-3 Escrow panel (Cashu-mode daemons / orders)
+                                if crate::stores::mostro::cashu_escrow::is_cashu_trade(&t, node_cfg.as_ref()) {
+                                    crate::components::mostro::cashu_escrow_panel::CashuEscrowPanel {
+                                        trade: t.clone(),
+                                        peer_messages: chat.messages.read().clone(),
+                                        on_share_in_chat: chat.send,
+                                        busy: *action_busy.read() || daemon_mismatch,
+                                    }
+                                }
+
+                                // Hold invoice panel (Lightning seller escrow OR anti-abuse bond)
+                                if let Some(ref invoice) = t.pending_hold_invoice {
+                                    if !invoice.starts_with("cashuA")
+                                        && !invoice.starts_with("cashuB")
+                                        && matches!(
+                                            t.status,
+                                            TradeStatus::WaitingSellerToPay
+                                                | TradeStatus::WaitingMakerBond
+                                                | TradeStatus::WaitingTakerBond
+                                                | TradeStatus::WaitingBond
+                                        )
+                                    {
+                                        HoldInvoicePanel {
+                                            invoice: invoice.clone(),
+                                            updated_at: Some(t.updated_at),
+                                            is_bond: t.is_bond_invoice.unwrap_or(matches!(
+                                                t.status,
+                                                TradeStatus::WaitingMakerBond
+                                                    | TradeStatus::WaitingTakerBond
+                                                    | TradeStatus::WaitingBond
+                                            )),
+                                            bond_payout_deadline: t.bond_payout_deadline,
+                                            expected_order_sats: t
+                                                .sats_amount
+                                                .and_then(|s| u64::try_from(s).ok())
+                                                .filter(|&s| s > 0),
+                                        }
+                                    }
+                                }
+
+                                // Dedicated Scruple (XSL / ℈) On-Chain Settlement panel
+                                if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
+                                    crate::components::mostro::scruple_settlement_panel::ScrupleSettlementPanel {
+                                        trade: t.clone(),
+                                        peer_messages: chat.messages.read().clone(),
+                                        on_share_in_chat: chat.send,
+                                        on_mark_fiat_sent: {
+                                            let mut on_act = on_action.clone();
+                                            EventHandler::new(move |_| on_act(TradeAction::FiatSent))
+                                        },
+                                        on_guard_change: Some(EventHandler::new(move |g| scruple_guard.set(g))),
+                                        busy: *action_busy.read() || daemon_mismatch,
+                                    }
+                                }
+
+                                // Primary Actions Panel (locked when viewing a trade from another daemon)
+                                TradeActionPanel {
+                                    trade: t.clone(),
+                                    on_action: on_action,
+                                    busy: *action_busy.read() || daemon_mismatch,
+                                    scruple_release_warning: if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
+                                        scruple_guard.read().release_warning_message()
+                                    } else {
+                                        None
+                                    },
+                                }
+
+                                // Payer anti-triangulation declaration & seller verification (mostro v0.20.5)
+                                crate::components::mostro::payer_verification_panel::PayerVerificationPanel {
+                                    trade: t.clone(),
+                                    on_share_in_chat: Some(chat.send),
+                                }
+
+                                // Maker pre-trade pubkey rotation (Pending / WaitingTakerBond in Reputation mode)
+                                if t.role == TradeRole::Maker
+                                    && !t.privacy_mode
+                                    && !t.is_placeholder()
+                                    && matches!(t.status, TradeStatus::Pending | TradeStatus::WaitingTakerBond)
+                                {
+                                    div { class: "p-3 bg-card border border-border rounded-lg flex items-center justify-between gap-3 text-xs",
+                                        div { class: "min-w-0",
+                                            p { class: "font-medium text-foreground", "Pre-Trade Key Rotation" }
+                                            p { class: "text-[11px] text-muted-foreground",
+                                                "Rotate your maker trade pubkey on the daemon before a taker locks escrow."
+                                            }
+                                        }
+                                        button {
+                                            class: "px-3 py-1.5 border border-border rounded-lg text-xs font-medium hover:bg-accent transition disabled:opacity-50 shrink-0",
+                                            disabled: *rotating_key.read() || *action_busy.read(),
+                                            onclick: {
+                                                let oid = t.order_id.clone();
+                                                move |_| {
+                                                    let oid = oid.clone();
+                                                    rotating_key.set(true);
+                                                    action_error.set(None);
+                                                    spawn(async move {
+                                                        match mostro::trade_actions::rotate_maker_trade_pubkey(&oid).await {
+                                                            Ok(new_pk) => {
+                                                                let toast = consume_toast();
+                                                                toast.info(
+                                                                    "Trade key rotated".to_string(),
+                                                                    ToastOptions::new()
+                                                                        .description(format!(
+                                                                            "Confirmed new pubkey {}…",
+                                                                            &new_pk[..new_pk.len().min(12)]
+                                                                        ))
+                                                                        .duration(Duration::from_secs(4)),
+                                                                );
+                                                            }
+                                                            Err(e) => action_error.set(Some(e)),
+                                                        }
+                                                        rotating_key.set(false);
+                                                    });
+                                                }
+                                            },
+                                            if *rotating_key.read() { "Rotating…" } else { "Rotate Key" }
+                                        }
+                                    }
+                                }
+
+                                if *action_busy.read() {
+                                    div { class: "flex items-center justify-center gap-2 py-2 text-xs text-muted-foreground",
+                                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                        "Waiting for daemon response…"
+                                    }
+                                }
+                                if let Some(ref err) = *action_error.read() {
+                                    div { class: "p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-xs text-red-600 dark:text-red-400",
+                                        "{err}"
+                                    }
+                                }
+
+                                // Verifiable Payout Proof receipt (mostro-core 0.18.0)
+                                if t.status == TradeStatus::Success {
+                                    if let Some(ref proof) = t.payout_proof {
+                                        PayoutProofCard { proof: proof.clone() }
+                                    }
+                                }
+
+                                // Progress timeline
+                                TradeTimeline { trade: t.clone() }
+                            }
+
+                            // RIGHT COLUMN: Sticky Peer Chat / Solver Dispute Chat
+                            div {
+                                class: if *mobile_pane.read() == MobilePane::Chat {
+                                    "lg:col-span-5 space-y-3 lg:sticky lg:top-20"
+                                } else {
+                                    "hidden lg:block lg:col-span-5 space-y-3 lg:sticky lg:top-20"
+                                },
+
+                                if t.solver_pubkey.is_some() {
+                                    div { class: "flex rounded-lg border border-border overflow-hidden text-xs bg-card",
+                                        button {
+                                            class: if *active_chat_tab.read() == ChatTab::Peer {
+                                                "flex-1 py-2 font-semibold bg-accent text-foreground"
+                                            } else {
+                                                "flex-1 py-2 text-muted-foreground hover:text-foreground"
+                                            },
+                                            onclick: move |_| active_chat_tab.set(ChatTab::Peer),
+                                            "Counterparty Chat ({peer_msgs_count})"
+                                        }
+                                        button {
+                                            class: if *active_chat_tab.read() == ChatTab::Solver {
+                                                "flex-1 py-2 font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300 border-l border-border"
+                                            } else {
+                                                "flex-1 py-2 text-muted-foreground hover:text-foreground border-l border-border"
+                                            },
+                                            onclick: move |_| active_chat_tab.set(ChatTab::Solver),
+                                            "Solver Chat ({solver_msgs_count})"
+                                        }
+                                    }
+                                }
+
+                                if *active_chat_tab.read() == ChatTab::Peer || t.solver_pubkey.is_none() {
+                                    {
+                                        let chat_locked = t.counterparty_pubkey.is_none();
+                                        let shared_key_hex = shared_key.as_ref().map(|sk| sk.to_hex());
+                                        rsx! {
+                                            EncryptedChat {
+                                                flavor: ChatFlavor::Trade,
+                                                title_override: Some("Counterparty Chat".to_string()),
+                                                header_badge: Some("E2E · NIP-44".to_string()),
+                                                messages: chat.messages.read().clone(),
+                                                locked: chat_locked,
+                                                on_send: chat.send,
+                                                on_upload_file: chat.upload_file,
+                                                shared_key_hex: shared_key_hex,
+                                                uploading: *chat.uploading.read(),
+                                                upload_error: chat.upload_error.read().clone(),
                                             }
                                         }
                                     }
                                 } else {
-                                    rsx! {}
-                                }
-                            }
-                        }
-
-                        // Range order info banner (maker only)
-                        if t.is_range_order() && t.role == TradeRole::Maker {
-                            {
-                                let (min, max) = (t.min_fiat.unwrap_or(0.0), t.max_fiat.unwrap_or(0.0));
-                                let taken: f64 = t.fiat_amount.parse().unwrap_or(0.0);
-                                let remaining = max - taken;
-                                let has_more = remaining >= min;
-                                rsx! {
-                                    div { class: "p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg",
-                                        p { class: "text-sm text-blue-600 dark:text-blue-400",
-                                            "Range order: {min:.0} - {max:.0} {t.fiat_code}"
-                                        }
-                                        if has_more {
-                                            p { class: "text-xs text-blue-500/80 mt-1",
-                                                "Remaining capacity: {remaining:.0} {t.fiat_code}. A new trade key will be rotated automatically on next action."
+                                    {
+                                        let dispute_locked = admin_shared_key.is_none()
+                                            || !matches!(t.status, TradeStatus::Dispute);
+                                        let admin_sk_hex =
+                                            admin_shared_key.as_ref().map(|sk| sk.to_hex());
+                                        let solver_is_serbero = match (
+                                            t.solver_pubkey.as_deref(),
+                                            serbero_pubkey.as_deref(),
+                                        ) {
+                                            (Some(sp), Some(serb)) => {
+                                                sp.eq_ignore_ascii_case(serb)
                                             }
+                                            _ => false,
+                                        };
+                                        let (solver_title, solver_badge) = if solver_is_serbero {
+                                            (
+                                                "Serbero Dispute Assistant".to_string(),
+                                                Some("Serbero AI · E2E".to_string()),
+                                            )
                                         } else {
-                                            p { class: "text-xs text-blue-500/80 mt-1",
-                                                "Fully filled ({taken:.0} {t.fiat_code} taken)."
+                                            (
+                                                "Solver Dispute Chat".to_string(),
+                                                Some("Human Solver · E2E".to_string()),
+                                            )
+                                        };
+                                        rsx! {
+                                            EncryptedChat {
+                                                flavor: ChatFlavor::Dispute,
+                                                title_override: Some(solver_title),
+                                                header_badge: solver_badge,
+                                                messages: dispute_chat.messages.read().clone(),
+                                                locked: dispute_locked,
+                                                on_send: dispute_chat.send,
+                                                on_upload_file: dispute_chat.upload_file,
+                                                shared_key_hex: admin_sk_hex,
+                                                uploading: *dispute_chat.uploading.read(),
+                                                upload_error: dispute_chat.upload_error.read().clone(),
                                             }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Hold invoice panel (when we have a pending invoice and seller needs to pay)
-                        if let Some(ref invoice) = t.pending_hold_invoice {
-                            if matches!(t.status, TradeStatus::WaitingSellerToPay | TradeStatus::WaitingTakerBond) {
-                                HoldInvoicePanel {
-                                    invoice: invoice.clone(),
-                                    updated_at: Some(t.updated_at),
-                                    is_bond: t.is_bond_invoice.unwrap_or(false),
-                                    bond_payout_deadline: t.bond_payout_deadline,
-                                    expected_order_sats: t
-                                        .sats_amount
-                                        .and_then(|s| u64::try_from(s).ok())
-                                        .filter(|&s| s > 0),
-                                }
-                            }
-                        }
-
-                        // Action panel
-                        TradeActionPanel {
-                            trade: t.clone(),
-                            on_action: on_action,
-                            countdown_tick: *countdown_tick.read(),
-                            busy: *action_busy.read(),
-                        }
-
-                        if *action_busy.read() {
-                            div { class: "flex justify-center py-2",
-                                span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin text-muted-foreground" }
-                            }
-                        }
-                        if let Some(ref err) = *action_error.read() {
-                            p { class: "text-sm text-red-500", "{err}" }
-                        }
-
-                        // Chat (only when counterparty known)
-                        {let chat_locked = t.counterparty_pubkey.is_none();
-                        let shared_key_hex = shared_key.as_ref().map(|sk| sk.to_hex());
-                        rsx! {
-                            EncryptedChat {
-                                flavor: ChatFlavor::Trade,
-                                messages: chat.messages.read().clone(),
-                                locked: chat_locked,
-                                on_send: chat.send,
-                                on_upload_file: chat.upload_file,
-                                shared_key_hex: shared_key_hex,
-                            }
-                        }}
-
-                        // Dispute chat — visible whenever a solver has been
-                        // assigned and the trade is not terminal. The input
-                        // is only editable while the dispute is active
-                        // (status == Dispute); after resolution the chat
-                        // history remains visible but read-only.
-                        if t.solver_pubkey.is_some()
-                            && !t.status.is_terminal()
-                        {
-                            {let dispute_locked = admin_shared_key.is_none()
-                                || !matches!(t.status, TradeStatus::Dispute);
-                            let admin_sk_hex = admin_shared_key.as_ref().map(|sk| sk.to_hex());
-                            rsx! {
-                                div { class: "mt-4",
-                                    EncryptedChat {
-                                        flavor: ChatFlavor::Dispute,
-                                        messages: dispute_chat.messages.read().clone(),
-                                        locked: dispute_locked,
-                                        on_send: dispute_chat.send,
-                                        on_upload_file: dispute_chat.upload_file,
-                                        shared_key_hex: admin_sk_hex,
-                                    }
-                                }
-                            }}
-                        }
-                    } else {
-                        {let mut recovering = recovering;
-                        let oid_recover = order_id.clone();
-                        rsx! {
-                            div { class: "p-8 text-center",
-                                div { class: "text-4xl mb-4", "?" }
-                                h3 { class: "text-lg font-medium mb-2", "Trade not found" }
-                                p { class: "text-muted-foreground mb-4",
-                                    "No local record exists for this trade."
-                                }
-                                div { class: "flex flex-col gap-2 items-center",
-                                    button {
-                                        class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition disabled:opacity-50 text-sm",
-                                        disabled: *recovering.read()
-                                            || crate::stores::mostro::is_restore_in_progress(),
-                                        title: "Fetch this order from the daemon and rebuild your local trade record",
-                                        onclick: move |_| {
-                                            let oid = oid_recover.clone();
-                                            let mut ts = trade_signal;
-                                            spawn(async move {
-                                                let uuid = match uuid::Uuid::parse_str(&oid) {
-                                                    Ok(u) => u,
-                                                    Err(_) => {
-                                                        let toast = consume_toast();
-                                                        toast.error(
-                                                            "Cannot recover".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("Order id is not a valid UUID.")
-                                                                .duration(Duration::from_secs(4)),
-                                                        );
-                                                        return;
+                                            // Phase 10.5: Consent-gated read-only trade chat sharing with solver
+                                            if t.status == TradeStatus::Dispute && shared_key.is_some() && !dispute_locked {
+                                                div { class: "p-3 rounded-lg bg-card border border-border flex items-center justify-between gap-2 text-xs",
+                                                    div { class: "min-w-0",
+                                                        p { class: "font-medium", "Observer Mode (Trade Chat)" }
+                                                        p { class: "text-[11px] text-muted-foreground",
+                                                            "Optionally let the solver read your buyer↔seller trade chat and attachments."
+                                                        }
                                                     }
-                                                };
-                                                recovering.set(true);
-                                                match mostro::recover_order_by_id(uuid).await {
-                                                    Ok(1) => {
-                                                        let toast = consume_toast();
-                                                        toast.success(
-                                                            "Order recovered".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("Restored your trade record from the daemon.")
-                                                                .duration(Duration::from_secs(3)),
-                                                        );
-                                                        ts.set(mostro::find_by_order_id(&oid));
-                                                    }
-                                                    Ok(_) => {
-                                                        let toast = consume_toast();
-                                                        toast.error(
-                                                            "Not found".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("The daemon has no record of you owning this order.")
-                                                                .duration(Duration::from_secs(5)),
-                                                        );
-                                                    }
-                                                    Err(e) => {
-                                                        let toast = consume_toast();
-                                                        toast.error(
-                                                            "Recovery failed".to_string(),
-                                                            ToastOptions::new()
-                                                                .description(e)
-                                                                .duration(Duration::from_secs(6)),
-                                                        );
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2.5 py-1.5 rounded-lg border border-border hover:bg-accent font-medium shrink-0",
+                                                        onclick: move |_| show_share_chat_confirm.set(true),
+                                                        "Share Read-Only"
                                                     }
                                                 }
-                                                recovering.set(false);
-                                            });
-                                        },
-                                        { if *recovering.read() { "Recovering…" } else { "Recover from daemon" } }
-                                    }
-                                    button {
-                                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg",
-                                        onclick: move |_| {
-                                            let _ = nav.push(Route::MostroHome {});
-                                        },
-                                        "Back to orders"
+                                            }
+                                            if *show_share_chat_confirm.read() {
+                                                if let Some(ref peer_sk) = shared_key {
+                                                    {
+                                                        let peer_hex = peer_sk.to_hex();
+                                                        let send_to_solver = dispute_chat.send;
+                                                        rsx! {
+                                                            ConfirmModal {
+                                                                title: "Share Trade Chat With Solver?".to_string(),
+                                                                message: "This sends your trade's E2E shared chat key over your encrypted solver chat so the solver can read your counterparty messages and attachments in Observer Mode. They cannot send messages as you, and you should only share this with a trusted assigned solver.".to_string(),
+                                                                confirm_text: Some("Share Read-Only Key".to_string()),
+                                                                destructive: false,
+                                                                on_confirm: move |_| {
+                                                                    if let Ok(payload) = nostrblue_mostro::observer::format_observer_key_share(&peer_hex) {
+                                                                        send_to_solver.call(payload);
+                                                                        let toast = consume_toast();
+                                                                        toast.info(
+                                                                            "Shared trade chat key".to_string(),
+                                                                            ToastOptions::new()
+                                                                                .description("Sent read-only observer key to the assigned solver.")
+                                                                                .duration(Duration::from_secs(4)),
+                                                                        );
+                                                                    }
+                                                                    show_share_chat_confirm.set(false);
+                                                                },
+                                                                on_cancel: move |_| show_share_chat_confirm.set(false),
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }}
+                        }
+                    } else {
+                        {
+                            let oid_recover = order_id.clone();
+                            rsx! {
+                                div { class: "p-8 text-center bg-card border border-border rounded-lg space-y-4",
+                                    h3 { class: "text-lg font-semibold", "Trade not found locally" }
+                                    p { class: "text-sm text-muted-foreground max-w-md mx-auto",
+                                        "No local record exists for this trade ID. If you own this order on the configured daemon, you can recover it directly."
+                                    }
+                                    div { class: "flex flex-wrap gap-2 justify-center",
+                                        button {
+                                            class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition disabled:opacity-50 text-sm font-medium",
+                                            disabled: *recovering.read()
+                                                || crate::stores::mostro::is_restore_in_progress(),
+                                            onclick: move |_| {
+                                                let oid = oid_recover.clone();
+                                                spawn(async move {
+                                                    let uuid = match uuid::Uuid::parse_str(&oid) {
+                                                        Ok(u) => u,
+                                                        Err(_) => {
+                                                            let toast = consume_toast();
+                                                            toast.error(
+                                                                "Cannot recover".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description("Order id is not a valid UUID.")
+                                                                    .duration(Duration::from_secs(4)),
+                                                            );
+                                                            return;
+                                                        }
+                                                    };
+                                                    recovering.set(true);
+                                                    match mostro::recover_order_by_id(uuid).await {
+                                                        Ok(1) => {
+                                                            let toast = consume_toast();
+                                                            toast.success(
+                                                                "Order recovered".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description("Restored your trade record from the daemon.")
+                                                                    .duration(Duration::from_secs(3)),
+                                                            );
+                                                        }
+                                                        Ok(_) => {
+                                                            let toast = consume_toast();
+                                                            toast.error(
+                                                                "Not found".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description("The daemon has no record of you owning this order.")
+                                                                    .duration(Duration::from_secs(5)),
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            let toast = consume_toast();
+                                                            toast.error(
+                                                                "Recovery failed".to_string(),
+                                                                ToastOptions::new()
+                                                                    .description(e)
+                                                                    .duration(Duration::from_secs(6)),
+                                                            );
+                                                        }
+                                                    }
+                                                    recovering.set(false);
+                                                });
+                                            },
+                                            if *recovering.read() { "Recovering…" } else { "Recover from Daemon" }
+                                        }
+                                        button {
+                                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium",
+                                            onclick: move |_| {
+                                                let _ = nav.push(Route::MostroHome {});
+                                            },
+                                            "Back to Order Book"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            }
             }
         }
     }

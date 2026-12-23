@@ -15,15 +15,23 @@ const POLL_INTERVAL: Duration = Duration::from_secs(60);
 #[component]
 pub fn MostroBackgroundUpkeep() -> Element {
     use_future(move || async move {
+        let mut tick: u64 = 0;
         loop {
             crate::platform::timer::sleep(POLL_INTERVAL).await;
-            if !mostro::trade_store::active_trades().is_empty() {
+            tick = tick.wrapping_add(1);
+            if !mostro::trade_store::monitored_trades_for_daemon().is_empty() {
                 mostro::client::backfill_active_trades().await;
             }
+            // Every 5 minutes: targeted `#d` relay reconciliation for active
+            // trades and open disputes so missed DMs self-heal cleanly.
+            if tick.is_multiple_of(5) {
+                mostro::reconciliation::reconcile_active_trades_and_disputes_from_relays().await;
+            }
             if mostro::notification_store::is_dirty()
-                && let Err(e) = mostro::notification_store::publish().await {
-                    log::debug!("Mostro notifications publish failed (non-fatal): {e}");
-                }
+                && let Err(e) = mostro::notification_store::publish().await
+            {
+                log::debug!("Mostro notifications publish failed (non-fatal): {e}");
+            }
         }
     });
     rsx! {}

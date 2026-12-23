@@ -117,7 +117,7 @@ pub(super) fn run_post_login_init() {
         // (Also connects the indexer relays added above.)
         client.connect().await;
         superseded!();
-        let connect_start = instant::Instant::now();
+        let connect_start = universal_time::Instant::now();
         if crate::stores::relay::connection::wait_for_any_relay_connected(
             &client,
             std::time::Duration::from_secs(15),
@@ -384,6 +384,11 @@ async fn warmup_profiles_from_db(pk: PublicKey) {
     let Some(client) = nostr_client::get_client() else {
         return;
     };
+    // Always warm the signed-in user's own Kind-0 first so the sidebar,
+    // mobile drawer, and account switcher render their name & avatar on frame 0
+    // even when their contact list is empty or not yet synced.
+    let _ = crate::stores::profiles::warm_profile_from_db(pk).await;
+
     // Phase 1 attribution: SQLite contacts+metadata query and the insert
     // loop (JSON → Profile conversion per entry) run on the main thread.
     let _span = crate::platform::perf::begin("profile_bulk");
@@ -391,41 +396,12 @@ async fn warmup_profiles_from_db(pk: PublicKey) {
         Ok(db_contacts) => {
             let count = db_contacts.len();
             if count > 0 {
-                let mut inserted = 0u32;
-                {
-                    let mut cache = crate::stores::profiles::PROFILE_CACHE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    for (contact_pk, metadata, created_at) in &db_contacts {
-                        let pk_hex = contact_pk.to_hex();
-                        if cache.peek(&pk_hex).is_some() {
-                            continue;
-                        }
-                        let mut p = crate::stores::profiles::metadata_to_profile(
-                            pk_hex.clone(),
-                            metadata,
-                        );
-                        // Stamp the source event's created_at so
-                        // `needs_revalidation` anchors on the snapshot's
-                        // DATA age instead of this insertion moment.
-                        // `fetched_at` stays = now (insertion time) for the
-                        // hourly eviction scheduler. Without this stamp, a
-                        // followed user's kind 0 that changed on the
-                        // network while this client was away (e.g. a Ditto
-                        // account deletion later restored) suppresses every
-                        // revalidation path for a full TTL — the warmup
-                        // cache hit looks freshly-checked when it was only
-                        // freshly-READ from possibly months-old local data.
-                        p.event_created_at = *created_at;
-                        cache.put(pk_hex, p);
-                        inserted += 1;
-                    }
-                }
+                let inserted =
+                    crate::stores::profiles::insert_db_warmed_profiles(&db_contacts);
                 if inserted > 0 {
                     log::info!(
-                        "Loaded {inserted}/{count} followed profiles into PROFILE_CACHE from SDK database"
+                        "Loaded {inserted}/{count} followed profiles into PROFILE_CACHE & PROFILE_REGISTRY from SDK database"
                     );
-                    crate::stores::profiles::bump_cache_version();
                 }
                 // Pre-populate CONTACTS_CACHE so is_following is instant on
                 // the first profile view. Without this, the first
@@ -464,19 +440,29 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
     )
     .await;
 
-    let pubkeys = match nostr_client::fetch_contacts(pubkey_str.to_string()).await {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!("Cannot warm profiles, no contacts: {e}");
-            return;
+    let mut pubkeys_to_warm: std::collections::HashSet<PublicKey> =
+        match nostr_client::fetch_contacts(pubkey_str.to_string()).await {
+            Ok(p) => p
+                .into_iter()
+                .filter_map(|pk| PublicKey::from_hex(&pk).ok())
+                .collect(),
+            Err(e) => {
+                log::warn!("Contacts fetch unavailable during profile warmup: {e}");
+                std::collections::HashSet::new()
+            }
+        };
+    // Always include the signed-in user and any saved roster accounts so the
+    // account switcher & sidebar never wait for a profile visit to resolve Kind-0.
+    let self_pk = PublicKey::from_hex(pubkey_str).ok();
+    if let Some(pk) = self_pk {
+        pubkeys_to_warm.insert(pk);
+    }
+    for acct in crate::stores::account_roster::load_roster() {
+        if let Ok(pk) = PublicKey::from_hex(&acct.pubkey_hex) {
+            pubkeys_to_warm.insert(pk);
         }
-    };
-    let contact_pubkeys: std::collections::HashSet<PublicKey> = pubkeys
-        .into_iter()
-        .filter_map(|p| PublicKey::from_hex(&p).ok())
-        .collect();
-    if contact_pubkeys.is_empty() {
-        log::info!("warmup_profiles_from_network: no contacts to warm");
+    }
+    if pubkeys_to_warm.is_empty() {
         return;
     }
     // Wait for an indexer to actually connect before fetching. The indexers
@@ -491,11 +477,25 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
         )
         .await;
     }
-    match crate::stores::profiles::fetch_profiles_batch_native(contact_pubkeys).await {
+    match crate::stores::profiles::fetch_profiles_batch_native(pubkeys_to_warm).await {
         Ok(loaded) => {
             log::info!("warmup_profiles_from_network: loaded {} profiles", loaded.len());
         }
         Err(e) => log::warn!("Profile warmup failed: {e}"),
+    }
+    // Fallback for signed-in user: if indexers had no Kind-0 (e.g. private/custom
+    // relays), fetch directly from the user's own write relays now that
+    // `USER_RELAYS_APPLIED` is true.
+    let self_has_identity = crate::stores::profiles::get_cached_profile(pubkey_str)
+        .is_some_and(|p| crate::stores::profiles::profile_has_identity(&p));
+    if !self_has_identity
+        && let Ok(Some((meta, created_at))) = nostr_client::fetch_metadata_targeted(
+            pubkey_str,
+            std::time::Duration::from_secs(6),
+        )
+        .await
+    {
+        crate::stores::profiles::cache_profile(pubkey_str, &meta, Some(created_at));
     }
     crate::stores::profiles::bump_cache_version();
 

@@ -2,8 +2,6 @@
 
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
-#[cfg(feature = "web")]
-use nostr_sdk::prelude::Timestamp;
 use std::rc::Rc;
 
 // --- Page-wake staleness epochs -----------------------------------------
@@ -96,19 +94,6 @@ pub(super) fn feed_top_timestamp(feed_state: Signal<DataState<Rc<Vec<FeedItem>>>
     }
 }
 
-/// Age of the rendered feed's newest item (`None` when nothing rendered).
-pub(super) fn feed_top_age_secs(
-    feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
-    now: u64,
-) -> Option<u64> {
-    match &*feed_state.peek() {
-        DataState::Loaded(items) => items
-            .first()
-            .map(|i| now.saturating_sub(i.sort_timestamp().as_secs())),
-        _ => None,
-    }
-}
-
 /// `document.hidden()` — `false` when unknown (act, don't stall the wake).
 #[cfg(feature = "web")]
 pub(super) fn document_is_hidden() -> bool {
@@ -116,6 +101,25 @@ pub(super) fn document_is_hidden() -> bool {
         .and_then(|w| w.document())
         .map(|d| d.hidden())
         .unwrap_or(false)
+}
+
+/// Timestamp of the newest item across both the rendered feed and buffered
+/// pending posts (`None` when nothing has rendered yet).
+pub(super) fn effective_top_timestamp(
+    feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    pending_posts: Signal<Vec<FeedItem>>,
+) -> Option<u64> {
+    let rendered = feed_top_timestamp(feed_state);
+    let pending = pending_posts
+        .peek()
+        .iter()
+        .map(|i| i.sort_timestamp().as_secs())
+        .max();
+    match (rendered, pending) {
+        (Some(r), Some(p)) => Some(r.max(p)),
+        (Some(only), None) => Some(only),
+        (None, _) => None,
+    }
 }
 
 /// Shared wake gate for the JS listeners and the safety-net poll: bump
@@ -126,13 +130,15 @@ pub(super) fn document_is_hidden() -> bool {
 pub(super) fn attempt_wake_reload(
     source: &str,
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    pending_posts: Signal<Vec<FeedItem>>,
     mut wake_trigger: Signal<u32>,
     mut wake_last_bumped: Signal<u64>,
     mut wake_streak: Signal<u32>,
     mut wake_top_at_bump: Signal<Option<u64>>,
 ) {
-    let now = Timestamp::now().as_secs();
-    let age = feed_top_age_secs(feed_state, now);
+    let now = crate::platform::timestamp::now_secs();
+    let top_now = effective_top_timestamp(feed_state, pending_posts);
+    let age = top_now.map(|top| now.saturating_sub(top));
     if !should_wake_reload(
         document_is_hidden(),
         age,
@@ -142,7 +148,6 @@ pub(super) fn attempt_wake_reload(
     ) {
         return;
     }
-    let top_now = feed_top_timestamp(feed_state);
     let next_streak = match (top_now, *wake_top_at_bump.peek()) {
         (Some(top), Some(prev)) if top == prev => (*wake_streak.peek()).saturating_add(1),
         _ => 0,

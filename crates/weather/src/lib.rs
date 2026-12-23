@@ -7,4 +7,7 @@ pub mod components;
 pub mod stores;
 pub mod views;
 
+pub use stores::{
+    apply_synced_prefs, register_prefs_change_hook, snapshot_syncable_prefs, WeatherPrefsData,
+};
 pub use views::{WeatherDetail, WeatherHome, WeatherSearchView};

@@ -72,6 +72,8 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
             description: description_value,
             image: image_url.read().clone(),
             tags,
+            kind_hints: vec![30023],
+            attachments: vec![],
             collaborative: false,
         };
         spawn(async move {

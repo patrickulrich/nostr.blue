@@ -74,7 +74,7 @@ pub fn get_explorer_url(content: &ExternalContentId) -> Option<String> {
             Some(format!("https://podcastindex.org/search?q={}", guid))
         }
         ExternalContentId::PodcastPublisher(_) => None,
-        ExternalContentId::Geohash(hash) => Some(format!("https://geohash.org/{}", hash)),
+        ExternalContentId::Geohash(hash) => Some(format!("/maps?g={}", hash)),
         ExternalContentId::BlockchainTransaction {
             chain,
             transaction_hash,
@@ -133,5 +133,18 @@ fn truncate_id(id: &str) -> String {
         format!("{head}...{tail}")
     } else {
         id.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geohash_explorer_url_routes_internally_to_maps() {
+        assert_eq!(
+            get_explorer_url(&ExternalContentId::Geohash("9q8yy".to_string())),
+            Some("/maps?g=9q8yy".to_string())
+        );
     }
 }

@@ -1,154 +1,88 @@
-//! Heuristic Merge Conflict Detection
+//! Contiguous-Hunk Merge Conflict Detection
 //!
-//! Parses a PR's unified diff to extract changed file paths and context,
-//! then compares against the current HEAD content to detect potential conflicts.
-
-use crate::services::git_hosting::git_service;
+//! Uses `nostrblue_protocol::code_diff::{parse_unified_diff, check_hunk_conflicts}`
+//! to verify every hunk against the target repository's current `HEAD` (trying
+//! forge REST APIs first before cloning via `GitService`).
+use crate::services::git_hosting::{file_fetcher, git_service};
 use crate::utils::nip34::Repository;
+use nostrblue_protocol::code_diff::{check_hunk_conflicts, parse_unified_diff};
 
-/// Type of conflict detected
-#[derive(Clone, Debug, PartialEq)]
+/// Type of conflict detected.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConflictType {
-    /// Lines the patch expects to exist have changed or been removed
+    /// Expected context/removed lines in a hunk no longer match the target branch.
     ContextMismatch,
-    /// The file was deleted from the target branch
+    /// The file was deleted from the target branch.
     FileDeleted,
-    /// The patch creates a file that already exists (for new-file patches)
+    /// The patch creates a file that already exists on the target branch.
     FileAlreadyExists,
 }
 
-/// Information about a detected conflict
-#[derive(Clone, Debug)]
+/// Information about a detected conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictInfo {
     pub file_path: String,
     pub conflict_type: ConflictType,
     pub details: String,
 }
 
-/// A parsed hunk from a unified diff
-struct DiffHunk {
-    /// Lines expected to exist in the base file (context + removed lines)
-    expected_lines: Vec<String>,
-}
-
-/// A parsed file entry from a unified diff
-struct DiffFile {
-    path: String,
-    is_new_file: bool,
-    is_deleted: bool,
-    hunks: Vec<DiffHunk>,
-}
-
-/// Parse a unified diff into file entries
-fn parse_diff(diff: &str) -> Vec<DiffFile> {
-    let mut files = Vec::new();
-    let mut current_path = String::new();
-    let mut is_new = false;
-    let mut is_deleted = false;
-    let mut hunks: Vec<DiffHunk> = Vec::new();
-    let mut current_hunk_lines: Vec<String> = Vec::new();
-    let mut in_hunk = false;
-
-    for line in diff.lines() {
-        if line.starts_with("diff --git") || line.starts_with("--- a/") && !in_hunk {
-            // Flush previous file
-            if !current_path.is_empty() {
-                if in_hunk && !current_hunk_lines.is_empty() {
-                    hunks.push(DiffHunk {
-                        expected_lines: current_hunk_lines.clone(),
-                    });
-                    current_hunk_lines.clear();
-                }
-                files.push(DiffFile {
-                    path: current_path.clone(),
-                    is_new_file: is_new,
-                    is_deleted,
-                    hunks: std::mem::take(&mut hunks),
-                });
-            }
-            in_hunk = false;
-            is_new = false;
-            is_deleted = false;
-        }
-
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            current_path = rest.to_string();
-        } else if line.starts_with("+++ /dev/null") {
-            is_deleted = true;
-        } else if line.starts_with("--- /dev/null") {
-            is_new = true;
-        } else if line.starts_with("@@ ") {
-            // Start of a new hunk
-            if in_hunk && !current_hunk_lines.is_empty() {
-                hunks.push(DiffHunk {
-                    expected_lines: current_hunk_lines.clone(),
-                });
-                current_hunk_lines.clear();
-            }
-            in_hunk = true;
-        } else if in_hunk && (line.starts_with(' ') || line.starts_with('-')) {
-            // Context line or removed line — these are what we expect in the base
-            current_hunk_lines.push(line[1..].to_string());
-            // Lines starting with '+' are additions — skip for base comparison
-        }
+async fn read_target_file(repo: &Repository, path: &str, target_ref: &str) -> Result<String, String> {
+    let ref_opt = (target_ref != "HEAD" && !target_ref.is_empty()).then_some(target_ref);
+    if let Ok(content) = file_fetcher::fetch_file(repo, path, ref_opt).await {
+        return Ok(content);
     }
-
-    // Flush last file
-    if !current_path.is_empty() {
-        if in_hunk && !current_hunk_lines.is_empty() {
-            hunks.push(DiffHunk {
-                expected_lines: current_hunk_lines,
-            });
-        }
-        files.push(DiffFile {
-            path: current_path,
-            is_new_file: is_new,
-            is_deleted,
-            hunks,
-        });
+    if !git_service::GitService::is_initialized() {
+        git_service::GitService::init().await?;
     }
-
-    files
+    git_service()
+        .read_file(repo, path, Some(target_ref))
+        .await
 }
 
-/// Detect potential merge conflicts by comparing the PR's diff against
-/// the current state of the repository at the given base ref.
+/// Detect potential merge conflicts by comparing the PR's diff against the
+/// target repository's current `HEAD` (ignoring stale `parent_commit` arguments
+/// unless explicitly passing a branch name).
 pub async fn detect_conflicts(repo: &Repository, diff: &str, base_ref: &str) -> Vec<ConflictInfo> {
-    let diff_files = parse_diff(diff);
+    let parsed = parse_unified_diff(diff);
     let mut conflicts = Vec::new();
 
-    for file in &diff_files {
-        if file.path.is_empty() || file.path == "/dev/null" {
+    // Always compare against current HEAD when caller passes a 40-char historical parent SHA
+    // so we detect conflicts against the live target branch, not the PR's own ancestor.
+    let target_ref = {
+        let trimmed = base_ref.trim();
+        if trimmed.is_empty()
+            || (trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            "HEAD"
+        } else {
+            trimmed
+        }
+    };
+
+    for file in &parsed.files {
+        let path = file.display_path();
+        if path.is_empty() || path == "/dev/null" {
             continue;
         }
 
-        // Check new-file conflicts
-        if file.is_new_file {
-            if git_service()
-                .read_file(repo, &file.path, Some(base_ref))
-                .await
-                .is_ok()
-            {
+        if file.is_new {
+            if read_target_file(repo, path, target_ref).await.is_ok() {
                 conflicts.push(ConflictInfo {
-                    file_path: file.path.clone(),
+                    file_path: path.to_string(),
                     conflict_type: ConflictType::FileAlreadyExists,
-                    details: "Patch creates this file but it already exists on the target branch"
+                    details: "Patch creates this file, but it already exists on the target branch"
                         .to_string(),
                 });
             }
             continue;
         }
 
-        // Check if file still exists
-        let current_content = match git_service()
-            .read_file(repo, &file.path, Some(base_ref))
-            .await
-        {
+        let current_content = match read_target_file(repo, path, target_ref).await {
             Ok(c) => c,
             Err(_) => {
                 if !file.is_deleted {
                     conflicts.push(ConflictInfo {
-                        file_path: file.path.clone(),
+                        file_path: path.to_string(),
                         conflict_type: ConflictType::FileDeleted,
                         details: "File no longer exists on the target branch".to_string(),
                     });
@@ -157,34 +91,18 @@ pub async fn detect_conflicts(repo: &Repository, diff: &str, base_ref: &str) -> 
             }
         };
 
-        // Check context lines against current content
-        let current_lines: Vec<&str> = current_content.lines().collect();
-        for hunk in &file.hunks {
-            if hunk.expected_lines.is_empty() {
-                continue;
-            }
-            // Check if the expected lines exist somewhere in the current file
-            let first_expected = hunk.expected_lines.first().map(|s| s.trim()).unwrap_or("");
-            if first_expected.is_empty() {
-                continue;
-            }
-            let found = current_lines.iter().any(|l| l.trim() == first_expected);
-            if !found {
-                conflicts.push(ConflictInfo {
-                    file_path: file.path.clone(),
-                    conflict_type: ConflictType::ContextMismatch,
-                    details: format!(
-                        "Expected context line not found: \"{}\"",
-                        if first_expected.len() > 60 {
-                            let end = first_expected.floor_char_boundary(60);
-                            format!("{}...", &first_expected[..end])
-                        } else {
-                            first_expected.to_string()
-                        }
-                    ),
-                });
-                break; // One conflict per file is enough
-            }
+        let hunk_conflicts = check_hunk_conflicts(&current_content, &file.hunks);
+        if let Some(first) = hunk_conflicts.first() {
+            conflicts.push(ConflictInfo {
+                file_path: path.to_string(),
+                conflict_type: ConflictType::ContextMismatch,
+                details: format!(
+                    "Hunk #{} (near line {}) no longer matches target branch: \"{}\"",
+                    first.hunk_index + 1,
+                    first.old_start,
+                    first.expected_preview
+                ),
+            });
         }
     }
 

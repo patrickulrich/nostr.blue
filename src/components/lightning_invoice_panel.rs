@@ -26,7 +26,30 @@ pub fn LightningInvoicePanel(
     let has_webln = lightning::webln_available();
     // One owned copy per handler.
     let invoice_for_webln = invoice.clone();
-    let invoice_for_wallet = invoice.clone();
+    #[cfg(feature = "external_payment_uris")]
+    let open_wallet_btn = {
+        let invoice_for_wallet = invoice.clone();
+        rsx! {
+            button {
+                class: "w-full py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition",
+                r#type: "button",
+                onclick: move |_| {
+                    let invoice = invoice_for_wallet.clone();
+                    spawn(async move {
+                        if let Err(error) = lightning::open_lightning_invoice(&invoice).await {
+                            log::warn!("{error}");
+                            if let Some(on_failed) = on_failed {
+                                on_failed.call(error);
+                            }
+                        }
+                    });
+                },
+                "Open in Wallet"
+            }
+        }
+    };
+    #[cfg(not(feature = "external_payment_uris"))]
+    let open_wallet_btn = rsx! {};
 
     rsx! {
         div { class: "space-y-4",
@@ -81,25 +104,17 @@ pub fn LightningInvoicePanel(
                                 paying.set(false);
                             });
                         },
-                        if *paying.read() { "Paying..." } else { "⚡ Pay with WebLN" }
+                        if *paying.read() {
+                            "Paying..."
+                        } else {
+                            span { class: "inline-flex items-center justify-center gap-1.5",
+                                crate::components::icons::ZapIcon { class: "w-4 h-4" }
+                                "Pay with WebLN"
+                            }
+                        }
                     }
                 }
-                button {
-                    class: "w-full py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/80 transition",
-                    r#type: "button",
-                    onclick: move |_| {
-                        let invoice = invoice_for_wallet.clone();
-                        spawn(async move {
-                            if let Err(error) = lightning::open_lightning_invoice(&invoice).await {
-                                log::warn!("{error}");
-                                if let Some(on_failed) = on_failed {
-                                    on_failed.call(error);
-                                }
-                            }
-                        });
-                    },
-                    "Open in Wallet"
-                }
+                {open_wallet_btn}
                 CopyButton {
                     value: invoice.clone(),
                     label: "Copy Invoice".to_string(),
@@ -110,7 +125,11 @@ pub fn LightningInvoicePanel(
             }
             if !has_webln {
                 p { class: "text-xs text-muted-foreground text-center",
-                    "💡 Install a WebLN wallet extension (like Alby) for one-click zaps"
+                    if cfg!(feature = "web") {
+                        "Install a WebLN wallet browser extension or connect NWC in Settings for one-click zaps."
+                    } else {
+                        "Connect an NWC wallet in Settings for one-click zaps, or copy/scan the invoice above."
+                    }
                 }
             }
         }

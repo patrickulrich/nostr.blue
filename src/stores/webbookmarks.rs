@@ -119,6 +119,7 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
 }
 /// The `t` tags that mark a bookmark as a favorite, or as archived.
 const FAVORITE_HASHTAG: &str = "favorite";
+const ARCHIVED_HASHTAG: &str = "archived";
 
 /// The change that puts one hashtag on a bookmark, or takes it off.
 fn set_hashtag(hashtag: &str, present: bool) -> ListMutation {
@@ -155,6 +156,41 @@ async fn set_bookmark_hashtag(url: &str, hashtag: &str, present: bool) -> Result
 pub async fn toggle_favorite(event: &Event, is_favorite: bool) -> Result<(), String> {
     let url = get_url(event).ok_or("Bookmark missing URL")?;
     set_bookmark_hashtag(&url, FAVORITE_HASHTAG, is_favorite).await
+}
+
+/// Set a bookmark's archived status (the `archived` hashtag).
+pub async fn toggle_archived(event: &Event, is_archived: bool) -> Result<(), String> {
+    let url = get_url(event).ok_or("Bookmark missing URL")?;
+    set_bookmark_hashtag(&url, ARCHIVED_HASHTAG, is_archived).await
+}
+
+/// Clone another user's NIP-B0 web bookmark into the current user's library,
+/// preserving title, description, cover image, and non-system hashtags.
+pub async fn save_foreign_webbookmark(event: &Event) -> Result<(), String> {
+    let url = get_url(event).ok_or("Bookmark missing URL")?;
+    let title = get_title(event);
+    let description = if event.content.trim().is_empty() {
+        None
+    } else {
+        Some(event.content.clone())
+    };
+    let image = get_image(event).filter(|u| crate::utils::validation::is_valid_http_url(u));
+    let hashtags = get_display_hashtags(event);
+    add_webbookmark(url, title, description, image, None, hashtags).await
+}
+
+/// Build a safe validated `http(s)://` URL string from a NIP-B0 `d` tag.
+pub fn safe_full_url(raw_d_tag: &str) -> Option<String> {
+    let trimmed = raw_d_tag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    crate::utils::validation::is_valid_http_url(&full).then_some(full)
 }
 
 /// Check if a bookmark is favorited
@@ -217,6 +253,33 @@ pub fn get_domain(url: &str) -> String {
         .unwrap_or(without_scheme)
         .to_string()
 }
+/// Load the current signed-in user's own web bookmarks (`kind 39701`).
+pub async fn load_my_webbookmarks(
+    until: Option<u64>,
+    limit: usize,
+) -> Result<Vec<Event>, String> {
+    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
+    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let mut filter = Filter::new()
+        .kind(Kind::WebBookmark)
+        .author(pubkey)
+        .limit(limit);
+    if let Some(until_ts) = until {
+        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
+    }
+    match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
+        Ok(events) => {
+            let mut bookmarks: Vec<Event> = events.into_iter().collect();
+            bookmarks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            Ok(bookmarks)
+        }
+        Err(e) => {
+            log::error!("Failed to fetch my web bookmarks: {}", e);
+            Err(format!("Failed to fetch your web bookmarks: {}", e))
+        }
+    }
+}
+
 /// Load web bookmarks from followed users with pagination
 pub async fn load_following_webbookmarks(
     until: Option<u64>,
@@ -257,7 +320,7 @@ pub async fn load_following_webbookmarks(
         "Fetching web bookmarks from {} followed accounts",
         filter.authors.as_ref().map(|a| a.len()).unwrap_or(0)
     );
-    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
+    match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             let mut bookmarks: Vec<Event> = events.into_iter().collect();
             bookmarks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -280,7 +343,7 @@ pub async fn load_global_webbookmarks(
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
     }
-    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
+    match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             let mut bookmarks: Vec<Event> = events.into_iter().collect();
             bookmarks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -362,5 +425,32 @@ mod tests {
         );
         assert_eq!(unfavorited.len(), bookmark.tags.len());
         assert_eq!(unfavorited.iter().filter(|tag| tag.kind() == "t").count(), 1);
+
+        // Archiving / un-archiving is likewise a delta on the whole bookmark.
+        let archived = preview_mutation(
+            Some(&bookmark),
+            &set_hashtag(ARCHIVED_HASHTAG, true),
+            Some(&d),
+        );
+        assert!(is_archived(
+            &EventBuilder::new(Kind::WebBookmark, "")
+                .tags(archived)
+                .finalize(&keys)
+                .unwrap()
+        ));
+    }
+
+    #[test]
+    fn safe_full_url_rejects_non_http_schemes() {
+        assert_eq!(
+            safe_full_url("nostr.blue/docs"),
+            Some("https://nostr.blue/docs".to_string())
+        );
+        assert_eq!(
+            safe_full_url("http://example.com/a"),
+            Some("http://example.com/a".to_string())
+        );
+        assert_eq!(safe_full_url("javascript:alert(1)"), None);
+        assert_eq!(safe_full_url("data:text/html,hi"), None);
     }
 }

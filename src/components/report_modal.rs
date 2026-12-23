@@ -11,6 +11,10 @@ pub struct ReportModalProps {
     /// sent to the `/report` endpoint of every configured Blossom server.
     #[props(default)]
     pub blob_hashes: Vec<String>,
+    /// Optional NIP-72 community coordinate (`34550:<pubkey>:<d>`) attached as an `a` tag
+    /// so community moderators see the report in their Mod Center queue.
+    #[props(default)]
+    pub community_a_tag: Option<String>,
     pub on_close: EventHandler<()>,
 }
 #[component]
@@ -37,6 +41,7 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
         let event_id = event_id.clone();
         let author_pubkey = author_pubkey.clone();
         let blob_hashes = props.blob_hashes.clone();
+        let community_a_tag = props.community_a_tag.clone();
         let on_close = on_close;
         let report_type = selected_type.read().clone();
         let report_details = details.read().clone();
@@ -49,12 +54,16 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
             } else {
                 Some(report_details)
             };
-            match nostr_client::report_post(
+            let extra_tags = community_a_tag
+                .map(|a| vec![nostr::event::Tag::custom("a", vec![a])])
+                .unwrap_or_default();
+            match nostr_client::report_post_with_extra_tags(
                 event_id.clone(),
                 author_pubkey.clone(),
                 report_type,
                 details_opt,
                 blob_hashes,
+                extra_tags,
             )
             .await
             {

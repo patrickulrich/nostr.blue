@@ -6,6 +6,7 @@ pub mod card;
 pub mod creator_modal;
 pub mod form_helpers;
 pub mod option_list;
+pub mod results_sheet;
 pub mod timer;
 pub mod zap_poll_card;
 pub use card::PollCard;

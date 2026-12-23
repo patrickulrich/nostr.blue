@@ -31,6 +31,70 @@ pub(crate) async fn ensure_relays_ready(client: &Client) {
 pub(crate) async fn ensure_chess_relays_connected(client: &Client) {
     relay::connection::ensure_chess_relays_connected(client).await;
 }
+/// Query ONLY the local SDK database (zero network traffic, instant 0ms paint)
+/// across all platforms (Web `nostr-sqlite`, Desktop/Android `nostr-ndb`).
+/// Warms `event_cache` (`NOTES` + `ADDRESSABLES`) and triggers cache recovery
+/// if a corruption-class storage error is observed.
+pub async fn query_db(
+    filter: Filter,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    query_db_with_client(&client, filter).await
+}
+
+/// Client-parameterized local SDK database query (instant, zero network traffic).
+pub async fn query_db_with_client(
+    client: &Client,
+    filter: Filter,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    match client.database().query(filter).await {
+        Ok(events) => {
+            let vec: Vec<nostr::event::Event> = events.into_iter().collect();
+            crate::stores::event_cache::warm_events_from_db(&vec);
+            Ok(vec)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if crate::utils::db_corruption::is_corruption_error(&msg) {
+                log::warn!(
+                    "Database query failed with corruption-class error: {msg} — scheduling cache recovery"
+                );
+                let recovery_error = msg.clone();
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "db_corruption_recovery",
+                    async move {
+                        crate::stores::publish_queue::processor::schedule_corruption_recovery(
+                            &recovery_error,
+                        )
+                        .await;
+                    },
+                );
+            }
+            Err(msg)
+        }
+    }
+}
+
+/// Multi-filter local SDK database query (union deduplicated by `EventId`).
+#[allow(dead_code)]
+pub async fn query_db_multi(
+    filters: Vec<Filter>,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for filter in filters {
+        if let Ok(events) = query_db_with_client(&client, filter).await {
+            for ev in events {
+                if seen.insert(ev.id) {
+                    out.push(ev);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Fetch events using aggregated pattern: database first, then relays
 ///
 /// This function:
@@ -138,8 +202,12 @@ pub async fn fetch_chess_events(
         .map(|u| (u, vec![filter.clone()]))
         .collect();
 
-    match client.fetch_events(chess_targets).timeout(timeout).await {
+    match fetch_events_quorum_targeted(&client, chess_targets, timeout, 10_000, Duration::ZERO).await {
         Ok(relay_events) => {
+            let relay_events = super::facade::validate_against_filters(
+                std::slice::from_ref(&filter),
+                relay_events,
+            );
             let mut new_count = 0;
             for ev in relay_events {
                 if seen_ids.insert(ev.id) {
@@ -155,6 +223,7 @@ pub async fn fetch_chess_events(
             log::warn!("Chess relay fetch failed: {} (returning {} DB events)", e, all_events.len());
         }
     }
+    crate::stores::event_cache::warm_events_from_db(&all_events);
 
     Ok(all_events)
 }
@@ -186,8 +255,14 @@ pub async fn fetch_events_db_merge(
             all_events = db_vec;
         }
 
-    match client.fetch_events(filter).timeout(timeout).await {
+    match fetch_events_quorum_multi(&client, vec![filter.clone()], timeout, 10_000, Duration::ZERO)
+        .await
+    {
         Ok(relay_events) => {
+            let relay_events = super::facade::validate_against_filters(
+                std::slice::from_ref(&filter),
+                relay_events,
+            );
             let mut new_count = 0;
             for ev in relay_events {
                 if seen_ids.insert(ev.id) {
@@ -207,6 +282,7 @@ pub async fn fetch_events_db_merge(
             );
         }
     }
+    crate::stores::event_cache::warm_events_from_db(&all_events);
 
     Ok(all_events)
 }
@@ -230,6 +306,7 @@ pub async fn fetch_topic_events(
 /// `fetch_events_from_connected_relays`; this function applies the same
 /// routing (pool-direct fetch from connected relays, gossip only as the
 /// no-connections fallback) while keeping the DB-first merge semantics.
+#[allow(dead_code)]
 pub async fn fetch_events_db_merge_from_connected(
     filter: Filter,
     timeout: Duration,
@@ -331,8 +408,14 @@ pub async fn fetch_nest_events(
             all_events = db_vec;
         }
 
-    match client.fetch_events(filter).timeout(timeout).await {
+    match fetch_events_quorum_multi(&client, vec![filter.clone()], timeout, 10_000, Duration::ZERO)
+        .await
+    {
         Ok(relay_events) => {
+            let relay_events = super::facade::validate_against_filters(
+                std::slice::from_ref(&filter),
+                relay_events,
+            );
             let mut new_count = 0;
             for ev in relay_events {
                 if seen_ids.insert(ev.id) {
@@ -352,6 +435,38 @@ pub async fn fetch_nest_events(
             );
         }
     }
+
+    // Fallback fanout to GOSSIP-only Nests discovery relays when user relays are sparse
+    // (skipped in E2E isolation mode).
+    #[cfg(feature = "nests")]
+    if all_events.len() < 10 && crate::stores::relay::e2e_override::active_e2e_relay().is_none() {
+        let discovery_urls: Vec<String> = crate::stores::relay::specialty::urls::NESTS_DISCOVERY
+            .iter()
+            .map(|u| (*u).to_string())
+            .collect();
+        let _membership = crate::stores::relay::ensure_room_relays(&client, &discovery_urls).await;
+        let targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = discovery_urls
+            .iter()
+            .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        if !targets.is_empty()
+            && let Ok(extra) = super::facade::fetch_with_client(
+                &client,
+                super::facade::FetchTarget::Targeted(targets),
+                super::facade::FetchProfile::Fast,
+            )
+            .await
+        {
+            for ev in extra {
+                if seen_ids.insert(ev.id) {
+                    all_events.push(ev);
+                }
+            }
+        }
+    }
+
+    crate::stores::event_cache::warm_events_from_db(&all_events);
 
     Ok(all_events)
 }
@@ -595,17 +710,19 @@ pub async fn fetch_events_from_relays(
         connected_count
     );
     
-    client
-        .fetch_events(filter.clone())
-        .timeout(timeout)
+    fetch_events_quorum_multi(&client, vec![filter.clone()], timeout, 10_000, Duration::ZERO)
         .await
         .map(|events| {
-            let events: Vec<_> = events.into_iter().collect();
-            log::info!("fetch_events_from_relays: received {} events", events.len());
-            events
+            let validated = super::facade::validate_against_filters(
+                std::slice::from_ref(&filter),
+                events,
+            );
+            crate::stores::event_cache::warm_events_from_db(&validated);
+            log::info!("fetch_events_from_relays: received {} events", validated.len());
+            validated
         })
         .map_err(|e| {
             log::error!("fetch_events_from_relays error: {}", e);
-            e.to_string()
+            e
         })
 }

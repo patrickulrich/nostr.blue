@@ -22,6 +22,8 @@ pub struct RecipeFormData {
     pub directions: Vec<String>,
     pub tags: Vec<String>,
     pub additional_resources: String,
+    /// Optional Kitchen Soundtrack coordinate (`34139:...` playlist or `31237:...` radio).
+    pub soundtrack_coord: String,
 }
 impl RecipeFormData {
     /// Create form data from an existing recipe (for forking/editing)
@@ -53,6 +55,7 @@ impl RecipeFormData {
             additional_resources: parsed
                 .and_then(|p| p.additional_resources.clone())
                 .unwrap_or_default(),
+            soundtrack_coord: recipe.metadata.soundtrack_coord.clone().unwrap_or_default(),
         }
     }
     /// Validate the form data
@@ -173,6 +176,7 @@ pub fn RecipeForm(
     });
     let mut tags = use_signal(|| initial.tags.clone());
     let mut additional_resources = use_signal(|| initial.additional_resources.clone());
+    let mut soundtrack_coord = use_signal(|| initial.soundtrack_coord.clone());
     let mut show_image_uploader = use_signal(|| false);
     let content_hash = use_memo(move || {
         let t = title.read();
@@ -202,6 +206,7 @@ pub fn RecipeForm(
             directions: directions.read().clone(),
             tags: tags.read().clone(),
             additional_resources: additional_resources.read().clone(),
+            soundtrack_coord: soundtrack_coord.read().clone(),
         };
         if form_data.validate().is_ok() {
             unsaved.mark_saved(*content_hash.peek());
@@ -416,6 +421,21 @@ pub fn RecipeForm(
             RecipeDirectionsEditor {
                 directions,
                 on_change: move |new_directions| directions.set(new_directions),
+            }
+            div {
+                label { class: "block text-sm font-medium mb-2",
+                    "Kitchen Soundtrack "
+                    span { class: "text-xs text-muted-foreground font-normal",
+                        "(optional — Nostr playlist 34139:... or radio 31237:... coordinate)"
+                    }
+                }
+                input {
+                    r#type: "text",
+                    class: "w-full px-4 py-2.5 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm font-mono",
+                    placeholder: "34139:<pubkey>:<playlist-d-tag> or 31237:<pubkey>:<station-d-tag>",
+                    value: "{soundtrack_coord}",
+                    oninput: move |evt| soundtrack_coord.set(evt.value().clone()),
+                }
             }
             div {
                 label { class: "block text-sm font-medium mb-2",

@@ -139,6 +139,27 @@ pub fn update_global_user_reaction(
     registry.insert_entry(key, current);
 }
 
+/// Optimistically update the current user's repost state inside
+/// `INTERACTION_REGISTRY` so undo-repost and counts survive registry flushes
+/// and virtual-window remounts.
+pub fn update_global_user_repost(
+    event_id: &str,
+    reposted: bool,
+    repost_count: usize,
+    repost_id: Option<String>,
+) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let registry = INTERACTION_REGISTRY.resolve();
+    let key = event_id.to_string();
+    let mut current = registry.peek_entry(&key).unwrap_or_default();
+    current.reposts = repost_count;
+    current.user_reposted = Some(reposted);
+    current.user_repost_id = repost_id;
+    registry.insert_entry(key, current);
+}
+
 pub fn enqueue_interaction_fetch(event_id: &str) {
     // v2 boot-stall plan: don't re-enqueue ids the processor already
     // resolved — feed-state resets remount every card and previously
@@ -188,10 +209,7 @@ pub async fn process_interaction_queue() {
 
     let local_counts = fetch_local_db_counts(&parsed).await;
     if !local_counts.is_empty() {
-        let registry = INTERACTION_REGISTRY.resolve();
-        for (id, counts) in local_counts {
-            registry.insert_entry(id, counts);
-        }
+        merge_global_interactions_batch(&local_counts);
     }
 
     if parsed.len() >= LARGE_INTERACTION_BATCH_SKIP {
@@ -204,10 +222,7 @@ pub async fn process_interaction_queue() {
 
     if let Ok(counts) = fetch_interaction_counts_batch_micro(parsed, Duration::from_secs(5)).await
     {
-        let registry = INTERACTION_REGISTRY.resolve();
-        for (id, counts) in counts {
-            registry.insert_entry(id, counts);
-        }
+        merge_global_interactions_batch(&counts);
     }
 }
 

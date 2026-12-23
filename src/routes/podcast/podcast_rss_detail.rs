@@ -135,20 +135,24 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             .iter()
                             .map(|ep| DisplayEpisode::from_podcast_index_episode(ep, &feed))
                             .collect();
-                        #[cfg(feature = "mobile_platform")]
+                        #[cfg(feature = "android_auto")]
                         {
-                            let music_tracks: Vec<crate::stores::music_player::MusicTrack> = display_eps.iter()
-                                .map(|de| de.to_music_track())
-                                .collect();
+                            let mut music_tracks: Vec<crate::stores::music_player::MusicTrack> =
+                                display_eps.iter().map(|de| de.to_music_track()).collect();
+                            crate::stores::downloads::resolver::rewrite_playlist(&mut music_tracks);
                             if let Ok(json) = serde_json::to_string(&music_tracks) {
-                                let cache_key = format!("episodes:rss:{}", podcast_id);
-                                let _ = crate::platform::android_media::save_browse_cache(&cache_key, &json);
-                            }
-                            for t in &music_tracks {
-                                let _ = crate::platform::android_media::save_browse_cache(
-                                    &format!("item:{}", t.id),
-                                    &serde_json::to_string(t).unwrap_or_default(),
-                                );
+                                let cache_key = if let Some(ref guid) = feed.podcast_guid
+                                    && !guid.is_empty()
+                                {
+                                    format!("episodes:rss:{}", guid)
+                                } else {
+                                    format!("episodes:rss:{}", podcast_id)
+                                };
+                                std::mem::drop(tokio::task::spawn_blocking(move || {
+                                    let _ = crate::platform::android_media::save_browse_cache(
+                                        &cache_key, &json,
+                                    );
+                                }));
                             }
                         }
                         episodes.set(display_eps);
@@ -229,21 +233,27 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
     let safe_description = feed.description.as_ref().map(|d| sanitize_html(d));
 
     let episode_count = episodes.read().len();
+    let safe_bg = nostrblue_protocol::css_safe_url(&image_url);
 
     rsx! {
-        div {
-            div { class: "relative",
-                div { class: "absolute inset-0 h-48 bg-gradient-to-b from-green-500/20 to-background" }
-                div { class: "relative p-6",
-                    div { class: "flex gap-6",
+        div { class: "pb-mobile-shell sm:pb-safe-player",
+            div { class: "nb-audio-ambient-halo border-b border-border/60 bg-card/50",
+                if let Some(bg_url) = safe_bg {
+                    div {
+                        class: "nb-audio-ambient-halo-bg",
+                        style: "background-image: url('{bg_url}');",
+                    }
+                }
+                div { class: "relative z-10 max-w-5xl mx-auto p-6",
+                    div { class: "flex flex-col sm:flex-row gap-6",
                         img {
                             src: "{image_url}",
                             alt: "{feed.title}",
-                            class: "w-32 h-32 md:w-40 md:h-40 rounded-lg object-cover shadow-lg",
+                            class: "w-32 h-32 md:w-40 md:h-40 rounded-2xl object-cover shadow-lg border border-border/60 shrink-0",
                             referrerpolicy: "no-referrer",
                         }
                         div { class: "flex-1 min-w-0",
-                            h1 { class: "text-2xl font-bold truncate", "{feed.title}" }
+                            h1 { class: "text-2xl sm:text-3xl font-bold nb-font-editorial", "{feed.title}" }
                             if let Some(ref author) = feed.author {
                                 p { class: "text-muted-foreground mt-1", "{author}" }
                             }
@@ -331,6 +341,80 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             button {
                                 class: "px-4 py-2 text-sm font-medium bg-amber-500 text-white rounded-full hover:bg-amber-600 transition flex items-center gap-2",
                                 title: "Send sats",
+                                onclick: {
+                                    let show_track = crate::stores::music_player::MusicTrack {
+                                        id: format!("rss-podcast-show:{}", feed.id),
+                                        title: feed.title.clone(),
+                                        artist: feed
+                                            .author
+                                            .clone()
+                                            .or(feed.owner_name.clone())
+                                            .unwrap_or_else(|| feed.title.clone()),
+                                        album: None,
+                                        media_url: String::new(),
+                                        album_art_url: feed.get_image().map(String::from),
+                                        artist_art_url: None,
+                                        duration: None,
+                                        artist_id: None,
+                                        album_id: None,
+                                        artist_npub: None,
+                                        source: crate::stores::nostr_music::TrackSource::RssPodcast {
+                                            feed_url: feed.url.clone(),
+                                            podcast_id: Some(feed.id),
+                                            episode_guid: feed
+                                                .podcast_guid
+                                                .clone()
+                                                .unwrap_or_else(|| feed.id.to_string()),
+                                            podcast_title: feed.title.clone(),
+                                        },
+                                        msat_total: None,
+                                        created_at: None,
+                                        is_podcast: true,
+                                        is_live_stream: false,
+                                        value_block: feed.value.as_ref().map(|v| {
+                                            let model = v.model.as_ref();
+                                            crate::utils::podcast::ValueBlock {
+                                                value_type: model
+                                                    .and_then(|m| m.model_type.clone())
+                                                    .unwrap_or_else(|| "lightning".to_string()),
+                                                method: model
+                                                    .and_then(|m| m.method.clone())
+                                                    .unwrap_or_else(|| "keysend".to_string()),
+                                                suggested: model
+                                                    .and_then(|m| m.suggested.as_ref())
+                                                    .and_then(|s| s.parse().ok()),
+                                                recipients: v
+                                                    .destinations
+                                                    .iter()
+                                                    .map(|d| crate::utils::podcast::ValueRecipient {
+                                                        name: d.name.clone(),
+                                                        recipient_type: d
+                                                            .dest_type
+                                                            .clone()
+                                                            .unwrap_or_else(|| "node".to_string()),
+                                                        address: d
+                                                            .address
+                                                            .clone()
+                                                            .unwrap_or_default(),
+                                                        custom_key: d.custom_key.clone(),
+                                                        custom_value: d.custom_value.clone(),
+                                                        split: d.split.unwrap_or(100),
+                                                        fee: d.fee,
+                                                    })
+                                                    .collect(),
+                                            }
+                                        }),
+                                        chapters_url: None,
+                                        transcripts: Vec::new(),
+                                        description: feed.description.clone(),
+                                        alternate_enclosures: Vec::new(),
+                                    };
+                                    move |_| {
+                                        crate::stores::music_player::show_zap_dialog_for_track(
+                                            Some(show_track.clone()),
+                                        );
+                                    }
+                                },
                                 icons::ZapIcon { class: "w-5 h-5" }
                                 "Boost"
                             }

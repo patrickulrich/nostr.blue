@@ -1,145 +1,197 @@
-//! `/wiki/:slug`: an author's wiki pages when the slug is an `npub`, or a
-//! topic's when it is an identifier.
-use crate::components::icons::{ArrowLeftIcon, BookOpenIcon};
-use crate::components::viewers::WikiAuthorViewer;
-use crate::components::WikiCardSkeleton;
-use crate::hooks::{NostrResourceState, use_nostr_resource_public_for};
+//! `/wiki/:slug`: an author's wiki pages when the slug is an `npub`, or
+//! **Direct-to-Best Topic Resolution** (`WikiSlugTopic`) when it is a topic slug.
+//!
+//! Clicking any wikilink (`[term][]` / `[[term]]`) lands here and immediately
+//! renders the highest-ranked version (WoT → `?prefer` → self → kind 10101
+//! preferred authors → deferrals → `+`/`-` votes → recency) paired with a
+//! `"N versions · Switch author"` drawer in `WikiViewer`. If no exact article
+//! exists but kind `30819` redirects exist, displays a Wikipedia-style redirect
+//! / disambiguation card cleanly.
+use crate::components::icons::{ArrowLeftIcon, ArrowRightLineIcon, BookOpenIcon, PenSquareIcon};
+use crate::components::viewers::{WikiAuthorViewer, WikiViewer};
+use crate::components::WikiPageSkeleton;
+use crate::hooks::use_stale_guard;
 use crate::routes::Route;
-use crate::stores::{profiles, wiki_store};
-use crate::utils::truncate_pubkey;
+use crate::stores::wiki_store::{self, RankedWikiVersion};
+use crate::stores::{auth_store, nostr_client};
+use crate::utils::nip54::{normalize_wiki_dtag, WikiRedirect};
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 
 #[component]
-pub fn WikiSlug(slug: String) -> Element {
+pub fn WikiSlug(slug: String, #[props(default)] prefer: Option<String>) -> Element {
     if slug.starts_with("npub1") {
         rsx! { WikiAuthorViewer { pubkey: slug } }
     } else {
-        rsx! { WikiSlugTopic { topic: slug } }
+        rsx! { WikiSlugTopic { topic: slug, prefer } }
     }
 }
 
-/// A topic's wiki pages, each under its author.
 #[component]
-fn WikiSlugTopic(topic: String) -> Element {
-    let nav = use_navigator();
-    let pages = use_nostr_resource_public_for(&topic, |topic: String| async move {
-        wiki_store::fetch_wiki_pages_by_topic(&topic).await
-    });
-    let pages_state = pages.state();
-    let author_count = match &*pages_state.read() {
-        NostrResourceState::Loaded(pages) => pages.len(),
-        _ => 0,
-    };
-    let go_back = move |_| {
-        nav.push(Route::WikiHome {});
-    };
+fn WikiSlugTopic(topic: String, #[props(default)] prefer: Option<String>) -> Element {
+    let mut loading = use_signal(|| true);
+    let mut error = use_signal(|| None::<String>);
+    let mut ranked = use_signal(Vec::<RankedWikiVersion>::new);
+    let mut redirects = use_signal(Vec::<WikiRedirect>::new);
+    let guard = use_stale_guard();
+
+    let topic_for_effect = topic.clone();
+    let prefer_for_effect = prefer.clone();
+    use_effect(use_reactive(
+        (&topic_for_effect, &prefer_for_effect),
+        move |(t, pref)| {
+            if !*nostr_client::CLIENT_INITIALIZED.read() {
+                return;
+            }
+            let token = guard.bump();
+            loading.set(true);
+            error.set(None);
+            ranked.set(Vec::new());
+            redirects.set(Vec::new());
+            spawn(async move {
+                let (pages_res, redir_res) = futures::future::join(
+                    wiki_store::fetch_wiki_pages_by_topic(&t),
+                    wiki_store::fetch_wiki_redirects_for_slug(&t),
+                )
+                .await;
+                if guard.is_stale(token) {
+                    return;
+                }
+                let redir_list = redir_res.unwrap_or_default();
+                redirects.set(redir_list);
+                match pages_res {
+                    Ok(pages) => {
+                        let sorted =
+                            wiki_store::rank_wiki_topic_versions(pages, pref.as_deref()).await;
+                        if !guard.is_stale(token) {
+                            ranked.set(sorted);
+                            loading.set(false);
+                        }
+                    }
+                    Err(e) => {
+                        if !guard.is_stale(token) {
+                            error.set(Some(e));
+                            loading.set(false);
+                        }
+                    }
+                }
+            });
+        },
+    ));
+
+    let ranked_list = ranked.read().clone();
+    let redirect_list = redirects.read().clone();
+    let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
+    let normalized = normalize_wiki_dtag(&topic);
+
+    // Direct-to-Best: immediately render the highest-ranked version with the version switcher!
+    if !*loading.read()
+        && let Some(best) = ranked_list.first()
+    {
+        let best_npub = best
+            .page
+            .event
+            .pubkey
+            .to_bech32()
+            .unwrap_or_else(|_| best.page.event.pubkey.to_hex());
+        return rsx! {
+            WikiViewer {
+                npub: best_npub,
+                identifier: best.page.article.identifier.clone(),
+                prefetched: Some(best.page.clone()),
+                topic_versions: Some(ranked_list),
+            }
+        };
+    }
+
     rsx! {
-        div { class: "max-w-4xl mx-auto px-4 py-6",
-            div { class: "mb-6",
-                button {
-                    class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors",
-                    onclick: go_back,
-                    ArrowLeftIcon { class: "w-5 h-5" }
-                    "Back to Wiki"
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "h-[52px] px-3 sm:px-4 flex items-center gap-2",
+                    Link {
+                        to: Route::WikiHome {},
+                        aria_label: "Back to Wiki",
+                        class: "p-2 -ml-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0",
+                        ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                    }
+                    h1 { class: "nb-font-editorial text-base sm:text-lg font-bold tracking-tight text-foreground truncate flex-1",
+                        "{topic}"
+                    }
                 }
             }
-            h1 { class: "text-2xl font-bold text-foreground mb-2",
-                "{topic}"
-            }
-            p { class: "text-muted-foreground mb-6",
-                if author_count > 1 {
-                    "{author_count} authors have written about this topic."
-                } else if author_count == 1 {
-                    "1 author has written about this topic."
-                } else {
-                    "No one has written about this topic yet."
-                }
-            }
-            match &*pages_state.read() {
-                NostrResourceState::Initializing | NostrResourceState::Loading => rsx! {
-                    div { class: "space-y-4",
-                        for _ in 0..3 {
-                            WikiCardSkeleton {}
-                        }
+
+            div { class: "max-w-4xl mx-auto px-4 py-6",
+                if !*nostr_client::CLIENT_INITIALIZED.read() || *loading.read() {
+                    WikiPageSkeleton {}
+                } else if let Some(ref e) = *error.read() {
+                    div { class: "rounded-2xl p-5 bg-destructive/10 border border-destructive/30 text-sm text-destructive",
+                        "Error loading topic \"{topic}\": {e}"
                     }
-                },
-                NostrResourceState::Error(e) => rsx! {
-                    div { class: "p-4 rounded-lg bg-destructive/10 text-destructive mb-6",
-                        "Error loading pages: {e}"
-                    }
-                },
-                NostrResourceState::Loaded(pages) if pages.is_empty() => rsx! {
-                    div { class: "flex flex-col items-center justify-center py-16 text-center",
-                        BookOpenIcon { class: "w-16 h-16 text-muted-foreground mb-4" }
-                        h2 { class: "text-xl font-semibold text-foreground mb-2", "No Pages Found" }
-                        p { class: "text-muted-foreground mb-6 max-w-md",
-                            "No wiki articles found for \"{topic}\"."
-                        }
-                        Link {
-                            class: "flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors",
-                            to: Route::WikiNew {},
-                            "Create \"{topic}\""
-                        }
-                    }
-                },
-                NostrResourceState::Loaded(pages) => rsx! {
-                    div { class: "space-y-4",
-                        for page in pages.iter() {
-                            {
-                                let page = page.clone();
-                                let author_hex = page.event.pubkey.to_hex();
-                                let author_profile = profiles::get_profile(&author_hex);
-                                let author_name = author_profile
-                                    .as_ref()
-                                    .and_then(crate::stores::profiles::display_name_or_name)
-                                    .unwrap_or_else(|| truncate_pubkey(&author_hex));
-                                let author_picture = author_profile.as_ref().and_then(|p| p.picture.clone());
-                                let page_npub = page.event.pubkey.to_bech32().unwrap_or_else(|_| author_hex.clone());
-                                let time_ago = crate::utils::time::format_relative_time_ex(page.event.created_at, true, true);
-                                let page_identifier = page.article.identifier.clone();
-                                rsx! {
+                } else if !redirect_list.is_empty() {
+                    div { class: "space-y-5",
+                        div { class: "rounded-2xl bg-blue-500/8 border border-blue-500/25 p-5 space-y-3",
+                            h2 { class: "nb-font-editorial text-xl font-bold text-foreground",
+                                "Redirected from \"{topic}\""
+                            }
+                            p { class: "text-sm text-muted-foreground",
+                                "No direct wiki page exists for this slug, but community redirects point to:"
+                            }
+                            div { class: "flex flex-wrap gap-2 pt-1",
+                                for r in redirect_list.iter() {
                                     Link {
-                                        to: Route::WikiDetail {
-                                            npub: page_npub,
-                                            identifier: page_identifier,
+                                        key: "{r.event_id}",
+                                        to: Route::WikiSlug {
+                                            slug: r.to.clone(),
+                                            prefer: prefer.clone(),
                                         },
-                                        class: "block p-4 bg-card border border-border rounded-lg hover:border-primary/50 transition-colors",
-                                        div { class: "flex items-start gap-4",
-                                            if let Some(ref picture) = author_picture {
-                                                img {
-                                                    class: "w-10 h-10 rounded-full object-cover shrink-0",
-                                                    src: "{picture}",
-                                                    alt: "{author_name}",
-                                                }
-                                            } else {
-                                                div { class: "w-10 h-10 rounded-full bg-gradient-to-br from-primary/50 to-accent/50 flex items-center justify-center text-sm font-medium text-primary-foreground shrink-0",
-                                                    "{author_name.chars().next().unwrap_or('?').to_uppercase()}"
-                                                }
-                                            }
-                                            div { class: "flex-1 min-w-0",
-                                                h3 { class: "font-semibold text-lg text-foreground",
-                                                    "{page.article.title}"
-                                                }
-                                                if let Some(ref summary) = page.article.summary {
-                                                    p { class: "text-sm text-muted-foreground mt-1 line-clamp-2",
-                                                        "{summary}"
-                                                    }
-                                                }
-                                                div { class: "flex items-center gap-2 mt-2 text-sm text-muted-foreground",
-                                                    span { "{author_name}" }
-                                                    span { "•" }
-                                                    span { "{time_ago}" }
-                                                }
-                                            }
-                                        }
+                                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition",
+                                        span { "{r.to}" }
+                                        ArrowRightLineIcon { class: "w-4 h-4".to_string() }
                                     }
                                 }
                             }
                         }
+                        if is_authenticated {
+                            div { class: "text-center pt-2",
+                                Link {
+                                    to: Route::WikiNew {
+                                        edit: None,
+                                        fork: None,
+                                        topic: Some(if normalized.is_empty() { topic.clone() } else { normalized.clone() }),
+                                    },
+                                    class: "text-sm text-primary hover:underline",
+                                    "Or create a dedicated \"{topic}\" page instead"
+                                }
+                            }
+                        }
                     }
-                },
-                _ => rsx! {},
+                } else {
+                    div { class: "flex flex-col items-center justify-center py-16 text-center space-y-4",
+                        div { class: "nb-orb-surface w-14 h-14 rounded-2xl flex items-center justify-center text-primary",
+                            BookOpenIcon { class: "w-7 h-7".to_string() }
+                        }
+                        div { class: "space-y-1 max-w-md",
+                            h2 { class: "text-lg font-semibold text-foreground",
+                                "No Article Yet for \"{topic}\""
+                            }
+                            p { class: "text-sm text-muted-foreground",
+                                "Be the first author to write a NIP-54 wiki entry on this topic."
+                            }
+                        }
+                        if is_authenticated {
+                            Link {
+                                class: "inline-flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-full text-sm font-medium hover:bg-primary/90 transition",
+                                to: Route::WikiNew {
+                                    edit: None,
+                                    fork: None,
+                                    topic: Some(if normalized.is_empty() { topic.clone() } else { normalized }),
+                                },
+                                PenSquareIcon { class: "w-4 h-4".to_string() }
+                                "Create \"{topic}\""
+                            }
+                        }
+                    }
+                }
             }
         }
     }

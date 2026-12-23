@@ -1,50 +1,60 @@
 //! Hardcoded registry of protocol specifications supported by nostr.blue.
 //!
-//! This is the single source of truth for the "Our NIPs" tab on the `/nips`
-//! page. Each entry maps to a route at `/nips/<route_id>` rendered by
-//! `nip_detail.rs`.
+//! This is the single source of truth for the "Our Specs" tab on the `/nips`
+//! page. Each entry maps to a route at `/nips/<route_id>` (or `/<naddr>` for
+//! live `kind 30817` community specs) rendered by `nip_detail.rs`.
 //!
-//! To add rich per-spec implementation notes for a spec:
-//!   1. Create `assets/docs/nips/<file>.md` (e.g. `assets/docs/nips/nip_01.md`).
-//!   2. Flip the matching entry's `notes_file` field from `None` to
-//!      `Some("nip_01.md")`.
-//!
-//! Markdown bodies are bundled as external Dioxus assets in the root app
-//! (`src/utils/nips_registry/registry.rs`) and fetched lazily on demand.
+//! Markdown/AsciiDoc bodies live in `assets/docs/nips/` and are bundled as
+//! external Dioxus assets in `src/utils/nips_registry/registry.rs`, fetched
+//! lazily on demand so documentation stays out of the compiled WASM binary.
 
-/// The kind of protocol specification.
+/// The family of protocol specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecType {
+    /// Official Nostr Implementation Possibilities (`nostr-protocol/nips` + external drafts).
     Nip,
+    /// Nostr Blue Improvement Possibilities — open specs/extensions pioneered by `nostr.blue`.
+    Nbip,
+    /// External community-authored specs implemented by `nostr.blue`.
+    Community,
+    /// Cashu NUTs (`cashubtc/nuts`).
     Nut,
+    /// Blossom BUDs (`hzrd149/blossom`).
     Bud,
+    /// Nostr Knowledge Base Implementation Possibilities (Silberengel / GitCitadel).
     Nkbip,
-    Market,
+    /// Damus Improvement Proposals (`damus-io/dips`).
     Dip,
+    /// Open Markets NIP-99 Marketplace Specification (`GammaMarkets/market-spec`).
+    Market,
 }
 
 impl SpecType {
-    /// Lowercase prefix used in route IDs and card badges (e.g. `"nip"`, `"nut"`).
+    /// Lowercase prefix used in route IDs (e.g. `"nip"`, `"nbip"`, `"community"`, `"nut"`).
     pub const fn prefix(self) -> &'static str {
         match self {
             SpecType::Nip => "nip",
+            SpecType::Nbip => "nbip",
+            SpecType::Community => "community",
             SpecType::Nut => "nut",
             SpecType::Bud => "bud",
             SpecType::Nkbip => "nkbip",
-            SpecType::Market => "market",
             SpecType::Dip => "dip",
+            SpecType::Market => "market",
         }
     }
 
-    /// Human-readable label shown in filter chips and card badges.
+    /// Human-readable singular label shown in card badges.
     pub const fn label(self) -> &'static str {
         match self {
             SpecType::Nip => "NIP",
+            SpecType::Nbip => "NBIP",
+            SpecType::Community => "Community",
             SpecType::Nut => "NUT",
             SpecType::Bud => "BUD",
             SpecType::Nkbip => "NKBIP",
-            SpecType::Market => "Market Spec",
             SpecType::Dip => "DIP",
+            SpecType::Market => "Market Spec",
         }
     }
 
@@ -52,11 +62,13 @@ impl SpecType {
     pub const fn label_plural(self) -> &'static str {
         match self {
             SpecType::Nip => "NIPs",
+            SpecType::Nbip => "NBIPs",
+            SpecType::Community => "Community",
             SpecType::Nut => "NUTs",
             SpecType::Bud => "BUDs",
             SpecType::Nkbip => "NKBIPs",
-            SpecType::Market => "Market",
             SpecType::Dip => "DIPs",
+            SpecType::Market => "Market",
         }
     }
 
@@ -64,48 +76,185 @@ impl SpecType {
     pub fn from_prefix(prefix: &str) -> Option<Self> {
         match prefix {
             "nip" => Some(SpecType::Nip),
+            "nbip" => Some(SpecType::Nbip),
+            "community" => Some(SpecType::Community),
             "nut" => Some(SpecType::Nut),
             "bud" => Some(SpecType::Bud),
             "nkbip" => Some(SpecType::Nkbip),
-            "market" => Some(SpecType::Market),
             "dip" => Some(SpecType::Dip),
+            "market" => Some(SpecType::Market),
             _ => None,
         }
     }
 }
 
-/// One supported specification entry.
+/// Lifecycle / upstream recommendation status for a supported specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecStatus {
+    /// Active standard specification.
+    Active,
+    /// Marked `unrecommended` upstream; supported for ecosystem compatibility.
+    Unrecommended {
+        /// Optional in-app route ID of the modern replacement (e.g. `"nip-17"`).
+        replacement_route: Option<&'static str>,
+        /// Short human-readable note explaining the replacement or compatibility role.
+        note: &'static str,
+    },
+    /// External draft proposal not merged into `nostr-protocol/nips`.
+    DraftExternal {
+        /// Short provenance note surfaced on the spec detail page.
+        note: &'static str,
+    },
+}
+
+/// Canonical entry in the 8-spec NKBIP reference catalog.
 ///
-/// `notes_file` names an optional markdown file under `assets/docs/nips/`
-/// loaded lazily when opening the spec detail page. `None` means the detail
-/// page falls back to a stub with the upstream link.
-///
-/// `naddr` optionally marks an entry whose content lives in a Nostr addressable
-/// event (a "custom NIP" promoted to the supported grid). When set, `route_id`
-/// returns the naddr so the detail page fetches live content from relays instead
-/// of loading `notes_file`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SupportedSpec {
-    pub spec_type: SpecType,
-    /// Spec number without prefix (e.g. `"01"`, `"C7"`). Empty for Market.
+/// Includes both the 6 NKBIPs supported in `nostr.blue` (`01`, `02`, `03`, `04`,
+/// `06`, `08`) and the 2 reference-only specs (`05` JWT, `07` Blossom Piece
+/// Indexes) so cross-links and callouts resolve cleanly to their live Nostr
+/// events without promoting unsupported specs into `SUPPORTED_SPECS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NkbipCatalogEntry {
     pub number: &'static str,
     pub title: &'static str,
-    /// Optional related kind numbers (mostly NKBIPs).
+    /// Kind of the spec event itself (`30817` NIPs on Nostr or `30818` NIP-54 Wiki).
+    pub spec_kind: u16,
+    /// Event kinds or tag/macro conventions defined by this spec.
+    pub defines: &'static str,
+    /// Verified big-endian NIP-19 `naddr` with primary relay hints (authored by Silberengel).
+    pub naddr: &'static str,
+    /// Live web mirror (`nostrhub.io/<naddr>` for 30817; `wikistr.imwald.eu/nkbip-XX` for 30818).
+    pub web_mirror: &'static str,
+    /// Whether this spec is implemented in `nostr.blue` and listed in `SUPPORTED_SPECS`.
+    pub supported: bool,
+}
+
+/// Authoritative pubkey (hex) of Silberengel, maintainer of the NKBIP series.
+pub const NKBIP_MAINTAINER_PUBKEY: &str =
+    "fd208ee8c8f283780a9552896e4823cc9dc6bfd442063889577106940fd927c1";
+
+/// Complete 8-entry NKBIP reference catalog (`nkbip-01` .. `nkbip-08`).
+pub const NKBIP_CATALOG: &[NkbipCatalogEntry] = &[
+    NkbipCatalogEntry {
+        number: "01",
+        title: "Curated Publications",
+        spec_kind: 30817,
+        defines: "30040, 30041",
+        naddr: "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqcs64z8m4",
+        web_mirror: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqcs64z8m4",
+        supported: true,
+    },
+    NkbipCatalogEntry {
+        number: "02",
+        title: "Vector Embeddings",
+        spec_kind: 30818,
+        defines: "1987",
+        naddr: "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqeq59xef0",
+        web_mirror: "https://wikistr.imwald.eu/nkbip-02",
+        supported: true,
+    },
+    NkbipCatalogEntry {
+        number: "03",
+        title: "Citations",
+        spec_kind: 30817,
+        defines: "30, 31, 32, 33",
+        naddr: "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqes4gdasn",
+        web_mirror: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqes4gdasn",
+        supported: true,
+    },
+    NkbipCatalogEntry {
+        number: "04",
+        title: "Directories (Public/Private)",
+        spec_kind: 30817,
+        defines: "30045",
+        naddr: "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxq6q385zc2",
+        web_mirror: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxq6q385zc2",
+        supported: true,
+    },
+    NkbipCatalogEntry {
+        number: "05",
+        title: "JSON Web Token",
+        spec_kind: 30818,
+        defines: "13004",
+        naddr: "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqyg8wumn8ghj7mn0wd68ytnhd9hx2qfrwaehxw309akk2unrw4e8jttjv4kxz7fwd9khwctvvshx2af0wfjkccteqqyxu6mzd9cz6vp48ngxle",
+        web_mirror: "https://wikistr.imwald.eu/nkbip-05",
+        supported: false,
+    },
+    NkbipCatalogEntry {
+        number: "06",
+        title: "Nostr MIME Types",
+        spec_kind: 30818,
+        defines: "m, M tags",
+        naddr: "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqmq2kcylr",
+        web_mirror: "https://wikistr.imwald.eu/nkbip-06",
+        supported: true,
+    },
+    NkbipCatalogEntry {
+        number: "07",
+        title: "Hierarchical Blossom Piece Indexes",
+        spec_kind: 30817,
+        defines: "32176",
+        naddr: "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqmstmnqxl",
+        web_mirror: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqmstmnqxl",
+        supported: false,
+    },
+    NkbipCatalogEntry {
+        number: "08",
+        title: "Book Wikilinks",
+        spec_kind: 30818,
+        defines: "book:: macro",
+        naddr: "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqyg8wumn8ghj7mn0wd68ytnhd9hx2qqgde4ky6ts95crsqvteze",
+        web_mirror: "https://wikistr.imwald.eu/nkbip-08",
+        supported: true,
+    },
+];
+
+/// Look up an entry in the 8-spec NKBIP catalog by number (e.g. `"05"`, `"07"`).
+pub fn find_nkbip_catalog(number: &str) -> Option<&'static NkbipCatalogEntry> {
+    NKBIP_CATALOG
+        .iter()
+        .find(|entry| entry.number.eq_ignore_ascii_case(number))
+}
+
+/// One supported specification entry.
+///
+/// `notes_file` names a local snapshot under `assets/docs/nips/` loaded lazily
+/// when opening the spec detail page (or used as offline fallback for live
+/// `naddr`-backed community specs).
+///
+/// `naddr` marks an external community spec whose primary text lives in a Nostr
+/// addressable `kind 30817` event: `route_id()` returns the `naddr` so the
+/// detail page fetches live content from relays first and falls back to
+/// `notes_file` if relays are unavailable.
+///
+/// `event` records the live Nostr addressable event (`kind 30817` or `30818`)
+/// for specs that render instantaneously from their bundled snapshot (NKBIPs
+/// and published NBIPs) while exposing "Open Live Event" / "Check Relays for
+/// Updates" actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupportedSpec {
+    pub spec_type: SpecType,
+    /// Spec number or slug without prefix (e.g. `"01"`, `"C0"`, `"radio"`). Empty for Market.
+    pub number: &'static str,
+    pub title: &'static str,
+    /// Related Nostr event kind numbers or tag/macro summary (searchable on `/nips`).
     pub kinds: Option<&'static str>,
-    /// Canonical upstream URL for the spec.
+    /// Upstream URL or repo base prefix; resolve via `canonical_upstream_url()`.
     pub upstream_url: &'static str,
-    /// Optional filename under `assets/docs/nips/` (e.g. `"nip_01.md"`).
+    /// Filename under `assets/docs/nips/` (e.g. `"nip_01.md"`).
     pub notes_file: Option<&'static str>,
-    /// Optional naddr of a relay-hosted custom NIP promoted to the supported grid.
-    /// When `Some`, the detail page renders live relay content instead of `notes`.
+    /// Optional `naddr` of a relay-hosted community spec promoted to the supported grid.
     pub naddr: Option<&'static str>,
-    /// Address of the addressable event that holds the spec's current text.
-    /// Reference data; nothing fetches it at runtime.
+    /// Optional live Nostr `naddr` (`30817` / `30818`) for bundled specs (NKBIPs, NBIPs).
     pub event: Option<&'static str>,
+    /// Lifecycle / upstream recommendation status (`Active`, `Unrecommended`, `DraftExternal`).
+    pub status: SpecStatus,
+    /// Optional concise `nostr.blue`-specific implementation notes rendered above the spec body.
+    pub impl_notes: Option<&'static str>,
 }
 
 impl SupportedSpec {
-    /// The route ID used in `Route::NipDetail { nip_id }`.
+    /// The route ID used in `Route::NipDetail { nip_id }` (or `Route::AddressViewer` when `naddr.is_some()`).
     pub fn route_id(&self) -> String {
         if let Some(naddr) = self.naddr {
             return naddr.to_string();
@@ -116,34 +265,93 @@ impl SupportedSpec {
         }
     }
 
-    /// Badge text shown on a card (e.g. `"NIP-01"`, `"Market Spec"`).
+    /// Badge text shown on cards and detail headers (e.g. `"NIP-01"`, `"NBIP-01"`, `"Community"`, `"Market Spec"`).
     pub fn badge(&self) -> String {
         match self.spec_type {
             SpecType::Market => "Market Spec".to_string(),
+            SpecType::Community => "Community".to_string(),
             _ => format!("{}-{}", self.spec_type.label(), self.number),
         }
     }
+
+    /// Resolve the canonical upstream URL for this specific spec file (never a bare directory prefix).
+    pub fn canonical_upstream_url(&self) -> Option<String> {
+        if !self.upstream_url.is_empty() {
+            if self.upstream_url == NIP_URL_BASE
+                || self.upstream_url == NUT_URL_BASE
+                || self.upstream_url == BUD_URL_BASE
+                || self.upstream_url == DIP_URL_BASE
+                || self.upstream_url == NBIP_URL_BASE
+            {
+                return Some(upstream_url_for(self.spec_type, self.number));
+            }
+            return Some(self.upstream_url.to_string());
+        }
+        if let Some(naddr) = self.naddr {
+            return Some(format!("https://nostrhub.io/{naddr}"));
+        }
+        None
+    }
+
+    /// Whether this spec has an associated live Nostr event (`naddr` or `event`).
+    pub const fn live_naddr(&self) -> Option<&'static str> {
+        if let Some(n) = self.naddr {
+            Some(n)
+        } else {
+            self.event
+        }
+    }
+
+    /// Whether this spec is marked upstream-unrecommended.
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self.status, SpecStatus::Unrecommended { .. })
+    }
+
+    /// Whether this spec is an external unmerged draft.
+    pub const fn is_draft(&self) -> bool {
+        matches!(self.status, SpecStatus::DraftExternal { .. })
+    }
 }
 
-const NIP_URL_BASE: &str = "https://github.com/nostr-protocol/nips/blob/master/";
-const NUT_URL_BASE: &str = "https://github.com/cashubtc/nuts/blob/main/";
-const BUD_URL_BASE: &str = "https://github.com/hzrd149/blossom/blob/master/buds/";
-const DIP_URL_BASE: &str = "https://github.com/damus-io/dips/blob/master/";
+pub const NIP_URL_BASE: &str = "https://github.com/nostr-protocol/nips/blob/master/";
+pub const NUT_URL_BASE: &str = "https://github.com/cashubtc/nuts/blob/main/";
+pub const BUD_URL_BASE: &str = "https://github.com/hzrd149/blossom/blob/master/buds/";
+pub const DIP_URL_BASE: &str = "https://github.com/damus-io/dips/blob/master/";
+pub const NBIP_URL_BASE: &str =
+    "https://github.com/patrickulrich/nostr.blue/blob/main/assets/docs/nips/";
+pub const MARKET_SPEC_REPO_BASE: &str =
+    "https://github.com/GammaMarkets/market-spec/blob/main/";
+pub const MARKET_SPEC_FILE_URL: &str =
+    "https://github.com/GammaMarkets/market-spec/blob/main/spec.md";
 
-const fn nip_entry(num: &'static str, title: &'static str, notes_file: Option<&'static str>) -> SupportedSpec {
+const PINBOARDS_LIVE_NADDR: &str = "naddr1qqyhq6twvfhkzunywvpzqr6k8l3vlhccpjcsgkrtjkrnx7dqc87ul0psr2qvsf2lx0g47quaqvzqqqrcvy6s9gd8";
+
+const fn nip_entry(
+    num: &'static str,
+    title: &'static str,
+    kinds: Option<&'static str>,
+    notes_file: Option<&'static str>,
+) -> SupportedSpec {
     SupportedSpec {
         spec_type: SpecType::Nip,
         number: num,
         title,
-        kinds: None,
+        kinds,
         upstream_url: NIP_URL_BASE,
         notes_file,
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: None,
     }
 }
 
-const fn nut_entry(num: &'static str, title: &'static str, notes_file: Option<&'static str>) -> SupportedSpec {
+const fn nut_entry(
+    num: &'static str,
+    title: &'static str,
+    notes_file: Option<&'static str>,
+    impl_notes: Option<&'static str>,
+) -> SupportedSpec {
     SupportedSpec {
         spec_type: SpecType::Nut,
         number: num,
@@ -153,128 +361,443 @@ const fn nut_entry(num: &'static str, title: &'static str, notes_file: Option<&'
         notes_file,
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes,
     }
 }
 
-const fn bud_entry(num: &'static str, title: &'static str, notes_file: Option<&'static str>) -> SupportedSpec {
+const fn bud_entry(
+    num: &'static str,
+    title: &'static str,
+    kinds: Option<&'static str>,
+    notes_file: Option<&'static str>,
+) -> SupportedSpec {
     SupportedSpec {
         spec_type: SpecType::Bud,
         number: num,
         title,
-        kinds: None,
+        kinds,
         upstream_url: BUD_URL_BASE,
         notes_file,
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: None,
     }
 }
 
-const fn dip_entry(num: &'static str, title: &'static str, notes_file: Option<&'static str>) -> SupportedSpec {
+const fn dip_entry(
+    num: &'static str,
+    title: &'static str,
+    kinds: Option<&'static str>,
+    notes_file: Option<&'static str>,
+) -> SupportedSpec {
     SupportedSpec {
         spec_type: SpecType::Dip,
         number: num,
         title,
-        kinds: None,
+        kinds,
         upstream_url: DIP_URL_BASE,
         notes_file,
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: None,
     }
 }
 
-/// All protocol specifications supported by nostr.blue.
+/// All protocol specifications supported by `nostr.blue`.
 ///
-/// Seeded from the README support tables. This is the source of truth —
-/// update this list (and the README tables) when support changes.
+/// Single source of truth for `/nips` ("Our Specs") and cross-spec link
+/// resolution (`spec_links.rs`). Keep `README.md` support tables in sync.
 pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
-    // --- NIPs ---
-    nip_entry("01", "Basic protocol", Some("nip_01.md")),
-    nip_entry("02", "Follow List", Some("nip_02.md")),
-    nip_entry("04", "Encrypted DM (legacy)", Some("nip_04.md")),
-    nip_entry("05", "DNS Identifiers", Some("nip_05.md")),
-    nip_entry("06", "Key derivation from mnemonic", Some("nip_06.md")),
-    nip_entry("07", "Browser extension signing", Some("nip_07.md")),
-    nip_entry("09", "Event Deletion", Some("nip_09.md")),
-    nip_entry("10", "Text Notes and Threads", Some("nip_10.md")),
-    nip_entry("11", "Relay Information Document", Some("nip_11.md")),
-    nip_entry("13", "Proof of Work", None),
-    nip_entry("14", "Subject tag", None),
-    nip_entry("17", "Private Direct Messages", Some("nip_17.md")),
-    nip_entry("18", "Reposts", Some("nip_18.md")),
-    nip_entry("19", "bech32 identifiers", Some("nip_19.md")),
-    nip_entry("21", "nostr: URI scheme", Some("nip_21.md")),
-    nip_entry("22", "Comments", Some("nip_22.md")),
-    nip_entry("23", "Long-form Content", Some("nip_23.md")),
-    nip_entry("24", "Extra metadata fields", Some("nip_24.md")),
-    nip_entry("25", "Reactions", Some("nip_25.md")),
-    nip_entry("27", "Text Note References", Some("nip_27.md")),
-    nip_entry("28", "Public Chat", Some("nip_28.md")),
-    nip_entry("29", "Relay-based Groups", Some("nip_29.md")),
-    nip_entry("30", "Custom Emoji", Some("nip_30.md")),
-    nip_entry("32", "Labeling", Some("nip_32.md")),
-    nip_entry("34", "Git stuff", Some("nip_34.md")),
-    nip_entry("36", "Sensitive Content", Some("nip_36.md")),
-    nip_entry("37", "Draft Events", Some("nip_37.md")),
-    nip_entry("38", "User Statuses", Some("nip_38.md")),
-    nip_entry("39", "External Identities", Some("nip_39.md")),
-    nip_entry("40", "Expiration Timestamp", Some("nip_40.md")),
-    nip_entry("41", "Editable Short Notes", None),
-    nip_entry("42", "Client Auth to Relays", Some("nip_42.md")),
-    nip_entry("44", "Encrypted Payloads", Some("nip_44.md")),
-    nip_entry("45", "Counting results", Some("nip_45.md")),
-    nip_entry("46", "Remote Signing", Some("nip_46.md")),
-    nip_entry("47", "Wallet Connect", Some("nip_47.md")),
-    nip_entry("48", "Proxy Tags", Some("nip_48.md")),
-    nip_entry("49", "Private Key Encryption", Some("nip_49.md")),
-    nip_entry("50", "Search Capability", Some("nip_50.md")),
-    nip_entry("51", "Lists", Some("nip_51.md")),
-    nip_entry("52", "Calendar Events", Some("nip_52.md")),
-    nip_entry("53", "Live Activities", Some("nip_53.md")),
-    nip_entry("54", "Wiki", Some("nip_54.md")),
-    nip_entry("55", "Android Signer Application", Some("nip_55.md")),
-    nip_entry("56", "Reporting", Some("nip_56.md")),
-    nip_entry("57", "Lightning Zaps", Some("nip_57.md")),
-    nip_entry("58", "Badges", Some("nip_58.md")),
-    nip_entry("59", "Gift Wrap", Some("nip_59.md")),
-    nip_entry("60", "Cashu Wallet", Some("nip_60.md")),
-    nip_entry("61", "Nutzaps", Some("nip_61.md")),
-    nip_entry("62", "Request to Vanish", Some("nip_62.md")),
-    nip_entry("64", "Chess (PGN)", Some("nip_64.md")),
-    nip_entry("65", "Relay List Metadata", Some("nip_65.md")),
-    nip_entry("66", "Relay Discovery", Some("nip_66.md")),
-    nip_entry("68", "Picture-first feeds", Some("nip_68.md")),
-    nip_entry("69", "P2P Order events", Some("nip_69.md")),
-    nip_entry("70", "Protected Events", Some("nip_70.md")),
-    nip_entry("71", "Video Events", Some("nip_71.md")),
-    nip_entry("72", "Moderated Communities", Some("nip_72.md")),
-    nip_entry("73", "External Content IDs", Some("nip_73.md")),
-    nip_entry("75", "Zap Goals", Some("nip_75.md")),
-    nip_entry("77", "Negentropy Syncing", Some("nip_77.md")),
-    nip_entry("78", "App-specific data", Some("nip_78.md")),
-    nip_entry("84", "Highlights", Some("nip_84.md")),
+    // --- Official NIPs (and external drafts) ---
+    nip_entry("01", "Basic protocol", Some("0, 1"), Some("nip_01.md")),
+    nip_entry("02", "Follow List", Some("3"), Some("nip_02.md")),
     SupportedSpec {
         spec_type: SpecType::Nip,
-        number: "85",
-        title: "Trusted Assertions",
-        kinds: Some("10040, 30382"),
+        number: "03",
+        title: "OpenTimestamps Attestations for Events",
+        kinds: Some("1040"),
         upstream_url: NIP_URL_BASE,
-        notes_file: None,
+        notes_file: Some("nip_03.md"),
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Pure-Rust OpenTimestamps calendar submission, binary .ots proof parsing, upgrade polling, and kind 1040 timestamp event publication & verification in /attestations.",
+        ),
     },
-    nip_entry("87", "Mint Discoverability", Some("nip_87.md")),
-    nip_entry("88", "Polls", Some("nip_88.md")),
-    nip_entry("89", "App Handlers", Some("nip_89.md")),
-    nip_entry("90", "Data Vending Machines", Some("nip_90.md")),
-    nip_entry("92", "Media Attachments", Some("nip_92.md")),
-    nip_entry("94", "File Metadata", Some("nip_94.md")),
-    nip_entry("96", "HTTP File Storage", Some("nip_96.md")),
-    nip_entry("98", "HTTP Auth", Some("nip_98.md")),
-    nip_entry("99", "Classified Listings", Some("nip_99.md")),
-    // NIP-101e Fitness Workouts (draft): kind-1301 workout records in the
-    // two observed wire forms (verb-tag activity form, template-coordinate
-    // strength form), plus kind-33401 exercise templates (rendered via
-    // coordinate references). The embedded notes are the spec reference.
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "04",
+        title: "Encrypted DM (legacy)",
+        kinds: Some("4"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_04.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: Some("nip-17"),
+            note: "Legacy encrypted DMs; superseded by NIP-17 Gift-Wrapped Direct Messages.",
+        },
+        impl_notes: Some(
+            "nostr.blue reads legacy NIP-04 DMs for backward compatibility and migrates new direct messages to NIP-17 (NIP-44 + NIP-59 gift wrap).",
+        ),
+    },
+    nip_entry("05", "DNS Identifiers", None, Some("nip_05.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "06",
+        title: "Key derivation from mnemonic",
+        kinds: None,
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_06.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: None,
+            note: "Marked unrecommended upstream for general key derivation; supported for BIP-39 mnemonic import and unified wallet recovery.",
+        },
+        impl_notes: None,
+    },
+    nip_entry("07", "Browser extension signing", None, Some("nip_07.md")),
+    nip_entry("09", "Event Deletion", Some("5"), Some("nip_09.md")),
+    nip_entry("10", "Text Notes and Threads", Some("1"), Some("nip_10.md")),
+    nip_entry("11", "Relay Information Document", None, Some("nip_11.md")),
+    nip_entry("13", "Proof of Work", None, Some("nip_13.md")),
+    nip_entry("14", "Subject tag", Some("1"), Some("nip_14.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "15",
+        title: "Nostr Marketplace",
+        kinds: Some("30017, 30018, 30019, 30020, 1021, 1022"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_15.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: Some("nip-99"),
+            note: "Legacy marketplace protocol; nostr.blue renders NIP-15 stalls, products, and auctions read-only and uses NIP-99 / Open Markets for authoring.",
+        },
+        impl_notes: Some(
+            "Read-only rendering and browsing of legacy stalls (30017), products (30018), curated marketplaces (30019), and auctions (30020 / 1021 / 1022) on /marketplace/legacy and inline embeds, with direct \"Message Seller\" (NIP-17 DM) support. New listings use NIP-99 & Market Spec.",
+        ),
+    },
+    nip_entry("17", "Private Direct Messages", Some("14, 15, 10050"), Some("nip_17.md")),
+    nip_entry("18", "Reposts", Some("6, 16"), Some("nip_18.md")),
+    nip_entry("19", "bech32 identifiers", None, Some("nip_19.md")),
+    nip_entry("21", "nostr: URI scheme", None, Some("nip_21.md")),
+    nip_entry("22", "Comments", Some("1111"), Some("nip_22.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "23",
+        title: "Long-form Content",
+        kinds: Some("30023, 30024"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_23.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /articles with typography controls, scroll-spy ToC, NIP-84 highlights, and NIP-22 comments. Also carries Community Recipes (#nostrcooking / #zapcooking — see Community: Recipes).",
+        ),
+    },
+    nip_entry("24", "Extra metadata fields", Some("0"), Some("nip_24.md")),
+    nip_entry("25", "Reactions", Some("7, 17"), Some("nip_25.md")),
+    nip_entry("27", "Text Note References", None, Some("nip_27.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "28",
+        title: "Public Chat",
+        kinds: Some("40, 41, 42, 43, 44"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_28.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: Some("nip-29"),
+            note: "Legacy unmoderated public chat channels; superseded by NIP-29 Relay-based Groups for moderated rooms.",
+        },
+        impl_notes: None,
+    },
+    nip_entry(
+        "29",
+        "Relay-based Groups",
+        Some("9, 10, 11, 12, 9000-9022, 39000-39003"),
+        Some("nip_29.md"),
+    ),
+    nip_entry("30", "Custom Emoji", Some("30030"), Some("nip_30.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "31",
+        title: "Dealing with unknown event kinds",
+        kinds: Some("alt tag"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_31.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: None,
+            note: "Marked unrecommended upstream, yet broadly emitted across clients so generic Nostr readers display a clear fallback summary for specialized kinds.",
+        },
+        impl_notes: Some(
+            "nostr.blue emits concise NIP-31 alt tags across specialized event kinds (stories, edits, publications, directories, calendar extensions, encrypted preference blobs, and commerce events).",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "32",
+        title: "Labeling",
+        kinds: Some("1985"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_32.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Used for Ephemeral Stories discovery (dual-namespace #L tags for cross-client interoperability) and booklist / content classification without unsolicited feed filtering.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "34",
+        title: "Git stuff",
+        kinds: Some("30617, 30618, 1617, 1618, 1619, 1621, 1622, 1630-1633, 10317"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_34.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Code Hosting (/code) implements full NIP-34 repos, patches, PRs, issues, and states alongside community extensions: kind 52 SSH keys, kind 9806 bounties, nostr.git.review labels (plus legacy 9805/9807), and NIP-82 software releases (30063/3063).",
+        ),
+    },
+    nip_entry("36", "Sensitive Content", None, Some("nip_36.md")),
+    nip_entry("37", "Draft Events", Some("31234, 10013"), Some("nip_37.md")),
+    nip_entry("38", "User Statuses", Some("30315"), Some("nip_38.md")),
+    nip_entry("39", "External Identities", Some("0"), Some("nip_39.md")),
+    nip_entry("40", "Expiration Timestamp", None, Some("nip_40.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "41",
+        title: "Editable Short Notes",
+        kinds: Some("1010"),
+        upstream_url: "https://github.com/vitorpamplona/nips/blob/09da0dd779db90f41a557f199cc483be6f4916c5/41.md",
+        notes_file: Some("nip_41.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::DraftExternal {
+            note: "External draft proposal (not yet merged into nostr-protocol/nips).",
+        },
+        impl_notes: Some(
+            "Publishes kind 1010 replacement bodies signed by the original note author with NIP-31 alt tag, optional summary, extracted mentions/custom emojis, and relay hint.",
+        ),
+    },
+    nip_entry("42", "Client Auth to Relays", Some("22242"), Some("nip_42.md")),
+    nip_entry("44", "Encrypted Payloads", None, Some("nip_44.md")),
+    nip_entry("45", "Counting results", None, Some("nip_45.md")),
+    nip_entry("46", "Remote Signing", Some("24133"), Some("nip_46.md")),
+    nip_entry("47", "Wallet Connect", Some("13194, 23194, 23195, 23196, 23197"), Some("nip_47.md")),
+    nip_entry("48", "Proxy Tags", None, Some("nip_48.md")),
+    nip_entry("49", "Private Key Encryption", None, Some("nip_49.md")),
+    nip_entry("50", "Search Capability", None, Some("nip_50.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "51",
+        title: "Lists",
+        kinds: Some("10000-10030, 30000-30030, 39089"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_51.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Supports standard NIP-51 lists, Starter Packs (39089), Close Friends follow sets (30000 d=\"close-friends\"), and specialized community relay list kinds (10086 indexer, 10087 proxy, 10088 broadcast, 10089 trusted).",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "52",
+        title: "Calendar Events",
+        kinds: Some("31922, 31923, 31924, 31925"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_52.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "nostr.blue extends NIP-52 with availability templates (31926), availability blocks (31927), structured venue/cancellation/RSVP-limit tags, and Marmot MLS encrypted group calendars — documented in NBIP-02 (/nips/nbip-02).",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "53",
+        title: "Live Activities",
+        kinds: Some("30311, 30312, 30313, 1311"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_53.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Supports live video streams (30311), live chat (1311), and Nests MoQ live audio rooms (30312 with status=live/planned + starts, 10112 server list, 4312 room admin events).",
+        ),
+    },
+    nip_entry("54", "Wiki", Some("30818, 30819, 818, 10101, 10102"), Some("nip_54.md")),
+    nip_entry("55", "Android Signer Application", None, Some("nip_55.md")),
+    nip_entry("56", "Reporting", Some("1984"), Some("nip_56.md")),
+    nip_entry("57", "Lightning Zaps", Some("9734, 9735"), Some("nip_57.md")),
+    nip_entry("58", "Badges", Some("30009, 8, 30008"), Some("nip_58.md")),
+    nip_entry("59", "Gift Wrap", Some("13, 1059"), Some("nip_59.md")),
+    nip_entry("60", "Cashu Wallet", Some("17375, 7375, 7376, 7374"), Some("nip_60.md")),
+    nip_entry("61", "Nutzaps", Some("10019, 9321"), Some("nip_61.md")),
+    nip_entry("62", "Request to Vanish", Some("62"), Some("nip_62.md")),
+    nip_entry("64", "Chess (PGN)", Some("64"), Some("nip_64.md")),
+    nip_entry("65", "Relay List Metadata", Some("10002"), Some("nip_65.md")),
+    nip_entry("66", "Relay Discovery", Some("30166, 10166"), Some("nip_66.md")),
+    nip_entry("68", "Picture-first feeds", Some("20"), Some("nip_68.md")),
+    nip_entry("69", "P2P Order events", Some("38383"), Some("nip_69.md")),
+    nip_entry("70", "Protected Events", None, Some("nip_70.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "71",
+        title: "Video Events",
+        kinds: Some("21, 22, 34235, 34236"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_71.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Supports horizontal/vertical video events, timed-text subtitle tracks (kind 39307), video curation sets (30005), and 24-hour expiring kind 22 stories.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "72",
+        title: "Moderated Communities",
+        kinds: Some("34550, 4550"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_72.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: Some("nip-29"),
+            note: "Legacy moderated communities; superseded by NIP-29 Relay-based Groups.",
+        },
+        impl_notes: None,
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "73",
+        title: "External Content IDs",
+        kinds: Some("i, k tags"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_73.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /topics, Podcasting 2.0 GUIDs & Favorites (10333), Pinboard external pins (NBIP-01), and Place/GeoJSON identifiers (37515 + normalized kind 31555 / legacy 38381 reviews).",
+        ),
+    },
+    nip_entry("75", "Zap Goals", Some("9041"), Some("nip_75.md")),
+    nip_entry("77", "Negentropy Syncing", None, Some("nip_77.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "78",
+        title: "App-specific data",
+        kinds: Some("30078"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_78.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "nostr.blue consolidates encrypted cross-device settings into versioned NIP-44 kind 30078 envelopes (d=\"nostr.blue/prefs\", \"nostr.blue/p2p\") with lean-build carry-forward preservation — documented in NBIP-03 (/nips/nbip-03) and NBIP-04 (/nips/nbip-04).",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "7D",
+        title: "Threads",
+        kinds: Some("11, 1111"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_7D.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Full bidirectional interoperability in /topics: reads and publishes kind 11 threaded topic posts alongside NIP-22 kind 1111 replies, chronological >>short_id quote chains, bump ordering, and optional ephemeral NIP-13 Proof-of-Work identities.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "82",
+        title: "Software Application & Release Artifacts",
+        kinds: Some("32267, 30063, 3063"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_82.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Implemented in Code Hosting (/code) for publishing and browsing Release Artifact Sets (kind 30063) and Software Assets (kind 3063) linked to NIP-34 repositories.",
+        ),
+    },
+    nip_entry("84", "Highlights", Some("9802"), Some("nip_84.md")),
+    nip_entry("85", "Trusted Assertions", Some("10040, 30382, 30383, 30384, 30385"), Some("nip_85.md")),
+    nip_entry("87", "Mint Discoverability", Some("38000, 38172, 38173"), Some("nip_87.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "88",
+        title: "Polls",
+        kinds: Some("1068, 1018"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_88.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Supports standard NIP-88 polls (1068/1018) as well as reading legacy experimental Zap Polls (kind 6969).",
+        ),
+    },
+    nip_entry("89", "App Handlers", Some("31989, 31990"), Some("nip_89.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "90",
+        title: "Data Vending Machines",
+        kinds: Some("5000-5999, 6000-6999, 7000"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_90.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: None,
+            note: "Marked unrecommended upstream; supported in nostr.blue for interoperable DVM feeds and discovery jobs.",
+        },
+        impl_notes: None,
+    },
+    nip_entry("92", "Media Attachments", Some("imeta tag"), Some("nip_92.md")),
+    nip_entry("94", "File Metadata", Some("1063"), Some("nip_94.md")),
+    SupportedSpec {
+        spec_type: SpecType::Nip,
+        number: "96",
+        title: "HTTP File Storage",
+        kinds: Some("10096"),
+        upstream_url: NIP_URL_BASE,
+        notes_file: Some("nip_96.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: Some("bud-01"),
+            note: "Legacy HTTP file storage; superseded by Blossom (BUD-01 / NIP-B7).",
+        },
+        impl_notes: None,
+    },
+    nip_entry("98", "HTTP Auth", Some("27235"), Some("nip_98.md")),
+    nip_entry("99", "Classified Listings", Some("30402, 30403"), Some("nip_99.md")),
     SupportedSpec {
         spec_type: SpecType::Nip,
         number: "101e",
@@ -284,8 +807,14 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         notes_file: Some("nip_101e.md"),
         naddr: None,
         event: None,
+        status: SpecStatus::DraftExternal {
+            note: "External community draft for Nostr fitness workouts (not merged into nostr-protocol/nips).",
+        },
+        impl_notes: Some(
+            "Supports kind 1301 workout records in both observed wire forms (verb-tag activity form and template-coordinate strength form) plus kind 33401 exercise templates.",
+        ),
     },
-    nip_entry("A0", "Voice Messages", Some("nip_A0.md")),
+    nip_entry("A0", "Voice Messages", Some("1222, 1244"), Some("nip_A0.md")),
     SupportedSpec {
         spec_type: SpecType::Nip,
         number: "A3",
@@ -295,34 +824,32 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         notes_file: Some("nip_A3.md"),
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Canonicalizes common ticker aliases (btc, ln, eth, xmr, cashapp, etc.) on parse/publish, preserves unknown types via RFC-8905 payto:// URIs, surfaces profile pills and Zap Modal method chips, and respects Play Store external-payment-URI isolation (QR/copy only on Play builds).",
+        ),
     },
-    nip_entry("B0", "Web Bookmarks", Some("nip_B0.md")),
-    nip_entry("B7", "Blossom", Some("nip_B7.md")),
-    nip_entry("C0", "Code Snippets", Some("nip_C0.md")),
+    nip_entry("B0", "Web Bookmarks", Some("39701"), Some("nip_B0.md")),
+    nip_entry("B7", "Blossom", Some("10063, 24242"), Some("nip_B7.md")),
+    nip_entry("C0", "Code Snippets", Some("1337"), Some("nip_C0.md")),
     SupportedSpec {
         spec_type: SpecType::Nip,
         number: "EE",
         title: "E2EE MLS Protocol",
         kinds: Some("30443, 443, 444, 445, 10051"),
         upstream_url: NIP_URL_BASE,
-        notes_file: None,
+        notes_file: Some("nip_EE.md"),
         naddr: None,
         event: None,
+        status: SpecStatus::Unrecommended {
+            replacement_route: None,
+            note: "Marked unrecommended upstream (superseded by the Marmot Protocol at github.com/marmot-protocol/marmot).",
+        },
+        impl_notes: Some(
+            "Implemented via crates/marmot following the Marmot Protocol specification (https://github.com/marmot-protocol/marmot) for encrypted group chats and encrypted group calendars (NBIP-02).",
+        ),
     },
-    SupportedSpec {
-        spec_type: SpecType::Nip,
-        number: "5A",
-        title: "Static Websites (nsites)",
-        kinds: Some("15128, 35128"),
-        upstream_url: NIP_URL_BASE,
-        notes_file: Some("nip_5A.md"),
-        naddr: None,
-        event: None,
-    },
-    // NIP-F4 Podcasts. nostr.blue reads both the official NIP-F4 kinds and the
-    // legacy custom-NIP scheme ("podcast-episodes-and-trailers", kinds 30054 +
-    // 30078), which is superseded by NIP-F4. Subscriptions remain on NIP-51
-    // kind 30003 (d="podcast-subscriptions").
+    nip_entry("5A", "Static Websites (nsites)", Some("15128, 35128"), Some("nip_5A.md")),
     SupportedSpec {
         spec_type: SpecType::Nip,
         number: "F4",
@@ -332,147 +859,358 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         notes_file: Some("nip_F4.md"),
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Reads both official NIP-F4 regular episodes (kind 54) and legacy addressable episodes (kinds 30054 + 30078). Podcast subscriptions use NIP-51 kind 30003 (d=\"podcast-subscriptions\").",
+        ),
     },
-    // Custom NIP promoted to the supported grid: content is fetched live from
-    // the naddr event (kind 30067/39067 pinboard system), so no embedded notes.
     SupportedSpec {
         spec_type: SpecType::Nip,
-        number: "XX",
+        number: "OA",
+        title: "Owner-to-Agent Delegation",
+        kinds: Some("22242, 31871"),
+        upstream_url: "",
+        notes_file: Some("nip_OA.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::DraftExternal {
+            note: "External community draft for Nostr owner-to-agent delegation & NIP-42 AUTH proof tags (not merged into nostr-protocol/nips).",
+        },
+        impl_notes: Some(
+            "Supports creating, inspecting, and revoking Owner-to-Agent delegations in /attestations and automatically injecting delegation_owner / delegation_proof tags into NIP-42 kind 22242 relay AUTH events.",
+        ),
+    },
+    // --- NBIPs (Nostr Blue Improvement Possibilities) ---
+    SupportedSpec {
+        spec_type: SpecType::Nbip,
+        number: "01",
         title: "Pinboards",
         kinds: Some("30067, 39067"),
-        upstream_url: "",
-        notes_file: None,
-        naddr: Some(
-            "naddr1qqyhq6twvfhkzunywvpzqr6k8l3vlhccpjcsgkrtjkrnx7dqc87ul0psr2qvsf2lx0g47quaqvzqqqrcvy6s9gd8",
+        upstream_url: NBIP_URL_BASE,
+        notes_file: Some("nbip_01.md"),
+        naddr: None,
+        event: Some(PINBOARDS_LIVE_NADDR),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Dual-hosted (v1.1): bundled here and published natively as a kind 30817 event (d=\"pinboards\"). Powers /pinboards visual curation (collaborative boards, nested boards, playable mixtape boards, wishlists, Pin Inbox, quiet moodboards), /recipes Cookbooks, and /places Trip Boards.",
         ),
-        event: None,
     },
-    // The meta-spec for custom NIPs itself (kind 30817 "NIPs on Nostr").
-    // Defines the community-authored NIP format; content is fetched live.
     SupportedSpec {
-        spec_type: SpecType::Nip,
-        number: "YY",
+        spec_type: SpecType::Nbip,
+        number: "02",
+        title: "Calendar Extensions (Availability, Booking & Encrypted Group Calendars)",
+        kinds: Some("31926, 31927, 31922-31925"),
+        upstream_url: NBIP_URL_BASE,
+        notes_file: Some("nbip_02.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Backward-compatible extensions over NIP-52 powering /calendar availability scheduling, NIP-17 booking DMs, venue/RSVP-limit/cancellation metadata, and Marmot MLS private group calendars.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nbip,
+        number: "03",
+        title: "Unified Encrypted Client Preferences (NIP-78 Schema)",
+        kinds: Some("30078"),
+        upstream_url: NBIP_URL_BASE,
+        notes_file: Some("nbip_03.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Versioned NIP-44 self-encrypted envelopes (d=\"nostr.blue/prefs\", \"nostr.blue/p2p\", \"nostr.blue/p2p/trades-archive\") with lean-build carry-forward preservation and secret sanitization for local caches.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nbip,
+        number: "04",
+        title: "Stealth Private Lists, Companion Blobs & Private Outbox",
+        kinds: Some("10013, 30078, 30029, 10026"),
+        upstream_url: NBIP_URL_BASE,
+        notes_file: Some("nbip_04.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers stealth NIP-44 private lists under opaque kind 30078 d-tags, kind 10013 Private Outbox routing, encrypted Trip Scratchpad / Travel Passport / My Kitchen companion blobs, and subscribable mute sets (30029 / 10026).",
+        ),
+    },
+    // --- External Community Specs ---
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "nips-on-nostr",
         title: "NIPs on Nostr",
         kinds: Some("30817"),
         upstream_url: "",
-        notes_file: None,
+        notes_file: Some("community_nips_on_nostr.md"),
         naddr: Some(
             "naddr1qvzqqqrcvypzqprpljlvcnpnw3pejvkkhrc3y6wvmd7vjuad0fg2ud3dky66gaxaqqxku6tswvkk7m3ddehhxarjqk4nmy",
         ),
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Meta-specification for community-authored kind 30817 NIPs (including structured k-tag kind names and fork tags). Fetched live from relays with local offline fallback.",
+        ),
     },
-    // Attestations & Trusted Lists custom NIP (kinds 31871, 31872, 31873, 11871, 30392-30395).
     SupportedSpec {
-        spec_type: SpecType::Nip,
-        number: "AT",
-        title: "Attestations",
-        kinds: Some("31871, 31872, 31873, 11871, 30392"),
+        spec_type: SpecType::Community,
+        number: "attestations",
+        title: "Attestations & Trusted Lists",
+        kinds: Some("31871, 31872, 31873, 31874, 11871, 30392-30395"),
         upstream_url: "https://attestr.xyz/developers",
-        notes_file: None,
+        notes_file: Some("community_attestations.md"),
         naddr: Some(
             "naddr1qvzqqqrcvypzp384u7n44r8rdq74988lqcmggww998jjg0rtzfd6dpufrxy9djk8qyfhwumn8ghj7un9d3shjtnyv9ujuct89uqqcct5w3jhxarpw35k7mnnaawl4h",
         ),
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Supports kind 31871-31874 attestations/requests/recommendations, kind 11871 proficiency declarations, and distributed trusted lists (30392-30395), with awareness of NIP-03 kind 1040 OpenTimestamps anchors.",
+        ),
     },
-    // nostr.blue music specs (community NIPs defining the music kinds below).
     SupportedSpec {
-        spec_type: SpecType::Nip,
-        number: "ZZ",
+        spec_type: SpecType::Community,
+        number: "music-tracks",
         title: "Music Tracks",
         kinds: Some("36787"),
         upstream_url: "",
-        notes_file: None,
+        notes_file: Some("community_music_tracks.md"),
         naddr: Some(
             "naddr1qqxx6atnd93j6arjv93kkuczyqduwzspfzelx9k6x0lrez0j8cl8rtz0lxvqylk8z2ustnfy76jpzqcyqqq8scgyxv0z4",
         ),
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers Nostr-native music tracks in /music alongside RSS/Wavlake sources. Fetched live from relays with local offline fallback.",
+        ),
     },
     SupportedSpec {
-        spec_type: SpecType::Nip,
-        number: "WW",
+        spec_type: SpecType::Community,
+        number: "music-playlists",
         title: "Music Playlists",
         kinds: Some("34139"),
         upstream_url: "",
-        notes_file: None,
+        notes_file: Some("community_music_playlists.md"),
         naddr: Some(
             "naddr1qqsx6atnd93j6urvv9ukc6tnw3ej6amfw35z6urr95erqtt8w45kguczyrmey2s2mvl6fhd9am92vtm00mnpt8ml2hsgqdngd35wpquzcdrcsqcyqqq8scg50w9jj",
         ),
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Supports kind 34139 playlists with kind 36787 track coordinates and Podcasting 2.0 GUIDs, plus read fallback for playlist-shaped NIP-51 kind 30003 bookmark sets.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "stories",
+        title: "Ephemeral Stories & Close Friends",
+        kinds: Some("20, 22, 1417, 30000"),
+        upstream_url: "",
+        notes_file: Some("community_stories_close_friends.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "24-hour expiring kind 20/22 stories with text stickers, dual-namespace NIP-32 #L labels, opt-in NIP-59 kind 1417 view receipts (off by default, routed strictly to NIP-17 inbox relays), and AES-256-GCM encrypted Close Friends stories (30000 d=\"close-friends\").",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "radio",
+        title: "Internet Radio",
+        kinds: Some("31237, 31238, 31239, 31240"),
+        upstream_url: "https://github.com/zeSchlausKwab/wavefunc/blob/main/SPEC.md",
+        notes_file: Some("community_radio.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /radio using kind 31237 station metadata plus observer telemetry kinds 31238 (Station Health), 31239 (Now Playing), and 31240 (Signal Charts) over wss://relay.wavefunc.live.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "recipes",
+        title: "Recipes",
+        kinds: Some("30023"),
+        upstream_url: "https://github.com/zapcooking/frontend",
+        notes_file: Some("community_recipes.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Structured NIP-23 kind 30023 culinary recipes using #nostrcooking / #zapcooking tag prefixes, lenient/lossless section parsing, scaling & unit conversion, Cook Mode, PlatedBy, NIP-A0 Voice Kitchen Tips, Kitchen Soundtracks, Dinner Party potlucks (NBIP-02), and My Kitchen companion blobs (NBIP-04).",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "entity-ratings",
+        title: "Structured Entity Star Ratings",
+        kinds: Some("34259"),
+        upstream_url: "",
+        notes_file: Some("community_entity_ratings.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Addressable 1-5 star ratings scoped by mark namespace (recipes, places, products, books, general) with deterministic d-tags and Web-of-Trust filtering.",
+        ),
+    },
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "places",
+        title: "GeoJSON Places & Reviews",
+        kinds: Some("37515, 38381, 31555"),
+        upstream_url: "",
+        notes_file: Some("community_places.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /places with kind 37515 GeoJSON places, OSM/BTCMap linkage, sovereign business storefront self-claiming, future-time opening_hours evaluation, kind 38381/31555 reviews, #checkin / #spent-sats check-ins, Trip Planning Pinboards (NBIP-01), and encrypted Travel Passports (NBIP-04).",
+        ),
     },
     // --- NUTs (Cashu) ---
-    nut_entry("00", "Notation and Encoding", Some("nut_00.md")),
-    nut_entry("01", "Mint public keys", Some("nut_01.md")),
-    nut_entry("02", "Keysets and fees", Some("nut_02.md")),
-    nut_entry("03", "Swapping tokens", Some("nut_03.md")),
-    nut_entry("04", "Minting tokens", Some("nut_04.md")),
-    nut_entry("05", "Melting tokens", Some("nut_05.md")),
-    nut_entry("06", "Mint info", Some("nut_06.md")),
-    nut_entry("07", "Token state check", Some("nut_07.md")),
-    nut_entry("08", "Overpaid fees", Some("nut_08.md")),
-    nut_entry("09", "Signature restore", Some("nut_09.md")),
-    nut_entry("10", "Spending conditions", Some("nut_10.md")),
-    nut_entry("11", "P2PK", Some("nut_11.md")),
-    nut_entry("12", "DLEQ proofs", Some("nut_12.md")),
-    nut_entry("13", "Deterministic secrets", Some("nut_13.md")),
-    nut_entry("14", "HTLCs", Some("nut_14.md")),
-    nut_entry("15", "Multi-path payments", Some("nut_15.md")),
-    // NUT-16: tokens render as static QR (single frame) or animated
-    // ur:bytes fountain frames (cdk's TokenUrEncoder/Decoder); the receive
-    // modal's live camera scanner reassembles animated codes in real time.
-    nut_entry("16", "Animated QR codes", Some("nut_16.md")),
-    nut_entry("17", "WebSocket subscriptions", Some("nut_17.md")),
-    nut_entry("18", "Payment requests", Some("nut_18.md")),
-    nut_entry("19", "Cached responses", Some("nut_19.md")),
-    // NUT-20: mint support is detected and surfaced in the mint details UI;
-    // response-level quote-signature verification is cdk 0.18-era and lands
-    // with that upgrade.
-    nut_entry("20", "Signature on mint quote", Some("nut_20.md")),
-    nut_entry("21", "Clear authentication", Some("nut_21.md")),
-    nut_entry("22", "Blind authentication", Some("nut_22.md")),
-    nut_entry("23", "Payment Method: BOLT11", Some("nut_23.md")),
-    // NUT-24 client side: 402 X-Cashu/X-Lightning challenges from BUD-07
-    // Blossom flows, paid via the Cashu wallet or WebLN with proof retry.
-    nut_entry("24", "HTTP 402 Payment Required", Some("nut_24.md")),
-    // NUT-25 client side: the Lightning send flow accepts lno1 offers (and
-    // bitcoin:…?lightning= BIP-321 URIs), quoting + melting via the bolt12
-    // method with amountless-offer support. Mint support is detected from
-    // the nut04/nut05 method lists (no dedicated NUT-06 field exists).
-    nut_entry("25", "Payment Method: BOLT12", Some("nut_25.md")),
-    nut_entry("26", "Payment Request Bech32m Encoding", Some("nut_26.md")),
-    // NUT-27 mint-list backup: kind-30078 `mint-list` event under
-    // seed-derived keys (stores/cashu/mint_backup.rs).
-    nut_entry("27", "Nostr Mint Backup", Some("nut_27.md")),
-    nut_entry("28", "Pay-to-Blinded-Key (P2BK)", Some("nut_28.md")),
-    nut_entry("29", "Batched Minting", Some("nut_29.md")),
-    // NUT-30 client side: on-chain deposit (address + paid/issued tracking +
-    // minting the confirmed difference) and withdrawal (fee-option menu +
-    // async melt) in the On-Chain modal; capability-gated on the mint's
-    // nut04/nut05 method lists — no production mint runs a BDK backend yet.
-    nut_entry("30", "Payment Method: Onchain", Some("nut_30.md")),
+    nut_entry("00", "Notation and Encoding", Some("nut_00.md"), None),
+    nut_entry("01", "Mint public keys", Some("nut_01.md"), None),
+    nut_entry("02", "Keysets and fees", Some("nut_02.md"), None),
+    nut_entry("03", "Swapping tokens", Some("nut_03.md"), None),
+    nut_entry("04", "Minting tokens", Some("nut_04.md"), None),
+    nut_entry("05", "Melting tokens", Some("nut_05.md"), None),
+    nut_entry("06", "Mint info", Some("nut_06.md"), None),
+    nut_entry("07", "Token state check", Some("nut_07.md"), None),
+    nut_entry("08", "Overpaid fees", Some("nut_08.md"), None),
+    nut_entry("09", "Signature restore", Some("nut_09.md"), None),
+    nut_entry("10", "Spending conditions", Some("nut_10.md"), None),
+    nut_entry(
+        "11",
+        "P2PK",
+        Some("nut_11.md"),
+        Some(
+            "Upstream Cashu v3 folded P2PK into NUT-10 and archived 11.md under legacy/11.md; nostr.blue (cdk 0.18) supports P2PK locks for NIP-61 Nutzaps and P2PK sends.",
+        ),
+    ),
+    nut_entry(
+        "12",
+        "DLEQ proofs",
+        Some("nut_12.md"),
+        Some(
+            "Upstream Cashu v3 folded DLEQ verification into NUT-00 and archived 12.md under legacy/12.md; nostr.blue (cdk 0.18) verifies DLEQ proofs on mint signatures.",
+        ),
+    ),
+    nut_entry("13", "Deterministic secrets", Some("nut_13.md"), None),
+    nut_entry(
+        "14",
+        "HTLCs",
+        Some("nut_14.md"),
+        Some(
+            "Upstream Cashu v3 folded HTLC spending conditions into NUT-10 and archived 14.md under legacy/14.md; supported via cdk 0.18.",
+        ),
+    ),
+    nut_entry("15", "Multi-path payments", Some("nut_15.md"), None),
+    nut_entry(
+        "16",
+        "Animated QR codes",
+        Some("nut_16.md"),
+        Some(
+            "Tokens render as static QR or animated ur:bytes fountain frames via cdk TokenUrEncoder/Decoder, with live camera reassembly in the Receive modal.",
+        ),
+    ),
+    nut_entry("17", "WebSocket subscriptions", Some("nut_17.md"), None),
+    nut_entry("18", "Payment requests", Some("nut_18.md"), None),
+    nut_entry("19", "Cached responses", Some("nut_19.md"), None),
+    nut_entry(
+        "20",
+        "Signature on mint quote",
+        Some("nut_20.md"),
+        Some(
+            "Powered by cdk 0.18.8: mint NUT-20 support is detected and surfaced in mint details, with deterministic quote-locking public keys and signed mint quote redemption.",
+        ),
+    ),
+    nut_entry("21", "Clear authentication", Some("nut_21.md"), None),
+    nut_entry("22", "Blind authentication", Some("nut_22.md"), None),
+    nut_entry("23", "Payment Method: BOLT11", Some("nut_23.md"), None),
+    nut_entry(
+        "24",
+        "HTTP 402 Payment Required",
+        Some("nut_24.md"),
+        Some(
+            "Handles HTTP 402 X-Cashu / X-Lightning challenges in BUD-07 paid Blossom flows via the Cashu wallet or WebLN with automatic proof retry.",
+        ),
+    ),
+    nut_entry(
+        "25",
+        "Payment Method: BOLT12",
+        Some("nut_25.md"),
+        Some(
+            "Capability-gated on each mint's nut04/nut05 method lists; supports lno1 BOLT12 offers and BIP-321 bitcoin:?lightning= URIs including amountless offers.",
+        ),
+    ),
+    nut_entry("26", "Payment Request Bech32m Encoding", Some("nut_26.md"), None),
+    nut_entry(
+        "27",
+        "Nostr Mint Backup",
+        Some("nut_27.md"),
+        Some(
+            "Stores encrypted kind 30078 mint-list backups under seed-derived keys for cross-device Cashu wallet restore.",
+        ),
+    ),
+    nut_entry("28", "Pay-to-Blinded-Key (P2BK)", Some("nut_28.md"), None),
+    nut_entry("29", "Batched Minting", Some("nut_29.md"), None),
+    nut_entry(
+        "30",
+        "Payment Method: Onchain",
+        Some("nut_30.md"),
+        Some(
+            "Capability-gated on each mint's nut04/nut05 method lists; supports on-chain deposits and fee-selectable async melt withdrawals when a mint exposes a BDK backend.",
+        ),
+    ),
     // --- BUDs (Blossom) ---
-    bud_entry("01", "Server requirements", Some("bud_01.md")),
-    bud_entry("02", "Blob upload", Some("bud_02.md")),
-    bud_entry("03", "User Server List", Some("bud_03.md")),
-    bud_entry("04", "Mirroring blobs", Some("bud_04.md")),
-    bud_entry("05", "Media optimization", Some("bud_05.md")),
-    bud_entry("06", "Upload requirements", Some("bud_06.md")),
-    bud_entry("07", "Paid upload and download", Some("bud_07.md")),
-    bud_entry("08", "Nostr File Metadata Tags", Some("bud_08.md")),
-    bud_entry("09", "Blob Report", Some("bud_09.md")),
-    bud_entry("10", "Blossom URI Schema", Some("bud_10.md")),
-    bud_entry("11", "Nostr Authorization", Some("bud_11.md")),
-    bud_entry("12", "Blob management", Some("bud_12.md")),
-    // --- NKBIPs ---
+    bud_entry("01", "Server requirements", None, Some("bud_01.md")),
+    bud_entry("02", "Blob upload", Some("24242"), Some("bud_02.md")),
+    bud_entry("03", "User Server List", Some("10063"), Some("bud_03.md")),
+    bud_entry("04", "Mirroring blobs", Some("24242"), Some("bud_04.md")),
+    bud_entry("05", "Media optimization", None, Some("bud_05.md")),
+    bud_entry("06", "Upload requirements", None, Some("bud_06.md")),
+    bud_entry("07", "Paid upload and download", None, Some("bud_07.md")),
+    bud_entry("08", "Nostr File Metadata Tags", Some("imeta tag"), Some("bud_08.md")),
+    bud_entry("09", "Blob Report", Some("1984"), Some("bud_09.md")),
+    bud_entry("10", "Blossom URI Schema", None, Some("bud_10.md")),
+    bud_entry("11", "Nostr Authorization", Some("24242"), Some("bud_11.md")),
+    bud_entry("12", "Blob management", Some("24242"), Some("bud_12.md")),
+    bud_entry("13", "Path-based blob upload", Some("24242"), Some("bud_13.md")),
+    // --- NIP-5D Community Spec (Interactive Napplets) ---
+    SupportedSpec {
+        spec_type: SpecType::Community,
+        number: "5D",
+        title: "Interactive Nostr Applets (napplets)",
+        kinds: Some("15129, 35129, 5129"),
+        upstream_url: "https://github.com/nostr-protocol/nips/blob/master/5A.md",
+        notes_file: Some("nip_5D.md"),
+        naddr: None,
+        event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /sites and /sites/open/:address with sandboxed execution (WRY custom protocol on Desktop/Android, Service Worker on Web), partitioned SHA-256 verified offline caching, 3-stage brokered window.napplet / window.nostr consent, and Fast Pass / Sidebar pinning.",
+        ),
+    },
+    // --- NKBIPs (Nostr Knowledge Base Implementation Possibilities) ---
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "01",
         title: "Curated Publications",
         kinds: Some("30040, 30041"),
-        upstream_url: "https://github.com/limina1/NKBIPs",
+        upstream_url: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqcs64z8m4",
         notes_file: Some("nkbip_01.md"),
         naddr: None,
         event: Some(
-            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crzcsyn4q",
+            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqcs64z8m4",
+        ),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /publications with nested 30040 indexes, standalone 30041 section viewing, 4th-element version pinning, chapter-by-chapter & continuous reading flows, and Djot/AsciiDoc/Markdown rendering. Historical 2024 origin draft: github.com/limina1/NKBIPs.",
         ),
     },
     SupportedSpec {
@@ -480,11 +1218,15 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         number: "02",
         title: "Vector Embeddings",
         kinds: Some("1987"),
-        upstream_url: "https://github.com/limina1/NKBIPs",
+        upstream_url: "https://wikistr.imwald.eu/nkbip-02",
         notes_file: Some("nkbip_02.md"),
         naddr: None,
         event: Some(
-            "naddr1qqyxu6mzd9cz6vpjqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rz2zsdd8",
+            "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqeq59xef0",
+        ),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Parses kind 1987 embedding vectors and powers cosine-similarity \"Related via Embeddings\" discovery on publications and knowledge base views.",
         ),
     },
     SupportedSpec {
@@ -492,35 +1234,47 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         number: "03",
         title: "Citations",
         kinds: Some("30, 31, 32, 33"),
-        upstream_url: "https://github.com/limina1/NKBIPs",
+        upstream_url: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqes4gdasn",
         notes_file: Some("nkbip_03.md"),
         naddr: None,
         event: Some(
-            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crxh6x466",
+            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqes4gdasn",
+        ),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /citations and inline [[citation::...]] footnote/endnote/quote/AI-prompt rendering across Wiki and Publications for kinds 30 (internal), 31 (web), 32 (hardcopy), and 33 (AI prompt).",
         ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "04",
-        title: "Directory System",
-        kinds: Some("30042-30045"),
-        upstream_url: "https://github.com/limina1/NKBIPs",
+        title: "Directories (Public/Private)",
+        kinds: Some("30045"),
+        upstream_url: "https://nostrhub.io/naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxq6q385zc2",
         notes_file: Some("nkbip_04.md"),
         naddr: None,
         event: Some(
-            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crg4ppucs",
+            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxq6q385zc2",
+        ),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Implements UNIX-style nested kind 30045 directories with NIP-44 encrypted private members, powering the Publications Bookshelf (root / my-book-collection) and direct /<naddr> directory browsing.",
         ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "06",
         title: "Nostr MIME Types",
-        kinds: Some("M tag"),
-        upstream_url: "https://github.com/limina1/NKBIPs",
+        kinds: Some("m, M tags"),
+        upstream_url: "https://wikistr.imwald.eu/nkbip-06",
         notes_file: Some("nkbip_06.md"),
         naddr: None,
         event: Some(
-            "naddr1qqyxu6mzd9cz6vpkqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rzl4h0rj",
+            "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqydhwumn8ghj7argv43kjarpv3jkctnwdaehgu339e3k7mgprfmhxue69uhhg6r9vehhyetnwshxummnw3erztnrdaksqzrwdd3xjupdxqmq2kcylr",
+        ),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Generates and reads standard m (e.g. text/djot, text/asciidoc, text/markdown) and M category/use-case/replaceability tags to auto-select the right markup renderer.",
         ),
     },
     SupportedSpec {
@@ -528,25 +1282,33 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         number: "08",
         title: "Book Wikilinks",
         kinds: Some("book:: macro"),
-        upstream_url: "https://github.com/limina1/NKBIPs",
+        upstream_url: "https://wikistr.imwald.eu/nkbip-08",
         notes_file: Some("nkbip_08.md"),
         naddr: None,
         event: Some(
-            "naddr1qqyxu6mzd9cz6vpcqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rzh6fgk6",
+            "naddr1qvzqqqrcvgpzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqyg8wumn8ghj7mn0wd68ytnhd9hx2qqgde4ky6ts95crsqvteze",
+        ),
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Parses and renders [[book::...]] and bare book:: macros (including section ranges, named chapters, multi-refs, and version overrides) into in-app publication lookup links.",
         ),
     },
     // --- DIPs (Damus Improvement Proposals) ---
-    dip_entry("03", "Private Zaps", Some("dip_03.md")),
-    // --- Market spec ---
+    dip_entry("03", "Private Zaps", Some("9734, 9735"), Some("dip_03.md")),
+    // --- Market Spec (Open Markets / NIP-99) ---
     SupportedSpec {
         spec_type: SpecType::Market,
         number: "",
-        title: "NIP-99 Marketplace Specification",
-        kinds: None,
-        upstream_url: "https://github.com/GammaMarkets/market-spec",
+        title: "Open Markets (NIP-99 Marketplace Specification)",
+        kinds: Some("30402, 30405, 30406, 30409, 3841, 30410, 31555, 16, 17"),
+        upstream_url: MARKET_SPEC_FILE_URL,
         notes_file: Some("market_spec.md"),
         naddr: None,
         event: None,
+        status: SpecStatus::Active,
+        impl_notes: Some(
+            "Powers /marketplace with NIP-99 listings (30402), collections (30405), shipping zones (30406), NIP-17 commerce order rumors (16/17), reviews (31555), and Event Markets (30409 Market Roster, 3841 Merchant Authorization, 30410 Occurrence Product Assignment).",
+        ),
     },
 ];
 
@@ -555,17 +1317,23 @@ pub fn all() -> &'static [SupportedSpec] {
     SUPPORTED_SPECS
 }
 
-/// Resolve a route ID (e.g. `"nip-01"`, `"nut-00"`, `"market-spec"`) to a spec.
+/// Resolve a route ID (e.g. `"nip-01"`, `"nbip-01"`, `"community-radio"`,
+/// `"nut-00"`, `"market-spec"`, or a listed `naddr1…`) to a spec.
 ///
-/// For `naddr1…` IDs, returns the matching listed custom NIP only if its naddr
-/// is registered in `SUPPORTED_SPECS`; unlisted naddrs return `None`, signalling
-/// the caller to fall through to the generic relay-fetch path.
+/// For `naddr1…` IDs, checks both `naddr` (live community specs) and `event`
+/// (e.g. `NBIP-01` Pinboards backward compatibility and NKBIP live event naddrs).
+/// Unlisted naddrs return `None`, signalling the caller to fall through to the
+/// generic relay-fetch path.
 pub fn find(id: &str) -> Option<&'static SupportedSpec> {
     if id.starts_with("naddr") {
-        return SUPPORTED_SPECS.iter().find(|s| s.naddr.is_some_and(|n| n == id));
+        return SUPPORTED_SPECS
+            .iter()
+            .find(|s| s.naddr == Some(id) || s.event == Some(id));
     }
     if id == "market-spec" {
-        return SUPPORTED_SPECS.iter().find(|s| s.spec_type == SpecType::Market);
+        return SUPPORTED_SPECS
+            .iter()
+            .find(|s| s.spec_type == SpecType::Market);
     }
     let (prefix, number) = id.split_once('-')?;
     let spec_type = SpecType::from_prefix(prefix)?;
@@ -574,22 +1342,49 @@ pub fn find(id: &str) -> Option<&'static SupportedSpec> {
         .find(|s| s.spec_type == spec_type && s.number.eq_ignore_ascii_case(number))
 }
 
-/// Build the canonical upstream URL for a spec we don't support.
+/// Build the canonical upstream URL for a spec (used both by
+/// `SupportedSpec::canonical_upstream_url` and by `spec_links.rs` to route
+/// cross-references to unsupported specs to their authoritative origin).
 ///
-/// Used by the spec-link rewriter (`spec_links::rewrite_spec_link_html`) to route
-/// cross-references to unsupported specs out to their authoritative source:
-/// GitHub for NIPs/NUTs/BUDs, the nostr.blue wiki for NKBIPs (unchanged
-/// routing), and the market-spec repo for the marketplace spec. For NKBIPs the
-/// wiki link stays the upstream URL; [`SupportedSpec::event`] separately
-/// records the addressable event that holds a supported spec's current text.
+/// - Official NIPs: GitHub `nostr-protocol/nips` with uppercase hex filenames (`5A.md`, `EE.md`).
+/// - Cashu NUTs: `cashubtc/nuts`, mapping archived v1/v2 specs (`11`, `12`, `14`) to `legacy/{num}.md`.
+/// - Blossom BUDs / Damus DIPs: official GitHub repos.
+/// - NBIPs: `patrickulrich/nostr.blue` under `assets/docs/nips/nbip_{num}.md`.
+/// - NKBIPs: looks up `NKBIP_CATALOG` and returns the in-app live event route `/{naddr}` so
+///   reference-only specs (`05`, `07`) open directly inside `nostr.blue`.
 pub fn upstream_url_for(spec_type: SpecType, number: &str) -> String {
     match spec_type {
-        SpecType::Nip => format!("{NIP_URL_BASE}{number}.md"),
-        SpecType::Nut => format!("{NUT_URL_BASE}{number}.md"),
+        SpecType::Nip => format!("{NIP_URL_BASE}{}.md", number.to_ascii_uppercase()),
+        SpecType::Nbip => format!("{NBIP_URL_BASE}nbip_{}.md", number.to_ascii_lowercase()),
+        SpecType::Community => format!("{NBIP_URL_BASE}community_{}.md", number.to_ascii_lowercase()),
+        SpecType::Nut => match number {
+            "11" | "12" | "14" => format!("{NUT_URL_BASE}legacy/{number}.md"),
+            _ => format!("{NUT_URL_BASE}{number}.md"),
+        },
         SpecType::Bud => format!("{BUD_URL_BASE}{number}.md"),
-        SpecType::Nkbip => format!("https://nostr.blue/wiki/nkbip-{number}"),
-        SpecType::Market => "https://github.com/GammaMarkets/market-spec".to_string(),
+        SpecType::Nkbip => {
+            if let Some(entry) = find_nkbip_catalog(number) {
+                format!("/{}", entry.naddr)
+            } else {
+                format!("https://wikistr.imwald.eu/nkbip-{number}")
+            }
+        }
+        SpecType::Market => MARKET_SPEC_FILE_URL.to_string(),
         SpecType::Dip => format!("{DIP_URL_BASE}{number}.md"),
+    }
+}
+
+/// Repo base URL for rewriting non-spec relative `.md` links (e.g. `error_codes.md`,
+/// `suppl/21.md`, `tests/12-tests.md`) inside upstream spec documents.
+pub const fn repo_base_url_for(spec_type: SpecType) -> Option<&'static str> {
+    match spec_type {
+        SpecType::Nip => Some(NIP_URL_BASE),
+        SpecType::Nut => Some(NUT_URL_BASE),
+        SpecType::Bud => Some(BUD_URL_BASE),
+        SpecType::Dip => Some(DIP_URL_BASE),
+        SpecType::Market => Some(MARKET_SPEC_REPO_BASE),
+        SpecType::Nbip => Some(NBIP_URL_BASE),
+        SpecType::Community | SpecType::Nkbip => None,
     }
 }
 
@@ -603,133 +1398,229 @@ mod tests {
         assert_eq!(s.spec_type, SpecType::Nip);
         assert_eq!(s.number, "01");
         assert_eq!(s.title, "Basic protocol");
-        assert!(s.upstream_url.contains("nostr-protocol/nips"));
+        assert_eq!(
+            s.canonical_upstream_url().as_deref(),
+            Some("https://github.com/nostr-protocol/nips/blob/master/01.md")
+        );
     }
 
     #[test]
-    fn test_find_nip_29() {
-        let s = find("nip-29").expect("NIP-29 should be registered");
-        assert_eq!(s.spec_type, SpecType::Nip);
-        assert_eq!(s.number, "29");
-        assert_eq!(s.title, "Relay-based Groups");
-        assert!(s.upstream_url.contains("nostr-protocol/nips"));
+    fn test_find_nip_29_and_newly_added_nips() {
+        assert_eq!(find("nip-29").map(|s| s.title), Some("Relay-based Groups"));
+        assert!(find("nip-31").is_some(), "NIP-31 should be registered");
+        assert!(find("nip-82").is_some(), "NIP-82 should be registered");
+        assert_eq!(find("nip-82").and_then(|s| s.notes_file), Some("nip_82.md"));
+        assert_eq!(find("nip-13").and_then(|s| s.notes_file), Some("nip_13.md"));
+        assert_eq!(find("nip-14").and_then(|s| s.notes_file), Some("nip_14.md"));
+        assert_eq!(find("nip-41").and_then(|s| s.notes_file), Some("nip_41.md"));
+        assert_eq!(find("nip-85").and_then(|s| s.notes_file), Some("nip_85.md"));
+        assert_eq!(find("nip-ee").and_then(|s| s.notes_file), Some("nip_EE.md"));
     }
 
     #[test]
-    fn test_find_nip_hex_case_insensitive() {
-        // Route IDs are lowercase by convention but lookup should tolerate either casing.
+    fn test_find_nip_hex_case_insensitive_and_uppercase_upstream() {
         assert!(find("nip-c0").is_some());
-        assert!(find("nip-C0").is_some());
+        let c0 = find("nip-C0").unwrap();
+        assert_eq!(
+            c0.canonical_upstream_url().as_deref(),
+            Some("https://github.com/nostr-protocol/nips/blob/master/C0.md")
+        );
+        assert_eq!(
+            upstream_url_for(SpecType::Nip, "5a"),
+            "https://github.com/nostr-protocol/nips/blob/master/5A.md"
+        );
+        assert_eq!(
+            upstream_url_for(SpecType::Nip, "ee"),
+            "https://github.com/nostr-protocol/nips/blob/master/EE.md"
+        );
     }
 
     #[test]
-    fn test_find_nut_and_bud() {
+    fn test_find_nut_and_legacy_urls() {
         assert_eq!(find("nut-00").map(|s| s.title), Some("Notation and Encoding"));
         assert_eq!(find("bud-01").map(|s| s.title), Some("Server requirements"));
+        for legacy in ["11", "12", "14"] {
+            let s = find(&format!("nut-{legacy}")).unwrap();
+            assert_eq!(
+                s.canonical_upstream_url().as_deref(),
+                Some(format!("https://github.com/cashubtc/nuts/blob/main/legacy/{legacy}.md").as_str())
+            );
+        }
     }
 
     #[test]
-    fn test_find_nkbip_carries_kinds() {
-        let s = find("nkbip-01").expect("NKBIP-01 registered");
-        assert_eq!(s.kinds, Some("30040, 30041"));
+    fn test_no_bare_directory_upstream_urls() {
+        for spec in SUPPORTED_SPECS.iter() {
+            if let Some(url) = spec.canonical_upstream_url() {
+                assert!(
+                    !url.ends_with("/blob/master/")
+                        && !url.ends_with("/blob/main/")
+                        && !url.ends_with("/buds/")
+                        && !url.ends_with("/assets/docs/nips/"),
+                    "spec {} has bare directory upstream URL: {url}",
+                    spec.route_id()
+                );
+                assert!(
+                    !url.contains("wikistr.com"),
+                    "spec {} references lapsed wikistr.com: {url}",
+                    spec.route_id()
+                );
+            }
+        }
     }
 
     #[test]
-    fn test_nkbip_event_references_decode() {
+    fn test_all_eight_nkbip_catalog_naddrs_decode_with_hints() {
         use nostr::event::Kind;
         use nostr::nips::nip19::{FromBech32, Nip19, Nip19Coordinate};
 
-        // Every `event` reference decodes to a kind 30817/30818 coordinate
-        // whose identifier matches the spec's number. Reference data only —
-        // nothing fetches these at runtime.
-        let mut checked = 0;
-        for spec in SUPPORTED_SPECS.iter().filter(|s| s.event.is_some()) {
-            let reference = spec.event.unwrap();
-            match Nip19::from_bech32(reference) {
-                Ok(Nip19::Coordinate(Nip19Coordinate { coordinate, .. })) => {
-                    assert!(
-                        coordinate.kind == Kind::Custom(30817) || coordinate.kind == Kind::Custom(30818),
-                        "{}: unexpected kind {:?}",
-                        spec.number,
-                        coordinate.kind
+        assert_eq!(NKBIP_CATALOG.len(), 8);
+        for entry in NKBIP_CATALOG {
+            match Nip19::from_bech32(entry.naddr) {
+                Ok(Nip19::Coordinate(Nip19Coordinate { coordinate, relays })) => {
+                    assert_eq!(
+                        coordinate.kind,
+                        Kind::Custom(entry.spec_kind),
+                        "NKBIP-{}: kind mismatch",
+                        entry.number
                     );
                     assert_eq!(
                         coordinate.identifier,
-                        format!("nkbip-{}", spec.number),
-                        "{}: identifier mismatch",
-                        spec.number
+                        format!("nkbip-{}", entry.number),
+                        "NKBIP-{}: d-tag mismatch",
+                        entry.number
+                    );
+                    assert_eq!(
+                        coordinate.public_key.to_hex(),
+                        NKBIP_MAINTAINER_PUBKEY,
+                        "NKBIP-{}: author mismatch",
+                        entry.number
+                    );
+                    assert!(
+                        !relays.is_empty(),
+                        "NKBIP-{}: expected non-empty relay hints",
+                        entry.number
                     );
                 }
-                other => panic!("{}: expected a coordinate, got {:?}", spec.number, other),
+                other => panic!("NKBIP-{}: expected coordinate, got {:?}", entry.number, other),
             }
-            assert_eq!(spec.spec_type, SpecType::Nkbip);
-            assert!(spec.upstream_url.contains("limina1/NKBIPs"), "{}: series origin", spec.number);
-            checked += 1;
+            if entry.supported {
+                let spec = find(&format!("nkbip-{}", entry.number))
+                    .expect("supported NKBIP missing from SUPPORTED_SPECS");
+                assert_eq!(spec.event, Some(entry.naddr));
+            } else {
+                assert!(
+                    find(&format!("nkbip-{}", entry.number)).is_none(),
+                    "unsupported NKBIP-{} must not be in SUPPORTED_SPECS",
+                    entry.number
+                );
+                assert_eq!(
+                    upstream_url_for(SpecType::Nkbip, entry.number),
+                    format!("/{}", entry.naddr)
+                );
+            }
         }
-        assert_eq!(checked, 6, "expected six NKBIP event references");
+    }
+
+    #[test]
+    fn test_nbips_and_pinboards_backward_compat() {
+        let nbip1 = find("nbip-01").expect("NBIP-01 should be registered");
+        assert_eq!(nbip1.spec_type, SpecType::Nbip);
+        assert_eq!(nbip1.title, "Pinboards");
+        assert_eq!(nbip1.badge(), "NBIP-01");
+        assert_eq!(nbip1.route_id(), "nbip-01");
+        assert_eq!(nbip1.event, Some(PINBOARDS_LIVE_NADDR));
+        // Backward compatibility: looking up Pinboards' legacy naddr still finds NBIP-01.
+        let via_naddr = find(PINBOARDS_LIVE_NADDR).expect("Pinboards naddr should still resolve");
+        assert_eq!(via_naddr.route_id(), "nbip-01");
+
+        assert!(find("nbip-02").is_some());
+        assert!(find("nbip-03").is_some());
+        assert!(find("nbip-04").is_some());
+        assert!(find("nbip-05").is_none());
+    }
+
+    #[test]
+    fn test_community_specs_registered_with_clean_badges() {
+        let community: Vec<&SupportedSpec> = SUPPORTED_SPECS
+            .iter()
+            .filter(|s| s.spec_type == SpecType::Community)
+            .collect();
+        assert_eq!(community.len(), 10, "expected 10 Community specs");
+        for spec in &community {
+            assert_eq!(spec.badge(), "Community");
+            assert!(
+                spec.notes_file.is_some(),
+                "Community spec {} should carry a local snapshot",
+                spec.title
+            );
+        }
+        let att = find("naddr1qvzqqqrcvypzp384u7n44r8rdq74988lqcmggww998jjg0rtzfd6dpufrxy9djk8qyfhwumn8ghj7un9d3shjtnyv9ujuct89uqqcct5w3jhxarpw35k7mnnaawl4h")
+            .expect("Attestations community spec should resolve by naddr");
+        assert_eq!(att.spec_type, SpecType::Community);
+        assert!(find("community-radio").is_some());
+        assert!(find("community-stories").is_some());
+        assert!(find("community-recipes").is_some());
+        assert!(find("community-entity-ratings").is_some());
+        assert!(find("community-places").is_some());
+        assert!(find("nip-03").is_some());
+        assert!(find("nip-7d").is_some());
+        assert!(find("nip-oa").is_some());
+        assert!(find("community-5d").is_some());
+        // Old fake NIP codes must no longer exist.
+        for retired in ["nip-xx", "nip-yy", "nip-at", "nip-zz", "nip-ww"] {
+            assert!(find(retired).is_none(), "retired code {retired} should be removed");
+        }
+    }
+
+    #[test]
+    fn test_unrecommended_nips_exact_set() {
+        let mut legacy: Vec<&str> = SUPPORTED_SPECS
+            .iter()
+            .filter(|s| s.spec_type == SpecType::Nip && s.is_legacy())
+            .map(|s| s.number)
+            .collect();
+        legacy.sort();
+        assert_eq!(
+            legacy,
+            vec!["04", "06", "15", "28", "31", "72", "90", "96", "EE"]
+        );
     }
 
     #[test]
     fn test_find_market_spec() {
         let s = find("market-spec").expect("market-spec registered");
         assert_eq!(s.spec_type, SpecType::Market);
-        assert!(s.badge().contains("Market"));
+        assert_eq!(s.badge(), "Market Spec");
+        assert_eq!(
+            s.canonical_upstream_url().as_deref(),
+            Some(MARKET_SPEC_FILE_URL)
+        );
     }
 
     #[test]
     fn test_find_unknown_returns_none() {
-        // NIP-03 (OpenTimestamps) and NIP-35 (Torrents) are not supported by nostr.blue.
-        assert!(find("nip-03").is_none());
+        assert!(find("nip-43").is_none());
         assert!(find("nip-35").is_none());
         assert!(find("nonsense").is_none());
         assert!(find("").is_none());
-        // Supported entries synced with protocol crates.
-        assert!(find("nip-13").is_some());
-        assert!(find("nip-32").is_some());
-        assert!(find("nip-85").is_some());
-        assert!(find("nip-89").is_some());
-        assert!(find("nip-ee").is_some());
-    }
-
-    #[test]
-    fn test_find_naddr_returns_none() {
-        // Unlisted custom NIPs (naddr not in SUPPORTED_SPECS) fall through to the
-        // generic relay-fetch path. Listed naddrs are resolved by test_find_pinboard below.
         assert!(find("naddr1xyz").is_none());
     }
 
     #[test]
-    fn test_find_pinboard() {
-        // The Pinboards custom NIP is listed in the registry via its naddr.
-        let pin = SUPPORTED_SPECS
-            .iter()
-            .find(|s| s.naddr.is_some())
-            .expect("a listed naddr spec should exist");
-        let id = pin.route_id();
-        assert!(id.starts_with("naddr"), "route_id should be the naddr");
-        assert_eq!(pin.spec_type, SpecType::Nip);
-        assert_eq!(pin.title, "Pinboards");
-        let back = find(&id).expect("listed naddr should round-trip through find");
-        assert_eq!(back.title, "Pinboards");
-
-        let att = find("naddr1qvzqqqrcvypzp384u7n44r8rdq74988lqcmggww998jjg0rtzfd6dpufrxy9djk8qyfhwumn8ghj7un9d3shjtnyv9ujuct89uqqcct5w3jhxarpw35k7mnnaawl4h")
-            .expect("Attestations custom NIP should be registered");
-        assert_eq!(att.title, "Attestations");
-    }
-
-    #[test]
-    fn test_route_id_round_trip() {
+    fn test_route_id_round_trip_and_uniqueness() {
+        let mut ids: Vec<String> = SUPPORTED_SPECS.iter().map(|s| s.route_id()).collect();
         for spec in SUPPORTED_SPECS.iter() {
             let id = spec.route_id();
             let back = find(&id).expect("route_id should round-trip through find");
             assert_eq!(back.spec_type, spec.spec_type);
             assert_eq!(back.number, spec.number);
+            assert!(
+                spec.notes_file.is_some(),
+                "every supported spec should have a bundled snapshot: {}",
+                spec.route_id()
+            );
         }
-    }
-
-    #[test]
-    fn test_no_duplicate_route_ids() {
-        let mut ids: Vec<String> = SUPPORTED_SPECS.iter().map(|s| s.route_id()).collect();
         ids.sort();
         let before = ids.len();
         ids.dedup();
@@ -738,10 +1629,6 @@ mod tests {
 
     #[test]
     fn test_registry_is_populated() {
-        assert!(
-            SUPPORTED_SPECS.len() >= 80,
-            "expected a broad registry, got {}",
-            SUPPORTED_SPECS.len()
-        );
+        assert_eq!(SUPPORTED_SPECS.len(), 155);
     }
 }

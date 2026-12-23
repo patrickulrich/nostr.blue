@@ -1,8 +1,14 @@
+use crate::components::icons::{
+    AlertTriangleIcon, CheckCircleIcon, CopyIcon, CpuIcon, EyeIcon, EyeOffIcon, InfoIcon, KeyIcon,
+    LockIcon, RadioIcon, UsersIcon, XIcon,
+};
+use crate::components::UserAvatar;
 use crate::platform::storage;
 use crate::routes::Route;
-use crate::stores::auth_store;
+use crate::stores::{auth_store, profiles};
+use crate::utils::format::{format_nip05_display, format_npub_short};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::ToBech32;
+use nostr_sdk::prelude::{PublicKey, ToBech32};
 
 #[component]
 pub(super) fn render_account_info() -> Element {
@@ -15,6 +21,30 @@ pub(super) fn render_account_info() -> Element {
     let mut roster = use_signal(crate::stores::account_roster::load_roster);
     let mut switching = use_signal(|| false);
     let mut pow_bits = use_signal(crate::stores::publish_queue::signing::default_pow_difficulty);
+
+    // Immediately hydrate Kind-0 metadata for all saved roster accounts on mount
+    // so avatars, display names, and NIP-05 addresses render live without
+    // requiring a visit to each profile page first.
+    use_effect(move || {
+        let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+        if !client_ready {
+            return;
+        }
+        let target_pks: std::collections::HashSet<PublicKey> = roster
+            .peek()
+            .iter()
+            .filter_map(|acct| PublicKey::parse(&acct.pubkey_hex).ok())
+            .collect();
+        if target_pks.is_empty() {
+            return;
+        }
+        spawn(async move {
+            let _ = profiles::fetch_profiles_batch_native(target_pks).await;
+            profiles::bump_cache_version();
+            roster.set(crate::stores::account_roster::load_roster());
+        });
+    });
+
     let copy_to_clipboard = move |text: String, label: &str| {
         let label = label.to_string();
         spawn(async move {
@@ -28,96 +58,114 @@ pub(super) fn render_account_info() -> Element {
             }
         });
     };
+    let display_npub = auth_store::export_npub().ok().or_else(|| {
+        auth.pubkey.as_deref().and_then(|pk| {
+            PublicKey::parse(pk)
+                .ok()
+                .and_then(|parsed| parsed.to_bech32().ok())
+        })
+    });
     rsx! {
         div { class: "space-y-4",
-            div { class: "p-4 bg-gray-50 dark:bg-gray-700 rounded-lg",
+            div { class: "p-4 bg-muted/40 border border-border rounded-xl",
                 div { class: "flex items-center justify-between mb-2",
-                    p { class: "text-sm font-medium text-gray-600 dark:text-gray-400",
+                    p { class: "text-sm font-medium text-muted-foreground",
                         "Public Key (npub)"
                     }
                     button {
-                        class: "px-3 py-1 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded transition",
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                         onclick: move |_| {
                             if let Ok(npub) = auth_store::export_npub() {
                                 copy_to_clipboard(npub, "Public key");
                             }
                         },
-                        "📋 Copy"
+                        CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { "Copy" }
                     }
                 }
-                if let Some(pubkey) = &auth.pubkey {
-                    p { class: "font-mono text-xs text-gray-900 dark:text-white break-all",
-                        "{pubkey}"
+                if let Some(ref npub) = display_npub {
+                    p { class: "font-mono text-xs text-foreground break-all",
+                        "{npub}"
                     }
                 }
             }
             if matches!(auth.login_method, Some(auth_store::LoginMethod::PrivateKey)) {
-                div { class: "p-4 bg-yellow-50 dark:bg-yellow-900/20 border-2 border-yellow-300 dark:border-yellow-700 rounded-lg",
-                    div { class: "flex items-center justify-between mb-2",
-                        p { class: "text-sm font-medium text-yellow-800 dark:text-yellow-300",
-                            "⚠️ Private Key (nsec)"
+                div { class: "p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl",
+                    div { class: "flex items-center justify-between mb-2 gap-2",
+                        p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-amber-700 dark:text-amber-300",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "Private Key (nsec)" }
                         }
                         div { class: "flex gap-2",
                             button {
-                                class: "px-3 py-1 text-xs bg-yellow-600 hover:bg-yellow-700 text-white rounded transition",
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-medium transition",
                                 onclick: move |_| {
                                     let current = *show_nsec.read();
                                     show_nsec.set(!current);
                                 },
                                 if *show_nsec.read() {
-                                    "👁️ Hide"
+                                    EyeOffIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Hide" }
                                 } else {
-                                    "👁️ Show"
+                                    EyeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Show" }
                                 }
                             }
                             if *show_nsec.read() {
                                 button {
-                                    class: "px-3 py-1 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded transition",
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                                     onclick: move |_| {
                                         if let Ok(nsec) = auth_store::export_nsec() {
                                             copy_to_clipboard(nsec, "Private key");
                                         }
                                     },
-                                    "📋 Copy"
+                                    CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Copy" }
                                 }
                             }
                         }
                     }
                     if *show_nsec.read() {
                         if let Ok(nsec) = auth_store::export_nsec() {
-                            p { class: "font-mono text-xs text-gray-900 dark:text-white break-all",
+                            p { class: "font-mono text-xs text-foreground break-all",
                                 "{nsec}"
                             }
                         }
                     } else {
-                        p { class: "text-xs text-yellow-700 dark:text-yellow-400",
+                        p { class: "text-xs text-amber-700 dark:text-amber-400",
                             "Click 'Show' to reveal your private key. Keep it safe!"
                         }
                     }
-                    p { class: "text-xs text-yellow-700 dark:text-yellow-400 mt-2",
-                        "⚠️ Never share your private key with anyone!"
+                    p { class: "text-xs text-amber-700 dark:text-amber-400 mt-2",
+                        "Never share your private key with anyone."
                     }
                 }
             }
             if matches!(auth.login_method, Some(auth_store::LoginMethod::RemoteSigner)) {
-                div { class: "p-4 bg-blue-50 dark:bg-blue-900/20 border-2 border-blue-300 dark:border-blue-700 rounded-lg space-y-3",
+                div { class: "p-4 bg-blue-500/10 border border-blue-500/30 rounded-xl space-y-3",
                     div {
                         div { class: "flex items-center justify-between mb-2",
-                            p { class: "text-sm font-medium text-blue-800 dark:text-blue-300",
-                                "🔐 Bunker URI"
+                            p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 dark:text-blue-300",
+                                LockIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                span { "Bunker URI" }
                             }
                             button {
-                                class: "px-3 py-1 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded transition",
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                                 onclick: move |_| {
                                     if let Ok(uri) = storage::get::<String>("nostr_bunker_uri") {
                                         copy_to_clipboard(uri, "Bunker URI");
                                     }
                                 },
-                                "📋 Copy"
+                                CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                span { "Copy" }
                             }
                         }
                         if let Ok(uri) = storage::get::<String>("nostr_bunker_uri") {
-                            p { class: "font-mono text-xs text-gray-900 dark:text-white break-all",
+                            p { class: "font-mono text-xs text-foreground break-all",
                                 {
                                     if uri.len() > 60 {
                                         format!("{}...{}", &uri[..30], &uri[uri.len() - 25..])
@@ -130,60 +178,84 @@ pub(super) fn render_account_info() -> Element {
                     }
                     div {
                         div { class: "flex items-center justify-between mb-2",
-                            p { class: "text-sm font-medium text-blue-800 dark:text-blue-300",
-                                "🔑 App Public Key"
+                            p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 dark:text-blue-300",
+                                KeyIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                span { "App Public Key" }
                             }
                             button {
-                                class: "px-3 py-1 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded transition",
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1 text-xs bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                                 onclick: move |_| {
                                     if let Ok(app_keys_str) = storage::get::<
                                         String,
                                     >("nostr_app_keys")
-                                        && let Ok(keys) = nostr::key::Keys::parse(&app_keys_str) {
-                                            let npub = keys.public_key().to_bech32().unwrap();
-                                            copy_to_clipboard(npub, "App public key");
-                                        }
+                                        && let Ok(keys) = nostr::key::Keys::parse(&app_keys_str)
+                                        && let Ok(npub) = keys.public_key().to_bech32()
+                                    {
+                                        copy_to_clipboard(npub, "App public key");
+                                    }
                                 },
-                                "📋 Copy"
+                                CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                span { "Copy" }
                             }
                         }
-                        if let Ok(app_keys_str) = storage::get::<String>("nostr_app_keys") {
-                            if let Ok(keys) = nostr::key::Keys::parse(&app_keys_str) {
-                                p { class: "font-mono text-xs text-gray-900 dark:text-white break-all",
-                                    "{keys.public_key().to_bech32().unwrap()}"
-                                }
+                        if let Ok(app_keys_str) = storage::get::<String>("nostr_app_keys")
+                            && let Ok(keys) = nostr::key::Keys::parse(&app_keys_str)
+                            && let Ok(npub) = keys.public_key().to_bech32()
+                        {
+                            p { class: "font-mono text-xs text-foreground break-all",
+                                "{npub}"
                             }
                         }
                     }
-                    p { class: "text-xs text-blue-700 dark:text-blue-400 mt-2",
-                        "ℹ️ Your keys are stored on your remote signing device. The app public key is used to authenticate this app to your signer."
+                    p { class: "inline-flex items-start gap-1.5 text-xs text-blue-700 dark:text-blue-400 mt-2",
+                        InfoIcon { class: "w-3.5 h-3.5 mt-0.5 shrink-0".to_string() }
+                        span {
+                            "Your keys are stored on your remote signing device. The app public key is used to authenticate this app to your signer."
+                        }
                     }
                 }
             }
-            div { class: "p-4 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                p { class: "text-sm font-medium text-gray-600 dark:text-gray-400 mb-2",
+            div { class: "p-4 bg-muted/40 border border-border rounded-xl",
+                p { class: "text-sm font-medium text-muted-foreground mb-2",
                     "Login Method"
                 }
-                p { class: "text-gray-900 dark:text-white flex items-center gap-2",
+                p { class: "text-sm text-foreground flex items-center gap-2 font-medium",
                     match auth_store::get_login_method() {
-                        Some(auth_store::LoginMethod::PrivateKey) => "🔑 Private Key (nsec)",
-                        Some(auth_store::LoginMethod::ReadOnly) => "👁️ Read-Only (npub)",
-                        Some(auth_store::LoginMethod::BrowserExtension) => {
-                            "🔌 Browser Extension (NIP-07)"
-                        }
-                        Some(auth_store::LoginMethod::RemoteSigner) => "🔐 Remote Signer (NIP-46)",
+                        Some(auth_store::LoginMethod::PrivateKey) => rsx! {
+                            KeyIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                            span { "Private Key (nsec)" }
+                        },
+                        Some(auth_store::LoginMethod::ReadOnly) => rsx! {
+                            EyeIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                            span { "Read-Only (npub)" }
+                        },
+                        Some(auth_store::LoginMethod::BrowserExtension) => rsx! {
+                            RadioIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                            span { "Browser Extension (NIP-07)" }
+                        },
+                        Some(auth_store::LoginMethod::RemoteSigner) => rsx! {
+                            LockIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                            span { "Remote Signer (NIP-46)" }
+                        },
                         #[cfg(feature = "mobile_platform")]
-                        Some(auth_store::LoginMethod::AndroidSigner) => "📱 Android Signer (NIP-55)",
-                        None => "Unknown",
+                        Some(auth_store::LoginMethod::AndroidSigner) => rsx! {
+                            crate::components::icons::ShieldIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
+                            span { "Android Signer (NIP-55)" }
+                        },
+                        None => rsx! {
+                            span { "Unknown" }
+                        },
                     }
                 }
             }
-            div { class: "p-4 bg-gray-50 dark:bg-gray-700 rounded-lg space-y-2",
+            div { class: "p-4 bg-muted/40 border border-border rounded-xl space-y-2",
                 div { class: "flex items-center justify-between",
-                    p { class: "text-sm font-medium text-gray-600 dark:text-gray-400",
-                        "⛏️ NIP-13 Proof-of-Work Difficulty"
+                    p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground",
+                        CpuIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "NIP-13 Proof-of-Work Difficulty" }
                     }
-                    span { class: "text-xs font-mono text-gray-700 dark:text-gray-300",
+                    span { class: "text-xs font-mono text-foreground",
                         if *pow_bits.read() == 0 {
                             "Off"
                         } else {
@@ -205,14 +277,15 @@ pub(super) fn render_account_info() -> Element {
                         }
                     },
                 }
-                p { class: "text-xs text-gray-500 dark:text-gray-400",
+                p { class: "text-xs text-muted-foreground",
                     "Mines leading zero bits on public notes to resist relay spam filters (auth, drafts, and list events are never mined)."
                 }
             }
             if roster.read().len() > 1 {
-                div { class: "p-4 bg-gray-50 dark:bg-gray-700 rounded-lg space-y-2",
-                    p { class: "text-sm font-medium text-gray-600 dark:text-gray-400",
-                        "👥 Saved Accounts"
+                div { class: "p-4 bg-muted/40 border border-border rounded-xl space-y-2.5",
+                    p { class: "inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground",
+                        UsersIcon { class: "w-4 h-4 shrink-0".to_string() }
+                        span { "Saved Accounts" }
                     }
                     div { class: "space-y-2",
                         for acct in roster.read().iter().cloned() {
@@ -220,17 +293,42 @@ pub(super) fn render_account_info() -> Element {
                                 let is_active = auth.pubkey.as_deref() == Some(acct.pubkey_hex.as_str());
                                 let pk_switch = acct.pubkey_hex.clone();
                                 let pk_remove = acct.pubkey_hex.clone();
-                                let label = acct
-                                    .display_name
-                                    .clone()
-                                    .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&acct.pubkey_hex));
+                                let live_profile = profiles::get_profile_tracked(&acct.pubkey_hex);
+                                let picture = live_profile
+                                    .as_ref()
+                                    .and_then(|p| p.picture.as_ref().filter(|s| !s.trim().is_empty()).cloned())
+                                    .or_else(|| acct.picture.clone());
+                                let label = live_profile
+                                    .as_ref()
+                                    .and_then(profiles::display_name_or_name)
+                                    .or_else(|| acct.display_name.clone())
+                                    .unwrap_or_else(|| format_npub_short(&acct.pubkey_hex));
+                                let nip05_display = live_profile
+                                    .as_ref()
+                                    .and_then(|p| p.nip05.as_ref().filter(|s| !s.trim().is_empty()).cloned())
+                                    .or_else(|| acct.nip05.clone())
+                                    .map(|n| format_nip05_display(&n));
+                                let subtitle = match nip05_display {
+                                    Some(nip) => format!("{nip} · {}", acct.method.label()),
+                                    None => acct.method.label().to_string(),
+                                };
                                 rsx! {
                                     div {
                                         key: "roster-{acct.pubkey_hex}",
-                                        class: "flex items-center justify-between gap-2 rounded-md border border-border bg-background px-3 py-2 text-xs",
-                                        div { class: "min-w-0",
-                                            p { class: "font-medium truncate", "{label}" }
-                                            p { class: "text-muted-foreground", "{acct.method.label()}" }
+                                        class: "flex items-center justify-between gap-2.5 rounded-lg border border-border bg-background px-3 py-2 text-xs",
+                                        div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                                            UserAvatar {
+                                                picture,
+                                                name: label.clone(),
+                                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                                disc_class: "bg-primary/15 text-primary font-bold text-xs".to_string(),
+                                                alt: label.clone(),
+                                                author_pubkey: Some(acct.pubkey_hex.clone()),
+                                            }
+                                            div { class: "min-w-0 flex-1",
+                                                p { class: "font-semibold text-foreground truncate", "{label}" }
+                                                p { class: "text-muted-foreground truncate", "{subtitle}" }
+                                            }
                                         }
                                         div { class: "flex items-center gap-1.5 shrink-0",
                                             if is_active {
@@ -239,7 +337,7 @@ pub(super) fn render_account_info() -> Element {
                                                 button {
                                                     r#type: "button",
                                                     disabled: *switching.read(),
-                                                    class: "px-2.5 py-1 rounded bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-50",
+                                                    class: "px-2.5 py-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 font-medium disabled:opacity-50 transition",
                                                     onclick: move |_| {
                                                         let pk = pk_switch.clone();
                                                         switching.set(true);
@@ -255,12 +353,14 @@ pub(super) fn render_account_info() -> Element {
                                                 }
                                                 button {
                                                     r#type: "button",
-                                                    class: "px-2 py-1 rounded text-muted-foreground hover:text-destructive",
+                                                    title: "Remove saved account",
+                                                    aria_label: "Remove saved account",
+                                                    class: "p-1 rounded-md text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition",
                                                     onclick: move |_| {
                                                         crate::stores::account_roster::remove_account(&pk_remove);
                                                         roster.set(crate::stores::account_roster::load_roster());
                                                     },
-                                                    "✕"
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
                                                 }
                                             }
                                         }
@@ -272,12 +372,14 @@ pub(super) fn render_account_info() -> Element {
                 }
             }
             if let Some(status) = copy_status.read().as_ref() {
-                div { class: "p-3 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 rounded-lg text-sm text-center",
-                    "✅ {status}"
+                div { class: "p-3 bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 rounded-xl text-sm flex items-center justify-center gap-2",
+                    CheckCircleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                    span { "{status}" }
                 }
             }
             button {
-                class: "w-full px-4 py-3 bg-red-600 hover:bg-red-700 text-white rounded-lg font-medium transition",
+                r#type: "button",
+                class: "w-full px-4 py-3 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-xl font-medium transition",
                 onclick: move |_| {
                     let nav = navigator();
                     spawn(async move {
@@ -293,10 +395,10 @@ pub(super) fn render_account_info() -> Element {
                         }
                     });
                 },
-                "🚪 Logout"
+                "Logout"
             }
             if let Some(error) = logout_error.read().as_ref() {
-                div { class: "rounded-lg bg-red-100 p-3 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-300",
+                div { class: "rounded-xl bg-destructive/10 border border-destructive/30 p-3 text-sm text-destructive",
                     "{error}"
                 }
             }

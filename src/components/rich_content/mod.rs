@@ -11,7 +11,7 @@ use crate::components::ResilientImage;
 use embeds::{
     AppleMusicRenderer, BitcoinAddressRenderer, BitcoinTxRenderer, DoiRenderer, GeohashRenderer,
     IsanRenderer, IsbnRenderer, MixCloudRenderer, PodcastEpisodeRenderer, PodcastFeedRenderer,
-    RumbleRenderer, SoundCloudRenderer, SpotifyRenderer, TidalRenderer, TwitchClipRenderer,
+    KickStreamRenderer, RumbleRenderer, SoundCloudRenderer, SpotifyRenderer, TidalRenderer, TwitchClipRenderer,
     TwitchStreamRenderer, TwitchVodRenderer, TwitterTweetRenderer, WavlakeAlbumRenderer,
     WavlakeArtistRenderer, WavlakePlaylistRenderer, WavlakeTrackRenderer, YouTubeRenderer,
     ZapCookingRecipeRenderer, ZapStreamRenderer,
@@ -22,7 +22,8 @@ use nostr_blue_renderers::{
     NostrBlueAlbumRenderer, NostrBlueArtistRenderer, NostrBlueArticleRenderer,
     NostrBlueBadgeRenderer, NostrBlueCalendarEventRenderer, NostrBlueChannelRenderer,
     NostrBlueCodeRepoRenderer, NostrBlueCommunityRenderer, NostrBlueLiveStreamRenderer,
-    NostrBlueMusicPlaylistRenderer, NostrBlueNoteRenderer, NostrBluePhotoRenderer,
+    NostrBlueMapRenderer, NostrBlueMusicPlaylistRenderer, NostrBlueNipRenderer,
+    NostrBlueNoteRenderer, NostrBluePhotoRenderer,
     NostrBluePinboardRenderer, NostrBluePodcastEpisodeRenderer, NostrBluePodcastShowRenderer,
     NostrBlueProductRenderer, NostrBlueProfileRenderer, NostrBluePublicationRenderer,
     NostrBlueRadioStationRenderer, NostrBlueRecipeRenderer, NostrBlueRssMusicAlbumRenderer,
@@ -80,6 +81,8 @@ pub fn RichContent(
                             | ContentToken::TwitchStream(_)
                             | ContentToken::TwitchClip(_)
                             | ContentToken::TwitchVod(_)
+                            | ContentToken::KickStream(_)
+                            | ContentToken::ZapStream(_)
                             | ContentToken::EventMention(_)
                             | ContentToken::CashuToken(_)
                             | ContentToken::NostrBlueLiveStream(_)
@@ -91,6 +94,7 @@ pub fn RichContent(
                             | ContentToken::NostrBlueRecipe(_)
                             | ContentToken::NostrBlueWiki(_)
                             | ContentToken::NostrBluePublication(_)
+                            | ContentToken::NostrBlueNip(_)
                             | ContentToken::NostrBluePinboard(_)
                             | ContentToken::NostrBlueProduct(_)
                             | ContentToken::NostrBlueCodeRepo(_)
@@ -108,6 +112,7 @@ pub fn RichContent(
                             | ContentToken::NostrBlueTrack(_)
                             | ContentToken::NostrBlueAlbum(_)
                             | ContentToken::NostrBlueArtist(_)
+                            | ContentToken::NostrBlueMap(_)
                     )
                 })
                 .count();
@@ -420,6 +425,7 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::TwitchStream(ch) => format!("twitch-stream-{}-{}", idx, ch),
         ContentToken::TwitchClip(slug) => format!("twitch-clip-{}-{}", idx, slug),
         ContentToken::TwitchVod(id) => format!("twitch-vod-{}-{}", idx, id),
+        ContentToken::KickStream(ch) => format!("kick-stream-{}-{}", idx, ch),
         ContentToken::YouTube(id) => format!("yt-{}-{}", idx, id),
         ContentToken::SpotifyTrack(id) => format!("spotify-track-{}-{}", idx, id),
         ContentToken::SpotifyAlbum(id) => format!("spotify-album-{}-{}", idx, id),
@@ -506,6 +512,9 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         ContentToken::NostrBluePublication(id) => {
             format!("nb-pub-{}-{:x}", idx, hash_str(id))
         }
+        ContentToken::NostrBlueNip(id) => {
+            format!("nb-nip-{}-{:x}", idx, hash_str(id))
+        }
         ContentToken::NostrBluePinboard(id) => {
             format!("nb-pinboard-{}-{:x}", idx, hash_str(id))
         }
@@ -541,6 +550,9 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         }
         ContentToken::NostrBlueArtist(id) => {
             format!("nb-artist-{}-{:x}", idx, hash_str(id))
+        }
+        ContentToken::NostrBlueMap(query) => {
+            format!("nb-map-{}-{:x}", idx, hash_str(query))
         }
     }
 }
@@ -802,6 +814,11 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
                 TwitchVodRenderer { vod_id: vod_id.clone() }
             }
         }
+        ContentToken::KickStream(channel) => {
+            rsx! {
+                KickStreamRenderer { channel: channel.clone() }
+            }
+        }
         ContentToken::YouTube(video_id) => {
             rsx! {
                 YouTubeRenderer { video_id: video_id.clone() }
@@ -1000,6 +1017,11 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
                 NostrBluePublicationRenderer { id: id.clone() }
             }
         }
+        ContentToken::NostrBlueNip(id) => {
+            rsx! {
+                NostrBlueNipRenderer { id: id.clone() }
+            }
+        }
         ContentToken::NostrBluePinboard(id) => {
             rsx! {
                 NostrBluePinboardRenderer { id: id.clone() }
@@ -1063,6 +1085,11 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
                 NostrBlueArtistRenderer { artist_id: artist_id.clone() }
             }
         }
+        ContentToken::NostrBlueMap(query) => {
+            rsx! {
+                NostrBlueMapRenderer { query: query.clone() }
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1087,6 +1114,7 @@ mod tests {
             ContentToken::TwitchStream("channel".to_string()),
             ContentToken::TwitchClip("slug".to_string()),
             ContentToken::TwitchVod("12345".to_string()),
+            ContentToken::KickStream("kickchan".to_string()),
             ContentToken::Mention("npub1test".to_string()),
             ContentToken::EventMention("note1test".to_string()),
             ContentToken::Hashtag("nostr".to_string()),
@@ -1148,17 +1176,18 @@ mod tests {
             ContentToken::NostrBlueTrack("rss:7808481:12345".to_string()),
             ContentToken::NostrBlueAlbum("wavlake-uuid".to_string()),
             ContentToken::NostrBlueArtist("artist-id".to_string()),
+            ContentToken::NostrBlueMap("lat=40.7&lon=-74.0".to_string()),
         ];
         #[cfg(feature = "cashu")]
         assert_eq!(
             test_cases.len(),
-            66,
+            68,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         #[cfg(not(feature = "cashu"))]
         assert_eq!(
             test_cases.len(),
-            65,
+            67,
             "Test cases should cover all ContentToken variants. If you added a new variant, add it to this test.",
         );
         for (idx, token) in test_cases.iter().enumerate() {

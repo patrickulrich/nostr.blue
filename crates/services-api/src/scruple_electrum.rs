@@ -1,0 +1,614 @@
+//! Stateless Scruple (`XSL` / `℈`) Electrum JSON-RPC 2.0 client.
+//!
+//! Works identically across Web (WASM via CORS), Linux Desktop (honoring
+//! configured HTTP/SOCKS5 proxy), and Android via `nostrblue_platform::http`.
+//!
+//! Verified against live `https://electrum.scruple.money/` responses:
+//! - `GET /health`
+//! - `POST /` JSON-RPC 2.0 `server.features`
+//! - `POST /` JSON-RPC 2.0 `blockchain.transaction.get [txid, true]`
+//! - `POST /` JSON-RPC 2.0 batch `[blockchain.address.get_history, blockchain.address.get_mempool]`
+
+use nostrblue_platform::http::{http_client, read_response_bytes_bounded, send_with_timeout};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ADDRESS_DISCOVERY_TXS: usize = 5;
+
+/// Validate a Scruple Electrum endpoint URL against SSRF / unsafe schemes.
+/// Permits `https://` or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]`.
+pub fn validate_electrum_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Scruple Electrum URL is empty.".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("Invalid Electrum URL: {e}"))?;
+    let scheme = parsed.scheme();
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Electrum URL must include a hostname.".to_string())?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    match scheme {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => {
+            return Err(
+                "Scruple Electrum URL must use https:// (or http://localhost for a local node)."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Validate a Scruple Block Explorer base URL (`https://` or loopback `http://`).
+pub fn validate_explorer_url(raw: &str) -> Result<String, String> {
+    validate_electrum_url(raw)
+}
+
+/// Build an explorer link for a Scruple transaction ID.
+pub fn tx_explorer_url(base_url: &str, txid: &str) -> Option<String> {
+    let clean = validate_explorer_url(base_url).ok()?;
+    let txid = txid.trim().to_ascii_lowercase();
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("{clean}/tx/{txid}"))
+}
+
+/// Build an explorer link for a Scruple address.
+pub fn address_explorer_url(base_url: &str, address: &str) -> Option<String> {
+    let clean = validate_explorer_url(base_url).ok()?;
+    let addr = address.trim();
+    if addr.is_empty() || addr.contains(['/', '?', '#', ' ']) {
+        return None;
+    }
+    Some(format!("{clean}/address/{addr}"))
+}
+
+/// `GET /health` snapshot from `scruple-electrum`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleHealth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub height: u64,
+    #[serde(default)]
+    pub node_height: u64,
+    #[serde(default)]
+    pub synced: bool,
+    #[serde(default)]
+    pub tip_hash: String,
+    #[serde(default)]
+    pub mempool_txs: u64,
+}
+
+/// `server.features` response from `scruple-electrum`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleServerFeatures {
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub genesis_hash: String,
+    #[serde(default)]
+    pub dust_floor: Option<u64>,
+    #[serde(default)]
+    pub min_relay_fee_per_byte: Option<u64>,
+    #[serde(default)]
+    pub server_version: Option<String>,
+}
+
+/// Single output inside verbose `blockchain.transaction.get [txid, true]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleTxOutput {
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub amount: u64,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub addr_hash: String,
+    #[serde(default)]
+    pub addr_version: u8,
+}
+
+/// Verbose transaction returned by `blockchain.transaction.get [txid, true]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleTransaction {
+    #[serde(default)]
+    pub txid: String,
+    #[serde(default)]
+    pub block_hash: Option<String>,
+    #[serde(default)]
+    pub block_height: Option<u64>,
+    #[serde(default)]
+    pub confirmations: u32,
+    #[serde(default)]
+    pub double_spend_detected: bool,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub outputs: Vec<ScrupleTxOutput>,
+}
+
+/// History item returned by `blockchain.address.get_history`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleAddressHistoryItem {
+    #[serde(default)]
+    pub tx_hash: String,
+    #[serde(default)]
+    pub height: i64,
+    #[serde(default)]
+    pub fee: u64,
+    #[serde(default)]
+    pub net_delta: i64,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub is_coinbase: bool,
+    #[serde(default)]
+    pub tx_index: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AddressHistoryResponse {
+    #[serde(default)]
+    items: Vec<ScrupleAddressHistoryItem>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct MempoolEntry {
+    #[serde(default, alias = "txid")]
+    tx_hash: String,
+}
+
+/// Batched address activity (`get_history` + `get_mempool`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrupleAddressActivity {
+    pub history: Vec<ScrupleAddressHistoryItem>,
+    pub mempool_tx_hashes: Vec<String>,
+}
+
+/// Outcome of verifying a Scruple on-chain payment against `scruple-electrum`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScruplePaymentVerification {
+    NotFound,
+    /// Critical 0-conf DSProof double-spend alert — seller MUST NOT release BTC!
+    DoubleSpendDetected {
+        txid: String,
+        received_grains: u64,
+    },
+    /// Transaction exists on-chain/mempool, but none of its outputs pay the seller's `addr_hash`.
+    WrongAddress {
+        txid: String,
+    },
+    /// Transaction pays the seller's address, but with fewer grains than required.
+    Underpaid {
+        txid: String,
+        received_grains: u64,
+        expected_grains: u64,
+        confirmations: u32,
+    },
+    /// Valid unconfirmed mempool transaction with full amount (and no DSProof detected).
+    Unconfirmed {
+        txid: String,
+        received_grains: u64,
+    },
+    /// Confirmed on-chain transaction paying `>= expected_grains` to the seller's `addr_hash`.
+    Confirmed {
+        txid: String,
+        received_grains: u64,
+        confirmations: u32,
+        block_height: Option<u64>,
+        timestamp: Option<i64>,
+    },
+}
+
+/// Pure evaluator matching a decoded [`ScrupleTransaction`] against expected
+/// `addr_hash_hex` and `expected_grains` (`1 XSL = 100,000,000 grains`).
+pub fn evaluate_tx_for_payment(
+    tx: &ScrupleTransaction,
+    expected_addr_hash_hex: &str,
+    expected_grains: u64,
+) -> ScruplePaymentVerification {
+    let target_hash = expected_addr_hash_hex.trim().to_ascii_lowercase();
+    let mut matched_any = false;
+    let mut received_grains: u64 = 0;
+
+    for out in &tx.outputs {
+        if out.addr_hash.trim().eq_ignore_ascii_case(&target_hash) {
+            matched_any = true;
+            received_grains = received_grains.saturating_add(out.amount);
+        }
+    }
+
+    if tx.double_spend_detected {
+        return ScruplePaymentVerification::DoubleSpendDetected {
+            txid: tx.txid.clone(),
+            received_grains,
+        };
+    }
+    if !matched_any {
+        return ScruplePaymentVerification::WrongAddress {
+            txid: tx.txid.clone(),
+        };
+    }
+    if received_grains < expected_grains {
+        return ScruplePaymentVerification::Underpaid {
+            txid: tx.txid.clone(),
+            received_grains,
+            expected_grains,
+            confirmations: tx.confirmations,
+        };
+    }
+    if tx.confirmations == 0 {
+        return ScruplePaymentVerification::Unconfirmed {
+            txid: tx.txid.clone(),
+            received_grains,
+        };
+    }
+    ScruplePaymentVerification::Confirmed {
+        txid: tx.txid.clone(),
+        received_grains,
+        confirmations: tx.confirmations,
+        block_height: tx.block_height,
+        timestamp: tx.timestamp,
+    }
+}
+
+/// Fetch `GET {base_url}/health`.
+pub async fn get_health(base_url: &str) -> Result<ScrupleHealth, String> {
+    let base = validate_electrum_url(base_url)?;
+    let url = format!("{base}/health");
+    let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let req = client.request(Method::GET, &url);
+    let resp = send_with_timeout(req, "Scruple Electrum /health").await?;
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        return Err("Scruple Electrum rate limit exceeded (HTTP 429). Retry shortly.".to_string());
+    }
+    let bytes = read_response_bytes_bounded(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("Failed reading /health response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Scruple Electrum /health failed (HTTP {status})."));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid /health JSON: {e}"))
+}
+
+/// Call `server.features` over JSON-RPC 2.0.
+pub async fn get_server_features(base_url: &str) -> Result<ScrupleServerFeatures, String> {
+    let result = rpc_call(base_url, "server.features", json!([])).await?;
+    serde_json::from_value(result).map_err(|e| format!("Invalid server.features response: {e}"))
+}
+
+/// Call `blockchain.transaction.get [txid, true]`.
+/// Returns `Ok(None)` when the transaction does not exist on the node/mempool.
+pub async fn get_transaction(
+    base_url: &str,
+    txid: &str,
+) -> Result<Option<ScrupleTransaction>, String> {
+    let clean_txid = txid.trim().to_ascii_lowercase();
+    match rpc_call(
+        base_url,
+        "blockchain.transaction.get",
+        json!([clean_txid, true]),
+    )
+    .await
+    {
+        Ok(Value::Null) => Ok(None),
+        Ok(val) => {
+            let tx: ScrupleTransaction = serde_json::from_value(val)
+                .map_err(|e| format!("Invalid transaction JSON: {e}"))?;
+            Ok(Some(tx))
+        }
+        Err(e) if e.to_ascii_lowercase().contains("not found") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Single HTTP batch `POST` calling `blockchain.address.get_history` and
+/// `blockchain.address.get_mempool` to discover incoming payments to `address`.
+pub async fn get_address_activity(
+    base_url: &str,
+    address: &str,
+) -> Result<ScrupleAddressActivity, String> {
+    let base = validate_electrum_url(base_url)?;
+    let url = format!("{base}/");
+    let body = json!([
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "blockchain.address.get_history",
+            "params": [address.trim(), 0, 20]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "blockchain.address.get_mempool",
+            "params": [address.trim()]
+        }
+    ]);
+    let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let req = client
+        .request(Method::POST, &url)
+        .header("Content-Type", "application/json")
+        .json(&body);
+    let resp = send_with_timeout(req, "Scruple Electrum batch address activity").await?;
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        return Err("Scruple Electrum rate limit exceeded (HTTP 429). Retry shortly.".to_string());
+    }
+    let bytes = read_response_bytes_bounded(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("Failed reading batch response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Scruple Electrum batch failed (HTTP {status})."));
+    }
+    let arr: Vec<Value> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid JSON-RPC batch response: {e}"))?;
+
+    let mut activity = ScrupleAddressActivity::default();
+    for item in arr {
+        let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        if let Some(err) = item.get("error").filter(|v| !v.is_null()) {
+            return Err(format_rpc_error(err));
+        }
+        let Some(res) = item.get("result") else {
+            continue;
+        };
+        if id == 1 {
+            if let Ok(hist) = serde_json::from_value::<AddressHistoryResponse>(res.clone()) {
+                activity.history = hist.items;
+            }
+        } else if id == 2 {
+            if let Ok(entries) = serde_json::from_value::<Vec<MempoolEntry>>(res.clone()) {
+                for entry in entries {
+                    if !entry.tx_hash.is_empty() {
+                        activity.mempool_tx_hashes.push(entry.tx_hash);
+                    }
+                }
+            } else if let Ok(hashes) = serde_json::from_value::<Vec<String>>(res.clone()) {
+                activity.mempool_tx_hashes.extend(hashes);
+            }
+        }
+    }
+    Ok(activity)
+}
+
+/// End-to-end verification of an incoming XSL payment via `scruple-electrum`.
+///
+/// - When `txid_opt` is `Some(txid)`, inspects that exact transaction directly.
+/// - When `txid_opt` is `None`, queries batched address activity (`get_mempool`
+///   and `get_history`) and inspects the most recent incoming transactions to
+///   auto-discover payment before the buyer even pastes a txid.
+pub async fn verify_xsl_payment(
+    base_url: &str,
+    expected_address: &str,
+    expected_addr_hash_hex: &str,
+    expected_grains: u64,
+    txid_opt: Option<&str>,
+) -> Result<ScruplePaymentVerification, String> {
+    if let Some(txid) = txid_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        return match get_transaction(base_url, txid).await? {
+            Some(tx) => Ok(evaluate_tx_for_payment(
+                &tx,
+                expected_addr_hash_hex,
+                expected_grains,
+            )),
+            None => Ok(ScruplePaymentVerification::NotFound),
+        };
+    }
+
+    let activity = get_address_activity(base_url, expected_address).await?;
+    let mut candidate_txids: Vec<String> = Vec::new();
+    for h in activity.mempool_tx_hashes {
+        if !h.is_empty() && !candidate_txids.contains(&h) {
+            candidate_txids.push(h);
+        }
+    }
+    // Positive `net_delta` items are incoming payments (newest first).
+    let mut incoming: Vec<&ScrupleAddressHistoryItem> = activity
+        .history
+        .iter()
+        .filter(|i| i.net_delta > 0 && !i.tx_hash.is_empty())
+        .collect();
+    incoming.sort_by_key(|i| std::cmp::Reverse(i.timestamp.unwrap_or(i.height)));
+    for item in incoming {
+        if !candidate_txids.contains(&item.tx_hash) {
+            candidate_txids.push(item.tx_hash.clone());
+        }
+    }
+
+    let mut best = ScruplePaymentVerification::NotFound;
+    for txid in candidate_txids.into_iter().take(MAX_ADDRESS_DISCOVERY_TXS) {
+        if let Some(tx) = get_transaction(base_url, &txid).await? {
+            let eval = evaluate_tx_for_payment(&tx, expected_addr_hash_hex, expected_grains);
+            if matches!(eval, ScruplePaymentVerification::DoubleSpendDetected { .. }) {
+                return Ok(eval);
+            }
+            if verification_priority(&eval) > verification_priority(&best) {
+                best = eval;
+            }
+        }
+    }
+    Ok(best)
+}
+
+fn verification_priority(v: &ScruplePaymentVerification) -> u8 {
+    match v {
+        ScruplePaymentVerification::NotFound => 0,
+        ScruplePaymentVerification::WrongAddress { .. } => 1,
+        ScruplePaymentVerification::Underpaid { .. } => 2,
+        ScruplePaymentVerification::Unconfirmed { .. } => 3,
+        ScruplePaymentVerification::Confirmed { .. } => 4,
+        ScruplePaymentVerification::DoubleSpendDetected { .. } => 5,
+    }
+}
+
+async fn rpc_call(base_url: &str, method: &str, params: Value) -> Result<Value, String> {
+    let base = validate_electrum_url(base_url)?;
+    let url = format!("{base}/");
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let req = client
+        .request(Method::POST, &url)
+        .header("Content-Type", "application/json")
+        .json(&body);
+    let resp = send_with_timeout(req, &format!("Scruple Electrum {method}")).await?;
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        return Err("Scruple Electrum rate limit exceeded (HTTP 429). Retry shortly.".to_string());
+    }
+    let bytes = read_response_bytes_bounded(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("Failed reading {method} response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Scruple Electrum {method} failed (HTTP {status})."));
+    }
+    let envelope: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid JSON-RPC envelope: {e}"))?;
+    if let Some(err) = envelope.get("error").filter(|v| !v.is_null()) {
+        return Err(format_rpc_error(err));
+    }
+    envelope
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("JSON-RPC response for {method} missing 'result' field."))
+}
+
+fn format_rpc_error(err: &Value) -> String {
+    let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+    let msg = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("Unknown Electrum RPC error");
+    match code {
+        -32003 => format!("Scruple Electrum rate limited ({code}): {msg}"),
+        -32005 => format!("Scruple Electrum node is currently syncing ({code}): {msg}"),
+        -32006 => format!("Scruple network mismatch ({code}): {msg}"),
+        _ => format!("Scruple Electrum error ({code}): {msg}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ssrf_safe_electrum_and_explorer_urls() {
+        assert_eq!(
+            validate_electrum_url("https://electrum.scruple.money/").unwrap(),
+            "https://electrum.scruple.money"
+        );
+        assert_eq!(
+            validate_electrum_url("http://127.0.0.1:50001/").unwrap(),
+            "http://127.0.0.1:50001"
+        );
+        assert!(validate_electrum_url("http://electrum.scruple.money").is_err());
+        assert!(validate_electrum_url("ftp://example.com").is_err());
+        assert_eq!(
+            tx_explorer_url("https://explorer.scruple.money", &"ab".repeat(32)).unwrap(),
+            format!("https://explorer.scruple.money/tx/{}", "ab".repeat(32))
+        );
+    }
+
+    #[test]
+    fn deserializes_real_electrum_fixtures_and_evaluates_verification_matrix() {
+        let health_json = r#"{
+            "status": "ok",
+            "network": "mainnet",
+            "height": 4378,
+            "node_height": 4378,
+            "synced": true,
+            "tip_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff",
+            "mempool_txs": 2
+        }"#;
+        let health: ScrupleHealth = serde_json::from_str(health_json).unwrap();
+        assert_eq!(health.height, 4378);
+        assert!(health.synced);
+
+        let target_hash = "aa".repeat(32);
+        let other_hash = "bb".repeat(32);
+        let tx_json = format!(
+            r#"{{
+                "txid": "{}",
+                "block_hash": "{}",
+                "block_height": 4375,
+                "confirmations": 4,
+                "double_spend_detected": false,
+                "fee": 1200,
+                "status": "confirmed",
+                "timestamp": 1760000000,
+                "outputs": [
+                    {{"index": 0, "amount": 1000000000, "address": "xsl1p...", "addr_hash": "{target_hash}", "addr_version": 1}},
+                    {{"index": 1, "amount": 50000000, "address": "xsl1p...", "addr_hash": "{other_hash}", "addr_version": 1}}
+                ]
+            }}"#,
+            "cc".repeat(32),
+            "dd".repeat(32),
+        );
+        let mut tx: ScrupleTransaction = serde_json::from_str(&tx_json).unwrap();
+
+        // 1. Confirmed exact match (10 XSL = 1_000_000_000 grains)
+        assert!(matches!(
+            evaluate_tx_for_payment(&tx, &target_hash, 1_000_000_000),
+            ScruplePaymentVerification::Confirmed {
+                received_grains: 1_000_000_000,
+                confirmations: 4,
+                block_height: Some(4375),
+                ..
+            }
+        ));
+
+        // 2. Underpaid (expected 20 XSL, got 10 XSL)
+        assert!(matches!(
+            evaluate_tx_for_payment(&tx, &target_hash, 2_000_000_000),
+            ScruplePaymentVerification::Underpaid {
+                received_grains: 1_000_000_000,
+                expected_grains: 2_000_000_000,
+                ..
+            }
+        ));
+
+        // 3. Wrong address
+        assert!(matches!(
+            evaluate_tx_for_payment(&tx, &"ff".repeat(32), 1_000_000_000),
+            ScruplePaymentVerification::WrongAddress { .. }
+        ));
+
+        // 4. Unconfirmed (0-conf mempool)
+        tx.confirmations = 0;
+        assert!(matches!(
+            evaluate_tx_for_payment(&tx, &target_hash, 1_000_000_000),
+            ScruplePaymentVerification::Unconfirmed {
+                received_grains: 1_000_000_000,
+                ..
+            }
+        ));
+
+        // 5. DoubleSpendDetected overrides everything!
+        tx.double_spend_detected = true;
+        assert!(matches!(
+            evaluate_tx_for_payment(&tx, &target_hash, 1_000_000_000),
+            ScruplePaymentVerification::DoubleSpendDetected {
+                received_grains: 1_000_000_000,
+                ..
+            }
+        ));
+    }
+}

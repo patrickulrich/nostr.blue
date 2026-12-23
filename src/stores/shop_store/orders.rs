@@ -34,6 +34,7 @@ pub async fn init_shop_store() -> Result<()> {
         return Ok(());
     }
     log::info!("Initializing shop store...");
+    restore_persisted_cart();
     match ShopDatabase::new().await {
         Ok(db) => {
             let db_arc = Arc::new(db);
@@ -298,8 +299,8 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
 /// Parse a market-spec kind-16 order message from a foreign (spec-compliant) rumor's TAGS.
 ///
 /// Used as a fallback when the JSON-content parse fails (i.e. for messages from other
-/// clients like Conduit that put structured data in tags rather than content). Maps both
-/// numeric (`type: "1"`) and Conduit string (`type: "order"`) type values.
+/// Open Markets clients that put structured data in tags rather than content). Maps both
+/// numeric (`type: "1"`) and string (`type: "order"`) type values.
 fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option<OrderMessageContent> {
     let type_str = rumor
         .tags
@@ -329,18 +330,31 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
         payload.insert("items".into(), serde_json::Value::Array(items));
     }
     if let Some(amt) = first_tag_value(&rumor.tags, "amount")
-        && let Ok(n) = amt.parse::<u64>() {
-            payload.insert("amount_sats".into(), n.into());
-        }
+        && let Ok(n) = amt.parse::<u64>()
+    {
+        payload.insert("amount_sats".into(), n.into());
+    }
     for (payload_key, tag_name) in [
         ("status", "status"),
         ("carrier", "carrier"),
         ("tracking_number", "tracking"),
         ("shipping_address", "address"),
         ("shipping_option", "shipping"),
+        ("fulfillment_mode", "fulfillment"),
     ] {
         if let Some(v) = first_tag_value(&rumor.tags, tag_name) {
             payload.insert(payload_key.into(), v.into());
+        }
+    }
+    // Extract payment tags (`["payment", medium, reference, proof?]`)
+    let payment_tags = nostrblue_protocol::nip99_commerce::parse_commerce_payment_tags(rumor);
+    if let Some(first_pay) = payment_tags.first() {
+        payload.insert("method".into(), first_pay.medium.clone().into());
+        payload.insert("reference".into(), first_pay.reference.clone().into());
+        if let Some(ref proof) = first_pay.proof {
+            payload.insert("proof".into(), proof.clone().into());
+        } else {
+            payload.insert("proof".into(), first_pay.reference.clone().into());
         }
     }
     Some(OrderMessageContent {
@@ -460,7 +474,13 @@ pub async fn send_order_message(
     // market-spec: order lifecycle messages are kind 16 with a numeric `type` tag and
     // structured data in tags (item/amount/payment/status/...). JSON content is kept
     // alongside for richer back-compat with our own parse path.
-    let order_tags = build_order_message_tags(&content);
+    let order_tags = {
+        let mut t = build_order_message_tags(&content);
+        if !t.iter().any(|tag| tag.kind() == "p") {
+            t.push(Tag::public_key(recipient_pk));
+        }
+        t
+    };
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
         let mut rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), message_json)
@@ -750,6 +770,13 @@ pub async fn create_shop_order_with_proofs(
             .iter()
             .find(|item| &item.product.pubkey == merchant_pubkey)
             .and_then(|item| item.selected_shipping.clone());
+        let first_merchant_item = items
+            .iter()
+            .find(|item| &item.product.pubkey == merchant_pubkey);
+        let merchant_proof = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| payment_proof.to_string());
         let order = ShopOrder {
             order_id: merchant_order_id,
             buyer_pubkey: buyer_pubkey.clone(),
@@ -772,6 +799,13 @@ pub async fn create_shop_order_with_proofs(
             note: None,
             download_url: None,
             license_key: None,
+            payment_method: Some(payment_method.to_string()),
+            payment_proof: Some(merchant_proof),
+            payment_request: None,
+            event_market_coord: first_merchant_item.and_then(|i| i.event_market_coord.clone()),
+            event_occurrence_coord: first_merchant_item
+                .and_then(|i| i.event_occurrence_coord.clone()),
+            fulfillment_mode: first_merchant_item.and_then(|i| i.fulfillment_mode.clone()),
         };
         add_buyer_order(order).await;
     }
@@ -782,6 +816,161 @@ pub async fn create_shop_order_with_proofs(
         total_sats
     );
     Ok(order_id)
+}
+
+/// Place a Pay-Later / Request-Invoice order (sends Kind-16 Type-1 order without
+/// upfront payment; the merchant can reply with a Kind-16 Type-2 Payment Request
+/// or buyer can settle later from `/marketplace/orders`).
+pub async fn create_pay_later_order(
+    items: Vec<CartItem>,
+    shipping_address: Option<String>,
+    shipping_option: Option<String>,
+    buyer_note: Option<String>,
+) -> Result<String> {
+    let buyer_pubkey = nostr_client::get_cached_pubkey()
+        .map(|pk| pk.to_hex())
+        .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
+    if items.is_empty() {
+        return Err("Cannot create order with no items".to_string());
+    }
+    let order_id = crate::utils::format::generate_unique_id();
+    let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
+    for item in &items {
+        let price_sats = item.product.price.to_sats().unwrap_or(0);
+        let item_total = price_sats.saturating_mul(item.quantity as u64);
+        let entry = merchants
+            .entry(item.product.pubkey.clone())
+            .or_insert((Vec::new(), 0u64));
+        entry.0.push(OrderItem {
+            product_coordinate: item.product.coordinate.clone(),
+            quantity: item.quantity,
+        });
+        entry.1 = entry.1.saturating_add(item_total);
+    }
+
+    let now = now_secs();
+    let merchant_count = merchants.len();
+    for (merchant_pubkey, (merchant_items, subtotal)) in &merchants {
+        let merchant_order_id = if merchant_count > 1 {
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+        } else {
+            order_id.clone()
+        };
+        let order_msg = OrderMessageContent::new_order(
+            &merchant_order_id,
+            merchant_items.clone(),
+            shipping_address.clone(),
+            *subtotal,
+            shipping_option.clone(),
+        );
+        send_order_message(merchant_pubkey, order_msg).await?;
+
+        let first_item = items
+            .iter()
+            .find(|item| &item.product.pubkey == merchant_pubkey);
+        let order = ShopOrder {
+            order_id: merchant_order_id,
+            buyer_pubkey: buyer_pubkey.clone(),
+            merchant_pubkey: merchant_pubkey.clone(),
+            items: merchant_items.clone(),
+            amount_sats: *subtotal,
+            status: OrderStatus::Pending,
+            shipping_status: None,
+            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_address: shipping_address.clone(),
+            tracking_number: None,
+            carrier: None,
+            email: None,
+            phone: None,
+            created_at: now,
+            updated_at: now,
+            paid_at: None,
+            shipped_at: None,
+            delivered_at: None,
+            note: buyer_note.clone(),
+            download_url: None,
+            license_key: None,
+            payment_method: Some("pay_later".to_string()),
+            payment_proof: None,
+            payment_request: None,
+            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
+            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
+            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
+        };
+        add_buyer_order(order).await;
+    }
+    Ok(order_id)
+}
+
+/// Seller action: send a Kind-16 Type-2 Payment Request (BOLT11, Cashu request, or payto target)
+/// to the buyer of an existing seller order.
+pub async fn send_seller_payment_request(
+    order_id: &str,
+    method: &str,
+    payment_request: &str,
+) -> Result<()> {
+    let (buyer_pubkey, updated) = {
+        let mut orders = SELLER_ORDERS.write();
+        let order = orders
+            .iter_mut()
+            .find(|o| o.order_id == order_id)
+            .ok_or("Order not found")?;
+        order.payment_request = Some(payment_request.to_string());
+        order.payment_method = Some(method.to_string());
+        order.updated_at = now_secs();
+        (order.buyer_pubkey.clone(), order.clone())
+    };
+    let msg = OrderMessageContent::new_payment(order_id, method, payment_request);
+    send_order_message(&buyer_pubkey, msg).await?;
+    let _ = update_persisted_order(&updated).await;
+    Ok(())
+}
+
+/// Buyer action: record payment for an existing Pay-Later / invoice-requested order
+/// and send the Kind-17 Payment Receipt to the merchant.
+pub async fn record_buyer_order_payment(
+    order_id: &str,
+    payment_method: &str,
+    payment_proof: &str,
+) -> Result<()> {
+    validate_payment_proof(payment_method, payment_proof)?;
+    let (merchant_pubkey, amount_sats, updated) = {
+        let mut orders = BUYER_ORDERS.write();
+        let order = orders
+            .iter_mut()
+            .find(|o| o.order_id == order_id)
+            .ok_or("Order not found")?;
+        let now = now_secs();
+        order.paid_at = Some(now);
+        order.updated_at = now;
+        order.payment_method = Some(payment_method.to_string());
+        order.payment_proof = Some(payment_proof.to_string());
+        if order.status == OrderStatus::Pending {
+            order.status = OrderStatus::Confirmed;
+        }
+        (
+            order.merchant_pubkey.clone(),
+            order.amount_sats,
+            order.clone(),
+        )
+    };
+    let medium_ref = match payment_method {
+        "cashu" => "ecash",
+        "lightning" => "lightning",
+        "bitcoin" => "bitcoin",
+        other => other,
+    };
+    let _ = send_payment_receipt(
+        &merchant_pubkey,
+        order_id,
+        amount_sats,
+        payment_method,
+        medium_ref,
+        payment_proof,
+    )
+    .await;
+    let _ = update_persisted_order(&updated).await;
+    Ok(())
 }
 
 /// Fetch orders for the current user (as buyer)
@@ -875,6 +1064,16 @@ pub async fn process_order_message(
                             note: None,
                             download_url: None,
                             license_key: None,
+                            payment_method: None,
+                            payment_proof: None,
+                            payment_request: None,
+                            event_market_coord: None,
+                            event_occurrence_coord: None,
+                            fulfillment_mode: msg
+                                .payload
+                                .get("fulfillment_mode")
+                                .and_then(|v| v.as_str())
+                                .map(String::from),
                         };
                         add_seller_order(order).await;
                         log::info!("Added order {} to seller orders", order_id);
@@ -882,15 +1081,69 @@ pub async fn process_order_message(
             None
         }
         Some(OrderMessageType::PaymentRequest) => {
-            log::info!("Received payment for order: {}", order_id);
-            let mut orders = BUYER_ORDERS.write();
-            if let Some(order) = orders.iter_mut().find(|o| o.order_id == *order_id) {
-                order.status = OrderStatus::Confirmed;
-                order.paid_at = Some(msg.timestamp);
-                order.updated_at = msg.timestamp;
-                Some(order.clone())
+            log::info!("Received payment message for order: {}", order_id);
+            let proof_or_req = msg
+                .payload
+                .get("proof")
+                .or_else(|| msg.payload.get("reference"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let method = msg
+                .payload
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let looks_like_invoice = proof_or_req.as_deref().is_some_and(|s| {
+                let low = s.to_ascii_lowercase();
+                low.starts_with("lnbc")
+                    || low.starts_with("lntb")
+                    || low.starts_with("creq")
+                    || low.starts_with("lightning:")
+            });
+
+            // Check buyer orders first (merchant sent us a payment request or confirmation).
+            let buyer_update = {
+                let mut orders = BUYER_ORDERS.write();
+                orders.iter_mut().find(|o| o.order_id == *order_id).map(|order| {
+                    if looks_like_invoice {
+                        order.payment_request = proof_or_req.clone();
+                        order.payment_method = method.clone();
+                    } else {
+                        order.status = OrderStatus::Confirmed;
+                        order.paid_at = Some(msg.timestamp);
+                        if let Some(ref p) = proof_or_req {
+                            order.payment_proof = Some(p.clone());
+                        }
+                        if let Some(ref m) = method {
+                            order.payment_method = Some(m.clone());
+                        }
+                    }
+                    order.updated_at = msg.timestamp;
+                    order.clone()
+                })
+            };
+            if buyer_update.is_some() {
+                buyer_update
             } else {
-                None
+                // Check seller orders (buyer sent payment proof for an order we are fulfilling).
+                let mut seller_orders = SELLER_ORDERS.write();
+                seller_orders
+                    .iter_mut()
+                    .find(|o| o.order_id == *order_id)
+                    .map(|order| {
+                        order.paid_at = Some(msg.timestamp);
+                        if order.status == OrderStatus::Pending {
+                            order.status = OrderStatus::Confirmed;
+                        }
+                        if let Some(ref p) = proof_or_req {
+                            order.payment_proof = Some(p.clone());
+                        }
+                        if let Some(ref m) = method {
+                            order.payment_method = Some(m.clone());
+                        }
+                        order.updated_at = msg.timestamp;
+                        order.clone()
+                    })
             }
         }
         Some(OrderMessageType::StatusUpdate) => {
@@ -965,8 +1218,168 @@ pub async fn process_order_message(
     Ok(())
 }
 
-/// Listen for order updates via NIP-17 gift wrap messages
-/// This would be called on app startup to process any pending messages
+/// Live ingestion entry point called by `dms/sync.rs` whenever a NIP-17
+/// `kind 1059` gift wrap unwraps to a commerce rumor (`kind 16` or `kind 17`).
+///
+/// Handles both counterparty messages AND cross-device self-copies so buyer &
+/// seller orders stay live and synchronized across devices without leaking into `/dms`.
+pub fn ingest_unwrapped_commerce_rumor(
+    gift_wrap_id: String,
+    unwrapped: &nostr::nips::nip59::UnwrappedGift,
+) {
+    {
+        let mut seen = PROCESSED_ORDER_EVENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&gift_wrap_id) {
+            return;
+        }
+        seen.put(gift_wrap_id, ());
+    }
+
+    let rumor = unwrapped.rumor.clone();
+    crate::platform::spawn::spawn_forever_catch_unwind("commerce_rumor_ingest", async move {
+        if let Err(e) = apply_commerce_rumor(&rumor).await {
+            log::debug!("Commerce rumor ingest note: {e}");
+        }
+    });
+}
+
+/// Apply a single unwrapped Kind-16 or Kind-17 commerce rumor to `BUYER_ORDERS` / `SELLER_ORDERS`.
+async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()> {
+    let my_pubkey = nostr_client::get_cached_pubkey()
+        .map(|pk| pk.to_hex())
+        .map_err(|_| "Not authenticated".to_string())?;
+    let sender_hex = rumor.pubkey.to_hex();
+    let is_self_copy = sender_hex.eq_ignore_ascii_case(&my_pubkey);
+    let kind_num = rumor.kind.as_u16();
+
+    if kind_num == KIND_PAYMENT_RECEIPT {
+        let order_id = first_tag_value(&rumor.tags, "order").unwrap_or_default();
+        if order_id.is_empty() {
+            return Ok(());
+        }
+        let payments = nostrblue_protocol::nip99_commerce::parse_commerce_payment_tags(rumor);
+        let first_pay = payments.first();
+        let method = first_pay.map(|p| p.medium.clone());
+        let proof = first_pay.and_then(|p| p.proof.clone().or_else(|| Some(p.reference.clone())));
+        let ts = rumor.created_at.as_secs();
+
+        let target_updated = if is_self_copy {
+            let mut orders = BUYER_ORDERS.write();
+            orders.iter_mut().find(|o| o.order_id == order_id).map(|o| {
+                o.paid_at = Some(ts);
+                if o.status == OrderStatus::Pending {
+                    o.status = OrderStatus::Confirmed;
+                }
+                if method.is_some() {
+                    o.payment_method = method.clone();
+                }
+                if proof.is_some() {
+                    o.payment_proof = proof.clone();
+                }
+                o.updated_at = o.updated_at.max(ts);
+                o.clone()
+            })
+        } else {
+            let mut orders = SELLER_ORDERS.write();
+            orders.iter_mut().find(|o| o.order_id == order_id).map(|o| {
+                o.paid_at = Some(ts);
+                if o.status == OrderStatus::Pending {
+                    o.status = OrderStatus::Confirmed;
+                }
+                if method.is_some() {
+                    o.payment_method = method.clone();
+                }
+                if proof.is_some() {
+                    o.payment_proof = proof.clone();
+                }
+                o.updated_at = o.updated_at.max(ts);
+                o.clone()
+            })
+        };
+        if let Some(updated) = target_updated {
+            let _ = update_persisted_order(&updated).await;
+        }
+        return Ok(());
+    }
+
+    if kind_num == KIND_ORDER_MESSAGE {
+        let parsed = serde_json::from_str::<OrderMessageContent>(&rumor.content)
+            .ok()
+            .or_else(|| parse_order_message_from_rumor(rumor));
+        let Some(msg) = parsed else {
+            return Ok(());
+        };
+
+        // Reconstruct buyer-placed orders from cross-device self-addressed copies!
+        if is_self_copy {
+            if msg.get_type() == Some(OrderMessageType::OrderCreation)
+                && let Some(merchant_pk) =
+                    nostrblue_protocol::nip99_commerce::resolve_commerce_counterparty(
+                        rumor,
+                        &my_pubkey,
+                    )
+                && !BUYER_ORDERS.read().iter().any(|o| o.order_id == msg.order_id)
+                && let Some(items_val) = msg.payload.get("items")
+                && let Ok(items) = serde_json::from_value::<Vec<OrderItem>>(items_val.clone())
+            {
+                let order = ShopOrder {
+                    order_id: msg.order_id.clone(),
+                    buyer_pubkey: my_pubkey,
+                    merchant_pubkey: merchant_pk,
+                    items,
+                    amount_sats: msg
+                        .payload
+                        .get("amount_sats")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    status: OrderStatus::Pending,
+                    shipping_status: None,
+                    shipping_option: msg
+                        .payload
+                        .get("shipping_option")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    shipping_address: msg
+                        .payload
+                        .get("shipping_address")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    tracking_number: None,
+                    carrier: None,
+                    email: None,
+                    phone: None,
+                    created_at: msg.timestamp,
+                    updated_at: msg.timestamp,
+                    paid_at: None,
+                    shipped_at: None,
+                    delivered_at: None,
+                    note: None,
+                    download_url: None,
+                    license_key: None,
+                    payment_method: None,
+                    payment_proof: None,
+                    payment_request: None,
+                    event_market_coord: None,
+                    event_occurrence_coord: None,
+                    fulfillment_mode: msg
+                        .payload
+                        .get("fulfillment_mode")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                };
+                add_buyer_order(order).await;
+            }
+            return Ok(());
+        }
+
+        process_order_message(&msg, Some(&sender_hex)).await?;
+    }
+    Ok(())
+}
+
+/// Listen for order updates via NIP-17 gift wrap messages (manual refresh / catch-up)
 pub async fn listen_for_order_updates() -> Result<()> {
     let client = nostr_client::NOSTR_CLIENT
         .read()
@@ -975,8 +1388,6 @@ pub async fn listen_for_order_updates() -> Result<()> {
         .clone();
     let my_pubkey = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get pubkey: {}", e))?;
-    // Gift wraps (kind 1059) arrive on the user's NIP-17 DM relays (kind 10050), not the
-    // general READ pool. Wait for relay readiness and target the DM relays explicitly.
     crate::stores::relay::wait_for_user_relays(
         Duration::from_secs(5),
         "shop::listen_for_order_updates",
@@ -990,10 +1401,6 @@ pub async fn listen_for_order_updates() -> Result<()> {
         .kind(Kind::GiftWrap)
         .pubkey(my_pubkey)
         .limit(100);
-    log::info!(
-        "Fetching order update messages from {} DM relays...",
-        dm_relays.len()
-    );
     let events = crate::stores::relay::connection::fetch_events_from_relays(
         &client,
         filter,
@@ -1002,7 +1409,6 @@ pub async fn listen_for_order_updates() -> Result<()> {
     )
     .await
     .map_err(|e| format!("Failed to fetch gift wraps: {}", e))?;
-    log::info!("Found {} gift wrap events", events.len());
     let unwrap_signer = crate::stores::signer::get_signer().map(|s| s.as_nostr_signer());
     for event in events.iter() {
         let event_id = event.id.to_hex();
@@ -1011,59 +1417,21 @@ pub async fn listen_for_order_updates() -> Result<()> {
             .unwrap_or_else(|e| e.into_inner())
             .contains(&event_id)
         {
-            log::debug!("Skipping already processed order event: {}", event_id);
             continue;
         }
         let Some(ref signer) = unwrap_signer else {
-            log::debug!("Failed to unwrap gift wrap: no signer available");
             continue;
         };
-        match crate::stores::signer::unwrap_gift_wrap(&**signer, event).await {
-            Ok(unwrapped) => {
-                let rumor = unwrapped.rumor;
-                let kind_num = rumor.kind.as_u16();
-                if kind_num == KIND_ORDER_MESSAGE || kind_num == KIND_PAYMENT_RECEIPT {
-                    // Our own copy of a message we sent: the addressee's
-                    // copy is processed on its own; applying ours too
-                    // showed our own orders as a seller's orders.
-                    if nostr_client::get_cached_pubkey().is_ok_and(|me| rumor.pubkey == me) {
-                        log::debug!("Skipping self-addressed order message copy");
-                        PROCESSED_ORDER_EVENTS
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .put(event_id, ());
-                        continue;
-                    }
-                    let sender_pubkey = rumor.pubkey.to_hex();
-                    // Prefer our JSON-content format; fall back to market-spec tags for
-                    // messages from other clients (e.g. Conduit) that use tags + content.
-                    let parsed = serde_json::from_str::<OrderMessageContent>(&rumor.content)
-                        .ok()
-                        .or_else(|| parse_order_message_from_rumor(&rumor));
-                    match parsed {
-                        Some(msg) => {
-                            if let Err(e) =
-                                process_order_message(&msg, Some(&sender_pubkey)).await
-                            {
-                                log::error!("Failed to process order message: {}", e);
-                            }
-                        }
-                        None => {
-                            log::warn!(
-                                "Failed to parse order message (content + tags) from {}",
-                                sender_pubkey
-                            );
-                        }
-                    }
-                }
-                PROCESSED_ORDER_EVENTS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .put(event_id, ());
+        if let Ok(unwrapped) = crate::stores::signer::unwrap_gift_wrap(&**signer, event).await {
+            if nostrblue_protocol::nip99_commerce::is_commerce_rumor(&unwrapped.rumor)
+                && let Err(e) = apply_commerce_rumor(&unwrapped.rumor).await
+            {
+                log::warn!("Failed to apply commerce rumor: {e}");
             }
-            Err(e) => {
-                log::debug!("Failed to unwrap gift wrap: {}", e);
-            }
+            PROCESSED_ORDER_EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(event_id, ());
         }
     }
     Ok(())
@@ -1135,20 +1503,34 @@ pub async fn update_order_status(
     Ok(())
 }
 
-/// Add an order to seller orders (called when receiving order from buyer)
+/// Add an order to seller orders (deduplicating by order_id)
 pub async fn add_seller_order(order: ShopOrder) {
     if let Err(e) = persist_order(&order).await {
-        log::warn!("Failed to persist seller order to IndexedDB: {}", e);
+        log::warn!("Failed to persist seller order: {}", e);
     }
-    SELLER_ORDERS.write().push(order);
+    let mut orders = SELLER_ORDERS.write();
+    if let Some(existing) = orders.iter_mut().find(|o| o.order_id == order.order_id) {
+        if order.updated_at >= existing.updated_at {
+            *existing = order;
+        }
+    } else {
+        orders.insert(0, order);
+    }
 }
 
-/// Add an order to buyer orders (called when creating order)
+/// Add an order to buyer orders (deduplicating by order_id)
 pub async fn add_buyer_order(order: ShopOrder) {
     if let Err(e) = persist_order(&order).await {
-        log::warn!("Failed to persist buyer order to IndexedDB: {}", e);
+        log::warn!("Failed to persist buyer order: {}", e);
     }
-    BUYER_ORDERS.write().push(order);
+    let mut orders = BUYER_ORDERS.write();
+    if let Some(existing) = orders.iter_mut().find(|o| o.order_id == order.order_id) {
+        if order.updated_at >= existing.updated_at {
+            *existing = order;
+        }
+    } else {
+        orders.insert(0, order);
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use super::{
 use crate::stores::nostr_client::{fetch_events_from_connected_relays_with_client, get_client};
 use crate::stores::signer::SIGNER_INFO;
 use dioxus::prelude::ReadableExt;
-use instant::Duration;
+use std::time::Duration;
 use nostr::prelude::{Event, EventId, Filter, Kind, SingleLetterTag, Timestamp};
 use nostr_sdk::client::Client;
 use std::collections::{HashMap, HashSet};
@@ -37,16 +37,33 @@ pub(super) struct FetchEventsPage {
 /// the live stream regardless of fetch order.
 pub(super) static COUNT_FETCH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Foreground interactive lane (active viewers, single-note detail, zap
+/// receipt lookups) so opening a note or profile never queues behind a slow
+/// background feed count batch.
+pub(super) static FOREGROUND_COUNT_GATE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(2);
+
+/// Threshold (inclusive) below which a count fetch is considered foreground /
+/// interactive (single viewer or small thread cluster) vs bulk feed backfill.
+const FOREGROUND_ANCHOR_THRESHOLD: usize = 5;
+
 pub(super) async fn fetch_events_for_filter(
     client: &std::sync::Arc<Client>,
     filter: Filter,
     timeout: Duration,
     authors: &[nostr::key::PublicKey],
+    foreground: bool,
 ) -> Result<FetchEventsPage, String> {
-    // R5a: serialize count fetches through the gate before the DB join —
-    // the permit covers the whole fetch (DB + relay stream) so a queued
-    // caller does not also parse events while another is in flight.
-    let _fetch_permit = COUNT_FETCH_GATE
+    // R5a + lane split: background feed batches serialize through
+    // COUNT_FETCH_GATE (1 permit), while foreground viewer lookups use
+    // FOREGROUND_COUNT_GATE (2 permits) so opening a post never stalls behind
+    // a background feed batch.
+    let gate = if foreground {
+        &FOREGROUND_COUNT_GATE
+    } else {
+        &COUNT_FETCH_GATE
+    };
+    let _fetch_permit = gate
         .acquire()
         .await
         .expect("count-fetch semaphore is never closed");
@@ -217,7 +234,8 @@ where
         pages += 1;
         let filter = make_filter(event_ids, until);
 
-        let page = fetch_events_for_filter(client, filter, timeout, authors).await?;
+        let foreground = event_ids.len() <= FOREGROUND_ANCHOR_THRESHOLD;
+        let page = fetch_events_for_filter(client, filter, timeout, authors, foreground).await?;
         if page.events.is_empty() {
             break;
         }

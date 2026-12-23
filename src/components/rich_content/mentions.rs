@@ -3,11 +3,13 @@ use crate::components::code::repo_card::CodeRepoCardCompact;
 use crate::components::live::stream_card::LiveStreamCard;
 #[cfg(feature = "mostro")]
 use crate::components::P2POrderCard;
-use crate::components::{
-    EventCardCompact, PhotoCard, PollCard, VideoCard, VoiceMessageCard,
+use crate::components::calendar::{
+    AvailabilityEmbedCard, CalendarCollectionCard, CalendarEventEmbedCard, CalendarRsvpCard,
+    MeetingEmbedCard,
 };
+use crate::components::{PhotoCard, PollCard, VideoCard, VoiceMessageCard};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
-use crate::stores::calendar_store::UnifiedEvent;
 use crate::stores::nostr_client;
 use crate::stores::nostr_music::{parse_playlist_event, parse_track_event};
 use crate::utils::event::build_naddr;
@@ -16,7 +18,9 @@ use crate::stores::profiles;
 use crate::stores::publication_store::parse_publication_index;
 #[cfg(feature = "code_hosting")]
 use crate::utils::nip34::{Issue, PullRequest, Repository};
-use crate::utils::nip52::parse_calendar_event;
+use crate::utils::nip52::{
+    parse_availability_template, parse_calendar, parse_calendar_event, parse_calendar_rsvp,
+};
 use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space, LiveActivityEvent};
 use crate::utils::nip54::parse_wiki_article;
 use crate::utils::nip58::parse_badge_definition;
@@ -53,7 +57,7 @@ const RELAY_RESOLVE_COOLDOWN: std::time::Duration = std::time::Duration::from_se
 #[derive(Debug, Default)]
 struct RelayResolveLedger {
     in_flight: std::collections::HashSet<String>,
-    resolved_at: std::collections::HashMap<String, instant::Instant>,
+    resolved_at: std::collections::HashMap<String, universal_time::Instant>,
 }
 
 impl RelayResolveLedger {
@@ -62,14 +66,14 @@ impl RelayResolveLedger {
     fn begin(
         &mut self,
         pubkey: &str,
-        now: instant::Instant,
+        now: universal_time::Instant,
         cooldown: std::time::Duration,
     ) -> bool {
         if self.in_flight.contains(pubkey) {
             return false;
         }
         if let Some(last) = self.resolved_at.get(pubkey)
-            && now.saturating_duration_since(*last) < cooldown {
+            && now.duration_since(*last) < cooldown {
                 return false;
             }
         self.in_flight.insert(pubkey.to_string());
@@ -78,7 +82,7 @@ impl RelayResolveLedger {
 
     /// Settle a claim. Any outcome starts the cooldown (a hit is served from
     /// the in-memory coverage tier, so re-resolving it buys nothing).
-    fn finish(&mut self, pubkey: &str, now: instant::Instant) {
+    fn finish(&mut self, pubkey: &str, now: universal_time::Instant) {
         self.in_flight.remove(pubkey);
         self.resolved_at.insert(pubkey.to_string(), now);
     }
@@ -91,9 +95,9 @@ impl RelayResolveLedger {
 
     /// Forget resolutions older than `cooldown` so the map stays bounded by
     /// the pubkeys resolved in the last window rather than by the session.
-    fn prune(&mut self, now: instant::Instant, cooldown: std::time::Duration) {
+    fn prune(&mut self, now: universal_time::Instant, cooldown: std::time::Duration) {
         self.resolved_at
-            .retain(|_, last| now.saturating_duration_since(*last) < cooldown);
+            .retain(|_, last| now.duration_since(*last) < cooldown);
     }
 }
 
@@ -122,7 +126,7 @@ impl Drop for RelayResolveClaim {
 /// Try to claim `pubkey` for a background relay-hint resolve, pruning
 /// expired entries while the ledger is held.
 fn claim_relay_resolve(pubkey: &str) -> Option<RelayResolveClaim> {
-    let now = instant::Instant::now();
+    let now = universal_time::Instant::now();
     let mut ledger = relay_resolve_ledger();
     ledger.prune(now, RELAY_RESOLVE_COOLDOWN);
     ledger
@@ -135,7 +139,8 @@ pub fn MentionRenderer(mention: String) -> Element {
     let lower = mention.to_lowercase();
     let identifier = lower.strip_prefix("nostr:").unwrap_or(&lower);
     // Relay hints from an nprofile mention are recorded in an effect, not
-    // during render (record_user_relays writes a signal).
+    // during render (record_relay_hints writes a signal), and stay in the
+    // supplementary hint tier so they merge with NIP-65 rather than shadowing it.
     let hinted_relays: Option<(String, Vec<String>)> = Nip19::from_bech32(identifier)
         .ok()
         .and_then(|nip19| match nip19 {
@@ -147,7 +152,7 @@ pub fn MentionRenderer(mention: String) -> Element {
         });
     use_effect(move || {
         if let Some((pubkey, urls)) = hinted_relays.clone() {
-            crate::stores::relay::coverage::record_user_relays(&pubkey, &urls);
+            crate::stores::relay::coverage::record_relay_hints(&pubkey, &urls);
         }
     });
     let pubkey_result: Option<nostr::key::PublicKey> =
@@ -186,7 +191,7 @@ pub fn MentionRenderer(mention: String) -> Element {
                     crate::stores::relay::coverage::RelayPurpose::Write,
                 )
                 .await;
-                relay_resolve_ledger().finish(&pk_hex_bg, instant::Instant::now());
+                relay_resolve_ledger().finish(&pk_hex_bg, universal_time::Instant::now());
             });
         }
     });
@@ -402,12 +407,9 @@ fn EventMentionLoader(
     });
 
     // Coalesced quote resolution:
-    // 1. Register `event_id` with `EVENT_REF_FINDER` so a whole page of quoted
-    //    notes collapses into ONE local DB query + ONE batched `ids` REQ into
-    //    `event_cache::NOTES`.
-    // 2. If `event_cache::NOTES` is still missing after the batched pass (e.g.
-    //    an off-pool `nevent1` carrying author/relay TLV hints), fall back to
-    //    `fetch_event_by_id` and ingest the result into `event_cache::NOTES`.
+    // Register `event_id` (plus any `nevent1` author/relay TLV hints) with
+    // `EVENT_REF_FINDER` so a whole page of quoted notes collapses into ONE
+    // local DB query + ONE batched `ids` REQ into `event_cache::NOTES`.
     let id_prop = identifier.clone();
     use_effect(use_reactive!(|id_prop, event_id_result| {
         if *loaded_identifier.peek() != id_prop {
@@ -416,13 +418,21 @@ fn EventMentionLoader(
             author_metadata.set(None);
             loading.set(event_id_result.is_some());
         }
+        let relay_hints: Vec<String> = nostr::nips::nip19::Nip19Event::from_bech32(&id_prop)
+            .ok()
+            .map(|ne| ne.relays.into_iter().map(|r| r.to_string()).collect())
+            .unwrap_or_default();
         let prev_acq = *acquired_ref.peek();
         if prev_acq != event_id_result {
             if let Some(prev_id) = prev_acq {
                 crate::stores::subscription_coordinator::release_event_ref(&prev_id);
             }
             if let Some(eid) = event_id_result {
-                crate::stores::subscription_coordinator::acquire_event_ref(eid);
+                crate::stores::subscription_coordinator::acquire_event_ref_with_hints(
+                    eid,
+                    author_hint,
+                    relay_hints.clone(),
+                );
             }
             acquired_ref.set(event_id_result);
         }
@@ -441,34 +451,11 @@ fn EventMentionLoader(
             return;
         }
         loading.set(true);
-        let id_input = id_prop.clone();
         let req = stale.bump();
         spawn(async move {
-            // Give the shared 150ms `EVENT_REF_FINDER` batch a head start so
-            // simultaneous quotes on a feed page do not fire N redundant REQs.
-            crate::platform::timer::sleep_ms(500).await;
-            if stale.is_stale(req) {
-                return;
-            }
-            if crate::stores::event_cache::peek_note(&eid).is_some() {
-                loading.set(false);
-                return;
-            }
-            match nostr_client::fetch_event_by_id(&id_input, nostr_client::FetchProfile::Ui).await
-            {
-                Ok(Some(located)) => {
-                    crate::stores::event_cache::ingest_event(&located.event);
-                    if !stale.is_stale(req) {
-                        embedded_event.set(Some(located.event));
-                    }
-                }
-                Ok(None) => {
-                    log::debug!("Embedded event reference not found: {}", id_input);
-                }
-                Err(e) => {
-                    log::debug!("Embedded event fetch failed for {}: {}", id_input, e);
-                }
-            }
+            // Stop showing the skeleton if the coalesced batch did not locate
+            // the referenced event on any reachable relay within 3 seconds.
+            crate::platform::timer::sleep_ms(3000).await;
             if !stale.is_stale(req) {
                 loading.set(false);
             }
@@ -566,6 +553,27 @@ fn EventMentionLoader(
                 1111 => {
                     rsx! {
                         {render_comment_minicard(&event, metadata_clone.as_ref())}
+                    }
+                }
+                15128 | 35128 | 5128 | 15129 | 35129 | 5129 => {
+                    if let Some(manifest) = nostrblue_protocol::nsite::parse_manifest_event(&event) {
+                        rsx! {
+                            div { onclick: move |e: MouseEvent| e.stop_propagation(),
+                                crate::components::NsiteCard {
+                                    manifest,
+                                    compact: true,
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
                     }
                 }
                 30..=33 => {
@@ -678,6 +686,119 @@ fn EventMentionLoader(
                 39701 => {
                     rsx! {
                         {render_webbookmark_minicard(&event)}
+                    }
+                }
+                31922 | 31923 => {
+                    if let Ok(cal_event) = parse_calendar_event(&event) {
+                        rsx! {
+                            CalendarEventEmbedCard {
+                                event: cal_event,
+                                compact: false,
+                                show_rsvp_row: true,
+                                show_save: true,
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
+                31924 => {
+                    if let Ok(cal) = parse_calendar(&event) {
+                        rsx! { CalendarCollectionCard { calendar: cal } }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
+                31925 => {
+                    if let Ok(rsvp) = parse_calendar_rsvp(&event) {
+                        rsx! { CalendarRsvpCard { rsvp } }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
+                31926 => {
+                    if let Ok(template) = parse_availability_template(&event) {
+                        rsx! { AvailabilityEmbedCard { template } }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
+                30312 => {
+                    if let Ok(space) = parse_meeting_space(&event) {
+                        rsx! {
+                            MeetingEmbedCard { live: LiveActivityEvent::Space(space) }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
+                30313 => {
+                    if let Ok(room) = parse_meeting_room_event(&event) {
+                        rsx! {
+                            MeetingEmbedCard { live: LiveActivityEvent::Meeting(room) }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
+                    }
+                }
+                34550 => {
+                    if let Some(community) =
+                        crate::stores::community_store::parse_community_event(&event)
+                    {
+                        rsx! {
+                            crate::components::community::CommunityEmbedCard { community }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
+                        }
                     }
                 }
                 31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395 => {
@@ -967,86 +1088,176 @@ pub(super) fn EmbeddedNoteCard(
 pub fn NaddrMentionRenderer(mention: String) -> Element {
     let lower = mention.to_lowercase();
     let identifier = lower.strip_prefix("nostr:").unwrap_or(&lower);
-    let coord_data = nostr::nips::nip19::Nip19Coordinate::from_bech32(identifier)
-        .ok()
-        .map(|coord| {
-            let relay_hints: Vec<String> = coord.relays.iter().map(|r| r.to_string()).collect();
-            (
-                coord.public_key.to_hex(),
-                coord.identifier.clone(),
-                coord.kind.as_u16(),
-                relay_hints,
-            )
-        });
+    let parsed_coord = nostr::nips::nip19::Nip19Coordinate::from_bech32(identifier).ok();
+    let coord_key = parsed_coord.as_ref().map(|coord| {
+        crate::stores::event_cache::CoordinateKey::new(
+            coord.kind.as_u16(),
+            coord.public_key,
+            coord.identifier.clone(),
+        )
+    });
+    let coord_data = parsed_coord.as_ref().map(|coord| {
+        let relay_hints: Vec<String> = coord.relays.iter().map(|r| r.to_string()).collect();
+        (
+            coord.public_key.to_hex(),
+            coord.identifier.clone(),
+            coord.kind.as_u16(),
+            relay_hints,
+        )
+    });
     let mut article_event = use_signal(|| None::<Event>);
     let mut author_metadata = use_signal(|| None::<Metadata>);
-    let mut loading = use_signal(|| true);
-    let coord_data_for_effect = coord_data.clone();
-    let naddr_for_effect = identifier.to_string();
-    use_effect(move || {
-        if let Some((ref pubkey, ref ident, kind, ref relays)) = coord_data_for_effect {
-            let pubkey = pubkey.clone();
-            let ident = ident.clone();
-            let relay_hints = relays.clone();
-            let naddr_fallback = naddr_for_effect.clone();
-            spawn(async move {
-                loading.set(true);
-                let primary = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
-                    kind,
-                    pubkey.clone(),
-                    ident,
-                    relay_hints,
-                )
-                .await;
-                let fetched: Result<Option<Event>, String> = match primary {
-                    Ok(Some(ev)) => Ok(Some(ev)),
-                    _ if matches!(kind, 31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395) => {
-                        crate::stores::social::attestation_store::fetch_attestation_event_by_naddr(
-                            &naddr_fallback,
-                        )
-                        .await
-                    }
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(e.to_string()),
-                };
-                match fetched {
-                    Ok(Some(event)) => {
-                        let author_pubkey = event.pubkey;
-                        article_event.set(Some(event));
-                        let pk_hex = author_pubkey.to_hex();
-                        if let Some(meta) = profiles::get_profile(&pk_hex) {
-                            author_metadata.set(Some(meta));
-                        } else {
-                            match profiles::fetch_profile(pk_hex).await {
-                                Ok(profile) => {
-                                    author_metadata
-                                        .set(Some(profiles::profile_to_metadata(&profile)));
-                                }
-                                Err(e) => {
-                                    log::debug!(
-                                        "Failed to fetch profile for naddr author: {}",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        log::warn!("Article not found for coordinate");
-                    }
-                    Err(e) => {
-                        log::error!("Failed to fetch article: {}", e);
-                    }
-                }
-                loading.set(false);
-            });
+    let mut loading = use_signal(|| coord_key.is_some());
+    let mut acquired_coord: Signal<Option<crate::stores::event_cache::CoordinateKey>> =
+        use_signal(|| None);
+    let guard = use_stale_guard();
+
+    // O(1) reactive lookup in `event_cache::ADDRESSABLES` populated by the
+    // shared `COORD_REF_FINDER` coalescer.
+    let cached_entity = coord_key
+        .as_ref()
+        .and_then(crate::stores::event_cache::get_addressable);
+
+    use_drop(move || {
+        if let Some(prev) = acquired_coord
+            .try_write()
+            .ok()
+            .and_then(|mut w| w.take())
+        {
+            crate::stores::subscription_coordinator::release_coord_ref(&prev);
         }
     });
+
+    let identifier_owned = identifier.to_string();
+    use_effect(use_reactive(&identifier_owned, move |ident_str: String| {
+        let stamp = guard.bump();
+        let parsed = nostr::nips::nip19::Nip19Coordinate::from_bech32(&ident_str).ok();
+        let next_key = parsed.as_ref().map(|coord| {
+            crate::stores::event_cache::CoordinateKey::new(
+                coord.kind.as_u16(),
+                coord.public_key,
+                coord.identifier.clone(),
+            )
+        });
+        let relay_hints: Vec<String> = parsed
+            .as_ref()
+            .map(|c| c.relays.iter().map(|r| r.to_string()).collect())
+            .unwrap_or_default();
+        article_event.set(None);
+        author_metadata.set(None);
+        let prev = acquired_coord.peek().clone();
+        if prev != next_key {
+            if let Some(old) = prev {
+                crate::stores::subscription_coordinator::release_coord_ref(&old);
+            }
+            if let Some(ref key) = next_key {
+                crate::stores::subscription_coordinator::acquire_coord_ref(
+                    key.clone(),
+                    relay_hints,
+                );
+            }
+            acquired_coord.set(next_key.clone());
+        }
+        let Some(key) = next_key else {
+            loading.set(false);
+            return;
+        };
+        if crate::stores::event_cache::peek_addressable(&key).is_some() {
+            loading.set(false);
+            return;
+        }
+        loading.set(true);
+        let is_attestation = matches!(
+            key.kind,
+            31871 | 31872 | 31873 | 31874 | 11871 | 30392..=30395
+        );
+        let is_nsite_or_game = matches!(
+            key.kind,
+            15128 | 35128 | 15129 | 35129 | 31990
+        );
+        spawn(async move {
+            if is_attestation {
+                crate::platform::timer::sleep_ms(600).await;
+                if guard.is_stale(stamp) {
+                    return;
+                }
+                if crate::stores::event_cache::peek_addressable(&key).is_none()
+                    && let Ok(Some(ev)) =
+                        crate::stores::social::attestation_store::fetch_attestation_event_by_naddr(
+                            &ident_str,
+                        )
+                        .await
+                {
+                    crate::stores::event_cache::ingest_event(&ev);
+                    if !guard.is_stale(stamp) {
+                        article_event.set(Some(ev));
+                    }
+                }
+            } else if is_nsite_or_game {
+                crate::platform::timer::sleep_ms(500).await;
+                if guard.is_stale(stamp) {
+                    return;
+                }
+                if crate::stores::event_cache::peek_addressable(&key).is_none() {
+                    let mut filter = nostr_sdk::prelude::Filter::new()
+                        .kind(nostr_sdk::prelude::Kind::Custom(key.kind))
+                        .author(key.pubkey)
+                        .limit(1);
+                    if !key.identifier.is_empty() {
+                        filter = filter.identifier(key.identifier.clone());
+                    }
+                    if let Ok(evs) =
+                        nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await
+                        && let Some(ev) = evs.into_iter().max_by_key(|e| e.created_at)
+                    {
+                        crate::stores::event_cache::ingest_event(&ev);
+                        if !guard.is_stale(stamp) {
+                            article_event.set(Some(ev));
+                        }
+                    }
+                }
+            } else {
+                crate::platform::timer::sleep_ms(3000).await;
+            }
+            if !guard.is_stale(stamp) {
+                loading.set(false);
+            }
+        });
+    }));
+
+    let resolved_event: Option<Event> = cached_entity
+        .as_ref()
+        .map(|entity| (*entity.event).clone())
+        .or_else(|| article_event.read().clone());
+    let resolved_author_hex = resolved_event
+        .as_ref()
+        .map(|ev| {
+            if ev.kind.as_u16() == 30311
+                && let Some(parsed) = nostrblue_protocol::nips::nip53::parse_live_stream(ev)
+            {
+                parsed.primary_author_pubkey().to_string()
+            } else {
+                ev.pubkey.to_hex()
+            }
+        })
+        .or_else(|| coord_data.as_ref().map(|(pk, _, _, _)| pk.clone()));
+    use_effect(use_reactive!(|resolved_author_hex| {
+        let Some(pk_hex) = resolved_author_hex else {
+            return;
+        };
+        if let Some(meta) = profiles::get_profile_tracked(&pk_hex) {
+            if *author_metadata.peek() != Some(meta.clone()) {
+                author_metadata.set(Some(meta));
+            }
+            return;
+        }
+        profiles::queue_profile_request(pk_hex);
+    }));
     if let Some(ref coord_ref) = coord_data {
         let (_pubkey, _ident, kind, _relays) = coord_ref;
         let kind = *kind;
         let naddr_for_link = identifier.to_string();
-        let event_clone = article_event.read().clone();
+        let event_clone = resolved_event;
         let metadata_clone = author_metadata.read().clone();
         if let Some(event) = event_clone {
             const LIVE_EVENT: u16 = 30311;
@@ -1057,22 +1268,44 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
             const P2P_ORDER: u16 = 38383;
             const DATE_CALENDAR: u16 = 31922;
             const TIME_CALENDAR: u16 = 31923;
+            const CALENDAR_COLLECTION: u16 = 31924;
+            const CALENDAR_RSVP: u16 = 31925;
+            const AVAILABILITY_TEMPLATE: u16 = 31926;
             const MEETING_SPACE: u16 = 30312;
             const MEETING_ROOM: u16 = 30313;
             const PODCAST_EPISODE: u16 = 30054;
             const PODCAST_EPISODE_F4: u16 = 54;
             const WIKI_ARTICLE: u16 = 30818;
+            const CUSTOM_NIP: u16 = 30817;
             const PUBLICATION_INDEX: u16 = 30040;
+            const PUBLICATION_SECTION: u16 = 30041;
+            const DIRECTORY: u16 = 30045;
             const PINBOARD: u16 = 30067;
             const BADGE_DEFINITION: u16 = 30009;
             const PRODUCT: u16 = 30402;
             const COLLECTION: u16 = 30405;
+            #[cfg(feature = "marketplace")]
+            const EVENT_MARKET: u16 = 30409;
+            #[cfg(feature = "marketplace")]
+            const NIP15_STALL: u16 = 30017;
+            #[cfg(feature = "marketplace")]
+            const NIP15_PRODUCT: u16 = 30018;
+            #[cfg(feature = "marketplace")]
+            const NIP15_MARKETPLACE: u16 = 30019;
+            #[cfg(feature = "marketplace")]
+            const NIP15_AUCTION: u16 = 30020;
             const REVIEW: u16 = 31555;
             const MUSIC_TRACK: u16 = 36787;
             const PLAYLIST: u16 = 34139;
             const EMOJI_PACK: u16 = 30030;
             const RADIO_STATION: u16 = 31237;
+            const COMMUNITY_DEFINITION: u16 = 34550;
             const WEB_BOOKMARK: u16 = 39701;
+            const NSITE_ROOT: u16 = 15128;
+            const NSITE_NAMED: u16 = 35128;
+            const NAPPLET_ROOT: u16 = 15129;
+            const NAPPLET_NAMED: u16 = 35129;
+            const GAME_LISTING: u16 = 31990;
             // NIP-51 named lists (people/pins/relays/bookmark sets/curations).
             const NAMED_LIST_KIND_START: u16 = 30000;
             const NAMED_LIST_KIND_END: u16 = 30004;
@@ -1099,10 +1332,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 DATE_CALENDAR | TIME_CALENDAR => {
                     if let Ok(cal_event) = parse_calendar_event(&event) {
-                        let unified = UnifiedEvent::Calendar(cal_event);
                         rsx! {
-                            div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                                EventCardCompact { event: unified }
+                            CalendarEventEmbedCard {
+                                event: cal_event,
+                                compact: false,
+                                show_rsvp_row: true,
+                                show_save: true,
                             }
                         }
                     } else {
@@ -1111,12 +1346,112 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         }
                     }
                 }
+                CALENDAR_COLLECTION => {
+                    if let Ok(cal) = parse_calendar(&event) {
+                        rsx! { CalendarCollectionCard { calendar: cal } }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                CALENDAR_RSVP => {
+                    if let Ok(rsvp) = parse_calendar_rsvp(&event) {
+                        rsx! { CalendarRsvpCard { rsvp } }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                AVAILABILITY_TEMPLATE => {
+                    if let Ok(template) = parse_availability_template(&event) {
+                        rsx! { AvailabilityEmbedCard { template } }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
                 MEETING_SPACE => {
                     if let Ok(space) = parse_meeting_space(&event) {
-                        let unified = UnifiedEvent::Live(LiveActivityEvent::Space(space));
+                        rsx! {
+                            MeetingEmbedCard { live: LiveActivityEvent::Space(space) }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                COMMUNITY_DEFINITION => {
+                    if let Some(community) =
+                        crate::stores::community_store::parse_community_event(&event)
+                    {
+                        rsx! {
+                            crate::components::community::CommunityEmbedCard { community }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                NSITE_ROOT | NSITE_NAMED | NAPPLET_ROOT | NAPPLET_NAMED => {
+                    if let Some(manifest) = nostrblue_protocol::nsite::parse_manifest_event(&event) {
                         rsx! {
                             div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                                EventCardCompact { event: unified }
+                                crate::components::NsiteCard {
+                                    manifest,
+                                    compact: true,
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                GAME_LISTING => {
+                    if let Some(game) = nostrblue_protocol::games::parse_game_listing(&event) {
+                        let detail_naddr = game.naddr.clone();
+                        let nsite_addr = game.nsite_address.clone();
+                        rsx! {
+                            div {
+                                onclick: move |e: MouseEvent| e.stop_propagation(),
+                                class: "my-2 rounded-2xl border border-border bg-card p-3.5 flex items-center justify-between gap-3",
+                                div { class: "flex items-center gap-3 min-w-0",
+                                    span { class: "w-10 h-10 rounded-xl bg-violet-500/12 text-violet-600 dark:text-violet-400 flex items-center justify-center shrink-0",
+                                        crate::components::icons::GamepadIcon { class: "w-5 h-5".to_string() }
+                                    }
+                                    div { class: "min-w-0",
+                                        Link {
+                                            to: Route::GameDetail { naddr: detail_naddr.clone() },
+                                            class: "text-sm font-bold text-foreground hover:text-primary truncate block",
+                                            "{game.name}"
+                                        }
+                                        if let Some(ref about) = game.about {
+                                            p { class: "text-xs text-muted-foreground line-clamp-1", "{about}" }
+                                        }
+                                    }
+                                }
+                                div { class: "flex items-center gap-1.5 shrink-0",
+                                    if let Some(addr) = nsite_addr {
+                                        Link {
+                                            to: Route::SiteBrowser { address: addr },
+                                            class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition",
+                                            crate::components::icons::PlayIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Play in App"
+                                        }
+                                    } else {
+                                        Link {
+                                            to: Route::GameDetail { naddr: detail_naddr },
+                                            class: "px-3 py-1.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition",
+                                            "View Game"
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1127,11 +1462,8 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 MEETING_ROOM => {
                     if let Ok(room) = parse_meeting_room_event(&event) {
-                        let unified = UnifiedEvent::Live(LiveActivityEvent::Meeting(room));
                         rsx! {
-                            div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                                EventCardCompact { event: unified }
-                            }
+                            MeetingEmbedCard { live: LiveActivityEvent::Meeting(room) }
                         }
                     } else {
                         rsx! {
@@ -1307,6 +1639,88 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         }
                     }
                 }
+                PUBLICATION_SECTION => {
+                    let title = event
+                        .tags
+                        .iter()
+                        .find(|t| t.kind() == "title")
+                        .and_then(|t| t.content().map(str::to_string))
+                        .or_else(|| event.tags.identifier().as_deref().map(str::to_string))
+                        .unwrap_or_else(|| "Publication Section".to_string());
+                    let naddr_clone = naddr_for_link.clone();
+                    rsx! {
+                        Link {
+                            to: Route::AddressViewer { address: naddr_clone },
+                            class: "my-2 bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                                crate::components::icons::BookOpenIcon { class: "w-5 h-5" }
+                            }
+                            div { class: "flex-1 min-w-0",
+                                p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary", "Publication Section · 30041" }
+                                p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
+                            }
+                        }
+                    }
+                }
+                DIRECTORY => {
+                    let dir = crate::utils::nkbip04::parse_directory(&event).ok();
+                    let title = dir
+                        .as_ref()
+                        .map(|d| d.display_name().to_string())
+                        .unwrap_or_else(|| "Directory".to_string());
+                    let count = dir.as_ref().map(|d| d.entries.len()).unwrap_or(0);
+                    let naddr_clone = naddr_for_link.clone();
+                    rsx! {
+                        Link {
+                            to: Route::AddressViewer { address: naddr_clone },
+                            class: "my-2 bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                                crate::components::icons::FolderIcon { class: "w-5 h-5" }
+                            }
+                            div { class: "flex-1 min-w-0",
+                                p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary", "Directory · NKBIP-04" }
+                                p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
+                                p { class: "text-xs text-muted-foreground", "{count} items" }
+                            }
+                        }
+                    }
+                }
+                CUSTOM_NIP => {
+                    let title = event
+                        .tags
+                        .iter()
+                        .find(|t| t.kind() == "title")
+                        .and_then(|t| t.content().map(str::to_string))
+                        .or_else(|| event.tags.identifier().as_deref().map(str::to_string))
+                        .unwrap_or_else(|| "Protocol Specification".to_string());
+                    let kinds: Vec<String> = event
+                        .tags
+                        .iter()
+                        .filter(|t| t.kind() == "k")
+                        .filter_map(|t| t.content().map(str::to_string))
+                        .take(3)
+                        .collect();
+                    let naddr_clone = naddr_for_link.clone();
+                    rsx! {
+                        Link {
+                            to: Route::AddressViewer { address: naddr_clone },
+                            class: "my-2 bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                                crate::components::icons::FileTextIcon { class: "w-5 h-5" }
+                            }
+                            div { class: "flex-1 min-w-0",
+                                p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary", "Protocol Spec · Kind 30817" }
+                                p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
+                                if !kinds.is_empty() {
+                                    p { class: "text-xs font-mono text-muted-foreground truncate", "Kinds: {kinds.join(\", \")}" }
+                                }
+                            }
+                        }
+                    }
+                }
                 PINBOARD => {
                     if let Some(board) = parse_pinboard_event(&event, None) {
                         let naddr_clone = naddr_for_link.clone();
@@ -1336,6 +1750,91 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                         let naddr_clone = naddr_for_link.clone();
                         rsx! {
                             {render_collection_minicard(&collection, &naddr_clone)}
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                #[cfg(feature = "marketplace")]
+                EVENT_MARKET => {
+                    if let Ok(market) = nostrblue_protocol::nip99_commerce::parse_event_market_roster(&event) {
+                        let naddr_clone = naddr_for_link.clone();
+                        let title = market.title.clone();
+                        let location = market.location.clone();
+                        rsx! {
+                            Link {
+                                to: Route::ShopEventDetail { naddr: naddr_clone },
+                                class: "my-2 bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                                onclick: move |e: MouseEvent| e.stop_propagation(),
+                                div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                                    crate::components::icons::CalendarDaysIcon { class: "w-5 h-5" }
+                                }
+                                div { class: "flex-1 min-w-0",
+                                    p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary", "Event Market" }
+                                    p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
+                                    if let Some(ref loc) = location {
+                                        p { class: "text-xs text-muted-foreground truncate", "{loc}" }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                #[cfg(feature = "marketplace")]
+                NIP15_STALL => {
+                    if let Ok(stall) = nostrblue_protocol::nip15::parse_stall(&event) {
+                        rsx! {
+                            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                                crate::components::shop::Nip15StallCard { stall, compact: true }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                #[cfg(feature = "marketplace")]
+                NIP15_PRODUCT => {
+                    if let Ok(product) = nostrblue_protocol::nip15::parse_product(&event) {
+                        rsx! {
+                            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                                crate::components::shop::Nip15ProductCard { product, compact: true }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                #[cfg(feature = "marketplace")]
+                NIP15_MARKETPLACE => {
+                    if let Ok(marketplace) = nostrblue_protocol::nip15::parse_marketplace(&event) {
+                        rsx! {
+                            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                                crate::components::shop::Nip15MarketplaceCard { marketplace }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
+                        }
+                    }
+                }
+                #[cfg(feature = "marketplace")]
+                NIP15_AUCTION => {
+                    if let Ok(auction) = nostrblue_protocol::nip15::parse_auction(&event) {
+                        rsx! {
+                            div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+                                crate::components::shop::Nip15AuctionCard { auction, auto_load_bids: false }
+                            }
                         }
                     } else {
                         rsx! {
@@ -1622,7 +2121,7 @@ mod tests {
     #[test]
     fn relay_resolve_ledger_guards_in_flight_and_cools_down_after_a_settle() {
         let cooldown = std::time::Duration::from_secs(60);
-        let t0 = instant::Instant::now();
+        let t0 = universal_time::Instant::now();
         let mut ledger = RelayResolveLedger::default();
 
         assert!(ledger.begin("pk-a", t0, cooldown), "first claim wins");
@@ -1649,7 +2148,7 @@ mod tests {
     #[test]
     fn relay_resolve_ledger_abandon_releases_without_a_cooldown() {
         let cooldown = std::time::Duration::from_secs(60);
-        let t0 = instant::Instant::now();
+        let t0 = universal_time::Instant::now();
         let mut ledger = RelayResolveLedger::default();
         assert!(ledger.begin("pk-a", t0, cooldown));
         ledger.abandon("pk-a");
@@ -1664,7 +2163,7 @@ mod tests {
     #[test]
     fn relay_resolve_ledger_prune_keeps_the_live_window() {
         let cooldown = std::time::Duration::from_secs(60);
-        let t0 = instant::Instant::now();
+        let t0 = universal_time::Instant::now();
         let mut ledger = RelayResolveLedger::default();
         ledger.begin("old", t0, cooldown);
         ledger.finish("old", t0);

@@ -25,6 +25,39 @@ pub fn target_matches(event: &web_sys::Event, selector: &str) -> bool {
         .is_some()
 }
 
+/// Whether the user currently has non-empty text selected in the browser window.
+/// Used to avoid triggering card navigation when finishing a text-selection drag.
+#[cfg(feature = "web")]
+pub fn has_text_selection() -> bool {
+    use wasm_bindgen::{JsCast, JsValue};
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let Ok(get_sel) = js_sys::Reflect::get(&win, &JsValue::from_str("getSelection")) else {
+        return false;
+    };
+    let Ok(func) = get_sel.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    let Ok(sel) = func.call0(&win) else {
+        return false;
+    };
+    if sel.is_null() || sel.is_undefined() {
+        return false;
+    }
+    let Ok(to_str) = js_sys::Reflect::get(&sel, &JsValue::from_str("toString")) else {
+        return false;
+    };
+    let Ok(to_str_fn) = to_str.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    to_str_fn
+        .call0(&sel)
+        .ok()
+        .and_then(|v| v.as_string())
+        .is_some_and(|s| !s.is_empty())
+}
+
 /// A `document::eval` script that smoothly centers the element with `element_id`
 /// in the viewport (no-op if the element is not mounted).
 pub fn scroll_into_view_script(element_id: &str) -> String {
@@ -36,6 +69,96 @@ pub fn scroll_into_view_script(element_id: &str) -> String {
             if (el && el.scrollIntoView) {{
                 el.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
             }}
+        }})();
+        "#
+    )
+}
+
+/// A `document::eval` script that inspects a `<video>` element (`element_id`),
+/// optionally seeks to a representative frame, draws it to a capped-resolution
+/// offscreen `<canvas>`, and returns JSON:
+/// `{ width, height, duration, posterBase64 }` (where `posterBase64` is raw
+/// base64 JPEG bytes without the `data:` prefix, or `null` if the canvas is
+/// CORS-tainted or no video frame is available).
+///
+/// `seek_secs`:
+/// - `None`: if `currentTime < 0.05` and `duration > 0.35`, seeks briefly to
+///   `Math.min(1.0, duration * 0.15)` to avoid capturing a fade-in black frame.
+/// - `Some(s)` with `s < 0.0`: captures the exact current frame without seeking.
+/// - `Some(s)` with `s >= 0.0`: seeks to `s` before capturing.
+pub fn extract_video_upload_metadata_script(element_id: &str, seek_secs: Option<f64>) -> String {
+    let element_id = crate::editor_dom::js_string_literal(element_id);
+    let seek_expr = match seek_secs {
+        None => "null".to_string(),
+        Some(s) if s.is_finite() => format!("{s:.3}"),
+        Some(_) => "-1".to_string(),
+    };
+    format!(
+        r#"
+        return (async function() {{
+            const v = document.getElementById({element_id});
+            if (!v) return null;
+            const waitEvent = (el, ev, ms) => new Promise((resolve) => {{
+                let done = false;
+                const finish = () => {{ if (!done) {{ done = true; el.removeEventListener(ev, finish); resolve(); }} }};
+                el.addEventListener(ev, finish, {{ once: true }});
+                setTimeout(finish, ms);
+            }});
+            if (v.readyState < 1) {{
+                await waitEvent(v, 'loadedmetadata', 2500);
+            }}
+            const width = v.videoWidth || 0;
+            const height = v.videoHeight || 0;
+            const duration = (typeof v.duration === 'number' && isFinite(v.duration) && v.duration > 0)
+                ? v.duration
+                : null;
+            const reqSeek = {seek_expr};
+            const prevTime = v.currentTime || 0;
+            let didAutoSeek = false;
+            try {{
+                if (reqSeek === null) {{
+                    if (prevTime < 0.05 && duration && duration > 0.35) {{
+                        const target = Math.min(1.0, duration * 0.15);
+                        v.currentTime = target;
+                        didAutoSeek = true;
+                        await waitEvent(v, 'seeked', 1800);
+                    }}
+                }} else if (reqSeek >= 0) {{
+                    const target = duration ? Math.min(reqSeek, Math.max(0, duration - 0.05)) : reqSeek;
+                    v.currentTime = target;
+                    await waitEvent(v, 'seeked', 1800);
+                }}
+                if (v.readyState < 2) {{
+                    await waitEvent(v, 'loadeddata', 1500);
+                }}
+            }} catch (_) {{}}
+            let posterBase64 = null;
+            if (width > 0 && height > 0 && v.readyState >= 2) {{
+                try {{
+                    const maxEdge = 720;
+                    const scale = Math.min(1, maxEdge / Math.max(width, height));
+                    const cw = Math.max(1, Math.round(width * scale));
+                    const ch = Math.max(1, Math.round(height * scale));
+                    const c = document.createElement('canvas');
+                    c.width = cw;
+                    c.height = ch;
+                    const ctx = c.getContext('2d');
+                    if (ctx) {{
+                        ctx.drawImage(v, 0, 0, cw, ch);
+                        const dataUrl = c.toDataURL('image/jpeg', 0.82);
+                        const prefix = 'data:image/jpeg;base64,';
+                        if (dataUrl && dataUrl.startsWith(prefix)) {{
+                            posterBase64 = dataUrl.slice(prefix.length);
+                        }}
+                    }}
+                }} catch (_) {{
+                    posterBase64 = null;
+                }}
+            }}
+            if (didAutoSeek) {{
+                try {{ v.currentTime = prevTime; }} catch (_) {{}}
+            }}
+            return {{ width, height, duration, posterBase64 }};
         }})();
         "#
     )
@@ -97,6 +220,116 @@ pub fn focus_element(element: &web_sys::Element) {
     use wasm_bindgen::JsCast;
     if let Ok(html_element) = element.clone().dyn_into::<web_sys::HtmlElement>() {
         let _ = html_element.focus();
+    }
+}
+
+/// RAII DOM event listener that automatically calls `removeEventListener` on drop.
+#[cfg(feature = "web")]
+pub struct EventListener {
+    target: web_sys::EventTarget,
+    event_type: &'static str,
+    callback: wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+}
+
+#[cfg(feature = "web")]
+impl EventListener {
+    /// Attach a repeating DOM event listener to `target`.
+    pub fn new<F>(target: &web_sys::EventTarget, event_type: &'static str, mut callback: F) -> Self
+    where
+        F: FnMut(&web_sys::Event) + 'static,
+    {
+        use wasm_bindgen::JsCast;
+        let closure = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(
+            move |event: web_sys::Event| callback(&event),
+        );
+        let _ = target
+            .add_event_listener_with_callback(event_type, closure.as_ref().unchecked_ref());
+        Self {
+            target: target.clone(),
+            event_type,
+            callback: closure,
+        }
+    }
+
+    /// Attach a one-shot DOM event listener to `target`.
+    pub fn once<F>(target: &web_sys::EventTarget, event_type: &'static str, callback: F) -> Self
+    where
+        F: FnOnce(&web_sys::Event) + 'static,
+    {
+        let mut callback = Some(callback);
+        Self::new(target, event_type, move |event| {
+            if let Some(cb) = callback.take() {
+                cb(event);
+            }
+        })
+    }
+}
+
+#[cfg(feature = "web")]
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self.target.remove_event_listener_with_callback(
+            self.event_type,
+            self.callback.as_ref().unchecked_ref(),
+        );
+    }
+}
+
+/// RAII `ResizeObserver` wrapper that automatically disconnects on drop.
+///
+/// Delivers `(target_element, border_or_content_height_px)` whenever an
+/// observed element mounts or changes size — avoiding synchronous
+/// `getBoundingClientRect()` sweeps on scroll.
+#[cfg(feature = "web")]
+pub struct ElementResizeObserver {
+    observer: web_sys::ResizeObserver,
+    _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array)>,
+}
+
+#[cfg(feature = "web")]
+impl ElementResizeObserver {
+    /// Create a new `ResizeObserver` invoking `on_resize(element, height_px)`
+    /// for each resized entry.
+    pub fn new<F>(mut on_resize: F) -> Result<Self, String>
+    where
+        F: FnMut(web_sys::Element, f64) + 'static,
+    {
+        use wasm_bindgen::JsCast;
+        let closure = wasm_bindgen::closure::Closure::<dyn FnMut(js_sys::Array)>::new(
+            move |entries: js_sys::Array| {
+                for val in entries.iter() {
+                    if let Ok(entry) = val.dyn_into::<web_sys::ResizeObserverEntry>() {
+                        let target = entry.target();
+                        let height = entry.content_rect().height();
+                        on_resize(target, height);
+                    }
+                }
+            },
+        );
+        let observer = web_sys::ResizeObserver::new(closure.as_ref().unchecked_ref())
+            .map_err(|e| format!("Failed to construct ResizeObserver: {e:?}"))?;
+        Ok(Self {
+            observer,
+            _callback: closure,
+        })
+    }
+
+    /// Begin observing `element` for size changes.
+    pub fn observe(&self, element: &web_sys::Element) {
+        self.observer.observe(element);
+    }
+
+    /// Disconnect from all currently observed elements.
+    pub fn disconnect(&self) {
+        self.observer.disconnect();
+    }
+}
+
+#[cfg(feature = "web")]
+impl Drop for ElementResizeObserver {
+    fn drop(&mut self) {
+        self.observer.disconnect();
     }
 }
 

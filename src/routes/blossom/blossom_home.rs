@@ -1,1114 +1,863 @@
+//! Redesigned `/blossom` Media Library & Server Manager.
+//!
+//! - Unified `52px` frosted header (`has_custom_mobile_header`, `max-w-6xl`)
+//! - Fine-grained `Store<HashMap<String, ()>>` multi-select + `use_set_compare` active card highlight
+//! - Dioxus 0.7 `ondrop` (`evt.files()`) page-wide drag-and-drop upload
+//! - Replication & `Sunset` expiry health banner with 1-click "Sync All Gaps" / "Mirror Expiring"
+//! - Grid + Table views, Zoom density (`S`/`M`/`L`), Search, 9 `MediaFilter` chips, 5 `BlossomSort` modes
+//! - Mobile-safe floating bulk bar (`calc(var(--mobile-nav-bottom-offset, 0px) + var(--persistent-player-offset, 0px))`)
+//! - Floating `BlossomSyncQueue` progress pill
+
+use std::collections::HashMap;
+
+use dioxus::html::HasFileData;
 use dioxus::prelude::*;
-use std::collections::HashSet;
+use dioxus_stores::{use_store, Store};
+
+use super::blob_card::BlobCard;
+use super::blob_detail_sheet::BlobDetailSheet;
+use super::blob_table::BlobTable;
+use super::import_sheet::ImportSheet;
+use super::upload_sheet::UploadSheet;
+use crate::components::blossom_server_manager::BlossomServerManager;
+use crate::components::icons::{
+    AlertTriangleIcon, CheckCircleIcon, ClockIcon, CloudIcon, DownloadIcon, FlowerIcon, GridIcon,
+    LayersIcon, ListIcon, RefreshIcon, SearchIcon, TrashIcon, UploadIcon, XIcon,
+};
+use crate::hooks::{use_stale_guard, PickedFile};
+use crate::stores::media::blossom_store::{
+    self, BlossomSort, BlossomSyncJobStatus, BlossomSyncQueueStoreStoreExt, BlossomViewMode,
+    BlossomZoomDensity, LocalCacheStatus, MediaFilter, MediaItem, BLOSSOM_PREFS,
+    BLOSSOM_SYNC_QUEUE, LOCAL_CACHE_STATUS, MEDIA_ERROR, MEDIA_ITEMS, MEDIA_LOADING,
+    REFERENCED_BLOBS,
+};
 use crate::stores::{
     auth_store,
-    blossom_store::{
-        self, BlossomTab, MediaFilter, MediaItem, MEDIA_ERROR, MEDIA_ITEMS, MEDIA_LOADING,
-        UPLOAD_PROGRESS,
-    },
     nostr_client::{self, HAS_SIGNER},
 };
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
-/// Blossom Media Management Page
-/// Full-page layout for managing media files across Blossom servers
+use crate::utils::media::mime_type_from_filename;
+
+#[derive(Clone, Debug, Default, Store)]
+struct BlossomSelection {
+    selected: HashMap<String, ()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageSection {
+    Library,
+    Servers,
+}
+
 #[component]
 pub fn BlossomPage() -> Element {
     let is_authenticated = auth_store::is_authenticated();
     if !is_authenticated {
         return rsx! {
-            div { class: "flex flex-col items-center justify-center min-h-[60vh] p-8",
-                div { class: "w-16 h-16 mb-4 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-8 h-8 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path { d: "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" }
-                    }
+            div { class: "min-h-screen bg-background",
+                div { class: "sticky top-0 z-20 h-[52px] px-4 bg-background/85 backdrop-blur-md border-b border-border flex items-center gap-2.5",
+                    FlowerIcon { class: "w-5 h-5 text-primary".to_string() }
+                    h1 { class: "text-base font-bold text-foreground", "Blossom" }
                 }
-                h2 { class: "text-xl font-semibold mb-2", "Sign in to access Blossom" }
-                p { class: "text-muted-foreground text-center max-w-md",
-                    "Blossom is your personal media library. Sign in to upload, manage, and mirror your files across decentralized storage servers."
+                div { class: "flex flex-col items-center justify-center min-h-[60vh] p-8 text-center space-y-3",
+                    div { class: "w-16 h-16 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary",
+                        FlowerIcon { class: "w-8 h-8".to_string() }
+                    }
+                    h2 { class: "text-xl font-semibold text-foreground", "Sign in to manage your Blossom media" }
+                    p { class: "text-sm text-muted-foreground max-w-md",
+                        "Upload, inspect, mirror, and verify content-addressed media across your decentralized Blossom servers (BUD-01 through BUD-13)."
+                    }
                 }
             }
         };
     }
-    let mut active_tab = use_signal(|| BlossomTab::Images);
-    let mut selected_items = use_signal(HashSet::<String>::new);
-    let mut show_upload_modal = use_signal(|| false);
-    let mut selected_file = use_signal(|| None::<MediaItem>);
-    let mut deleting = use_signal(|| false);
-    let mut mirroring = use_signal(|| false);
-    let mut files_loaded = use_signal(|| false);
-    let mut servers_loaded = use_signal(|| false);
+
+    let stale = use_stale_guard();
+    let mut section = use_signal(|| PageSection::Library);
+    let mut active_filter = use_signal(|| MediaFilter::All);
+    let mut sort_mode = use_signal(|| BlossomSort::Newest);
+    let mut search_query = use_signal(String::new);
+
+    // Fine-grained multi-select store (`HashMap<String, ()>`).
+    let selection = use_store(BlossomSelection::default);
+
+    // O(1) active inspected blob highlight via `use_set_compare`.
+    let mut inspected_item = use_signal(|| None::<MediaItem>);
+    let active_compare = use_set_compare(move || {
+        inspected_item.read().as_ref().map(|i| i.sha256.clone())
+    });
+
+    let mut show_upload_sheet = use_signal(|| false);
+    let mut dropped_files = use_signal(Vec::<PickedFile>::new);
+    let mut show_import_sheet = use_signal(|| false);
+    let mut drag_over_page = use_signal(|| false);
+    let mut bulk_deleting = use_signal(|| false);
+    let mut confirm_bulk_delete = use_signal(|| false);
+    let mut initial_load_triggered = use_signal(|| false);
+
+    // Hydrate servers, media inventory, and local cache on signer readiness.
     use_effect(move || {
-        if *files_loaded.read() {
+        if *initial_load_triggered.peek() {
             return;
         }
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = *HAS_SIGNER.read();
-        if !client_initialized || !has_signer {
+        if !client_ready || !has_signer {
             return;
         }
+        initial_load_triggered.set(true);
+        let req = stale.bump();
         spawn(async move {
-            match blossom_store::list_files().await {
-                Ok(_) => {
-                    files_loaded.set(true);
-                }
-                Err(e) => {
-                    log::error!("Failed to load files: {}", e);
-                }
+            let _ = blossom_store::fetch_user_servers().await;
+            if stale.is_stale(req) {
+                return;
             }
+            let _ = blossom_store::probe_local_blossom_cache().await;
+            let _ = blossom_store::list_files().await;
         });
     });
-    use_effect(move || {
-        if *servers_loaded.read() {
-            return;
-        }
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = *HAS_SIGNER.read();
-        if !client_initialized || !has_signer {
-            return;
-        }
-        spawn(async move {
-            match blossom_store::fetch_user_servers().await {
-                Ok(_) => {
-                    servers_loaded.set(true);
-                }
-                Err(e) => {
-                    log::warn!("Failed to load servers: {}", e);
-                }
-            }
-        });
-    });
-    let media_items = MEDIA_ITEMS.read();
+
+    let prefs = BLOSSOM_PREFS.read().clone();
+    let media_items = MEDIA_ITEMS.read().clone();
+    let referenced_hashes = REFERENCED_BLOBS.read().clone();
     let loading = *MEDIA_LOADING.read();
     let error = MEDIA_ERROR.read().clone();
     let servers = blossom_store::get_servers();
-    let filtered_items: Vec<MediaItem> = match active_tab() {
-        BlossomTab::Images => media_items
-            .iter()
-            .filter(|i| MediaFilter::Images.matches(&i.mime_type))
-            .cloned()
-            .collect(),
-        BlossomTab::Videos => media_items
-            .iter()
-            .filter(|i| MediaFilter::Videos.matches(&i.mime_type))
-            .cloned()
-            .collect(),
-        BlossomTab::Audio => media_items
-            .iter()
-            .filter(|i| MediaFilter::Audio.matches(&i.mime_type))
-            .cloned()
-            .collect(),
-        BlossomTab::Files => media_items
-            .iter()
-            .filter(|i| MediaFilter::Files.matches(&i.mime_type))
-            .cloned()
-            .collect(),
-        BlossomTab::Servers => vec![],
-    };
-    let selected_count = selected_items.read().len();
+    let total_servers = servers.len();
     let total_storage = blossom_store::get_total_storage();
-    let handle_delete_selected = move |_| {
-        let items_to_delete: Vec<String> = selected_items.read().iter().cloned().collect();
-        if items_to_delete.is_empty() {
-            return;
-        }
-        deleting.set(true);
-        spawn(async move {
-            match blossom_store::delete_files(&items_to_delete).await {
-                Ok(count) => {
-                    log::info!("Deleted {} files", count);
-                    selected_items.write().clear();
-                }
-                Err(e) => {
-                    log::error!("Failed to delete files: {}", e);
-                    *MEDIA_ERROR.write() = Some(format!("Failed to delete files: {}", e));
-                }
-            }
-            deleting.set(false);
-        });
+    let local_cache_available = *LOCAL_CACHE_STATUS.read() == LocalCacheStatus::Available
+        && prefs.use_local_blossom_cache;
+
+    let gap_count = if total_servers > 1 {
+        media_items
+            .iter()
+            .filter(|i| !i.is_encrypted && !blossom_store::is_fully_mirrored(i))
+            .count()
+    } else {
+        0
     };
-    let handle_mirror_selected = move |_| {
-        let items_to_mirror: Vec<MediaItem> = {
-            let selected = selected_items.read();
-            let current_items = MEDIA_ITEMS.read();
-            current_items
-                .iter()
-                .filter(|i| selected.contains(&i.sha256))
-                .cloned()
-                .collect()
-        };
-        if items_to_mirror.is_empty() {
-            return;
+    let expiring_count = media_items.iter().filter(|i| i.has_sunset()).count();
+
+    // Filter + Search + Sort
+    let q = search_query.read().trim().to_ascii_lowercase();
+    let cur_filter = *active_filter.read();
+    let cur_sort = *sort_mode.read();
+
+    let mut filtered_items: Vec<MediaItem> = media_items
+        .iter()
+        .filter(|item| cur_filter.matches_item(item, &referenced_hashes))
+        .filter(|item| {
+            q.is_empty()
+                || item.sha256.to_ascii_lowercase().contains(&q)
+                || item.mime_type.to_ascii_lowercase().contains(&q)
+                || item.url.to_ascii_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect();
+
+    match cur_sort {
+        BlossomSort::Newest => filtered_items.sort_by_key(|i| std::cmp::Reverse(i.uploaded)),
+        BlossomSort::Largest => filtered_items.sort_by_key(|i| std::cmp::Reverse(i.size)),
+        BlossomSort::MostReplicated => {
+            filtered_items.sort_by_key(|i| std::cmp::Reverse(i.present_server_count()));
         }
-        mirroring.set(true);
-        spawn(async move {
-            match blossom_store::mirror_files(&items_to_mirror).await {
-                Ok(count) => {
-                    log::info!("Mirrored {} files", count);
-                    let _ = blossom_store::list_files().await;
-                }
-                Err(e) => {
-                    log::error!("Failed to mirror files: {}", e);
-                }
-            }
-            mirroring.set(false);
-        });
-    };
-    let handle_refresh = move |_| {
-        spawn(async move {
-            if let Err(e) = blossom_store::list_files().await {
-                log::error!("Failed to refresh files: {}", e);
-            }
-        });
-    };
-    rsx! {
-        div { class: "max-w-6xl mx-auto p-4 space-y-6",
-            div { class: "flex items-center justify-between",
-                div {
-                    h1 { class: "text-2xl font-bold", "Blossom" }
-                    p { class: "text-muted-foreground text-sm",
-                        "Media storage: {blossom_store::format_bytes(total_storage)} across {servers.len()} server(s)"
-                    }
-                }
-                div { class: "flex items-center gap-2",
-                    button {
-                        class: "p-2 rounded-lg hover:bg-accent transition",
-                        onclick: handle_refresh,
-                        disabled: loading,
-                        svg {
-                            "aria-hidden": "true",
-                            class: if loading { "w-5 h-5 animate-spin" } else { "w-5 h-5" },
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" }
-                        }
-                    }
-                    button {
-                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white font-medium rounded-lg transition flex items-center gap-2",
-                        onclick: move |_| show_upload_modal.set(true),
-                        crate::components::icons::DownloadOutlineIcon { class: "w-5 h-5".to_string() }
-                        "Upload"
-                    }
-                }
-            }
-            div { class: "flex border-b border-border",
-                for tab in [
-                    BlossomTab::Images,
-                    BlossomTab::Videos,
-                    BlossomTab::Audio,
-                    BlossomTab::Files,
-                    BlossomTab::Servers,
-                ]
-                {
-                    {
-                        let is_active = active_tab() == tab;
-                        let count = match tab {
-                            BlossomTab::Images => {
-                                media_items
-                                    .iter()
-                                    .filter(|i| MediaFilter::Images.matches(&i.mime_type))
-                                    .count()
-                            }
-                            BlossomTab::Videos => {
-                                media_items
-                                    .iter()
-                                    .filter(|i| MediaFilter::Videos.matches(&i.mime_type))
-                                    .count()
-                            }
-                            BlossomTab::Audio => {
-                                media_items
-                                    .iter()
-                                    .filter(|i| MediaFilter::Audio.matches(&i.mime_type))
-                                    .count()
-                            }
-                            BlossomTab::Files => {
-                                media_items
-                                    .iter()
-                                    .filter(|i| MediaFilter::Files.matches(&i.mime_type))
-                                    .count()
-                            }
-                            BlossomTab::Servers => servers.len(),
-                        };
-                        rsx! {
-                            button {
-                                key: "{tab:?}",
-                                class: if is_active { "px-4 py-3 font-medium border-b-2 border-blue-500 text-blue-500" } else { "px-4 py-3 font-medium text-muted-foreground hover:text-foreground transition" },
-                                onclick: move |_| {
-                                    active_tab.set(tab);
-                                    selected_items.write().clear();
-                                },
-                                "{tab.label()}"
-                                if count > 0 {
-                                    span { class: "ml-2 text-xs bg-muted px-2 py-0.5 rounded-full", "{count}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(err) = error {
-                div { class: "p-4 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500",
-                    "{err}"
-                }
-            }
-            if active_tab() == BlossomTab::Servers {
-                ServerList {
-                    servers: servers.clone(),
-                    on_add_server: move |url: String| {
-                        let _ = blossom_store::add_server(url);
-                    },
-                    on_remove_server: move |url: String| {
-                        blossom_store::remove_server(&url);
-                    },
-                    on_set_preferred: move |url: String| {
-                        blossom_store::set_as_preferred(&url);
-                    },
-                }
-            } else if !*nostr_client::CLIENT_INITIALIZED.read() || (loading && media_items.is_empty()) {
-                div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                    for _ in 0..8 {
-                        div { class: "aspect-square bg-muted animate-pulse rounded-lg" }
-                    }
-                }
-            } else if filtered_items.is_empty() {
-                div { class: "flex flex-col items-center justify-center py-16",
-                    div { class: "w-16 h-16 mb-4 rounded-full bg-muted flex items-center justify-center",
-                        crate::components::icons::ImageAlt2Icon { class: "w-8 h-8 text-muted-foreground".to_string() }
-                    }
-                    p { class: "text-muted-foreground font-medium",
-                        "No {active_tab().label().to_lowercase()} found"
-                    }
-                    p { class: "text-muted-foreground text-sm", "Upload some files to get started" }
-                }
-            } else {
-                div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                    for item in filtered_items.iter() {
-                        {
-                            let sha256 = item.sha256.clone();
-                            let is_selected = selected_items.read().contains(&sha256);
-                            let item_clone = item.clone();
-                            rsx! {
-                                MediaCard {
-                                    key: "{sha256}",
-                                    item: item.clone(),
-                                    is_selected,
-                                    on_select: move |_| {
-                                        let mut sel = selected_items.write();
-                                        if sel.contains(&sha256) {
-                                            sel.remove(&sha256);
-                                        } else {
-                                            sel.insert(sha256.clone());
-                                        }
-                                    },
-                                    on_click: move |_| {
-                                        selected_file.set(Some(item_clone.clone()));
-                                    },
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if selected_count > 0 {
-                div { class: "fixed bottom-4 left-1/2 -translate-x-1/2 bg-card border border-border rounded-lg shadow-lg p-4 flex items-center gap-4 z-50",
-                    span { class: "text-sm font-medium", "{selected_count} selected" }
-                    div { class: "h-6 w-px bg-border" }
-                    button {
-                        class: "px-3 py-1.5 text-sm bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition flex items-center gap-2",
-                        onclick: handle_mirror_selected,
-                        disabled: mirroring(),
-                        if mirroring() {
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4 animate-spin",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                circle {
-                                    class: "opacity-25",
-                                    cx: "12",
-                                    cy: "12",
-                                    r: "10",
-                                    stroke: "currentColor",
-                                    stroke_width: "4",
-                                }
-                                path {
-                                    class: "opacity-75",
-                                    fill: "currentColor",
-                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                }
-                            }
-                        }
-                        "Mirror"
-                    }
-                    button {
-                        class: "px-3 py-1.5 text-sm bg-red-500 hover:bg-red-600 text-white rounded-lg transition flex items-center gap-2",
-                        onclick: handle_delete_selected,
-                        disabled: deleting(),
-                        if deleting() {
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-4 h-4 animate-spin",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                circle {
-                                    class: "opacity-25",
-                                    cx: "12",
-                                    cy: "12",
-                                    r: "10",
-                                    stroke: "currentColor",
-                                    stroke_width: "4",
-                                }
-                                path {
-                                    class: "opacity-75",
-                                    fill: "currentColor",
-                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                }
-                            }
-                        }
-                        "Delete"
-                    }
-                    button {
-                        class: "px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| selected_items.write().clear(),
-                        "Cancel"
-                    }
-                }
-            }
+        BlossomSort::GapsFirst => {
+            filtered_items.sort_by_key(|i| (i.present_server_count(), std::cmp::Reverse(i.uploaded)));
         }
-        if let Some(file) = selected_file() {
-            FileDetailModal {
-                item: file.clone(),
-                on_close: move |_| selected_file.set(None),
-                on_delete: move |sha256: String| {
-                    spawn(async move {
-                        if let Err(e) = blossom_store::delete_file(&sha256).await {
-                            log::error!("Failed to delete file: {}", e);
-                        }
-                        selected_file.set(None);
-                    });
-                },
-                on_mirror: move |item: MediaItem| {
-                    spawn(async move {
-                        if let Err(e) = blossom_store::mirror_file(&item.sha256, &item.url, None)
-                            .await
-                        {
-                            log::error!("Failed to mirror file: {}", e);
-                        }
-                        let _ = blossom_store::list_files().await;
-                    });
-                },
-            }
-        }
-        if show_upload_modal() {
-            UploadModal {
-                on_close: move |_| show_upload_modal.set(false),
-                on_upload_complete: move |_| {
-                    show_upload_modal.set(false);
-                    spawn(async move {
-                        let _ = blossom_store::list_files().await;
-                    });
-                },
-            }
+        BlossomSort::ExpiringSoon => {
+            filtered_items.sort_by_key(|i| (!i.has_sunset(), std::cmp::Reverse(i.uploaded)));
         }
     }
-}
-/// Individual media card component
-#[component]
-fn MediaCard(
-    item: MediaItem,
-    is_selected: bool,
-    on_select: EventHandler<()>,
-    on_click: EventHandler<()>,
-) -> Element {
-    let is_image = item.mime_type.starts_with("image/");
-    let is_video = item.mime_type.starts_with("video/");
-    let mirror_count = item.mirrors.len();
-    let is_fully_mirrored = blossom_store::is_fully_mirrored(&item);
+
+    let selected_map = selection.selected().read().clone();
+    let selected_count = selected_map.len();
+    let selected_has_refs = selected_map
+        .keys()
+        .any(|sha| referenced_hashes.contains(&sha.to_ascii_lowercase()));
+
+    let handle_refresh = move |_| {
+        let req = stale.bump();
+        spawn(async move {
+            let _ = blossom_store::fetch_user_servers().await;
+            if stale.is_stale(req) {
+                return;
+            }
+            if let Err(e) = blossom_store::list_files().await {
+                log::error!("Failed to refresh Blossom library: {e}");
+            }
+        });
+    };
+
+    let handle_toggle_select = move |sha: String| {
+        let mut sel_store = selection.selected();
+        let mut map = sel_store.write();
+        if let std::collections::hash_map::Entry::Occupied(entry) = map.entry(sha.clone()) {
+            entry.remove();
+        } else {
+            map.insert(sha, ());
+        }
+        confirm_bulk_delete.set(false);
+    };
+
+    let visible_shas: Vec<String> = filtered_items.iter().map(|i| i.sha256.clone()).collect();
+    let handle_select_visible = move |_| {
+        let mut sel_store = selection.selected();
+        let mut map = sel_store.write();
+        for sha in &visible_shas {
+            map.insert(sha.clone(), ());
+        }
+    };
+
+    let handle_clear_selection = move |_| {
+        selection.selected().write().clear();
+        confirm_bulk_delete.set(false);
+    };
+
+    let handle_mirror_selected = move |_| {
+        let selected: Vec<String> = selection.selected().peek().keys().cloned().collect();
+        let all_items = MEDIA_ITEMS.peek().clone();
+        let srvs = blossom_store::get_servers();
+        for item in all_items
+            .into_iter()
+            .filter(|i| !i.is_encrypted && selected.contains(&i.sha256))
+        {
+            for srv in &srvs {
+                let trimmed = srv.trim_end_matches('/');
+                let present = item.presence.iter().any(|p| {
+                    p.server.eq_ignore_ascii_case(trimmed)
+                        && matches!(p.state, blossom_store::BlobPresenceState::Present { .. })
+                });
+                if !present {
+                    if item.is_hls_playlist() && !item.hls_segments.is_empty() {
+                        blossom_store::enqueue_mirror_hls_bundle(&item, trimmed);
+                    } else {
+                        blossom_store::enqueue_mirror_blob(item.clone(), trimmed.to_string());
+                    }
+                }
+            }
+        }
+        selection.selected().write().clear();
+    };
+
+    let handle_bulk_delete = move |_| {
+        if *bulk_deleting.peek() {
+            return;
+        }
+        let hashes: Vec<String> = selection.selected().peek().keys().cloned().collect();
+        if hashes.is_empty() {
+            return;
+        }
+        bulk_deleting.set(true);
+        spawn(async move {
+            match blossom_store::delete_files(&hashes).await {
+                Ok(_) => {
+                    selection.selected().write().clear();
+                    confirm_bulk_delete.set(false);
+                }
+                Err(e) => {
+                    *MEDIA_ERROR.write() = Some(format!("Failed to delete selected files: {e}"));
+                }
+            }
+            bulk_deleting.set(false);
+        });
+    };
+
+    let grid_cols_cls = match prefs.zoom_density {
+        BlossomZoomDensity::Small => "grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5",
+        BlossomZoomDensity::Medium => "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5",
+        BlossomZoomDensity::Large => "grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4",
+    };
+
+    // Sync queue pill status
+    let sync_store = BLOSSOM_SYNC_QUEUE.resolve();
+    let sync_jobs = sync_store.jobs().read().clone();
+    let sync_running = *sync_store.running().read();
+    let sync_done = sync_jobs
+        .iter()
+        .filter(|j| matches!(j.status, BlossomSyncJobStatus::Done))
+        .count();
+    let sync_failed = sync_jobs
+        .iter()
+        .filter(|j| matches!(j.status, BlossomSyncJobStatus::Failed(_)))
+        .count();
+
     rsx! {
         div {
-            class: "relative group cursor-pointer",
-            onclick: move |_| on_click.call(()),
-            div { class: if is_selected { "aspect-square rounded-lg overflow-hidden border-2 border-blue-500 bg-muted" } else { "aspect-square rounded-lg overflow-hidden border border-border bg-muted hover:border-blue-500/50 transition" },
-                if is_image {
-                    img {
-                        class: "w-full h-full object-cover",
-                        src: "{item.url}",
-                        alt: "Media thumbnail",
-                        referrerpolicy: "no-referrer",
-                        loading: "lazy",
-                    }
-                } else if is_video {
-                    div { class: "w-full h-full flex items-center justify-center bg-gray-900",
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-12 h-12 text-white/60",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" }
-                            path { d: "M21 12a9 9 0 11-18 0 9 9 0 0118 0z" }
-                        }
-                    }
-                } else {
-                    div { class: "w-full h-full flex items-center justify-center",
-                        crate::components::icons::FileOutlineIcon { class: "w-12 h-12 text-muted-foreground".to_string() }
+            class: "min-h-screen bg-background pb-28",
+            ondragover: move |evt| {
+                evt.prevent_default();
+                drag_over_page.set(true);
+            },
+            ondragleave: move |_| drag_over_page.set(false),
+            ondrop: move |evt: Event<DragData>| async move {
+                evt.prevent_default();
+                drag_over_page.set(false);
+                let files = evt.files();
+                let mut picked = Vec::new();
+                for file in files {
+                    let name = file.name();
+                    if let Ok(bytes) = file.read_bytes().await {
+                        let mime = file
+                            .content_type()
+                            .filter(|m| !m.is_empty())
+                            .unwrap_or_else(|| mime_type_from_filename(&name).to_string());
+                        picked.push(PickedFile {
+                            name,
+                            bytes: bytes.to_vec(),
+                            mime_type: mime,
+                        });
                     }
                 }
-            }
-            div {
-                class: "absolute top-2 left-2",
-                onclick: move |e| {
-                    e.stop_propagation();
-                    on_select.call(());
-                },
-                div { class: if is_selected { "w-6 h-6 rounded-md bg-blue-500 flex items-center justify-center" } else { "w-6 h-6 rounded-md border-2 border-white/80 bg-black/30 group-hover:bg-black/50 transition" },
-                    if is_selected {
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-4 h-4 text-white",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "3",
-                            path { d: "M5 13l4 4L19 7" }
-                        }
-                    }
+                if !picked.is_empty() {
+                    dropped_files.set(picked);
+                    show_upload_sheet.set(true);
                 }
-            }
-            if mirror_count > 0 {
-                div { class: if is_fully_mirrored { "absolute top-2 right-2 px-2 py-0.5 text-xs font-medium rounded-full bg-green-500 text-white" } else { "absolute top-2 right-2 px-2 py-0.5 text-xs font-medium rounded-full bg-yellow-500 text-white" },
-                    "{mirror_count + 1}"
-                }
-            }
-            div { class: "absolute bottom-0 left-0 right-0 p-2 bg-gradient-to-t from-black/60 to-transparent opacity-0 group-hover:opacity-100 transition",
-                p { class: "text-white text-xs truncate", "{blossom_store::format_bytes(item.size)}" }
-            }
-        }
-    }
-}
-/// File detail modal component
-#[component]
-fn FileDetailModal(
-    item: MediaItem,
-    on_close: EventHandler<()>,
-    on_delete: EventHandler<String>,
-    on_mirror: EventHandler<MediaItem>,
-) -> Element {
-    let open = use_signal(|| true);
-    let is_image = item.mime_type.starts_with("image/");
-    let is_video = item.mime_type.starts_with("video/");
-    let is_audio = item.mime_type.starts_with("audio/");
-    #[allow(unused_mut)]
-    let mut copied = use_signal(|| false);
-    let mut confirm_delete = use_signal(|| false);
-    let handle_copy = {
-        let url_for_copy = item.url.clone();
-        move |_| {
-            let url = url_for_copy.clone();
-            spawn(async move {
-                if let Err(e) = crate::platform::clipboard::copy_to_clipboard(&url).await {
-                    log::warn!("Failed to copy to clipboard: {}", e);
-                    return;
-                }
-                copied.set(true);
-                crate::platform::timer::sleep_ms(2000).await;
-                copied.set(false);
-            });
-        }
-    };
-    rsx! {
-        Modal {
-            open: open,
-            class: "rounded-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                on_close.call(());
-            })),
-            div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "font-semibold", "File Details" }
-                button {
-                    class: "p-2 hover:bg-accent rounded-lg transition",
-                    onclick: move |_| on_close.call(()),
-                    crate::components::icons::XMarkAlt4Icon { class: "w-5 h-5".to_string() }
-                }
-            }
-            div { class: "flex-1 overflow-y-auto p-4 space-y-4",
-                div { class: "flex justify-center bg-muted rounded-lg overflow-hidden",
-                    if is_image {
-                        img {
-                            class: "max-h-[400px] object-contain",
-                            src: "{item.url}",
-                            alt: "Media preview",
-                            referrerpolicy: "no-referrer",
-                        }
-                    } else if is_video {
-                        video {
-                            class: "max-h-[400px]",
-                            src: "{item.url}#t=0.1",
-                            controls: true,
-                            preload: "metadata",
-                        }
-                    } else if is_audio {
-                        div { class: "p-8",
-                            audio {
-                                src: "{item.url}",
-                                controls: true,
-                                class: "w-full",
-                            }
-                        }
-                    } else {
-                        div { class: "p-16 flex items-center justify-center",
-                            crate::components::icons::FileOutlineIcon { class: "w-24 h-24 text-muted-foreground".to_string() }
-                        }
-                    }
-                }
-                div { class: "grid grid-cols-2 gap-4 text-sm",
-                    div {
-                        p { class: "text-muted-foreground", "Type" }
-                        p { class: "font-medium", "{item.mime_type}" }
-                    }
-                    div {
-                        p { class: "text-muted-foreground", "Size" }
-                        p { class: "font-medium", "{blossom_store::format_bytes(item.size)}" }
-                    }
-                    div { class: "col-span-2",
-                        p { class: "text-muted-foreground", "SHA-256" }
-                        p { class: "font-mono text-xs break-all", "{item.sha256}" }
-                    }
-                }
-                div {
-                    p { class: "text-muted-foreground text-sm mb-1", "Primary URL" }
-                    div { class: "flex items-center gap-2",
-                        input {
-                            class: "flex-1 px-3 py-2 bg-muted rounded-lg text-sm font-mono",
-                            readonly: true,
-                            value: "{item.url}",
+            },
+
+            // Unified 52px frosted sticky header
+            header { class: "sticky top-0 z-20 h-[52px] px-4 bg-background/85 backdrop-blur-md border-b border-border flex items-center justify-between gap-3",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    FlowerIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
+                    h1 { class: "text-base font-bold text-foreground truncate", "Blossom" }
+                    div { class: "hidden sm:inline-flex items-center p-0.5 rounded-lg bg-muted/70 border border-border ml-2",
+                        button {
+                            r#type: "button",
+                            class: if *section.read() == PageSection::Library {
+                                "px-2.5 py-1 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold cursor-pointer"
+                            } else {
+                                "px-2.5 py-1 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
+                            },
+                            onclick: move |_| section.set(PageSection::Library),
+                            "Library"
                         }
                         button {
-                            class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition text-sm",
-                            onclick: handle_copy,
-                            if copied() {
-                                "Copied!"
+                            r#type: "button",
+                            class: if *section.read() == PageSection::Servers {
+                                "px-2.5 py-1 rounded-md bg-background text-foreground shadow-xs text-xs font-semibold cursor-pointer"
                             } else {
-                                "Copy"
-                            }
+                                "px-2.5 py-1 rounded-md text-muted-foreground hover:text-foreground text-xs font-medium cursor-pointer"
+                            },
+                            onclick: move |_| section.set(PageSection::Servers),
+                            "Servers ({total_servers})"
                         }
                     }
                 }
-                if !item.mirrors.is_empty() {
-                    div {
-                        p { class: "text-muted-foreground text-sm mb-2",
-                            "Mirrors ({item.mirrors.len()})"
-                        }
-                        div { class: "space-y-2",
-                            for mirror in item.mirrors.iter() {
-                                div {
-                                    key: "{mirror}",
-                                    class: "px-3 py-2 bg-muted rounded-lg text-sm font-mono truncate",
-                                    "{mirror}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "p-4 border-t border-border flex items-center gap-2",
-                button {
-                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition flex items-center gap-2",
-                    onclick: {
-                        let item_clone = item.clone();
-                        move |_| on_mirror.call(item_clone.clone())
-                    },
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path { d: "M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" }
-                    }
-                    "Mirror to Other Servers"
-                }
-                div { class: "flex-1" }
-                if confirm_delete() {
-                    span { class: "text-red-500 text-sm mr-2", "Confirm delete?" }
+
+                div { class: "flex items-center gap-1.5 shrink-0",
                     button {
-                        class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition",
-                        onclick: {
-                            let sha256 = item.sha256.clone();
-                            move |_| on_delete.call(sha256.clone())
+                        r#type: "button",
+                        title: "Import BUD-10 URI or external server",
+                        class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                        onclick: move |_| show_import_sheet.set(true),
+                        DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { class: "hidden sm:inline", "Import" }
+                    }
+                    button {
+                        r#type: "button",
+                        title: "Refresh media inventory",
+                        disabled: loading,
+                        class: "p-2 rounded-xl border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                        onclick: handle_refresh,
+                        RefreshIcon {
+                            class: if loading {
+                                "w-4 h-4 animate-spin".to_string()
+                            } else {
+                                "w-4 h-4".to_string()
+                            },
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                        onclick: move |_| {
+                            dropped_files.set(Vec::new());
+                            show_upload_sheet.set(true);
                         },
-                        "Yes, Delete"
-                    }
-                    button {
-                        class: "px-4 py-2 text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| confirm_delete.set(false),
-                        "Cancel"
-                    }
-                } else {
-                    button {
-                        class: "px-4 py-2 text-red-500 hover:bg-red-500/10 rounded-lg transition",
-                        onclick: move |_| confirm_delete.set(true),
-                        "Delete"
-                    }
-                }
-            }
-        }
-    }
-}
-/// Upload modal component
-#[component]
-fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>) -> Element {
-    let modal_shown = use_signal(|| true);
-    let mut file_data = use_signal(|| None::<(String, Vec<u8>, String)>);
-    let mut quality = use_signal(|| 80u8);
-    let mut uploading = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let upload_progress = *UPLOAD_PROGRESS.read();
-    let handle_file_select = move |_| {
-        #[cfg(feature = "web")]
-        {
-            let mut error = error;
-            spawn(async move {
-                use wasm_bindgen::JsCast;
-                let Some(window) = web_sys::window() else {
-                    error.set(Some("Window not available".to_string()));
-                    return;
-                };
-                let Some(document) = window.document() else {
-                    error.set(Some("Document not available".to_string()));
-                    return;
-                };
-                let Some(body) = document.body() else {
-                    error.set(Some("Document body not available".to_string()));
-                    return;
-                };
-                let Ok(input_el) = document.create_element("input") else {
-                    error.set(Some("Failed to create input element".to_string()));
-                    return;
-                };
-                let Ok(input) = input_el.dyn_into::<web_sys::HtmlInputElement>() else {
-                    error.set(Some("Failed to cast input element".to_string()));
-                    return;
-                };
-                input.set_type("file");
-                input.set_accept("*/*");
-                input.set_attribute("style", "display: none").ok();
-                body.append_child(&input).ok();
-                let (tx, rx) = futures::channel::oneshot::channel::<Option<web_sys::File>>();
-                let tx = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
-                let input_for_closure = input.clone();
-                let input_for_cleanup = input.clone();
-                let _listener = gloo_events::EventListener::once(&input, "change", move |_| {
-                    if let Some(tx) = tx.borrow_mut().take() {
-                        let file = input_for_closure.files().and_then(|f| f.get(0));
-                        let _ = tx.send(file);
-                    }
-                });
-                input.click();
-                use futures::future::{select, Either};
-                let timeout = crate::platform::timer::sleep_ms(300_000);
-                let file = match select(std::pin::pin!(rx), std::pin::pin!(timeout)).await {
-                    Either::Left((Ok(Some(file)), _)) => file,
-                    Either::Left((Ok(None), _)) => {
-                        body.remove_child(&input_for_cleanup).ok();
-                        return;
-                    }
-                    Either::Left((Err(_), _)) | Either::Right((_, _)) => {
-                        body.remove_child(&input_for_cleanup).ok();
-                        return;
-                    }
-                };
-                let name = file.name();
-                let mime_type = file.type_();
-                const MAX_FILE_SIZE: f64 = 100.0 * 1024.0 * 1024.0;
-                let file_size = file.size();
-                if file_size > MAX_FILE_SIZE {
-                    error.set(Some(format!(
-                        "File too large: {} exceeds maximum of {}",
-                        blossom_store::format_bytes(file_size as u64),
-                        blossom_store::format_bytes(MAX_FILE_SIZE as u64),
-                    )));
-                    body.remove_child(&input_for_cleanup).ok();
-                    return;
-                }
-                let array_buffer = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await;
-                if let Ok(buffer) = array_buffer {
-                    let uint8_array = js_sys::Uint8Array::new(&buffer);
-                    let mut data = vec![0u8; uint8_array.length() as usize];
-                    uint8_array.copy_to(&mut data);
-                    file_data.set(Some((name, data, mime_type)));
-                }
-                body.remove_child(&input_for_cleanup).ok();
-            });
-        }
-    };
-    let handle_upload = move |_| {
-        if let Some((_name, data, mime_type)) = file_data.write().take() {
-            uploading.set(true);
-            error.set(None);
-            let q = quality();
-            spawn(async move {
-                let result = if mime_type.starts_with("image/") {
-                    blossom_store::upload_image(data, mime_type, q, None).await
-                } else {
-                    blossom_store::upload_file(data, mime_type, None).await
-                };
-                match result {
-                    Ok(url) => {
-                        log::info!("Uploaded file: {}", url);
-                        on_upload_complete.call(());
-                    }
-                    Err(e) => {
-                        error.set(Some(e));
-                        uploading.set(false);
-                    }
-                }
-            });
-        }
-    };
-    rsx! {
-        Modal {
-            open: modal_shown,
-            size: ModalSize::Lg,
-            class: "rounded-xl".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                if !uploading() {
-                on_close.call(());
-                }
-            })),
-            div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "font-semibold", "Upload Media" }
-                button {
-                    class: "p-2 hover:bg-accent rounded-lg transition",
-                    disabled: uploading(),
-                    onclick: move |_| on_close.call(()),
-                    crate::components::icons::XMarkAlt4Icon { class: "w-5 h-5".to_string() }
-                }
-            }
-            div { class: "p-4 space-y-4",
-                if let Some((name, data, mime_type)) = file_data.read().as_ref() {
-                    div { class: "p-4 bg-muted rounded-lg",
-                        div { class: "flex items-center gap-3",
-                            if mime_type.starts_with("image/") {
-                                crate::components::icons::ImageAlt2Icon { class: "w-8 h-8 text-blue-500".to_string() }
-                            } else {
-                                crate::components::icons::FileOutlineIcon { class: "w-8 h-8 text-blue-500".to_string() }
-                            }
-                            div { class: "flex-1 min-w-0",
-                                p { class: "font-medium truncate", "{name}" }
-                                p { class: "text-sm text-muted-foreground",
-                                    "{blossom_store::format_bytes(data.len() as u64)}"
-                                }
-                            }
-                            button {
-                                class: "p-2 hover:bg-accent rounded-lg transition",
-                                disabled: uploading(),
-                                onclick: move |_| file_data.set(None),
-                                crate::components::icons::XMarkAlt4Icon { class: "w-4 h-4".to_string() }
-                            }
-                        }
-                    }
-                    if blossom_store::is_image_compressible(mime_type) {
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Quality: {quality()}%" }
-                            input {
-                                r#type: "range",
-                                class: "w-full",
-                                min: "10",
-                                max: "100",
-                                value: "{quality()}",
-                                disabled: uploading(),
-                                oninput: move |e| {
-                                    if let Ok(val) = e.value().parse::<u8>() {
-                                        quality.set(val);
-                                    }
-                                },
-                            }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "Lower quality = smaller file size"
-                            }
-                        }
-                    }
-                } else {
-                    button {
-                        class: "w-full p-8 border-2 border-dashed border-border rounded-lg hover:border-blue-500 hover:bg-blue-500/5 transition",
-                        onclick: handle_file_select,
-                        div { class: "flex flex-col items-center gap-2",
-                            crate::components::icons::DownloadOutlineIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
-                            p { class: "font-medium", "Click to select a file" }
-                            p { class: "text-sm text-muted-foreground",
-                                "Any file type"
-                            }
-                        }
-                    }
-                }
-                if uploading() {
-                    div {
-                        div { class: "flex items-center justify-between text-sm mb-2",
-                            span { "Uploading..." }
-                            span { "{upload_progress.unwrap_or(0.0) as u32}%" }
-                        }
-                        div { class: "h-2 bg-muted rounded-full overflow-hidden",
-                            div {
-                                class: "h-full bg-blue-500 transition-all duration-300",
-                                style: "width: {upload_progress.unwrap_or(0.0)}%",
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = error() {
-                    div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500 text-sm",
-                        "{err}"
-                    }
-                }
-            }
-            div { class: "p-4 border-t border-border flex justify-end gap-2",
-                button {
-                    class: "px-4 py-2 text-muted-foreground hover:text-foreground transition",
-                    disabled: uploading(),
-                    onclick: move |_| on_close.call(()),
-                    "Cancel"
-                }
-                button {
-                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition disabled:opacity-50",
-                    disabled: file_data.read().is_none() || uploading(),
-                    onclick: handle_upload,
-                    if uploading() {
-                        "Uploading..."
-                    } else {
+                        UploadIcon { class: "w-3.5 h-3.5".to_string() }
                         "Upload"
                     }
                 }
             }
-        }
-    }
-}
-/// Validate and normalize a server URL
-fn validate_and_normalize_server_url(input: &str) -> Result<String, String> {
-    crate::utils::validation::validate_blossom_server_url(input)
-}
-/// Server list component for the Servers tab
-#[component]
-fn ServerList(
-    servers: Vec<String>,
-    on_add_server: EventHandler<String>,
-    on_remove_server: EventHandler<String>,
-    on_set_preferred: EventHandler<String>,
-) -> Element {
-    let mut new_server_url = use_signal(String::new);
-    let mut new_server_error = use_signal(|| None::<String>);
-    let mut publishing = use_signal(|| false);
-    let mut publish_result = use_signal(|| None::<Result<String, String>>);
-    let handle_add =
-        use_callback(
-            move |_: ()| match validate_and_normalize_server_url(&new_server_url()) {
-                Ok(normalized) => {
-                    on_add_server.call(normalized);
-                    new_server_url.set(String::new());
-                    new_server_error.set(None);
+
+            // Main container
+            div { class: "max-w-6xl mx-auto px-4 pt-4 space-y-4",
+                // Mobile section switcher
+                div { class: "sm:hidden grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-muted/60 border border-border",
+                    button {
+                        r#type: "button",
+                        class: if *section.read() == PageSection::Library {
+                            "py-1.5 rounded-lg bg-background text-foreground shadow-xs text-xs font-semibold"
+                        } else {
+                            "py-1.5 rounded-lg text-muted-foreground text-xs font-medium"
+                        },
+                        onclick: move |_| section.set(PageSection::Library),
+                        "Library ({media_items.len()})"
+                    }
+                    button {
+                        r#type: "button",
+                        class: if *section.read() == PageSection::Servers {
+                            "py-1.5 rounded-lg bg-background text-foreground shadow-xs text-xs font-semibold"
+                        } else {
+                            "py-1.5 rounded-lg text-muted-foreground text-xs font-medium"
+                        },
+                        onclick: move |_| section.set(PageSection::Servers),
+                        "Servers ({total_servers})"
+                    }
                 }
-                Err(e) => {
-                    new_server_error.set(Some(e));
+
+                // Drag-drop hint banner when hovering files over the page
+                if *drag_over_page.read() {
+                    div { class: "p-4 rounded-2xl border-2 border-dashed border-primary bg-primary/10 text-primary text-sm font-semibold text-center",
+                        "Drop files anywhere to upload to Blossom"
+                    }
                 }
-            },
-        );
-    let handle_publish = move |_| {
-        publishing.set(true);
-        publish_result.set(None);
-        spawn(async move {
-            match blossom_store::publish_user_servers().await {
-                Ok(id) => {
-                    let display_id: String = id.chars().take(16).collect();
-                    publish_result.set(Some(Ok(format!("Published: {}...", display_id))));
-                }
-                Err(e) => {
-                    publish_result.set(Some(Err(e)));
-                }
-            }
-            publishing.set(false);
-        });
-    };
-    rsx! {
-        div { class: "space-y-6",
-            div { class: "space-y-2",
-                for (i , server) in servers.iter().enumerate() {
-                    div {
-                        key: "{server}",
-                        class: "flex items-center gap-3 p-3 bg-card border border-border rounded-lg",
+
+                if let Some(err) = error {
+                    div { class: "p-3.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center justify-between gap-2",
+                        div { class: "flex items-center gap-2",
+                            AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                            span { "{err}" }
+                        }
                         button {
-                            class: if i == 0 { "text-yellow-500" } else { "text-muted-foreground hover:text-yellow-500" },
-                            title: if i == 0 { "Primary server" } else { "Set as primary" },
-                            onclick: {
-                                let url = server.clone();
-                                move |_| on_set_preferred.call(url.clone())
-                            },
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: if i == 0 { "currentColor" } else { "none" },
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path { d: "M11.049 2.927c.3-.921 1.603-.921 1.902 0l1.519 4.674a1 1 0 00.95.69h4.915c.969 0 1.371 1.24.588 1.81l-3.976 2.888a1 1 0 00-.363 1.118l1.518 4.674c.3.922-.755 1.688-1.538 1.118l-3.976-2.888a1 1 0 00-1.176 0l-3.976 2.888c-.783.57-1.838-.197-1.538-1.118l1.518-4.674a1 1 0 00-.363-1.118l-3.976-2.888c-.784-.57-.38-1.81.588-1.81h4.914a1 1 0 00.951-.69l1.519-4.674z" }
+                            r#type: "button",
+                            class: "text-destructive/80 hover:text-destructive cursor-pointer",
+                            onclick: move |_| *MEDIA_ERROR.write() = None,
+                            XIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                }
+
+                if *section.read() == PageSection::Servers {
+                    div { class: "rounded-2xl border border-border bg-card p-5 shadow-xs space-y-4",
+                        div {
+                            h2 { class: "text-base font-semibold text-foreground", "Blossom Server Fleet" }
+                            p { class: "text-xs text-muted-foreground mt-0.5",
+                                "Reorder priority for BUD-03 failover, probe real BUD-01 OPTIONS capabilities, designate a BUD-05 processor, and sync your kind 10063 list."
                             }
                         }
-                        span { class: "flex-1 font-mono text-sm truncate", "{server}" }
-                        if servers.len() > 1 {
-                            button {
-                                class: "p-1 text-muted-foreground hover:text-red-500 transition",
-                                title: "Remove server",
-                                onclick: {
-                                    let url = server.clone();
-                                    move |_| on_remove_server.call(url.clone())
-                                },
-                                crate::components::icons::XMarkAlt4Icon { class: "w-4 h-4".to_string() }
-                            }
+                        BlossomServerManager {
+                            compact: false,
+                            show_publish: true,
+                            show_local_cache_card: true,
                         }
                     }
-                }
-            }
-            div { class: "flex gap-2",
-                input {
-                    class: "flex-1 px-3 py-2 bg-muted rounded-lg text-sm",
-                    placeholder: "https://blossom.example.com",
-                    value: "{new_server_url()}",
-                    oninput: move |e| new_server_url.set(e.value()),
-                    onkeydown: move |e| {
-                        if e.key() == Key::Enter {
-                            handle_add.call(());
-                        }
-                    },
-                }
-                button {
-                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                    onclick: move |_| handle_add.call(()),
-                    "Add"
-                }
-            }
-            if let Some(err) = new_server_error() {
-                div { class: "text-red-500 text-sm", "{err}" }
-            }
-            div { class: "pt-4 border-t border-border",
-                div { class: "flex items-center justify-between",
-                    div {
-                        p { class: "font-medium", "Publish Server List" }
-                        p { class: "text-sm text-muted-foreground",
-                            "Save your server preferences to Nostr (kind 10063)"
-                        }
-                    }
-                    button {
-                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition disabled:opacity-50",
-                        disabled: publishing(),
-                        onclick: handle_publish,
-                        if publishing() {
-                            "Publishing..."
-                        } else {
-                            "Publish"
-                        }
-                    }
-                }
-                div { class: "flex items-center justify-between mt-4",
-                    div {
-                        p { class: "font-medium", "Server-side media optimization" }
-                        p { class: "text-sm text-muted-foreground",
-                            "BUD-05: let servers optimize media the client cannot compress (webp, avif, gif, video). Falls back to a plain upload when unavailable."
-                        }
-                    }
-                    button {
-                        class: "px-4 py-2 rounded-lg transition",
-                        class: if *blossom_store::MEDIA_OPTIMIZATION_ENABLED.read() {
-                            "bg-blue-500 hover:bg-blue-600 text-white"
-                        } else {
-                            "bg-muted text-muted-foreground hover:bg-accent"
-                        },
-                        onclick: move |_| {
-                            *blossom_store::MEDIA_OPTIMIZATION_ENABLED.write() =
-                                !*blossom_store::MEDIA_OPTIMIZATION_ENABLED.read();
-                        },
-                        if *blossom_store::MEDIA_OPTIMIZATION_ENABLED.read() {
-                            "On"
-                        } else {
-                            "Off"
-                        }
-                    }
-                }
-                if let Some(result) = publish_result() {
-                    match result {
-                        Ok(msg) => rsx! {
-                            div { class: "mt-2 p-2 bg-green-500/10 border border-green-500/20 rounded-lg text-green-500 text-sm",
-                                "{msg}"
-                            }
-                        },
-                        Err(err) => rsx! {
-                            div { class: "mt-2 p-2 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500 text-sm",
-                                "{err}"
-                            }
-                        },
-                    }
-                }
-            }
-            div { class: "pt-4 border-t border-border",
-                p { class: "text-sm font-medium mb-2", "Preset Servers" }
-                div { class: "flex flex-wrap gap-2",
-                    for (name , url) in [
-                        ("Primal", "https://blossom.primal.net"),
-                        ("Blossom Band", "https://blossom.band"),
-                        ("F7Z", "https://blossom.f7z.io"),
-                        ("Nostria EU", "https://mibo.eu.nostria.app"),
-                        ("Nostria US", "https://mibo.us.nostria.app"),
-                    ]
-                    {
-                        {
-                            let is_added = servers
-                                .iter()
-                                .any(|s| {
-                                    match (url::Url::parse(s), url::Url::parse(url)) {
-                                        (Ok(server_url), Ok(preset_url)) => {
-                                            server_url.host_str() == preset_url.host_str()
-                                                && server_url.port_or_known_default()
-                                                    == preset_url.port_or_known_default()
-                                        }
-                                        _ => false,
+                } else {
+                    // Storage & Replication Health Banner
+                    div { class: "rounded-2xl border border-border bg-card p-4 shadow-xs flex flex-wrap items-center justify-between gap-3",
+                        div { class: "flex flex-wrap items-center gap-4",
+                            div {
+                                p { class: "text-[11px] uppercase tracking-wider text-muted-foreground font-semibold", "Deduplicated Storage" }
+                                p { class: "text-lg font-bold text-foreground",
+                                    "{blossom_store::format_bytes(total_storage)}"
+                                    span { class: "text-xs font-normal text-muted-foreground ml-1.5",
+                                        "· {media_items.len()} blob(s) across {total_servers} server(s)"
                                     }
-                                });
-                            rsx! {
+                                }
+                            }
+                            if local_cache_available {
+                                span { class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-xs font-medium",
+                                    CloudIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Local Cache Active"
+                                }
+                            }
+                        }
+                        div { class: "flex flex-wrap items-center gap-2",
+                            if expiring_count > 0 {
                                 button {
-                                    key: "{url}",
-                                    class: if is_added { "px-3 py-1.5 text-sm bg-muted text-muted-foreground rounded-lg cursor-not-allowed" } else { "px-3 py-1.5 text-sm bg-muted hover:bg-accent rounded-lg transition" },
-                                    disabled: is_added,
-                                    onclick: {
-                                        let url = url.to_string();
-                                        move |_| on_add_server.call(url.clone())
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| {
+                                        let _ = blossom_store::enqueue_mirror_expiring();
                                     },
-                                    if is_added {
-                                        "✓ "
-                                    } else {
-                                        "+ "
-                                    }
-                                    "{name}"
+                                    ClockIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Mirror {expiring_count} Expiring"
+                                }
+                            }
+                            if gap_count > 0 {
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary/12 hover:bg-primary/20 text-primary text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| {
+                                        let _ = blossom_store::enqueue_sync_all_gaps();
+                                    },
+                                    LayersIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Sync All Gaps ({gap_count})"
+                                }
+                            } else if total_servers > 1 && !media_items.is_empty() {
+                                span { class: "inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400",
+                                    CheckCircleIcon { class: "w-4 h-4".to_string() }
+                                    "Fully Replicated"
                                 }
                             }
                         }
                     }
+
+                    // Filter & View Controls Bar
+                    div { class: "space-y-2.5",
+                        div { class: "flex flex-wrap items-center gap-2",
+                            // Search
+                            div { class: "relative flex-1 min-w-[200px]",
+                                SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full pl-9 pr-3 py-2 rounded-xl border border-border bg-card text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    placeholder: "Search by SHA-256, MIME type, or server host…",
+                                    value: "{search_query}",
+                                    oninput: move |e| search_query.set(e.value()),
+                                }
+                            }
+
+                            // Sort dropdown
+                            select {
+                                class: "px-3 py-2 rounded-xl border border-border bg-card text-xs text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                aria_label: "Sort media",
+                                onchange: move |e| {
+                                    let next = match e.value().as_str() {
+                                        "largest" => BlossomSort::Largest,
+                                        "most_replicated" => BlossomSort::MostReplicated,
+                                        "gaps_first" => BlossomSort::GapsFirst,
+                                        "expiring_soon" => BlossomSort::ExpiringSoon,
+                                        _ => BlossomSort::Newest,
+                                    };
+                                    sort_mode.set(next);
+                                },
+                                option { value: "newest", selected: cur_sort == BlossomSort::Newest, "Sort: Newest" }
+                                option { value: "largest", selected: cur_sort == BlossomSort::Largest, "Sort: Largest" }
+                                option { value: "most_replicated", selected: cur_sort == BlossomSort::MostReplicated, "Sort: Most Replicated" }
+                                option { value: "gaps_first", selected: cur_sort == BlossomSort::GapsFirst, "Sort: Sync Gaps First" }
+                                option { value: "expiring_soon", selected: cur_sort == BlossomSort::ExpiringSoon, "Sort: Expiring Soon" }
+                            }
+
+                            // Grid / Table toggle (persisted in BLOSSOM_PREFS)
+                            div { class: "inline-flex items-center p-0.5 rounded-xl bg-muted/60 border border-border",
+                                {
+                                    let p_grid = prefs.clone();
+                                    let p_tbl = prefs.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            title: "Grid view",
+                                            class: if prefs.view_mode == BlossomViewMode::Grid {
+                                                "p-1.5 rounded-lg bg-background text-foreground shadow-xs cursor-pointer"
+                                            } else {
+                                                "p-1.5 rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                let mut next = p_grid.clone();
+                                                next.view_mode = BlossomViewMode::Grid;
+                                                spawn(async move { blossom_store::update_blossom_prefs(next).await; });
+                                            },
+                                            GridIcon { class: "w-4 h-4".to_string() }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            title: "Table view",
+                                            class: if prefs.view_mode == BlossomViewMode::Table {
+                                                "p-1.5 rounded-lg bg-background text-foreground shadow-xs cursor-pointer"
+                                            } else {
+                                                "p-1.5 rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                let mut next = p_tbl.clone();
+                                                next.view_mode = BlossomViewMode::Table;
+                                                spawn(async move { blossom_store::update_blossom_prefs(next).await; });
+                                            },
+                                            ListIcon { class: "w-4 h-4".to_string() }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Density selector (Grid mode only)
+                            if prefs.view_mode == BlossomViewMode::Grid {
+                                div { class: "hidden md:inline-flex items-center p-0.5 rounded-xl bg-muted/60 border border-border text-[11px]",
+                                    for (density, lbl) in [
+                                        (BlossomZoomDensity::Small, "S"),
+                                        (BlossomZoomDensity::Medium, "M"),
+                                        (BlossomZoomDensity::Large, "L"),
+                                    ] {
+                                        {
+                                            let p_next = prefs.clone();
+                                            let active = prefs.zoom_density == density;
+                                            rsx! {
+                                                button {
+                                                    key: "{lbl}",
+                                                    r#type: "button",
+                                                    class: if active {
+                                                        "px-2 py-1 rounded-lg bg-background text-foreground font-semibold shadow-xs cursor-pointer"
+                                                    } else {
+                                                        "px-2 py-1 rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        let mut next = p_next.clone();
+                                                        next.zoom_density = density;
+                                                        spawn(async move { blossom_store::update_blossom_prefs(next).await; });
+                                                    },
+                                                    "{lbl}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Filter pills
+                        div { class: "flex items-center gap-1.5 overflow-x-auto scrollbar-none pb-1",
+                            for f in [
+                                MediaFilter::All,
+                                MediaFilter::Images,
+                                MediaFilter::Videos,
+                                MediaFilter::Hls,
+                                MediaFilter::Audio,
+                                MediaFilter::Files,
+                                MediaFilter::Unused,
+                                MediaFilter::Expiring,
+                                MediaFilter::Encrypted,
+                            ] {
+                                {
+                                    let active = cur_filter == f;
+                                    let count = media_items
+                                        .iter()
+                                        .filter(|i| f.matches_item(i, &referenced_hashes))
+                                        .count();
+                                    rsx! {
+                                        button {
+                                            key: "{f:?}",
+                                            r#type: "button",
+                                            class: if active {
+                                                "shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-semibold transition cursor-pointer"
+                                            } else {
+                                                "shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border bg-card hover:bg-accent text-foreground text-xs font-medium transition cursor-pointer"
+                                            },
+                                            onclick: move |_| active_filter.set(f),
+                                            "{f.label()}"
+                                            span {
+                                                class: if active {
+                                                    "text-[10px] px-1.5 py-0.2 rounded-full bg-white/20"
+                                                } else {
+                                                    "text-[10px] px-1.5 py-0.2 rounded-full bg-muted text-muted-foreground"
+                                                },
+                                                "{count}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !filtered_items.is_empty() {
+                                button {
+                                    r#type: "button",
+                                    class: "ml-auto shrink-0 text-xs font-medium text-primary hover:underline px-2 cursor-pointer",
+                                    onclick: handle_select_visible,
+                                    "Select visible"
+                                }
+                            }
+                        }
+                    }
+
+                    // Library content
+                    if loading && media_items.is_empty() {
+                        div { class: "grid {grid_cols_cls}",
+                            for idx in 0..8 {
+                                div { key: "sk-{idx}", class: "aspect-square rounded-xl bg-muted animate-pulse" }
+                            }
+                        }
+                    } else if filtered_items.is_empty() {
+                        div { class: "rounded-2xl border border-border bg-card py-16 px-6 text-center space-y-3",
+                            div { class: "w-14 h-14 mx-auto rounded-2xl bg-muted flex items-center justify-center text-muted-foreground",
+                                CloudIcon { class: "w-7 h-7".to_string() }
+                            }
+                            h3 { class: "text-base font-semibold text-foreground",
+                                if media_items.is_empty() {
+                                    "Your Blossom library is empty"
+                                } else {
+                                    "No blobs match this filter"
+                                }
+                            }
+                            p { class: "text-xs text-muted-foreground max-w-sm mx-auto",
+                                if media_items.is_empty() {
+                                    "Drop files anywhere on this page, upload directly, or import from a BUD-10 URI or external Blossom server."
+                                } else {
+                                    "Try clearing your search query or switching to All."
+                                }
+                            }
+                            div { class: "flex justify-center gap-2 pt-1",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| show_upload_sheet.set(true),
+                                    UploadIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Upload Media"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground transition cursor-pointer",
+                                    onclick: move |_| show_import_sheet.set(true),
+                                    DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Import URI / Server"
+                                }
+                            }
+                        }
+                    } else if prefs.view_mode == BlossomViewMode::Table {
+                        BlobTable {
+                            items: filtered_items.clone(),
+                            selected_keys: selected_map.clone(),
+                            referenced_hashes: referenced_hashes.clone(),
+                            active_sha: inspected_item.read().as_ref().map(|i| i.sha256.clone()),
+                            total_servers,
+                            on_toggle_select: handle_toggle_select,
+                            on_inspect: move |item: MediaItem| inspected_item.set(Some(item)),
+                        }
+                    } else {
+                        div { class: "grid {grid_cols_cls}",
+                            for item in filtered_items.iter() {
+                                {
+                                    let is_selected = selected_map.contains_key(&item.sha256);
+                                    let is_unused = !referenced_hashes.contains(&item.sha256.to_ascii_lowercase());
+                                    rsx! {
+                                        BlobCard {
+                                            key: "{item.sha256}",
+                                            item: item.clone(),
+                                            active_compare,
+                                            is_selected,
+                                            is_unused,
+                                            total_servers,
+                                            on_toggle_select: handle_toggle_select,
+                                            on_inspect: move |it: MediaItem| inspected_item.set(Some(it)),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Mobile-safe sticky Bulk Action Bar
+            if selected_count > 0 {
+                div {
+                    class: "fixed left-1/2 -translate-x-1/2 z-40 max-w-[95vw] rounded-2xl border border-border bg-card/95 backdrop-blur-md shadow-xl px-4 py-2.5 flex flex-wrap items-center gap-2.5",
+                    style: "bottom: calc(var(--mobile-nav-bottom-offset, 0px) + var(--persistent-player-offset, 0px) + 1rem);",
+                    span { class: "text-xs font-semibold text-foreground",
+                        "{selected_count} selected"
+                    }
+                    div { class: "h-4 w-px bg-border" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                        onclick: handle_mirror_selected,
+                        LayersIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Mirror Selected"
+                    }
+                    if *confirm_bulk_delete.read() {
+                        span { class: "text-[11px] text-amber-600 dark:text-amber-400 font-medium",
+                            if selected_has_refs {
+                                "Includes referenced blobs! Confirm?"
+                            } else {
+                                "Delete from all servers?"
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *bulk_deleting.read(),
+                            class: "px-3 py-1.5 rounded-xl bg-destructive text-destructive-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer",
+                            onclick: handle_bulk_delete,
+                            if *bulk_deleting.read() { "Deleting…" } else { "Yes, Delete" }
+                        }
+                    } else {
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-destructive/12 text-destructive hover:bg-destructive/20 text-xs font-semibold transition cursor-pointer",
+                            onclick: move |_| confirm_bulk_delete.set(true),
+                            TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Delete"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-2.5 py-1.5 rounded-xl text-xs text-muted-foreground hover:text-foreground transition cursor-pointer",
+                        onclick: handle_clear_selection,
+                        "Cancel"
+                    }
+                }
+            }
+
+            // Floating BlossomSyncQueue Progress Pill
+            if !sync_jobs.is_empty() {
+                div {
+                    class: "fixed right-4 z-40 rounded-2xl border border-border bg-card/95 backdrop-blur-md shadow-lg px-3.5 py-2.5 text-xs flex items-center gap-3 max-w-xs",
+                    style: "bottom: calc(var(--mobile-nav-bottom-offset, 0px) + var(--persistent-player-offset, 0px) + 1rem);",
+                    RefreshIcon {
+                        class: if sync_running {
+                            "w-4 h-4 text-primary animate-spin shrink-0".to_string()
+                        } else {
+                            "w-4 h-4 text-emerald-500 shrink-0".to_string()
+                        },
+                    }
+                    div { class: "min-w-0",
+                        p { class: "font-semibold text-foreground truncate",
+                            if sync_running {
+                                "Mirroring {sync_done}/{sync_jobs.len()}"
+                            } else {
+                                "Sync finished ({sync_done} ok, {sync_failed} failed)"
+                            }
+                        }
+                    }
+                    if sync_running {
+                        button {
+                            r#type: "button",
+                            class: "text-destructive hover:underline font-medium shrink-0 cursor-pointer",
+                            onclick: move |_| blossom_store::cancel_sync_queue(),
+                            "Stop"
+                        }
+                    } else {
+                        button {
+                            r#type: "button",
+                            aria_label: "Dismiss sync status",
+                            class: "text-muted-foreground hover:text-foreground shrink-0 cursor-pointer",
+                            onclick: move |_| blossom_store::clear_finished_sync_jobs(),
+                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
+                    }
+                }
+            }
+
+            // Slide-over Blob Detail Sheet
+            if let Some(item) = inspected_item.read().clone() {
+                BlobDetailSheet {
+                    item,
+                    on_close: move |_| inspected_item.set(None),
+                    on_deleted: move |sha: String| {
+                        selection.selected().write().remove(&sha);
+                        inspected_item.set(None);
+                    },
+                }
+            }
+
+            // Multi-file Upload Sheet
+            if *show_upload_sheet.read() {
+                UploadSheet {
+                    initial_files: dropped_files.read().clone(),
+                    on_close: move |_| {
+                        show_upload_sheet.set(false);
+                        dropped_files.set(Vec::new());
+                    },
+                    on_complete: move |_| {
+                        spawn(async move {
+                            let _ = blossom_store::list_files().await;
+                        });
+                    },
+                }
+            }
+
+            // BUD-10 URI & External Server Import Sheet
+            if *show_import_sheet.read() {
+                ImportSheet {
+                    on_close: move |_| show_import_sheet.set(false),
+                    on_imported: move |_| {
+                        spawn(async move {
+                            let _ = blossom_store::list_files().await;
+                        });
+                    },
                 }
             }
         }

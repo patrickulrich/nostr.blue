@@ -5,8 +5,14 @@ pub use author_header::AuthorHeader;
 pub use hidden_post_banner::HiddenPostBanner;
 pub mod user_avatar;
 pub mod sensitive_guard;
+pub mod settings_ui;
 pub use user_avatar::UserAvatar;
 pub use sensitive_guard::SensitiveGuard;
+#[allow(unused_imports)]
+pub use settings_ui::{
+    SegmentedChoice, SettingsCountBadge, SettingsNavRow, SettingsPageHeader, SettingsSectionCard,
+    SettingsSegmentedRow, SettingsStatusPill, SettingsToggleRow, SettingsTone,
+};
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
 pub mod status_pill;
 #[cfg(any(feature = "marketplace", feature = "mostro"))]
@@ -21,24 +27,49 @@ pub mod ai_settings_panel;
 pub mod animated_qr;
 pub mod article_card;
 pub mod article_content;
+pub mod markdown_enhancements;
 pub mod attestations;
+pub mod ratings;
+#[allow(unused_imports)]
+pub use ratings::{EntityRatingCard, EntityRatingSummary, EntityRatingsList, RateEntityModal, StarRatingRow};
+pub mod badge_award_sheet;
+pub use badge_award_sheet::BadgeAwardSheet;
 pub mod badge_detail_modal;
+pub mod blossom_library_picker;
+pub use blossom_library_picker::BlossomLibraryPicker;
 pub mod blossom_payment_modal;
 pub use blossom_payment_modal::BlossomPaymentModal;
+pub mod blossom_server_manager;
+pub use blossom_server_manager::BlossomServerManager;
 pub mod followers_modal;
 pub mod funds_key_modal;
 pub mod book_picker_modal;
+pub mod bookmark_item_card;
+pub use bookmark_item_card::{classify_bookmark_event, BookmarkCategory, BookmarkItemCard};
 #[cfg(feature = "cashu")]
 pub mod cashu;
 #[cfg(feature = "chess")]
 pub mod chess;
 pub mod citation;
 pub mod client_initializing;
+pub mod close_friends_modal;
+pub use close_friends_modal::CloseFriendsModal;
 #[cfg(feature = "code_hosting")]
 pub mod code;
+pub mod composer;
+pub use composer::{
+    ComposerCard, ComposerDraftBadge, ComposerField, ComposerSegmentedControl, ComposerShell,
+    ComposerTagChips, ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
+    SegmentedOption,
+};
+#[allow(unused_imports)]
+pub use composer::{ComposerMediaItem, ComposerMediaTray};
 pub mod composer_body;
 pub use nostrblue_ui::confirm_modal;
 pub mod copy_button;
+pub mod custom_feeds;
+pub use custom_feeds::CustomFeedManagerModal;
+pub mod chat;
 pub mod chat_message_text;
 #[cfg(feature = "mostro")]
 pub mod encrypted_chat;
@@ -55,8 +86,11 @@ pub mod load_more_notice;
 pub use load_more_notice::LoadMoreNotice;
 pub mod new_items_notice;
 pub use new_items_notice::NewItemsNotice;
+#[cfg(any(feature = "cashu", feature = "mostro"))]
 pub mod terms_acceptance_modal;
 pub mod content_menu;
+pub mod dvm_job_runner_sheet;
+pub use dvm_job_runner_sheet::DvmJobRunnerSheet;
 pub mod dvm_selector_modal;
 pub mod draft_discard_modal;
 pub mod edit_post;
@@ -64,6 +98,8 @@ pub mod edit_proposal;
 pub mod edit_status;
 pub mod emoji_pack_manager_modal;
 pub mod emoji_picker;
+pub mod encrypted_media;
+pub use encrypted_media::{EncryptedMediaImage, EncryptedMediaVideo};
 pub mod error_boundary;
 pub use error_boundary::{CardErrorBoundary, PanelErrorBoundary};
 pub mod external_content_card;
@@ -93,7 +129,15 @@ pub mod bible_commentary_panel;
 pub mod bible_cross_ref_panel;
 pub mod note_composer;
 pub mod note_menu;
+pub mod nsite_card;
+pub use nsite_card::{NsiteAddressCard, NsiteCard};
+pub mod nsite_consent_modal;
+pub use nsite_consent_modal::NsiteConsentModal;
 pub mod nwc_setup_modal;
+pub mod pack_card;
+pub use pack_card::{PackCard, PackCardSkeleton};
+pub mod wot;
+pub use wot::{WotAuthorCue, WotTogglePill};
 #[cfg(feature = "scripture")]
 pub mod offline_download_indicator;
 pub mod offline_banner;
@@ -110,13 +154,20 @@ pub mod global_toast_drainer;
 pub mod mostro_deeplink_handler;
 pub mod qr_scanner;
 pub mod photo_card;
+pub mod photo_comments_sheet;
+pub use photo_comments_sheet::PhotoCommentsSheet;
+pub mod photo_crop_modal;
+pub use photo_crop_modal::PhotoCropModal;
 #[cfg(feature = "ai_chat")]
 pub mod ppq_import_form;
 #[cfg(feature = "ai_chat")]
 pub mod ppq_settings_panel;
+#[cfg(feature = "ai_chat")]
+pub mod quick_ai_drawer;
 pub mod profile_badges;
 pub mod profile_editor_modal;
-pub mod radial_menu;
+pub mod create_launcher;
+pub mod create_menu_customizer_modal;
 pub mod reply_composer;
 pub mod resilient_image;
 pub use resilient_image::ResilientImage;
@@ -138,7 +189,9 @@ pub mod shop;
 pub mod stories;
 // The stories rail renders above the photos feed.
 pub use stories::StoriesRail;
-pub mod threaded_comment;pub mod text_with_links;
+pub mod threaded_comment;
+#[allow(dead_code)]
+pub mod text_with_links;
 #[cfg(feature = "cashu")]
 pub mod token_list;
 #[cfg(feature = "cashu")]
@@ -146,7 +199,11 @@ pub mod transaction_history;
 pub mod trending_notes;
 #[cfg(feature = "scripture")]
 pub mod translation_picker_modal;
+pub mod video;
 pub mod video_card;
+pub mod wallet_selector;
+#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(unused_imports))]
+pub use wallet_selector::WalletRailPicker;
 #[cfg(feature = "cashu")]
 pub mod wallet_balance_card;
 pub mod webbookmark_card;
@@ -167,7 +224,10 @@ pub use rtt_badge::RttBadge;
 pub use stale_relay_hint::StaleRelayHint;
 #[cfg(feature = "ai_chat")]
 pub use ai_settings_panel::AiSettingsPanel;
-pub use article_card::{ArticleCard, ArticleCardSkeleton};
+pub use article_card::{
+    ArticleCard, ArticleCardSkeleton, ArticleCardVariant, ArticleFrontPageSkeleton,
+    ArticleStreamRowSkeleton,
+};
 pub use article_content::ArticleContent;
 pub use client_initializing::ClientInitializing;
 pub use followers_modal::{FollowersModal, FollowersTab};
@@ -194,18 +254,21 @@ pub use global_toast_drainer::GlobalToastDrainer;
 pub use blossom_server_select::BlossomServerSelect;
 pub use zap_visibility_selector::ZapVisibilitySelector;
 pub use lightning_invoice_panel::LightningInvoicePanel;
+#[cfg(any(feature = "cashu", feature = "mostro"))]
 pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]
 pub use live::{
-    ChannelChat, LiveChat, LiveStreamPlayer, MiniLiveStreamCard, StreamStatus,
+    ChannelChat, HomeLiveNowRail, LiveChat, LiveChatContextCard, LiveClipCard, LiveMiniPlayer,
+    LiveRaidCard, LiveStreamBubble, LiveStreamCard, LiveStreamCoordRenderer, LiveStreamPlayer,
+    MiniLiveStreamCard, StreamStatus,
 };
 pub use login_modal::LoginModal;
 pub use media::MediaLightbox;
 pub use media_uploader::MediaUploader;
 pub use mobile_search_slideout::MobileSearchSlideout;
-pub use note_card::{NoteCard, NoteCardSkeleton};
+pub use note_card::{NoteCard, NoteCardSkeleton, NoteFollowReportBanner, RepostAttributionRow};
 pub use note_composer::NoteComposer;
-pub use photo_card::PhotoCard;
+pub use photo_card::{MomentCard, PhotoCard, PhotoCardSkeleton};
 pub use draft_discard_modal::DraftDiscardModal;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
@@ -213,6 +276,8 @@ pub use ppq_import_form::PpqImportForm;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use ppq_settings_panel::PpqSettingsPanel;
+#[cfg(feature = "ai_chat")]
+pub use quick_ai_drawer::QuickAiDrawer;
 pub use reply_composer::ReplyComposer;
 pub use rich_content::RichContent;
 #[allow(unused_imports)]
@@ -228,6 +293,7 @@ pub use threaded_comment::ThreadedComment;
 pub use video_card::VideoCard;
 pub use webbookmark_card::{WebBookmarkCard, WebBookmarkCardSkeleton};
 pub use webbookmark_modal::{BookmarkModalMode, WebBookmarkModal};
+pub use viewers::profile::trust_sheet::{ProfileTrustBadge, ProfileTrustSheet};
 pub use zap_goal_card::ZapGoalCard;
 pub use zap_modal::ZapModal;
 pub use payto_section::{PayToChips, PayToTargetPanel};
@@ -273,7 +339,8 @@ pub use edit_status::EditStatus;
 pub use markdown_editor::MarkdownEditor;
 pub use note_menu::NoteMenu;
 pub use nwc_setup_modal::NwcSetupModal;
-pub use radial_menu::RadialMenu;
+pub use create_launcher::{CreateLauncherOverlay, WelcomeCreateFoldoutDemo};
+pub use create_menu_customizer_modal::CreateMenuCustomizerModal;
 pub use link_preview::LinkPreview;
 pub use report_modal::ReportModal;
 pub use right_discovery_sidebar::RightDiscoverySidebar;
@@ -306,6 +373,7 @@ pub use profile_badges::ProfileBadgesSection;
 #[cfg(feature = "mostro")]
 pub mod mostro;
 #[cfg(feature = "mostro")]
+#[allow(unused_imports)]
 pub use mostro::{
     DaemonDiscoveryModal, P2PDepthChart, P2PDepthChartSkeleton, P2PLayerBadge,
     P2PNetworkBadge, P2POrderCard, P2POrderCardSkeleton, P2POrderFilters, P2PStatusBadge,
@@ -313,9 +381,9 @@ pub use mostro::{
 };
 pub mod community;
 pub use community::{
-    CommunityCard, CommunityCardData, CommunityCardSkeleton, CommunityCardWithMembership, CommunityPostCard,
+    CommunityCardSkeleton, CommunityCardWithMembership, CommunityPostCard,
     CommunityPostCardSkeleton, CommunityPostComposer, CommunityPostComposerInline, JoinButton,
-    UserRoleBadge,
+    PinCommunityButton, UserRoleBadge,
 };
 pub mod topic;
 #[allow(unused_imports)]
@@ -329,9 +397,11 @@ pub use pwa_update_banner::PwaUpdateBanner;
 
 // Organized subdirectories
 pub mod board;
+#[allow(unused_imports)]
 pub use board::{
-    BoardSlideover, HashtagBadge, PinBoardMosaicGrid, PinCardMosaicSkeleton, PinMenu,
-    PinMosaicGrid, PinToBoardRequest, PinnedNotesCarousel,
+    BoardSlideover, DomainBoardsRail, HashtagBadge, PinBoardCard, PinBoardCardCompact,
+    PinBoardGrid, PinBoardMosaicGrid, PinCard, PinCardMosaicSkeleton, PinDetailModal, PinGrid,
+    PinMenu, PinMosaicGrid, PinSaveButton, PinToBoardRequest, PinnedNotesCarousel,
 };
 
 pub mod calendar;
@@ -350,6 +420,7 @@ pub mod groups;
 pub use groups::{GroupCard, GroupCardSkeleton, GroupExplore};
 
 pub mod list;
+#[allow(unused_imports)]
 pub use list::{AddToListModal, AddToPeopleListModal, CreateListModal, PeopleListMembersModal};
 
 pub mod music;
@@ -363,8 +434,9 @@ pub use music::{
 #[cfg(feature = "podcasts")]
 pub mod podcast;
 #[cfg(feature = "podcasts")]
+#[allow(unused_imports)]
 pub use podcast::{
-    DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastAddFeedModal, PodcastChapters,
+    DisplayEpisode, FeaturedSoundbite, InlineCredits, OpmlModal, PodcastAddFeedModal, PodcastChapters,
     PodcastEpisodeCard, PodcastEpisodeCardSkeleton, PodcastEpisodeList, PodcastPersons,
     PodcastShow, PodcastShowCard, PodcastShowCardSkeleton, PodcastSoundbites, PodcastTranscript,
     V4VBoostButton, V4VInfo,
@@ -380,9 +452,10 @@ pub use workout::{ExerciseTemplateCard, ExerciseTypeIcon, WorkoutCard};
 pub mod publication;
 pub use publication::{
     AsciiDocContent, CitationMetadata, PublicationCardCompact, PublicationCardSkeleton,
-    PublicationGrid, PublicationProgress, PublicationSectionContent, PublicationSectionSkeleton,
-    PublicationTocDynamic, PublicationTocHorizontal, PublicationTocSkeleton, SectionMetadata,
-    SectionNavigation, SectionOutline, WikilinksList,
+    PublicationDownloadMenu, PublicationGrid, PublicationProgress, PublicationSectionContent,
+    PublicationSectionSkeleton, PublicationTocDynamic, PublicationTocHorizontal,
+    PublicationTocSkeleton, RelatedEmbeddingsPanel, SectionMetadata, SectionNavigation,
+    SectionOutline, WikilinksList,
 };
 
 pub mod reaction;
@@ -391,13 +464,13 @@ pub use reaction::{InlineReactionPicker, ReactionButton, ReactionDefaultsModal};
 
 pub mod recipe;
 pub use recipe::{
-    AddToCookbookModal, CookbookCard, CookbookCardSkeleton, CreateCookbookModal,
-    DiscoverRecipeCard, DiscoverRecipeCardSkeleton, RecipeCard, RecipeCardSkeleton,
-    RecipeDetailView, RecipeDetailViewSkeleton, RecipeForm, RecipeFormData, RecipeTagChipExplore,
+    CookbookCard, CookbookCardSkeleton, CreateCookbookModal, DiscoverRecipeCard,
+    DiscoverRecipeCardSkeleton, RecipeCard, RecipeCardSkeleton, RecipeDetailView,
+    RecipeDetailViewSkeleton, RecipeForm, RecipeFormData, RecipeTagChipExplore,
 };
 
 pub mod voice;
-pub use voice::VoiceMessageCard;
+pub use voice::{VoiceMessageCard, VoiceMessageCardSkeleton};
 pub use voice::VoiceRecorder;
 pub use voice::VoiceReplyComposer;
 

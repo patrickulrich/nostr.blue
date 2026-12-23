@@ -3,7 +3,7 @@ use crate::components::board::card::PinBoardCardCompact;
 #[cfg(feature = "code_hosting")]
 use crate::components::code::repo_card::CodeRepoCardCompact;
 use crate::components::icons;
-use crate::components::live::stream_card::LiveStreamCard;
+use crate::components::live::LiveStreamCoordRenderer;
 use crate::components::music::radio_card::RadioCard;
 #[cfg(feature = "podcasts")]
 use crate::components::podcast::episode_card::{DisplayEpisode, PodcastEpisodeCard};
@@ -12,12 +12,15 @@ use crate::components::podcast::show_card::{PodcastShow, PodcastShowCard};
 use crate::components::publication::card::PublicationCardCompact;
 use crate::components::recipe::card::RecipeCard;
 use crate::components::wiki::card::WikiCardCompact;
-use crate::components::{EventCardCompact, PhotoCard, VideoCard, VoiceMessageCard};
+use crate::components::calendar::{
+    AvailabilityEmbedCard, CalendarCollectionCard, CalendarEventEmbedCard, CalendarRsvpCard,
+    MeetingEmbedCard,
+};
+use crate::components::{PhotoCard, VideoCard, VoiceMessageCard};
 use crate::hooks::use_fetch_event_by_id;
 use crate::components::viewers::music_track_viewer::fetch_track;
 use crate::routes::Route;
 use crate::services::{podcast_index, wavlake};
-use crate::stores::calendar_store::UnifiedEvent;
 use crate::stores::music_player::{self, MusicTrack};
 use crate::stores::nostr_music::parse_playlist_event;
 use crate::stores::pin_boards_store::parse_pinboard_event;
@@ -25,7 +28,10 @@ use crate::stores::profiles;
 use crate::stores::publication_store::parse_publication_index;
 #[cfg(feature = "code_hosting")]
 use crate::utils::nip34::Repository;
-use crate::utils::nip52::parse_calendar_event;
+use crate::utils::nip52::{
+    parse_availability_template, parse_calendar, parse_calendar_event, parse_calendar_rsvp,
+};
+use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space, LiveActivityEvent};
 use crate::utils::nip54::parse_wiki_article;
 use crate::utils::nip58::parse_badge_definition;
 use crate::utils::nip99::parse_product;
@@ -62,20 +68,11 @@ pub(super) fn nostr_blue_error(message: &str) -> Element {
     }
 }
 
-/// Renders a nostr.blue livestream link as a LiveStreamCard
+/// Renders a nostr.blue livestream link via the coalesced coordinate resolver.
 #[component]
 pub(super) fn NostrBlueLiveStreamRenderer(id: String) -> Element {
-    let fetch = use_fetch_event_by_id(id, &[], "Livestream not found");
     rsx! {
-        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-            if fetch.is_loading() {
-                {nostr_blue_loading_skeleton()}
-            } else if let Some(err) = fetch.error().as_ref() {
-                {nostr_blue_error(err)}
-            } else if let Some(ev) = fetch.event().as_ref() {
-                LiveStreamCard { event: ev.clone() }
-            }
-        }
+        LiveStreamCoordRenderer { address: id }
     }
 }
 
@@ -307,6 +304,7 @@ pub(super) fn NostrBlueRssPodcastEpisodeRenderer(
                             episode_count: None,
                             trending_score: None,
                             value: None,
+                            ..Default::default()
                         }
                     };
                 if let Ok(ep_id) = decoded_episode_id.parse::<u64>() {
@@ -780,7 +778,7 @@ fn render_profile_minicard(
     }
 }
 
-/// Renders a nostr.blue calendar event link
+/// Renders a nostr.blue calendar event / collection / RSVP / meeting link
 #[component]
 pub(super) fn NostrBlueCalendarEventRenderer(id: String) -> Element {
     let id_for_link = id.clone();
@@ -792,14 +790,99 @@ pub(super) fn NostrBlueCalendarEventRenderer(id: String) -> Element {
             } else if let Some(err) = fetch.error().as_ref() {
                 {nostr_blue_error(err)}
             } else if let Some(ev) = fetch.event().as_ref() {
-                if let Ok(cal_event) = parse_calendar_event(ev) {
-                    EventCardCompact { event: UnifiedEvent::Calendar(cal_event) }
-                } else {
-                    Link {
-                        to: Route::AddressViewer { address: id_for_link.clone() },
-                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
-                        "View Event"
+                match ev.kind.as_u16() {
+                    31922 | 31923 => {
+                        if let Ok(cal_event) = parse_calendar_event(ev) {
+                            rsx! {
+                                CalendarEventEmbedCard {
+                                    event: cal_event,
+                                    compact: false,
+                                    show_rsvp_row: true,
+                                    show_save: true,
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                                    "View Event"
+                                }
+                            }
+                        }
                     }
+                    31924 => {
+                        if let Ok(cal) = parse_calendar(ev) {
+                            rsx! { CalendarCollectionCard { calendar: cal } }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View Calendar"
+                                }
+                            }
+                        }
+                    }
+                    31925 => {
+                        if let Ok(rsvp) = parse_calendar_rsvp(ev) {
+                            rsx! { CalendarRsvpCard { rsvp } }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View RSVP"
+                                }
+                            }
+                        }
+                    }
+                    31926 => {
+                        if let Ok(template) = parse_availability_template(ev) {
+                            rsx! { AvailabilityEmbedCard { template } }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-emerald-100 dark:bg-emerald-900/30 text-emerald-800 dark:text-emerald-200 rounded-lg text-sm",
+                                    "Book Time"
+                                }
+                            }
+                        }
+                    }
+                    30312 => {
+                        if let Ok(space) = parse_meeting_space(ev) {
+                            rsx! { MeetingEmbedCard { live: LiveActivityEvent::Space(space) } }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View Meeting Space"
+                                }
+                            }
+                        }
+                    }
+                    30313 => {
+                        if let Ok(room) = parse_meeting_room_event(ev) {
+                            rsx! { MeetingEmbedCard { live: LiveActivityEvent::Meeting(room) } }
+                        } else {
+                            rsx! {
+                                Link {
+                                    to: Route::AddressViewer { address: id_for_link.clone() },
+                                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg text-sm",
+                                    "View Meeting Room"
+                                }
+                            }
+                        }
+                    }
+                    _ => rsx! {
+                        Link {
+                            to: Route::AddressViewer { address: id_for_link.clone() },
+                            class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                            "View Event"
+                        }
+                    },
                 }
             }
         }
@@ -828,6 +911,7 @@ fn NostrBlueWikiTopicRenderer(id: String) -> Element {
             Link {
                 to: Route::WikiSlug {
                     slug: id.clone(),
+                    prefer: None,
                 },
                 class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
                 "Wiki: {id}"
@@ -868,7 +952,8 @@ fn render_wiki_card(event: &Event, identifier: &str) -> Element {
             a_tag,
             forward_links: article.forward_links.clone(),
             backward_links: vec![],
-            mime_type: None,
+            mime_type: article.mime_type.clone(),
+            seen_on: vec![],
         };
         rsx! {
             WikiCardCompact { page: cached }
@@ -883,6 +968,42 @@ fn render_wiki_card(event: &Event, identifier: &str) -> Element {
                 },
                 class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
                 "View Wiki Page"
+            }
+        }
+    }
+}
+
+/// Renders a nostr.blue protocol spec link (`/nips/<id>`)
+#[component]
+pub(super) fn NostrBlueNipRenderer(id: String) -> Element {
+    let spec = crate::utils::nips_registry::registry::find(&id);
+    let badge = spec
+        .map(|s| s.badge())
+        .unwrap_or_else(|| id.to_ascii_uppercase());
+    let title = spec
+        .map(|s| s.title.to_string())
+        .unwrap_or_else(|| "Protocol Specification".to_string());
+    let kinds = spec.and_then(|s| s.kinds);
+    let target = if id.starts_with("naddr1") {
+        Route::AddressViewer { address: id }
+    } else {
+        Route::NipDetail { nip_id: id }
+    };
+    rsx! {
+        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+            Link {
+                to: target,
+                class: "bg-card border border-border rounded-xl p-3.5 flex items-center gap-3 hover:bg-accent/50 transition",
+                div { class: "w-10 h-10 rounded-lg bg-primary/12 text-primary flex items-center justify-center shrink-0",
+                    crate::components::icons::FileTextIcon { class: "w-5 h-5" }
+                }
+                div { class: "flex-1 min-w-0",
+                    p { class: "text-[11px] font-semibold uppercase tracking-wide text-primary font-mono", "{badge}" }
+                    p { class: "font-semibold text-sm text-foreground truncate", "{title}" }
+                    if let Some(k) = kinds {
+                        p { class: "text-xs font-mono text-muted-foreground truncate", "Kinds: {k}" }
+                    }
+                }
             }
         }
     }
@@ -1117,7 +1238,7 @@ pub(super) fn NostrBlueCodeRepoRenderer(id: String) -> Element {
     }
 }
 
-/// Renders a nostr.blue community link
+/// Renders a nostr.blue community link hydrated into a rich `CommunityEmbedCard`.
 #[component]
 pub(super) fn NostrBlueCommunityRenderer(id: String) -> Element {
     let naddr = if id.starts_with("naddr1") {
@@ -1129,6 +1250,36 @@ pub(super) fn NostrBlueCommunityRenderer(id: String) -> Element {
             .unwrap_or_else(|| id.clone())
     };
     let is_valid = naddr.starts_with("naddr1");
+    let cached = if is_valid {
+        crate::stores::community_store::get_cached_community_by_naddr(&naddr)
+    } else {
+        None
+    };
+    let mut community_state = use_signal(move || cached.clone());
+    let mut fetched_once = use_signal(move || community_state.peek().is_some());
+    let naddr_eff = naddr.clone();
+    let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+
+    use_effect(use_reactive((&naddr_eff, &client_ready), move |(addr, ready)| {
+        if !ready || !addr.starts_with("naddr1") || *fetched_once.peek() {
+            return;
+        }
+        fetched_once.set(true);
+        spawn(async move {
+            if let Ok(Some(comm)) =
+                crate::stores::community_store::fetch_community_by_naddr(&addr).await
+            {
+                community_state.set(Some(comm));
+            }
+        });
+    }));
+
+    if let Some(comm) = community_state.read().clone() {
+        return rsx! {
+            crate::components::community::CommunityEmbedCard { community: comm }
+        };
+    }
+
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if is_valid {
@@ -1136,12 +1287,12 @@ pub(super) fn NostrBlueCommunityRenderer(id: String) -> Element {
                     to: Route::CommunityPage {
                         naddr: naddr.clone(),
                     },
-                    class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                    class: "inline-flex items-center gap-2 px-3 py-2 bg-primary/12 text-primary rounded-xl hover:bg-primary/18 transition text-sm font-medium",
                     icons::UsersIcon { class: "w-4 h-4" }
                     "View Community"
                 }
             } else {
-                span { class: "inline-flex items-center gap-2 px-3 py-2 bg-muted text-muted-foreground rounded-lg text-sm",
+                span { class: "inline-flex items-center gap-2 px-3 py-2 bg-muted text-muted-foreground rounded-xl text-sm",
                     icons::UsersIcon { class: "w-4 h-4" }
                     "Invalid Community"
                 }
@@ -1442,6 +1593,59 @@ pub(super) fn NostrBlueArtistRenderer(artist_id: String) -> Element {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Renders an in-note nostr.blue `/maps` or `/map` link as an internal map card.
+#[component]
+pub(super) fn NostrBlueMapRenderer(query: String) -> Element {
+    let route = if query.is_empty() {
+        Route::Maps {
+            query: crate::routes::MapQuery::default(),
+        }
+    } else if let Ok(Route::Maps { query: parsed }) = format!("/maps?{query}").parse::<Route>() {
+        Route::Maps { query: parsed }
+    } else {
+        Route::Maps {
+            query: <crate::routes::MapQuery as dioxus::router::FromQuery>::from_query(&query),
+        }
+    };
+    let (title, subtitle) = match &route {
+        Route::Maps { query: q } => {
+            let title = q
+                .label
+                .clone()
+                .or_else(|| q.q.clone())
+                .or_else(|| q.g.as_ref().map(|g| format!("Location {g}")))
+                .unwrap_or_else(|| "Map location".to_string());
+            let subtitle = if let Some(pt) = q.point {
+                format!("{:.4}, {:.4}", pt.lat, pt.lon)
+            } else if let Some(ref g) = q.g {
+                format!("Geohash {g}")
+            } else if let Some(ref layers) = q.layer {
+                format!("{} layer(s)", layers.len())
+            } else {
+                "Interactive map".to_string()
+            };
+            (title, subtitle)
+        }
+        _ => ("Map location".to_string(), "Interactive map".to_string()),
+    };
+    rsx! {
+        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+            Link {
+                to: route,
+                class: "flex items-center gap-3 p-3 border border-border rounded-lg bg-card hover:bg-accent/10 transition max-w-sm",
+                div { class: "w-10 h-10 rounded-lg bg-primary/10 text-primary shrink-0 flex items-center justify-center",
+                    icons::MapPinIcon { class: "w-5 h-5" }
+                }
+                div { class: "flex-1 min-w-0",
+                    p { class: "font-medium text-sm truncate", "{title}" }
+                    p { class: "text-xs text-muted-foreground truncate", "{subtitle}" }
+                    span { class: "text-xs text-primary", "Open in Maps →" }
                 }
             }
         }

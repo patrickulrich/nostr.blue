@@ -7,7 +7,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-use instant::Instant;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr::nips::nip17;
 use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};
@@ -47,7 +47,7 @@ pub(super) fn inbox_relays_from(
 const RECIPIENT_INBOX_REFRESH_TTL: Duration = Duration::from_secs(15 * 60);
 
 static RECIPIENT_INBOX_REFRESHED: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PublicKey, instant::Instant>>,
+    std::sync::Mutex<HashMap<PublicKey, universal_time::Instant>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 pub(super) fn recipient_inbox_needs_refresh(pk: &PublicKey) -> bool {
@@ -67,7 +67,7 @@ pub(super) fn mark_recipient_inbox_refreshed(pk: PublicKey) {
     if map.len() >= 1_024 {
         map.retain(|_, ts| ts.elapsed() < RECIPIENT_INBOX_REFRESH_TTL);
     }
-    map.insert(pk, instant::Instant::now());
+    map.insert(pk, universal_time::Instant::now());
 }
 
 pub(super) async fn fetch_recipient_inbox_relays_network(
@@ -164,9 +164,77 @@ pub async fn inbox_relay_urls_for(
     recipient_inbox_relays(client, pk).await
 }
 
+/// Resolve gift-wrap delivery relays for `recipient_pk`:
+/// 1. Prefer NIP-17 `kind 10050` DM inbox relays (`recipient_inbox_relays`).
+/// 2. If `recipient_pk` has no `kind 10050`, fall back to their NIP-65
+///    `kind 10002` **read** relays (DB first, then pool + indexers).
+/// 3. If neither exists, return an empty list — callers MUST skip delivery
+///    rather than broadcasting gift wraps to arbitrary public relays.
+pub async fn recipient_inbox_or_read_relays(
+    client: &nostr_sdk::client::Client,
+    recipient_pk: PublicKey,
+) -> Vec<nostr::types::url::RelayUrl> {
+    let inbox = recipient_inbox_relays(client, recipient_pk).await;
+    if !inbox.is_empty() {
+        return inbox;
+    }
+
+    let filter = Filter::new()
+        .author(recipient_pk)
+        .kind(Kind::RelayList)
+        .limit(1);
+    let mut events: Vec<Event> = client
+        .database()
+        .query(filter.clone())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if events.is_empty() {
+        let (pool_res, indexer_res) = tokio::join!(
+            nostr_client::fetch_with_client(
+                client,
+                nostr_client::FetchTarget::Auto(vec![filter.clone()]),
+                nostr_client::FetchProfile::Fast,
+            ),
+            relay::nip65::fetch_events_from_indexers(client, filter, Duration::from_secs(5))
+        );
+        if let Ok(found) = pool_res {
+            events.extend(found);
+        }
+        if let Ok(found) = indexer_res {
+            events.extend(found);
+        }
+    }
+    let Some(newest) = events
+        .into_iter()
+        .max_by_key(|ev| (ev.created_at, std::cmp::Reverse(ev.id)))
+    else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for cfg in relay::nip65::parse_relay_list_event(&newest) {
+        if cfg.read
+            && let Ok(parsed) = nostr::types::url::RelayUrl::parse(&cfg.url)
+            && !urls.contains(&parsed)
+        {
+            urls.push(parsed);
+        }
+    }
+    urls
+}
+
 /// Relay URLs as strings, for `publish_queue::enqueue_targeted`.
-pub(super) fn relay_urls(relays: &[nostr::types::url::RelayUrl]) -> Vec<String> {
+pub fn relay_urls(relays: &[nostr::types::url::RelayUrl]) -> Vec<String> {
     relays.iter().map(|url| url.as_str().to_string()).collect()
+}
+
+/// Signed-in user's own inbox relays (falling back to own write relays only when
+/// no kind-10050 inbox list is configured) for gift-wrap self-copies.
+pub async fn own_inbox_or_write_relay_urls(
+    client: &nostr_sdk::client::Client,
+) -> Vec<String> {
+    own_inbox_relay_urls(client).await
 }
 
 /// The signed-in user's own inbox relays (their NIP-17 kind-10050 list),

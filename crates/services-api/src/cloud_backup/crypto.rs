@@ -247,12 +247,11 @@ pub mod legacy_v1 {
 
     /// The original derivation: `HMAC-SHA256("nostrblue-backup-v1", sub)`.
     pub fn derive_key(sub: &str) -> Zeroizing<[u8; 32]> {
-        use bitcoin_hashes::hmac::{Hmac, HmacEngine};
+        use bitcoin_hashes::hmac::HmacEngine;
         use bitcoin_hashes::{sha256, Hash, HashEngine};
-        let mut engine = HmacEngine::<sha256::Hash>::new(LEGACY_KEY_SALT);
+        let mut engine = HmacEngine::<sha256::HashEngine>::new(LEGACY_KEY_SALT);
         engine.input(sub.as_bytes());
-        let hmac: Hmac<sha256::Hash> = Hmac::from_engine(engine);
-        Zeroizing::new(hmac.to_byte_array())
+        Zeroizing::new(engine.finalize().to_byte_array())
     }
 
     /// Decrypts a bare NIP-44 ciphertext under the legacy key.
@@ -384,16 +383,16 @@ mod tests {
     /// and proves the retained read path still opens it.
     #[test]
     fn legacy_v1_file_decrypts_via_legacy_path() {
-        use bitcoin_hashes::hmac::{Hmac, HmacEngine};
+        use bitcoin_hashes::hmac::HmacEngine;
         use bitcoin_hashes::{sha256, Hash, HashEngine};
         use nostr::nips::nip44::v2::{encrypt_to_bytes_with_nonce, ConversationKey};
 
         let bundle = sample_bundle();
         let json = serde_json::to_vec(&bundle).unwrap();
 
-        let mut engine = HmacEngine::<sha256::Hash>::new(b"nostrblue-backup-v1");
+        let mut engine = HmacEngine::<sha256::HashEngine>::new(b"nostrblue-backup-v1");
         engine.input(SUB.as_bytes());
-        let old_key: [u8; 32] = Hmac::<sha256::Hash>::from_engine(engine).to_byte_array();
+        let old_key: [u8; 32] = engine.finalize().to_byte_array();
         assert_eq!(
             hex(&old_key),
             "dedfe3ff160d09093028800ea50d207e4816f6faf7de40acfd9c606a6eb35d90"

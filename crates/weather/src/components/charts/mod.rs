@@ -37,6 +37,7 @@ fn format_tick(v: f64) -> String {
 
 #[component]
 pub fn SvgLineChart(
+    #[props(default = "line".to_string())] chart_id: String,
     data: Vec<(usize, f64)>,
     x_labels: Vec<String>,
     y_min: f64,
@@ -110,12 +111,12 @@ pub fn SvgLineChart(
             style: "height: 250px; min-width: {width}px;",
             if show_area_fill {
                 defs {
-                    linearGradient { id: "area-grad", x1: "0", y1: "0", x2: "0", y2: "1",
+                    linearGradient { id: "area-grad-{chart_id}", x1: "0", y1: "0", x2: "0", y2: "1",
                         stop { offset: "0%", stop_color: "{color_at(&color_scale, data.iter().map(|(_,v)| *v).fold(f64::NEG_INFINITY, f64::max))}", stop_opacity: "0.3" }
                         stop { offset: "100%", stop_color: "{color_at(&color_scale, data.iter().map(|(_,v)| *v).fold(f64::NEG_INFINITY, f64::max))}", stop_opacity: "0.05" }
                     }
                 }
-                path { d: "{area_path}", fill: "url(#area-grad)", stroke: "none" }
+                path { d: "{area_path}", fill: "url(#area-grad-{chart_id})", stroke: "none" }
             }
             g { class: "y-grid",
                 for tick in &y_ticks {
@@ -472,7 +473,12 @@ pub fn WaterFill(percent: f64, width: f64, height: f64) -> Element {
 }
 
 #[component]
-pub fn AqiGradientBar(aqi: f64, max: f64, width: f64) -> Element {
+pub fn AqiGradientBar(
+    aqi: f64,
+    max: f64,
+    width: f64,
+    #[props(default = "aqi".to_string())] chart_id: String,
+) -> Element {
     let height = 6.0_f64;
     let clamped_aqi = aqi.clamp(0.0, max);
     let dot_x = (clamped_aqi / max.max(0.001)) * width;
@@ -484,7 +490,7 @@ pub fn AqiGradientBar(aqi: f64, max: f64, width: f64) -> Element {
             view_box: "0 0 {width} {height}",
             class: "w-full",
             defs {
-                linearGradient { id: "aqi-grad", x1: "0", y1: "0", x2: "1", y2: "0",
+                linearGradient { id: "aqi-grad-{chart_id}", x1: "0", y1: "0", x2: "1", y2: "0",
                     stop { offset: "0%", stop_color: "#4CAF50" }
                     stop { offset: "10%", stop_color: "#8BC34A" }
                     stop { offset: "20%", stop_color: "#FFEB3B" }
@@ -494,8 +500,69 @@ pub fn AqiGradientBar(aqi: f64, max: f64, width: f64) -> Element {
                     stop { offset: "100%", stop_color: "#7E0023" }
                 }
             }
-            rect { x: "0", y: "0", width: "{width}", height: "{height}", rx: "3", fill: "url(#aqi-grad)" }
+            rect { x: "0", y: "0", width: "{width}", height: "{height}", rx: "3", fill: "url(#aqi-grad-{chart_id})" }
             circle { cx: "{dot_x}", cy: "{dot_y}", r: "4", fill: "white", stroke: "var(--color-foreground)", stroke_width: "1.5" }
+        }
+    }
+}
+
+/// Accurate SVG moon phase disk (0° = New Moon, 180° = Full Moon).
+#[component]
+pub fn MoonPhaseSvg(phase_degrees: f64, #[props(default = 20.0)] size: f64) -> Element {
+    let norm = phase_degrees.rem_euclid(360.0);
+    let rad = norm.to_radians();
+    // cos(phase): 1 at new, 0 at quarter, -1 at full
+    let rx = (rad.cos().abs() * 9.0).max(0.2);
+    let waxing = norm < 180.0;
+    let gibbous = (90.0..=270.0).contains(&norm);
+    let lit_sweep = if waxing { 1 } else { 0 };
+    let term_sweep = if gibbous { lit_sweep } else { 1 - lit_sweep };
+    let lit_path = format!(
+        "M 12 3 A 9 9 0 0 {lit_sweep} 12 21 A {rx:.2} 9 0 0 {term_sweep} 12 3 Z"
+    );
+
+    rsx! {
+        svg {
+            "aria-hidden": "true",
+            view_box: "0 0 24 24",
+            width: "{size}",
+            height: "{size}",
+            class: "shrink-0",
+            circle { cx: "12", cy: "12", r: "9", fill: "var(--color-muted)", stroke: "var(--color-border)", stroke_width: "1" }
+            if norm > 5.0 && norm < 355.0 {
+                path { d: "{lit_path}", fill: "#fde68a" }
+            }
+        }
+    }
+}
+
+/// Global-range-normalized gradient temperature spectrum bar for 10-day forecast rows.
+#[component]
+pub fn TempRangeBar(
+    day_min: f64,
+    day_max: f64,
+    global_min: f64,
+    global_max: f64,
+    #[props(default)] current_temp: Option<f64>,
+) -> Element {
+    let span = (global_max - global_min).max(1.0);
+    let left_pct = (((day_min - global_min) / span) * 100.0).clamp(0.0, 96.0);
+    let right_pct = (((day_max - global_min) / span) * 100.0).clamp(left_pct + 4.0, 100.0);
+    let width_pct = (right_pct - left_pct).max(4.0);
+    let dot_pct = current_temp.map(|t| (((t - global_min) / span) * 100.0).clamp(left_pct, right_pct));
+
+    rsx! {
+        div { class: "relative h-1.5 flex-1 rounded-full bg-muted/80 overflow-visible",
+            div {
+                class: "absolute top-0 bottom-0 rounded-full bg-gradient-to-r from-sky-400 via-amber-400 to-orange-500",
+                style: "left: {left_pct:.1}%; width: {width_pct:.1}%;",
+            }
+            if let Some(dot) = dot_pct {
+                div {
+                    class: "absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-background border-2 border-foreground shadow-xs",
+                    style: "left: {dot:.1}%;",
+                }
+            }
         }
     }
 }

@@ -10,8 +10,8 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// External bundled directory containing the 129 per-spec markdown files.
-/// Keeps ~805 KiB of markdown out of the compiled WASM `.rodata` section while
+/// External bundled directory containing the 155 per-spec markdown/AsciiDoc files.
+/// Keeps ~1 MiB of documentation out of the compiled WASM `.rodata` section while
 /// working across web (`fetch`), desktop (bundle fs), and Android (`AssetManager`).
 static NIPS_DOCS_DIR: Asset = asset!("/assets/docs/nips");
 
@@ -71,7 +71,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(referenced.len(), 129, "expected 129 spec markdown files");
+        assert_eq!(referenced.len(), 155, "expected 155 spec markdown files");
 
         let mut on_disk = HashSet::new();
         for entry in std::fs::read_dir(&docs_dir).expect("read assets/docs/nips") {

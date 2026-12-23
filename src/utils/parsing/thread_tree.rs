@@ -1,4 +1,5 @@
-use instant::{Duration, Instant};
+use std::time::Duration;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr::nips::nip10::{Marker, Nip10Tag};
 use nostr::nips::nip22::Nip22Tag;

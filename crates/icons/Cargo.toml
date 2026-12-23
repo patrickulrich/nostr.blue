@@ -8,4 +8,4 @@ description = "Reusable SVG icon components for nostr.blue"
 license = "MIT"
 
 [dependencies]
-dioxus = { version = "=0.7.10", default-features = false, features = ["lib"] }
+dioxus = { workspace = true, features = ["lib"] }

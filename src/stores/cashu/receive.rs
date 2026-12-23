@@ -411,3 +411,83 @@ pub async fn receive_tokens_with_options(
     }
     Ok(amount)
 }
+
+/// Receive pre-witnessed CDK [`Proof`](cdk::nuts::Proof)s into the wallet using
+/// additional P2PK signing keys (e.g. a Mostro trade secret key to complete a
+/// 2-of-3 Cashu escrow swap alongside the counterparty's or daemon's witness
+/// signature, or post-locktime seller recovery).
+pub async fn receive_proofs_with_extra_keys(
+    mint_url: &str,
+    cdk_proofs: Vec<cdk::nuts::Proof>,
+    extra_signing_keys: Vec<cdk::nuts::SecretKey>,
+    memo: Option<String>,
+) -> Result<u64, String> {
+    let mint_url = normalize_mint_url(mint_url);
+    if !cashu_cdk_bridge::has_mint(&mint_url).await {
+        super::mint_mgmt::validate_mint_for_wallet(&mint_url).await?;
+    }
+    let _lock_guard = try_acquire_mint_lock(&mint_url)
+        .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
+    let wallet = create_ephemeral_wallet(&mint_url, vec![]).await?;
+    let pre_receive_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
+
+    let mut p2pk_signing_keys = collect_p2pk_signing_keys().await;
+    p2pk_signing_keys.extend(extra_signing_keys);
+    let receive_opts = cdk::wallet::ReceiveOptions {
+        p2pk_signing_keys,
+        ..Default::default()
+    };
+    let amount_received = wallet
+        .receive_proofs(cdk_proofs, receive_opts, memo, None)
+        .await
+        .map_err(|e| format!("Failed to sweep Cashu escrow proofs: {e}"))?;
+    let amount = u64::from(amount_received);
+
+    let all_unspent_proofs = wallet
+        .get_unspent_proofs()
+        .await
+        .map_err(|e| format!("Failed to read swept proofs: {e}"))?;
+    let new_proofs: Vec<ProofData> = all_unspent_proofs
+        .iter()
+        .filter(|p| !pre_receive_secrets.contains(&p.secret.to_string()))
+        .map(cdk_proof_to_proof_data)
+        .collect();
+    if !new_proofs.is_empty() {
+        let event_id = match super::events::publish_token_event(
+            &mint_url,
+            "sat",
+            &new_proofs,
+            vec![],
+            None,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                log::warn!("Cashu escrow sweep NIP-60 publish failed ({amount} sats): {e}");
+                format!("pending_{}", uuid::Uuid::new_v4())
+            }
+        };
+        {
+            let store = WALLET_TOKENS.resolve();
+            let mut data = store.data();
+            let mut tokens = data.write();
+            tokens.push(TokenData {
+                event_id: event_id.clone(),
+                mint: mint_url.clone(),
+                unit: "sat".to_string(),
+                proofs: new_proofs.clone(),
+                created_at: crate::platform::timestamp::now_secs(),
+            });
+            register_proofs_in_event_map(&event_id, &new_proofs);
+            super::signals::update_wallet_balances();
+        }
+        let _ = super::events::create_history_event("in", amount, vec![event_id], vec![]).await;
+    }
+    let _ = cashu_cdk_bridge::sync_wallet_state().await;
+    Ok(amount)
+}

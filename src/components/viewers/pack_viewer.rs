@@ -67,17 +67,18 @@ pub fn PackViewer(naddr: String) -> Element {
                             log::debug!("Discarding stale pack request");
                             return;
                         }
-                        // Prefetch all member profiles
+                        // Paint pack immediately; prefetch member profiles in background
+                        // so PROFILE_REGISTRY hydrates avatars/names reactively.
                         let member_pubkeys: Vec<String> =
                             p.members.iter().map(|m| m.pubkey.clone()).collect();
                         let mut to_prefetch = vec![p.author_pubkey.clone()];
                         to_prefetch.extend(member_pubkeys);
-                        profiles::prefetch_profiles(to_prefetch).await;
-                        if pack_request_id.current() != current_id {
-                            log::debug!("Discarding stale pack request after prefetch");
-                            return;
-                        }
                         pack.set(Some(p));
+                        loading.set(false);
+                        spawn(async move {
+                            profiles::prefetch_profiles(to_prefetch).await;
+                        });
+                        return;
                     }
                     Ok(None) => {
                         if pack_request_id.current() != current_id {
@@ -120,19 +121,16 @@ pub fn PackViewer(naddr: String) -> Element {
                             return;
                         }
                         let items = process_events_to_feed_items(events);
-
-                        // Prefetch profiles for post authors
                         let author_pks: Vec<String> = items
                             .iter()
                             .map(|item| item.event().pubkey.to_hex())
                             .collect();
-                        profiles::prefetch_profiles(author_pks).await;
-
-                        if posts_request_id.current() != current_id {
-                            log::debug!("Discarding stale posts after prefetch");
-                            return;
-                        }
                         posts.set(items);
+                        posts_loading.set(false);
+                        spawn(async move {
+                            profiles::prefetch_profiles(author_pks).await;
+                        });
+                        return;
                     }
                     Err(e) => {
                         log::error!("Failed to fetch pack member posts: {}", e);

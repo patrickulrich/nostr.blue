@@ -221,6 +221,198 @@ impl AttachmentMeta {
     }
 }
 
+/// Maximum encrypted chat attachment size (10 MiB, matching Mostro mobile/desktop clients).
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Validated attachment metadata extracted from file bytes before encrypting/uploading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentInspection {
+    pub mime_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Validate a chat attachment's size, extension, magic bytes, and (for images)
+/// extract pixel dimensions so Mostro Mobile `image_encrypted` renders cleanly.
+pub fn validate_and_inspect_attachment(
+    filename: &str,
+    declared_mime: &str,
+    bytes: &[u8],
+) -> Result<AttachmentInspection, String> {
+    if bytes.is_empty() {
+        return Err("Cannot send an empty file.".to_string());
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "File is too large ({:.1} MB; maximum is {} MB).",
+            bytes.len() as f64 / (1024.0 * 1024.0),
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|_| filename.contains('.'))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 1. PNG
+    if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w == 0 || h == 0 {
+            return Err("Invalid PNG image dimensions.".to_string());
+        }
+        return Ok(AttachmentInspection {
+            mime_type: "image/png".to_string(),
+            width: Some(w),
+            height: Some(h),
+        });
+    }
+
+    // 2. JPEG
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        let dims = parse_jpeg_dimensions(bytes);
+        return Ok(AttachmentInspection {
+            mime_type: "image/jpeg".to_string(),
+            width: dims.map(|(w, _)| w),
+            height: dims.map(|(_, h)| h),
+        });
+    }
+
+    // 3. GIF (GIF87a / GIF89a)
+    if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Ok(AttachmentInspection {
+            mime_type: "image/gif".to_string(),
+            width: (w > 0).then_some(w),
+            height: (h > 0).then_some(h),
+        });
+    }
+
+    // 4. WebP (RIFF....WEBP)
+    if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let dims = parse_webp_dimensions(bytes);
+        return Ok(AttachmentInspection {
+            mime_type: "image/webp".to_string(),
+            width: dims.map(|(w, _)| w),
+            height: dims.map(|(_, h)| h),
+        });
+    }
+
+    // 5. PDF
+    if bytes.len() >= 5 && &bytes[..5] == b"%PDF-" {
+        return Ok(AttachmentInspection {
+            mime_type: "application/pdf".to_string(),
+            width: None,
+            height: None,
+        });
+    }
+
+    // 6. Plain text / receipt formats (extension allowlist + valid UTF-8)
+    if matches!(ext.as_str(), "txt" | "csv" | "json") && std::str::from_utf8(bytes).is_ok() {
+        let mime = match ext.as_str() {
+            "csv" => "text/csv",
+            "json" => "application/json",
+            _ => "text/plain",
+        };
+        return Ok(AttachmentInspection {
+            mime_type: mime.to_string(),
+            width: None,
+            height: None,
+        });
+    }
+
+    // Reject spoofed/unsupported image or executable files cleanly.
+    if declared_mime.starts_with("image/")
+        || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf")
+    {
+        return Err(
+            "File content does not match a valid PNG, JPEG, GIF, WebP, or PDF header."
+                .to_string(),
+        );
+    }
+
+    Err(
+        "Unsupported file type. Allowed formats: PNG, JPEG, WebP, GIF, PDF, TXT, CSV, JSON."
+            .to_string(),
+    )
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        // Standalone markers with no length field.
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+            return None;
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+            let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+            Some((w, h))
+        }
+        b"VP8 " if bytes.len() >= 30 && &bytes[23..26] == b"\x9d\x01\x2a" => {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +546,45 @@ mod tests {
         let legacy_json = r#"{"type":"file_encrypted","blossom_url":"https://x.test/b","nonce":"abcdef","mime_type":"text/plain","size":999}"#;
         let parsed: AttachmentMeta = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.original_size, 999);
+    }
+
+    #[test]
+    fn test_validate_and_inspect_attachment_formats_and_rejections() {
+        // Empty rejected
+        assert!(validate_and_inspect_attachment("a.png", "image/png", &[]).is_err());
+        // Spoofed PNG rejected
+        assert!(validate_and_inspect_attachment("fake.png", "image/png", b"not a png").is_err());
+        // Unsupported executable rejected
+        assert!(validate_and_inspect_attachment("bad.exe", "application/octet-stream", b"MZ1234").is_err());
+
+        // Valid PNG header with 320x240 IHDR
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&240u32.to_be_bytes());
+        let insp = validate_and_inspect_attachment("shot.png", "image/png", &png).unwrap();
+        assert_eq!(insp.mime_type, "image/png");
+        assert_eq!(insp.width, Some(320));
+        assert_eq!(insp.height, Some(240));
+
+        // Valid GIF header with 64x32
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&64u16.to_le_bytes());
+        gif.extend_from_slice(&32u16.to_le_bytes());
+        let insp = validate_and_inspect_attachment("anim.gif", "image/gif", &gif).unwrap();
+        assert_eq!(insp.mime_type, "image/gif");
+        assert_eq!(insp.width, Some(64));
+        assert_eq!(insp.height, Some(32));
+
+        // Valid PDF
+        let insp = validate_and_inspect_attachment("receipt.pdf", "application/pdf", b"%PDF-1.7\n").unwrap();
+        assert_eq!(insp.mime_type, "application/pdf");
+        assert_eq!(insp.width, None);
+
+        // Valid UTF-8 CSV
+        let insp = validate_and_inspect_attachment("log.csv", "text/csv", b"a,b\n1,2\n").unwrap();
+        assert_eq!(insp.mime_type, "text/csv");
     }
 }

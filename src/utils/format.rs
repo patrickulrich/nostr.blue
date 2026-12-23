@@ -87,3 +87,50 @@ pub fn generate_unique_id() -> String {
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 }
+
+/// Format a NIP-05 identifier for clean user-facing display:
+/// strips the conventional root `_@` prefix (`_@example.com` -> `example.com`)
+/// while preserving `name@example.com` as-is.
+pub fn format_nip05_display(nip05: &str) -> String {
+    let trimmed = nip05.trim();
+    if let Some(domain) = trimmed.strip_prefix("_@") {
+        domain.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format a pubkey (hex or `npub1…`) as a short human-friendly `npub1…`
+/// identifier (never exposing raw 64-char hex in user-facing identity chrome).
+pub fn format_npub_short(pubkey: &str) -> String {
+    use nostr::nips::nip19::ToBech32;
+    if let Ok(pk) = nostr::key::PublicKey::parse(pubkey.trim())
+        && let Ok(npub) = pk.to_bech32()
+        && npub.len() > 18
+    {
+        return format!("{}…{}", &npub[..10], &npub[npub.len() - 6..]);
+    }
+    truncate_pubkey(pubkey)
+}
+
+#[cfg(test)]
+mod format_identity_tests {
+    use super::*;
+
+    #[test]
+    fn format_nip05_display_strips_root_underscore_only() {
+        assert_eq!(format_nip05_display("_@nostr.blue"), "nostr.blue");
+        assert_eq!(format_nip05_display("  _@example.com "), "example.com");
+        assert_eq!(format_nip05_display("alice@nostr.blue"), "alice@nostr.blue");
+    }
+
+    #[test]
+    fn format_npub_short_converts_hex_to_bech32() {
+        let keys = nostr::key::Keys::generate();
+        let hex = keys.public_key().to_hex();
+        let short = format_npub_short(&hex);
+        assert!(short.starts_with("npub1"), "expected npub1 prefix, got {short}");
+        assert!(short.contains('…'));
+        assert!(!short.contains(&hex[..8]));
+    }
+}

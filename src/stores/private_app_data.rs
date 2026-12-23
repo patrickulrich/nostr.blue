@@ -65,6 +65,27 @@ pub fn encrypt_to_self(plaintext: &str) -> Result<String, String> {
     encrypt_with_keys(plaintext, sk, &pk)
 }
 
+/// Strictly decrypt a NIP-44 ciphertext string encrypted to self (the Mostro
+/// identity key), with no plaintext fallback.
+pub fn decrypt_from_self(ciphertext: &str) -> Result<String, String> {
+    let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
+    let sk = mostro_keys.identity_keys.secret_key();
+    let pk = mostro_keys.identity_keys.public_key();
+    nip44::decrypt(sk, &pk, ciphertext).map_err(|e| format!("NIP-44 decrypt: {e}"))
+}
+
+/// Serialize `value` to JSON and encrypt to self via NIP-44.
+pub fn encrypt_json_to_self<T: Serialize + ?Sized>(value: &T) -> Result<String, String> {
+    let json = serde_json::to_string(value).map_err(|e| format!("serialize: {e}"))?;
+    encrypt_to_self(&json)
+}
+
+/// Strictly decrypt NIP-44 ciphertext encrypted to self and deserialize JSON.
+pub fn decrypt_json_from_self<T: DeserializeOwned>(ciphertext: &str) -> Result<T, String> {
+    let plaintext = decrypt_from_self(ciphertext)?;
+    serde_json::from_str(&plaintext).map_err(|e| format!("decrypted JSON parse: {e}"))
+}
+
 /// Decrypt a string using explicit keys, with legacy plaintext fallback.
 ///
 /// Tries NIP-44 decrypt first. If NIP-44 fails AND the content parses as

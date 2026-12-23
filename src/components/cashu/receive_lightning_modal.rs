@@ -171,7 +171,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                             log::info!("Using WebSocket for quote status updates");
                             mint_status.set(Some("Waiting for payment...".to_string()));
                             let timeout_secs = 600;
-                            let start = instant::Instant::now();
+                            let start = universal_time::Instant::now();
                             loop {
                                 if !*is_polling_clone.read() || quote_info_clone.read().is_none() {
                                     log::info!("WebSocket polling cancelled");

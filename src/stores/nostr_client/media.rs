@@ -102,31 +102,62 @@ fn validate_voice_params(duration: f64, waveform: &[u8]) -> Result<(u64, Vec<u8>
     };
     Ok((duration_u64, capped_waveform))
 }
-/// Publish a picture post (Kind 20) with relay feedback
-/// NIP-68: https://github.com/nostr-protocol/nips/blob/master/68.md
-pub async fn publish_picture_tracked(
-    title: String,
-    caption: String,
-    image_urls: Vec<String>,
-    hashtags: Vec<String>,
-    location: String,
+/// Parameters for publishing a public NIP-68 picture post (`kind 20`).
+#[derive(Clone, Debug, Default)]
+pub struct PicturePublishParams {
+    /// Optional title (omitted from tags when blank — NIP-68 does not require a title).
+    pub title: Option<String>,
+    pub caption: String,
+    pub image_urls: Vec<String>,
+    pub hashtags: Vec<String>,
+    pub location: Option<String>,
+    /// Optional coarse geohash (prefix pyramid up to 6 chars emitted as `g` tags).
+    pub geohash: Option<String>,
+    /// Optional tagged people (`p` tags, 64-char hex pubkeys).
+    pub tagged_pubkeys: Vec<String>,
+    pub options: super::publish_options::PublishOptions,
+}
+
+/// Publish a public NIP-68 picture moment (`kind 20`) with optional title,
+/// multi-image `imeta`, coarse geohash pyramid, tagged people, and full
+/// [`PublishOptions`]. Drains consumed `imeta` registry entries after enqueue.
+pub async fn publish_picture_moment(
+    params: PicturePublishParams,
 ) -> std::result::Result<PublishResult, String> {
     let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
-    if image_urls.is_empty() {
+    if params.image_urls.is_empty() {
         return Err("At least one image is required".to_string());
     }
-    log::info!("Publishing picture post: {}", title);
+
+    let trimmed_title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let display_title = trimmed_title
+        .clone()
+        .or_else(|| crate::utils::nip68::derive_photo_title("", &params.caption))
+        .unwrap_or_else(|| "Photo".to_string());
+    log::info!("Publishing picture moment: {}", display_title);
+
     use nostr::event::Tag;
-    let mut tags = vec![Tag::custom("title", vec![title.clone()])];
-    for url in &image_urls {
-        let url = url.trim();
+    let mut tags: Vec<Tag> = Vec::new();
+    if let Some(ref title) = trimmed_title {
+        tags.push(Tag::custom("title", vec![title.clone()]));
+    }
+    let mut cleaned_urls: Vec<String> = Vec::with_capacity(params.image_urls.len());
+    for raw_url in &params.image_urls {
+        let url = raw_url.trim();
         if url.is_empty() {
             return Err("Image URLs cannot be empty".to_string());
         }
-        nostr::types::url::Url::parse(url).map_err(|e| format!("Invalid image URL '{}': {}", url, e))?;
+        nostr::types::url::Url::parse(url)
+            .map_err(|e| format!("Invalid image URL '{}': {}", url, e))?;
+        cleaned_urls.push(url.to_string());
         let mut imeta_fields = crate::stores::media::imeta::peek_imeta_fields_for(url)
             .unwrap_or_else(|| vec![format!("url {}", url)]);
         let has_field = |fields: &[String], key: &str| {
@@ -134,47 +165,130 @@ pub async fn publish_picture_tracked(
             fields.iter().any(|f| f.starts_with(&prefix))
         };
         if !has_field(&imeta_fields, "m")
-            && let Some(mime_type) = detect_mime_type(url) {
-                imeta_fields.push(format!("m {}", mime_type));
-            }
-        // BUD-08: content-address the attachment so receivers can verify
-        // bytes and resolve via BUD-10 mirrors.
+            && let Some(mime_type) = detect_mime_type(url)
+        {
+            imeta_fields.push(format!("m {}", mime_type));
+        }
         if !has_field(&imeta_fields, "x")
-            && let Some(hash) = nostr_blossom::bud03::extract_sha256(url) {
-                imeta_fields.push(format!("x {}", hash));
-            }
+            && let Some(hash) = nostr_blossom::bud03::extract_sha256(url)
+        {
+            imeta_fields.push(format!("x {}", hash));
+        }
         tags.push(Tag::custom("imeta", imeta_fields));
     }
-    if !location.is_empty() {
-        tags.push(Tag::custom("location", vec![location]));
+    if let Some(loc) = params
+        .location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tags.push(Tag::custom("location", vec![loc.to_string()]));
     }
-    for hashtag in hashtags {
+    if let Some(ref gh) = params.geohash {
+        tags.extend(crate::utils::nip68::geohash_prefix_tags(gh));
+    }
+    for pk_hex in &params.tagged_pubkeys {
+        if let Ok(pk) = PublicKey::parse(pk_hex) {
+            tags.push(Tag::public_key(pk));
+        }
+    }
+    for hashtag in super::publish_options::normalize_hashtags(params.hashtags.clone()) {
         tags.push(Tag::hashtag(hashtag));
     }
-    let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(20), caption).tags(tags);
+    tags.extend(super::publish_options::extract_text_enrichment_tags(
+        &params.caption,
+    ));
+    tags.extend(params.options.to_nostr_tags());
+    super::publish_options::dedupe_p_tags(&mut tags);
+
+    let builder =
+        nostr::event::EventBuilder::new(nostr::event::Kind::from(20), params.caption).tags(tags);
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
     )
     .await
     .map_err(|e| format!("Failed to sign picture: {}", e))?;
+
+    // Drain consumed imeta registry entries only after the event is safely enqueued.
+    crate::stores::media::imeta::clear_attachments_except(&cleaned_urls.join(" "));
+
     let event_id = event.id.to_hex();
-    let result = PublishResult::queued(queue_id, event_id);
-    log::info!("Picture '{}' queued: {}", title, result.event_id);
+    if params.options.promote_to_feed
+        && let Ok(bech) = nostr::nips::nip19::Nip19Event::new(event.id)
+            .author(event.pubkey)
+            .to_bech32()
+    {
+        let _ = super::publish_options::promote_event_to_feed(
+            &display_title,
+            &bech,
+            &params.hashtags,
+            params.options.content_warning.clone(),
+        )
+        .await;
+    }
+    let result = PublishResult::queued_with_event(queue_id, event);
+    log::info!("Picture '{}' queued: {}", display_title, event_id);
     Ok(result)
 }
-/// Publish a picture post (Kind 20)
-/// For relay feedback, use publish_picture_tracked instead
-pub async fn publish_picture(
+
+/// Publish a picture post (Kind 20) with relay feedback and optional Nostr metadata
+/// (NIP-36 CW, NIP-70 protected, NIP-57 zap splits, NIP-27 mentions, NIP-30 emojis).
+/// NIP-68: https://github.com/nostr-protocol/nips/blob/master/68.md
+#[allow(dead_code)]
+pub async fn publish_picture_with_options(
     title: String,
     caption: String,
     image_urls: Vec<String>,
     hashtags: Vec<String>,
     location: String,
-) -> std::result::Result<String, String> {
-    publish_picture_tracked(title, caption, image_urls, hashtags, location)
-        .await
-        .map(|result| result.event_id)
+    options: super::publish_options::PublishOptions,
+) -> std::result::Result<PublishResult, String> {
+    publish_picture_moment(PicturePublishParams {
+        title: (!title.trim().is_empty()).then_some(title),
+        caption,
+        image_urls,
+        hashtags,
+        location: (!location.trim().is_empty()).then_some(location),
+        geohash: None,
+        tagged_pubkeys: Vec::new(),
+        options,
+    })
+    .await
+}
+
+/// Publish a NIP-22 comment (`kind 1111`) on a non-kind-1 event (such as a NIP-68
+/// picture `kind 20` or another comment in its thread). Uses `nostr::nips::nip22::CommentBuilder`
+/// so uppercase `E`/`K`/`P` always point to `root_event` and lowercase `e`/`k`/`p`
+/// point to `parent_event` (or `root_event` for top-level comments).
+pub async fn publish_nip22_comment_tracked(
+    root_event: &nostr::event::Event,
+    content: String,
+    parent_event: Option<&nostr::event::Event>,
+) -> std::result::Result<PublishResult, String> {
+    let _client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish comments.".to_string());
+    }
+    let trimmed = content.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Comment cannot be empty".to_string());
+    }
+    let comment_to = parent_event.unwrap_or(root_event);
+    let mut builder = nostr::nips::nip22::CommentBuilder::new(trimmed.clone(), comment_to)
+        .root(root_event)
+        .into_event_builder();
+    let enrichment = super::publish_options::extract_text_enrichment_tags(&trimmed);
+    if !enrichment.is_empty() {
+        builder = builder.tags(enrichment);
+    }
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Note,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign comment: {e}"))?;
+    Ok(PublishResult::queued_with_event(queue_id, event))
 }
 
 /// Publish a story (see public/docs/stories.md): a kind 20 picture or kind 22 short video
@@ -186,12 +300,26 @@ pub async fn publish_picture(
 /// no extension, so the kind cannot always be derived from the URL. `dim`
 /// is the media's pixel size as the composer measured it; it is written
 /// when the upload registry does not already know it.
+#[allow(dead_code)]
 pub async fn publish_story_tracked(
     caption: String,
     media_url: String,
     is_video: bool,
     dim: Option<(u32, u32)>,
     overlays: Vec<crate::utils::stories::StoryText>,
+) -> std::result::Result<PublishResult, String> {
+    publish_story_with_options(caption, media_url, is_video, dim, overlays, None, None).await
+}
+
+/// Publish a public story with optional NIP-36 content warning and custom alt text.
+pub async fn publish_story_with_options(
+    caption: String,
+    media_url: String,
+    is_video: bool,
+    dim: Option<(u32, u32)>,
+    overlays: Vec<crate::utils::stories::StoryText>,
+    content_warning: Option<String>,
+    alt_override: Option<String>,
 ) -> std::result::Result<PublishResult, String> {
     use crate::stores::media::imeta;
     use crate::utils::stories as wire;
@@ -217,7 +345,7 @@ pub async fn publish_story_tracked(
     });
 
     let now = crate::platform::timestamp::now_secs();
-    let tags = story_tags(
+    let mut tags = story_tags(
         &caption,
         &media_url,
         imeta_fields,
@@ -227,6 +355,18 @@ pub async fn publish_story_tracked(
         &overlays,
         now,
     );
+    if let Some(alt_text) = alt_override.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        tags.retain(|t| t.kind() != "alt");
+        tags.push(Tag::custom("alt", vec![alt_text]));
+    }
+    if let Some(cw) = content_warning {
+        let trimmed = cw.trim();
+        if trimmed.is_empty() {
+            tags.push(Tag::custom("content-warning", Vec::<String>::new()));
+        } else {
+            tags.push(Tag::custom("content-warning", vec![trimmed.to_string()]));
+        }
+    }
 
     let builder =
         nostr::event::EventBuilder::new(wire::story_kind(is_video), caption.clone())
@@ -359,17 +499,15 @@ fn story_title(caption: &str) -> String {
     "Story".to_string()
 }
 /// Publish a video post as addressable event (Kind 34235 for landscape, Kind 34236 for portrait)
-/// NIP-71: https://github.com/nostr-protocol/nips/blob/master/71.md
-///
-/// Videos are published as addressable events with a d-tag identifier, allowing them to be
-/// updated by republishing with the same d-tag.
-pub async fn publish_video_tracked(
+/// with full [`PublishOptions`] support (NIP-36 CW, NIP-70 protected, NIP-57 zap splits, promote-to-feed).
+pub async fn publish_video_with_options(
     title: String,
     description: String,
     video_url: String,
     thumbnail_url: String,
     hashtags: Vec<String>,
     is_portrait: bool,
+    options: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
     let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
@@ -387,7 +525,6 @@ pub async fn publish_video_tracked(
     if title.trim().is_empty() {
         return Err("Title is required".to_string());
     }
-    // Use addressable video kinds (NIP-71)
     let kind = if is_portrait {
         VIDEO_VERTICAL_ADDR
     } else {
@@ -396,17 +533,25 @@ pub async fn publish_video_tracked(
     log::info!("Publishing addressable video (kind {}): {}", kind, title);
     use nostr::event::Tag;
 
-    // Generate d-tag identifier: slug from title + timestamp for uniqueness
-    // Use millisecond precision to prevent collisions on rapid publishes
     let timestamp_ms = crate::platform::timestamp::now_millis();
+    let published_secs = crate::platform::timestamp::now_secs();
     let slug = crate::utils::slugify(&title);
     let identifier = format!("{}-{}", slug, timestamp_ms);
 
-    // d-tag must be first for addressable events
     let mut tags = vec![
         Tag::identifier(identifier.clone()),
         Tag::custom("title", vec![title.clone()]),
+        Tag::custom("published_at", vec![published_secs.to_string()]),
     ];
+
+    let registered_meta = crate::stores::media::imeta::peek_attachment(video_url);
+    if let Some(dur) = registered_meta
+        .as_ref()
+        .and_then(|m| m.duration)
+        .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        tags.push(Tag::custom("duration", vec![format!("{}", dur.round() as u64)]));
+    }
 
     let mut imeta_fields = crate::stores::media::imeta::peek_imeta_fields_for(video_url)
         .unwrap_or_else(|| vec![format!("url {}", video_url)]);
@@ -443,13 +588,18 @@ pub async fn publish_video_tracked(
         && let Some(hash) = nostr_blossom::bud03::extract_sha256(video_url) {
             imeta_fields.push(format!("x {}", hash));
         }
-    if !thumbnail_url.is_empty() && !has_field(&imeta_fields, "image") {
+    // Reconcile cover thumbnail with user's final `thumbnail_url` choice.
+    imeta_fields.retain(|f| !f.starts_with("image "));
+    if !thumbnail_url.is_empty() {
         imeta_fields.push(format!("image {}", thumbnail_url));
     }
     tags.push(Tag::custom("imeta", imeta_fields));
-    for hashtag in hashtags {
+    for hashtag in super::publish_options::normalize_hashtags(hashtags.clone()) {
         tags.push(Tag::hashtag(hashtag));
     }
+    tags.extend(super::publish_options::extract_text_enrichment_tags(&description));
+    tags.extend(options.to_nostr_tags());
+    super::publish_options::dedupe_p_tags(&mut tags);
     let content = description;
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(kind), content).tags(tags);
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
@@ -458,40 +608,34 @@ pub async fn publish_video_tracked(
     )
     .await
     .map_err(|e| format!("Failed to sign video: {}", e))?;
+    crate::stores::media::imeta::clear_attachments_except(video_url);
     let event_id = event.id.to_hex();
-    let result = PublishResult::queued(queue_id, event_id);
-    log::info!("Video '{}' queued: {} (d-tag: {})", title, result.event_id, identifier);
+    if options.promote_to_feed {
+        let coord = nostr::nips::nip01::Coordinate::new(nostr::event::Kind::from(kind), event.pubkey)
+            .identifier(identifier.clone());
+        if let Ok(naddr) = nostr::nips::nip19::Nip19Coordinate::new(coord, Vec::<RelayUrl>::new()).to_bech32() {
+            let _ = super::publish_options::promote_event_to_feed(
+                &title,
+                &naddr,
+                &hashtags,
+                options.content_warning.clone(),
+            )
+            .await;
+        }
+    }
+    let result = PublishResult::queued_with_event(queue_id, event);
+    log::info!("Video '{}' queued: {} (d-tag: {})", title, event_id, identifier);
     Ok(result)
 }
-/// Publish a video post as addressable event (Kind 34235 for landscape, Kind 34236 for portrait)
-/// For relay feedback, use publish_video_tracked instead
-pub async fn publish_video(
-    title: String,
-    description: String,
-    video_url: String,
-    thumbnail_url: String,
-    hashtags: Vec<String>,
-    is_portrait: bool,
-) -> std::result::Result<String, String> {
-    publish_video_tracked(
-        title,
-        description,
-        video_url,
-        thumbnail_url,
-        hashtags,
-        is_portrait,
-    )
-    .await
-    .map(|result| result.event_id)
-}
-/// Publish a voice message (Kind 1222) with relay feedback
-/// NIP-A0: https://github.com/nostr-protocol/nips/blob/master/A0.md
-pub async fn publish_voice_message_tracked(
+/// Publish a voice message (Kind 1222) with optional Nostr metadata
+/// (NIP-36 CW, NIP-70 protected, NIP-57 zap splits, promote-to-feed).
+pub async fn publish_voice_message_with_options(
     audio_url: String,
     duration: f64,
     waveform: Vec<u8>,
     hashtags: Vec<String>,
     mime_type: Option<String>,
+    options: super::publish_options::PublishOptions,
 ) -> std::result::Result<PublishResult, String> {
     let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
@@ -519,9 +663,11 @@ pub async fn publish_voice_message_tracked(
         .unwrap_or_else(|| "audio/webm".to_string());
     imeta_fields.push(format!("m {}", final_mime_type));
     tags.push(Tag::custom("imeta", imeta_fields));
-    for hashtag in hashtags {
+    for hashtag in super::publish_options::normalize_hashtags(hashtags.clone()) {
         tags.push(Tag::hashtag(hashtag));
     }
+    tags.extend(options.to_nostr_tags());
+    super::publish_options::dedupe_p_tags(&mut tags);
     builder = builder.tags(tags);
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
         builder,
@@ -530,22 +676,22 @@ pub async fn publish_voice_message_tracked(
     .await
     .map_err(|e| format!("Failed to sign voice message: {}", e))?;
     let event_id = event.id.to_hex();
-    let result = PublishResult::queued(queue_id, event_id);
-    log::info!("Voice message queued: {}", result.event_id);
+    if options.promote_to_feed
+        && let Ok(bech) = nostr::nips::nip19::Nip19Event::new(event.id)
+            .author(event.pubkey)
+            .to_bech32()
+    {
+        let _ = super::publish_options::promote_event_to_feed(
+            "New voice message",
+            &bech,
+            &hashtags,
+            options.content_warning.clone(),
+        )
+        .await;
+    }
+    let result = PublishResult::queued_with_event(queue_id, event);
+    log::info!("Voice message queued: {}", event_id);
     Ok(result)
-}
-/// Publish a voice message (Kind 1222)
-/// For relay feedback, use publish_voice_message_tracked instead
-pub async fn publish_voice_message(
-    audio_url: String,
-    duration: f64,
-    waveform: Vec<u8>,
-    hashtags: Vec<String>,
-    mime_type: Option<String>,
-) -> std::result::Result<String, String> {
-    publish_voice_message_tracked(audio_url, duration, waveform, hashtags, mime_type)
-        .await
-        .map(|result| result.event_id)
 }
 /// Publish a voice message reply (Kind 1244) with relay feedback
 /// NIP-A0: https://github.com/nostr-protocol/nips/blob/master/A0.md

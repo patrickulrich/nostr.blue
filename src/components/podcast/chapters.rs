@@ -28,10 +28,37 @@ pub struct PodcastChaptersProps {
 /// Podcast chapters display component
 #[component]
 pub fn PodcastChapters(props: PodcastChaptersProps) -> Element {
-    let chapters_url = props.chapters_url.clone();
+    let mut url_sig = use_signal(|| props.chapters_url.clone());
+    if *url_sig.peek() != props.chapters_url {
+        url_sig.set(props.chapters_url.clone());
+    }
     let chapters = use_resource(move || {
-        let url = chapters_url.clone();
-        async move { fetch_chapters_proxied(&url).await }
+        let url = url_sig();
+        async move {
+            #[cfg(feature = "native")]
+            {
+                let cached_id = {
+                    let state = crate::stores::downloads::store::DOWNLOADS.peek();
+                    state.items.iter().find_map(|item| {
+                        if item.track.chapters_url.as_deref() == Some(url.as_str()) {
+                            Some(item.id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(tid) = cached_id
+                    && let Ok(Some(bundle)) =
+                        crate::stores::downloads::db::get_offline_bundle(&tid).await
+                    && let Some(raw_json) = bundle.chapters_json
+                    && let Ok(parsed) =
+                        serde_json::from_str::<crate::utils::podcast::ChaptersFile>(&raw_json)
+                {
+                    return Ok(parsed);
+                }
+            }
+            fetch_chapters_proxied(&url).await
+        }
     });
     let chapters_read = chapters.read();
     match &*chapters_read {

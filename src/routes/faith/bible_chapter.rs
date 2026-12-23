@@ -24,10 +24,11 @@ use crate::components::{HighlightCard, ShareKind, ShareTarget};
 use crate::hooks::{use_passage_actions, use_stale_guard};
 use crate::routes::Route;
 use crate::services::bible_api::{
-    active_verse_for_time, format_selected_verses_reference, verse_to_plain_text,
+    active_verse_for_time_with_numbers, format_selected_verses_reference, start_time_for_verse,
+    verse_to_plain_text, AudioTimingsSource,
     AudioTimingsResponse, ChapterResponse,
 };
-use crate::stores::audio::music_player::{self, MusicTrack};
+use crate::stores::audio::music_player::{self, MusicPlayerStateStoreExt, MusicTrack};
 use crate::stores::audio::nostr_music::TrackSource;
 use crate::stores::bible_store::{self, ChapterContent, VerseContent};
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
@@ -55,6 +56,7 @@ fn build_verse_text_map(content: &[ChapterContent]) -> HashMap<u32, String> {
         .collect()
 }
 
+#[cfg(feature = "ai_chat")]
 fn format_bible_context_for_ai(
     reference: &str,
     verses: &[u32],
@@ -222,10 +224,10 @@ pub fn FaithBibleChapter(
         },
     ));
 
-    // Watch active audio track and fetch `.audioTimings.json` when playing this chapter
-    let current_track = music_player::MUSIC_PLAYER.read().current_track.clone();
-    let player_time = music_player::MUSIC_PLAYER.read().current_time;
-    let is_playing_audio = music_player::MUSIC_PLAYER.read().is_playing;
+    // Watch active audio track without subscribing the whole chapter root to 4 Hz `current_time` ticks.
+    let player_store = music_player::MUSIC_PLAYER.resolve();
+    let current_track = player_store.current_track().cloned();
+    let is_playing_audio = *player_store.is_playing().read();
 
     let playing_this_chapter_reader: Option<String> = current_track.as_ref().and_then(|t| {
         if let TrackSource::Bible {
@@ -244,19 +246,44 @@ pub fn FaithBibleChapter(
         }
     });
 
-    // Determine best available reader with timings (active reader, or first available on chapter)
-    let preferred_timings_reader: Option<(String, Option<String>)> =
+    // Ordered chapter verse numbers so audio timings index matches actual verses even when verses are omitted.
+    let chapter_verse_numbers: Vec<u32> = if let Some(Ok(ref data)) = *chapter_data.read() {
+        data.chapter
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                ChapterContent::Verse { number, .. } => Some(*number),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Determine best available reader with timings (active reader, preferred reader, or first available).
+    let saved_pref_reader = SETTINGS
+        .resolve()
+        .faith()
+        .peek()
+        .reader
+        .preferred_bible_reader
+        .clone();
+    let preferred_timings_reader: Option<(String, AudioTimingsSource)> =
         if let Some(Ok(ref data)) = *chapter_data.read() {
             if let Some(ref timings_map) = data.this_chapter_audio_timings {
                 if let Some(ref active_r) = playing_this_chapter_reader {
                     timings_map
                         .get(active_r)
-                        .map(|link| (active_r.clone(), Some(link.clone())))
+                        .map(|src| (active_r.clone(), src.clone()))
+                } else if let Some(ref pref_r) = saved_pref_reader
+                    && let Some(src) = timings_map.get(pref_r)
+                {
+                    Some((pref_r.clone(), src.clone()))
                 } else {
                     timings_map
                         .iter()
                         .next()
-                        .map(|(r, link)| (r.clone(), Some(link.clone())))
+                        .map(|(r, src)| (r.clone(), src.clone()))
                 }
             } else {
                 None
@@ -268,7 +295,7 @@ pub fn FaithBibleChapter(
     use_effect(use_reactive(
         (&translation, &book, &chapter, &preferred_timings_reader),
         move |(tr, bk, ch, reader_opt)| {
-            let Some((reader, link)) = reader_opt else {
+            let Some((reader, source)) = reader_opt else {
                 return;
             };
             if audio_timings
@@ -278,6 +305,21 @@ pub fn FaithBibleChapter(
             {
                 return;
             }
+            if let AudioTimingsSource::Inline(verses) = source {
+                audio_timings.set(Some((
+                    reader.clone(),
+                    AudioTimingsResponse {
+                        translation_id: tr,
+                        book_id: bk,
+                        chapter_number: ch,
+                        reader,
+                        audio_link: String::new(),
+                        verses,
+                    },
+                )));
+                return;
+            }
+            let link = source.as_link().map(String::from);
             let stamp = timings_guard.bump();
             spawn(async move {
                 if let Ok(resp) = faith_store::load_audio_timings(
@@ -296,18 +338,109 @@ pub fn FaithBibleChapter(
         },
     ));
 
-    let active_audio_verse: Option<u32> = if let Some(ref active_r) = playing_this_chapter_reader {
-        audio_timings
-            .read()
-            .as_ref()
-            .filter(|(r, _)| r == active_r)
-            .and_then(|(_, t)| active_verse_for_time(&t.verses, player_time))
-    } else {
-        None
+    // Memoize the active spoken verse number: this memo subscribes to `current_time`,
+    // while the chapter view only re-renders when the active `Option<u32>` verse changes!
+    let active_reader_sig = {
+        let mut sig = use_signal(|| playing_this_chapter_reader.clone());
+        if *sig.peek() != playing_this_chapter_reader {
+            sig.set(playing_this_chapter_reader.clone());
+        }
+        sig
     };
+    let verse_numbers_sig = {
+        let mut sig = use_signal(|| chapter_verse_numbers.clone());
+        if *sig.peek() != chapter_verse_numbers {
+            sig.set(chapter_verse_numbers.clone());
+        }
+        sig
+    };
+    let active_audio_verse_memo = use_memo(move || {
+        let active_r = active_reader_sig.read().clone()?;
+        let t_read = audio_timings.read();
+        let (_, timings) = t_read.as_ref().filter(|(r, _)| r == &active_r)?;
+        let player_time = *music_player::MUSIC_PLAYER.resolve().current_time().read();
+        let nums = verse_numbers_sig.read();
+        active_verse_for_time_with_numbers(&timings.verses, &nums, player_time)
+    });
+    let active_audio_verse: Option<u32> = *active_audio_verse_memo.read();
 
     let reader_prefs = SETTINGS.resolve().faith().cloned().reader;
     let typography_classes = reader_typography_classes(&reader_prefs);
+
+    // Feed Bible verse timings into the global player's unified chapter/marker layer
+    // so PlayerBar & PlayerExpanded display "John 3 · Verse 16 · Hays" and verse ticks.
+    {
+        let active_track_id = current_track.as_ref().map(|t| t.id.clone());
+        let timings_snapshot = audio_timings.read().clone();
+        let nums_snapshot = chapter_verse_numbers.clone();
+        use_effect(use_reactive(
+            (&active_track_id, &playing_this_chapter_reader, &timings_snapshot, &nums_snapshot),
+            move |(track_id_opt, active_r_opt, timings_opt, nums)| {
+                let (Some(track_id), Some(active_r), Some((timings_r, resp))) =
+                    (track_id_opt, active_r_opt, timings_opt)
+                else {
+                    return;
+                };
+                if timings_r != active_r || resp.verses.is_empty() {
+                    return;
+                }
+                let markers: Vec<music_player::PlayerMarker> = resp
+                    .verses
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &start)| {
+                        if !start.is_finite() || start < 0.0 {
+                            return None;
+                        }
+                        let v_num = nums.get(i).copied().unwrap_or((i + 1) as u32);
+                        Some(music_player::PlayerMarker {
+                            start_time: start,
+                            title: format!("Verse {v_num}"),
+                            img: None,
+                            url: None,
+                            is_verse: true,
+                        })
+                    })
+                    .collect();
+                if !markers.is_empty() {
+                    music_player::set_active_markers(track_id, markers);
+                }
+            },
+        ));
+    }
+
+    // Opt-in: auto-advance the Bible reader when prefetched audio moves to the next chapter.
+    {
+        let cur_tr = translation.clone();
+        let cur_bk = book.clone();
+        let auto_adv = reader_prefs.auto_advance_reader_with_audio;
+        use_effect(use_reactive(
+            (&current_track, &is_playing_audio, &auto_adv),
+            move |(track_opt, playing, enabled)| {
+                if !enabled || !playing {
+                    return;
+                }
+                if let Some(track) = track_opt
+                    && let TrackSource::Bible {
+                        translation: next_tr,
+                        book: next_bk,
+                        chapter: next_ch,
+                        ..
+                    } = track.source
+                    && (!next_tr.eq_ignore_ascii_case(&cur_tr)
+                        || !next_bk.eq_ignore_ascii_case(&cur_bk)
+                        || next_ch != chapter)
+                {
+                    navigator.replace(Route::FaithBibleChapter {
+                        translation: next_tr,
+                        book: next_bk,
+                        chapter: next_ch,
+                        verse: None,
+                    });
+                }
+            },
+        ));
+    }
 
     // Auto-scroll to currently spoken verse when auto-follow is enabled
     use_effect(use_reactive(
@@ -351,8 +484,7 @@ pub fn FaithBibleChapter(
     // Check if audio timings exist for the first selected verse (enables "Listen from here")
     let listen_from_here_target: Option<(String, f64)> = selected_vec.first().and_then(|&v| {
         audio_timings.read().as_ref().and_then(|(reader, t)| {
-            v.checked_sub(1)
-                .and_then(|idx| t.verses.get(idx as usize).copied())
+            start_time_for_verse(&t.verses, &chapter_verse_numbers, v)
                 .map(|start| (reader.clone(), start))
         })
     });
@@ -363,6 +495,7 @@ pub fn FaithBibleChapter(
     let book_for_audio = book.clone();
     let trans_for_listen = translation.clone();
     let book_for_listen = book.clone();
+    #[cfg(feature = "ai_chat")]
     let trans_for_ai = translation.clone();
     let trans_for_hl = translation.clone();
     let trans_for_share = translation.clone();
@@ -474,6 +607,14 @@ pub fn FaithBibleChapter(
                                         .map(audio_voices)
                                         .unwrap_or_default(),
                                     on_pick: move |reader: String| {
+                                        let r_save = reader.clone();
+                                        let mut next = SETTINGS.resolve().faith().peek().reader.clone();
+                                        if next.preferred_bible_reader.as_deref() != Some(r_save.as_str()) {
+                                            next.preferred_bible_reader = Some(r_save);
+                                            spawn(async move {
+                                                settings_store::update_faith_reader_prefs(next).await;
+                                            });
+                                        }
                                         play_chapter_audio(
                                             chapter_data,
                                             &trans_for_audio,
@@ -929,22 +1070,97 @@ pub fn FaithBibleChapter(
                     count: selected_count,
                     unit: "verses",
                     on_copy: copy_verses,
-                    on_ask_ai: move |_| {
-                        if let Some(Ok(ref data)) = *chapter_data.read() {
-                            let verses = selected_verses.read().clone();
-                            if verses.is_empty() {
-                                return;
-                            }
-                            let verse_text_map = build_verse_text_map(&data.chapter.content);
-                            let reference = format_selected_verses_reference(
-                                &data.book.common_name,
-                                chapter,
-                                &verses,
-                                &trans_for_ai,
-                            );
-                            let message =
-                                format_bible_context_for_ai(&reference, &verses, &verse_text_map);
-                            actions.ask_ai("bible", reference, message);
+                    on_ask_ai: {
+                        #[cfg(feature = "ai_chat")]
+                        {
+                            let trans_ai = trans_for_ai.clone();
+                            let book_ai = book.clone();
+                            Some(EventHandler::new(move |_| {
+                                if let Some(Ok(ref data)) = *chapter_data.read() {
+                                    let verses = selected_verses.read().clone();
+                                    if verses.is_empty() {
+                                        return;
+                                    }
+                                    let verse_text_map = build_verse_text_map(&data.chapter.content);
+                                    let reference = format_selected_verses_reference(
+                                        &data.book.common_name,
+                                        chapter,
+                                        &verses,
+                                        &trans_ai,
+                                    );
+                                    let selected_lines: Vec<String> = verses
+                                        .iter()
+                                        .filter_map(|v| {
+                                            verse_text_map.get(v).map(|t| format!("{v} {t}"))
+                                        })
+                                        .collect();
+                                    let excerpt = selected_lines.join(" ");
+
+                                    // Include ±2 surrounding verses for literary context in hidden system grounding.
+                                    let min_v = verses.iter().copied().min().unwrap_or(1);
+                                    let max_v = verses.iter().copied().max().unwrap_or(min_v);
+                                    let surrounding: Vec<String> = (min_v.saturating_sub(2)..=max_v.saturating_add(2))
+                                        .filter(|v| !verses.contains(v))
+                                        .filter_map(|v| {
+                                            verse_text_map.get(&v).map(|t| format!("{v} {t}"))
+                                        })
+                                        .collect();
+                                    let mut system_context = format_bible_context_for_ai(
+                                        &reference,
+                                        &verses,
+                                        &verse_text_map,
+                                    );
+                                    if !surrounding.is_empty() {
+                                        system_context.push_str("\n\nSurrounding chapter context:\n");
+                                        system_context.push_str(&surrounding.join("\n"));
+                                    }
+
+                                    let payload = crate::stores::ai_chat_seed_store::AiContextPayload {
+                                        kind: crate::stores::ai_chat_seed_store::AiContextKind::Bible,
+                                        title: reference,
+                                        subtitle: Some(format!(
+                                            "{} · Chapter {} ({})",
+                                            data.book.common_name, chapter, trans_ai
+                                        )),
+                                        excerpt: if excerpt.chars().count() > 280 {
+                                            format!("{}…", excerpt.chars().take(280).collect::<String>())
+                                        } else {
+                                            excerpt
+                                        },
+                                        system_context,
+                                        source_route: Some(Route::FaithBibleChapter {
+                                            translation: trans_ai.clone(),
+                                            book: book_ai.clone(),
+                                            chapter,
+                                            verse: verses.first().copied(),
+                                        }),
+                                        suggested_prompts: vec![
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Historical context",
+                                                "Give concise historical and literary context for this Bible passage.",
+                                            ),
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Cross-references",
+                                                "List key Old and New Testament cross-references related to this passage.",
+                                            ),
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Explain meaning",
+                                                "Explain the main theological and practical meaning of these verses.",
+                                            ),
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Original language",
+                                                "Explain any notable Hebrew or Greek terms in these verses.",
+                                            ),
+                                        ],
+                                        auto_prompt: None,
+                                    };
+                                    actions.ask_ai_context(payload);
+                                }
+                            }))
+                        }
+                        #[cfg(not(feature = "ai_chat"))]
+                        {
+                            None
                         }
                     },
                     on_highlight: Some(EventHandler::new(move |_| {
@@ -997,11 +1213,14 @@ pub fn FaithBibleChapter(
                             if already_playing_same {
                                 music_player::seek_to(start_secs);
                             } else {
-                                play_chapter_audio(chapter_data, &tr, &bk, chapter, &reader);
-                                spawn(async move {
-                                    crate::platform::timer::sleep_ms(350).await;
-                                    music_player::seek_to(start_secs);
-                                });
+                                play_chapter_audio_at(
+                                    chapter_data,
+                                    &tr,
+                                    &bk,
+                                    chapter,
+                                    &reader,
+                                    Some(start_secs),
+                                );
                             }
                         })
                     }),
@@ -1244,6 +1463,17 @@ fn play_chapter_audio(
     chapter: u32,
     reader: &str,
 ) {
+    play_chapter_audio_at(chapter_data, translation, book, chapter, reader, None);
+}
+
+fn play_chapter_audio_at(
+    chapter_data: Signal<Option<Result<ChapterResponse, String>>>,
+    translation: &str,
+    book: &str,
+    chapter: u32,
+    reader: &str,
+    start_secs: Option<f64>,
+) {
     let loaded = chapter_data.read();
     let Some(Ok(data)) = loaded.as_ref() else {
         return;
@@ -1255,7 +1485,23 @@ fn play_chapter_audio(
     else {
         return;
     };
-    play_bible_chapter_audio(translation, book, &data.book.common_name, chapter, reader, &url);
+    let track = build_bible_track(
+        translation,
+        book,
+        &data.book.common_name,
+        chapter,
+        reader,
+        &url,
+    );
+    {
+        let mut state = music_player::MUSIC_PLAYER.write();
+        state.stop_at_end = true;
+    }
+    if let Some(secs) = start_secs {
+        music_player::play_track_at(track, None, None, secs);
+    } else {
+        music_player::play_or_toggle_track(track, None, None);
+    }
     if let Some(next_link) = data.next_chapter_api_link.clone() {
         spawn_prefetch_bible_audio(next_link, reader.to_string(), translation.to_string(), 3);
     }
@@ -1294,22 +1540,9 @@ fn build_bible_track(
         value_block: None,
         chapters_url: None,
         transcripts: Vec::new(),
+        description: None,
+        alternate_enclosures: Vec::new(),
     }
-}
-
-fn play_bible_chapter_audio(
-    translation: &str,
-    book_id: &str,
-    book_name: &str,
-    chapter: u32,
-    reader: &str,
-    url: &str,
-) {
-    let track = build_bible_track(translation, book_id, book_name, chapter, reader, url);
-    let mut state = music_player::MUSIC_PLAYER.write();
-    state.stop_at_end = true;
-    drop(state);
-    music_player::play_or_toggle_track(track, None, None);
 }
 
 fn spawn_prefetch_bible_audio(

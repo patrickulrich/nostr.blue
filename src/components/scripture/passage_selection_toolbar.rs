@@ -5,7 +5,7 @@ use crate::components::icons::{
     BookOpenIcon, CopyIcon, HighlighterIcon, ImageAltIcon, MessageCircleIcon, ShareIcon,
     SparklesIcon, VolumeIcon, XIcon,
 };
-use crate::components::{ConfirmModal, HighlightModal, ShareModal};
+use crate::components::{HighlightModal, ShareModal};
 use crate::hooks::PassageActions;
 use dioxus::prelude::*;
 
@@ -18,7 +18,7 @@ pub fn PassageSelectionToolbar(
     count: usize,
     unit: &'static str,
     on_copy: EventHandler<()>,
-    on_ask_ai: EventHandler<()>,
+    #[props(default)] on_ask_ai: Option<EventHandler<()>>,
     #[props(default)] on_highlight: Option<EventHandler<()>>,
     #[props(default)] on_share: Option<EventHandler<()>>,
     #[props(default)] on_compare: Option<EventHandler<()>>,
@@ -85,12 +85,14 @@ pub fn PassageSelectionToolbar(
                     onclick: move |_| on_copy.call(()),
                     CopyIcon { class: "w-4 h-4".to_string() }
                 }
-                button {
-                    r#type: "button",
-                    class: "p-2 hover:bg-muted rounded-lg transition",
-                    title: "Ask AI about these {unit}",
-                    onclick: move |_| on_ask_ai.call(()),
-                    SparklesIcon { class: "w-4 h-4".to_string() }
+                if let Some(on_ask_ai) = on_ask_ai {
+                    button {
+                        r#type: "button",
+                        class: "p-2 hover:bg-muted rounded-lg transition",
+                        title: "Ask AI about these {unit}",
+                        onclick: move |_| on_ask_ai.call(()),
+                        SparklesIcon { class: "w-4 h-4 text-blue-500".to_string() }
+                    }
                 }
                 if let Some(on_share) = on_share {
                     button {
@@ -125,16 +127,6 @@ pub fn PassageDialogs(
             ShareModal {
                 target,
                 on_close: move |_| actions.close_share(),
-            }
-        }
-        if actions.ai_question().is_some() {
-            ConfirmModal {
-                title: "Start a new AI chat?".to_string(),
-                message: "This opens AI Chat with the selected passage as context and switches away from your current saved conversation.".to_string(),
-                confirm_text: Some("Start new chat".to_string()),
-                cancel_text: Some("Cancel".to_string()),
-                on_confirm: move |_| actions.answer_ai(true),
-                on_cancel: move |_| actions.answer_ai(false),
             }
         }
         if let Some(on_highlight) = on_highlight

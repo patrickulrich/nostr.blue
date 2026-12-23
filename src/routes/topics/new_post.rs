@@ -1,29 +1,29 @@
-//! Topic New Post Page
-//! Full-page composer with topic autocomplete
-use crate::components::TopicPostComposer;
+//! Topic New Post Page (Kind 1111 / Topic thread).
+//!
+//! Modernized on `ComposerShell` with `CreateAction::Topic` orb header and
+//! unified `HAS_SIGNER` gate.
+
+use crate::components::{ComposerCard, ComposerShell, ComposerWidth, TopicPostComposer};
 use crate::routes::Route;
-use crate::stores::nostr_client::HAS_SIGNER;
+use crate::stores::create_menu_store::CreateAction;
 use dioxus::prelude::*;
 
 #[component]
 pub fn TopicNewPost() -> Element {
-    let has_signer = *HAS_SIGNER.read();
     let nav = navigator();
 
     rsx! {
-        div {
-            class: "w-full max-w-2xl px-4 py-4",
-            h1 { class: "text-2xl font-bold text-foreground mb-4", "New Post" }
-            if has_signer {
+        ComposerShell {
+            action: Some(CreateAction::Topic),
+            title: "New Topic Post".to_string(),
+            subtitle: Some("Publish a post into any Nostr topic feed".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::TopicsHome {}),
+            ComposerCard {
                 TopicPostComposer {
                     on_success: move |_event_id: String| {
                         nav.push(Route::TopicsHome {});
                     },
-                }
-            } else {
-                div {
-                    class: "bg-muted border border-border rounded-lg p-8 text-center",
-                    p { class: "text-muted-foreground", "Sign in to create a topic post." }
                 }
             }
         }

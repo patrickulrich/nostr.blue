@@ -368,18 +368,11 @@ pub fn V4VBadge(props: V4VBadgeProps) -> Element {
     }
 }
 
+#[allow(dead_code)]
 async fn send_v4v_payment(
     value_block: &ValueBlock,
     total_sats: u64,
 ) -> Result<PaymentOutcome, String> {
-    let ctx = BoostContext {
-        podcast_name: None,
-        episode_name: None,
-        feed_guid: None,
-        episode_guid: None,
-        feed_url: None,
-        sender_name: None,
-        message: None,
-    };
+    let ctx = BoostContext::default();
     v4v_payment::execute_v4v_boost(value_block, total_sats, &ctx).await
 }

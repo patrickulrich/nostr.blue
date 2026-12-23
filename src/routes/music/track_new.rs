@@ -1,27 +1,36 @@
-use crate::components::MediaUploader;
+//! Publish Music Track Composer (Kind 36787).
+//!
+//! Modernized on `ComposerShell` + `ComposerTagChips` for genres, unified
+//! `HAS_SIGNER` gate, and platform timestamp (`platform::timestamp::now_secs()`).
+
+use crate::components::toast::show_queued_toast;
+use crate::components::{
+    ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth, MediaUploader,
+};
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
-use crate::stores::{auth_store, nostr_music};
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::nostr_client::HAS_SIGNER;
+use crate::stores::nostr_music;
 use crate::utils::slugify;
 use dioxus::prelude::*;
+use dioxus_primitives::toast::consume_toast;
+
 #[component]
 pub fn MusicTrackNew() -> Element {
     let navigator = navigator();
-    let is_authenticated = auth_store::is_authenticated();
+    let toast = consume_toast();
     let mut title = use_signal(String::new);
     let mut audio_url = use_signal(String::new);
     let mut image_url = use_signal(String::new);
     let mut duration = use_signal(|| None::<u32>);
-    let mut genres = use_signal(Vec::<String>::new);
-    let mut genre_input = use_signal(String::new);
+    let genres = use_signal(Vec::<String>::new);
     let mut ai_generated = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+
     let content_hash = use_memo(move || {
-        let duration_str = match *duration.read() {
-            Some(d) => d.to_string(),
-            None => String::new(),
-        };
+        let duration_str = (*duration.read()).map(|d| d.to_string()).unwrap_or_default();
         let genres_joined = genres.read().join("\n");
         calculate_multi_hash(&[
             &title.read(),
@@ -29,37 +38,16 @@ pub fn MusicTrackNew() -> Element {
             &image_url.read(),
             &duration_str,
             &genres_joined,
-            &genre_input.read(),
             if *ai_generated.read() { "1" } else { "0" },
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
-    if !is_authenticated {
-        return rsx! {
-            div { class: "max-w-2xl mx-auto p-6",
-                div { class: "text-center py-16",
-                    h1 { class: "text-2xl font-bold mb-4", "Sign In Required" }
-                    p { class: "text-muted-foreground mb-6", "You need to sign in to publish tracks." }
-                    Link {
-                        to: Route::Home { list: String::new() },
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                        "Go Home"
-                    }
-                }
-            }
-        };
-    }
-    let mut do_add_genre = move || {
-        let genre = genre_input.read().trim().to_string();
-        let normalized = genre.to_lowercase();
-        if !normalized.is_empty() && !genres.read().iter().any(|g| g.to_lowercase() == normalized) {
-            genres.write().push(genre);
-            genre_input.set(String::new());
-        }
-    };
-    let mut remove_genre = move |genre: String| {
-        genres.write().retain(|g| g != &genre);
-    };
+
+    let can_publish = !title.read().trim().is_empty()
+        && !audio_url.read().trim().is_empty()
+        && !*is_publishing.read()
+        && *HAS_SIGNER.read();
+
     let handle_publish = move |_| {
         let title_val = title.read().trim().to_string();
         let audio_url_val = audio_url.read().trim().to_string();
@@ -72,18 +60,23 @@ pub fn MusicTrackNew() -> Element {
             return;
         }
         if audio_url_val.is_empty() {
-            error_msg.set(Some("Audio URL is required".to_string()));
+            error_msg.set(Some("Audio file or URL is required".to_string()));
             return;
         }
         is_publishing.set(true);
         error_msg.set(None);
+        let toast_api = toast;
         spawn(async move {
             let image = if image_url_val.is_empty() {
                 None
             } else {
                 Some(image_url_val)
             };
-            let d_tag = format!("{}-{}", slugify(&title_val), chrono::Utc::now().timestamp(),);
+            let d_tag = format!(
+                "{}-{}",
+                slugify(&title_val),
+                crate::platform::timestamp::now_secs()
+            );
             match nostr_music::publish_track(
                 d_tag,
                 title_val,
@@ -97,154 +90,151 @@ pub fn MusicTrackNew() -> Element {
             .await
             {
                 Ok(_event_id) => {
-                    unsaved.mark_saved(*content_hash.read());
-                    navigator.push(crate::routes::Route::MusicHome {});
+                    show_queued_toast(toast_api, "Music track");
+                    unsaved.mark_saved(*content_hash.peek());
+                    navigator.push(Route::MusicHome {});
                 }
                 Err(e) => {
-                    error_msg.set(Some(format!("Failed to publish: {}", e)));
+                    error_msg.set(Some(format!("Failed to publish: {e}")));
                     is_publishing.set(false);
                 }
             }
         });
     };
+
     rsx! {
-        div { class: "max-w-2xl mx-auto p-6",
-            div { class: "flex items-center gap-4 mb-8",
-                Link {
-                    to: Route::MusicHome {},
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                    crate::components::icons::ArrowLeftLineIcon { class: "w-5 h-5".to_string() }
-                }
-                h1 { class: "text-2xl font-bold", "Publish Track" }
-            }
-            div { class: "space-y-6",
-                if let Some(err) = error_msg.read().clone() {
-                    div { class: "p-4 bg-destructive/10 border border-destructive rounded-lg text-destructive text-sm",
-                        "{err}"
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Title *" }
-                    input {
-                        r#type: "text",
-                        placeholder: "My Awesome Track",
-                        class: "w-full px-4 py-3 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        value: "{title}",
-                        oninput: move |e| title.set(e.value()),
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Audio File *" }
-                    MediaUploader {
-                        accept: "audio/*",
-                        max_bytes: 100 * 1024 * 1024,
-                        button_label: "Upload Audio".to_string(),
-                        on_upload: move |url: String| audio_url.set(url),
+        ComposerShell {
+            action: Some(CreateAction::MusicTrack),
+            title: "Publish Track".to_string(),
+            subtitle: Some("Kind 36787 · Blossom audio + cover artwork".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::MusicHome {}),
+            submit_label: "Publish Track".to_string(),
+            submitting_label: "Publishing…".to_string(),
+            can_submit: can_publish,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_publish,
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+            error: error_msg.read().clone(),
+            on_dismiss_error: move |_| error_msg.set(None),
+
+            ComposerCard {
+                title: Some("Track Audio & Artwork".to_string()),
+                ComposerField {
+                    label: "Audio File".to_string(),
+                    required: true,
+                    helper: Some("Upload MP3, WAV, OGG, or FLAC (up to 100 MB) to Blossom, or paste a direct audio URL.".to_string()),
+                    div { class: "space-y-2.5",
+                        input {
+                            r#type: "url",
+                            placeholder: "https://example.com/track.mp3 or upload below",
+                            class: "w-full px-3.5 py-2.5 text-sm border border-border rounded-xl bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                            value: "{audio_url}",
+                            oninput: move |e| audio_url.set(e.value()),
+                        }
+                        MediaUploader {
+                            accept: "audio/*",
+                            max_bytes: 100 * 1024 * 1024,
+                            button_label: "Upload Audio to Blossom".to_string(),
+                            on_upload: move |url: String| audio_url.set(url),
+                        }
                     }
                     if !audio_url.read().is_empty() {
-                        p { class: "text-xs text-muted-foreground mt-1 truncate",
-                            "Uploaded: {audio_url}"
-                        }
-                    } else {
-                        p { class: "text-xs text-muted-foreground mt-1",
-                            "Upload an audio file (MP3, WAV, OGG, FLAC, etc.) to Blossom"
-                        }
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Cover Image" }
-                    MediaUploader {
-                        accept: "image/*",
-                        button_label: "Upload Cover".to_string(),
-                        on_upload: move |url: String| image_url.set(url),
-                    }
-                    if !image_url.read().is_empty() {
-                        p { class: "text-xs text-muted-foreground mt-1 truncate",
-                            "Uploaded: {image_url}"
-                        }
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Duration (seconds)" }
-                    input {
-                        r#type: "number",
-                        placeholder: "180",
-                        min: "1",
-                        class: "w-full px-4 py-3 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        value: if let Some(d) = *duration.read() { format!("{}", d) } else { String::new() },
-                        oninput: move |e| {
-                            let val = e.value().parse::<u32>().ok();
-                            duration.set(val);
-                        },
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2", "Genres" }
-                    div { class: "flex gap-2 mb-2",
-                        input {
-                            r#type: "text",
-                            placeholder: "Add a genre",
-                            class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            value: "{genre_input}",
-                            oninput: move |e| genre_input.set(e.value()),
-                            onkeydown: move |e| {
-                                if e.key() == Key::Enter {
-                                    do_add_genre();
-                                }
-                            },
-                        }
-                        button {
-                            r#type: "button",
-                            class: "px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/90 transition",
-                            onclick: move |_| do_add_genre(),
-                            "Add"
-                        }
-                    }
-                    if !genres.read().is_empty() {
-                        div { class: "flex flex-wrap gap-2",
-                            for genre in genres.read().iter() {
-                                {
-                                    let genre_clone = genre.clone();
-                                    rsx! {
-                                        span {
-                                            key: "{genre}",
-                                            class: "px-3 py-1 bg-muted rounded-full text-sm flex items-center gap-2",
-                                            "{genre}"
-                                            button {
-                                                r#type: "button",
-                                                class: "hover:text-destructive transition",
-                                                onclick: move |_| remove_genre(genre_clone.clone()),
-                                                "x"
-                                            }
-                                        }
-                                    }
-                                }
+                        div { class: "mt-2 space-y-1.5",
+                            audio {
+                                src: "{audio_url}",
+                                controls: true,
+                                class: "w-full",
+                            }
+                            p { class: "text-[11px] font-mono text-muted-foreground truncate",
+                                "{audio_url}"
                             }
                         }
                     }
                 }
-                div { class: "flex items-center gap-3",
+                ComposerField {
+                    label: "Cover Art".to_string(),
+                    div { class: "space-y-2.5",
+                        input {
+                            r#type: "url",
+                            placeholder: "https://example.com/cover.jpg or upload below",
+                            class: "w-full px-3.5 py-2.5 text-sm border border-border rounded-xl bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                            value: "{image_url}",
+                            oninput: move |e| image_url.set(e.value()),
+                        }
+                        MediaUploader {
+                            accept: "image/*",
+                            button_label: "Upload Cover to Blossom".to_string(),
+                            on_upload: move |url: String| image_url.set(url),
+                        }
+                    }
+                    if !image_url.read().is_empty() {
+                        div { class: "mt-2 flex items-center gap-3",
+                            img {
+                                src: "{image_url}",
+                                alt: "Track cover",
+                                class: "w-16 h-16 rounded-xl object-cover border border-border",
+                            }
+                            button {
+                                r#type: "button",
+                                class: "text-xs font-medium text-destructive hover:underline cursor-pointer",
+                                onclick: move |_| image_url.set(String::new()),
+                                "Remove cover"
+                            }
+                        }
+                    }
+                }
+            }
+
+            ComposerCard {
+                title: Some("Track Details".to_string()),
+                ComposerField {
+                    label: "Title".to_string(),
+                    required: true,
+                    input {
+                        r#type: "text",
+                        placeholder: "My Awesome Track",
+                        class: "w-full px-3.5 py-2.5 text-base border border-border rounded-xl bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                        value: "{title}",
+                        oninput: move |e| title.set(e.value()),
+                    }
+                }
+                ComposerField {
+                    label: "Duration (seconds)".to_string(),
+                    input {
+                        r#type: "number",
+                        min: "1",
+                        placeholder: "e.g. 214 (optional)",
+                        class: "w-full px-3.5 py-2 text-sm border border-border rounded-xl bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                        value: "{(*duration.read()).map(|d| d.to_string()).unwrap_or_default()}",
+                        oninput: move |e| {
+                            duration.set(e.value().trim().parse::<u32>().ok().filter(|&d| d > 0));
+                        },
+                    }
+                }
+                ComposerField {
+                    label: "Genres".to_string(),
+                    ComposerTagChips {
+                        tags: genres,
+                        placeholder: "Add genre (e.g. electronic, rock, lofi)…".to_string(),
+                        suggestions: vec![
+                            "electronic".to_string(),
+                            "rock".to_string(),
+                            "lofi".to_string(),
+                            "ambient".to_string(),
+                            "indie".to_string(),
+                        ],
+                        disabled: *is_publishing.read(),
+                    }
+                }
+                label { class: "flex items-center gap-2.5 pt-1 text-sm text-foreground cursor-pointer",
                     input {
                         r#type: "checkbox",
-                        id: "ai-generated",
-                        class: "w-5 h-5 rounded border-border",
+                        class: "h-4 w-4 rounded border-border accent-blue-500",
                         checked: *ai_generated.read(),
                         onchange: move |e| ai_generated.set(e.checked()),
                     }
-                    label { r#for: "ai-generated", class: "text-sm", "This track was AI-generated" }
-                }
-                div { class: "pt-4",
-                    button {
-                        r#type: "button",
-                        class: "w-full px-6 py-3 bg-primary text-primary-foreground rounded-lg font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed",
-                        disabled: *is_publishing.read(),
-                        onclick: handle_publish,
-                        if *is_publishing.read() {
-                            "Publishing..."
-                        } else {
-                            "Publish Track"
-                        }
-                    }
+                    span { "AI-generated audio disclosure" }
                 }
             }
         }

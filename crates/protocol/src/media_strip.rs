@@ -313,6 +313,160 @@ fn scrub_mp4_range(buf: &mut [u8], start: usize, end: usize, depth: usize) {
     }
 }
 
+/// Extract GPS `(latitude, longitude)` in decimal degrees from a JPEG's
+/// `APP1` EXIF segment BEFORE [`strip_media_metadata`] removes it.
+///
+/// Used solely to offer an opt-in coarse city/geohash suggestion in the local
+/// composer; raw EXIF is always stripped prior to upload.
+pub fn extract_jpeg_exif_gps(data: &[u8]) -> Option<(f64, f64)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return None;
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return None;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return None;
+        }
+        if marker == 0xE1 {
+            let payload = &data[pos + 2..pos + seg_len];
+            if payload.len() >= 14
+                && &payload[0..6] == b"Exif\0\0"
+                && let Some(coords) = parse_tiff_gps(&payload[6..])
+            {
+                return Some(coords);
+            }
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn parse_tiff_gps(tiff: &[u8]) -> Option<(f64, f64)> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let bytes: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0_off = read_u32(4)? as usize;
+    let ifd0_count = read_u16(ifd0_off)? as usize;
+    let mut gps_ifd_off: Option<usize> = None;
+    for i in 0..ifd0_count.min(256) {
+        let entry = ifd0_off.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        if read_u16(entry)? == 0x8825 {
+            gps_ifd_off = Some(read_u32(entry + 8)? as usize);
+            break;
+        }
+    }
+    let gps_off = gps_ifd_off?;
+    let gps_count = read_u16(gps_off)? as usize;
+
+    let mut lat_ref: Option<u8> = None;
+    let mut lon_ref: Option<u8> = None;
+    let mut lat_dms: Option<[f64; 3]> = None;
+    let mut lon_dms: Option<[f64; 3]> = None;
+
+    let read_dms = |val_off: usize| -> Option<[f64; 3]> {
+        let mut out = [0.0f64; 3];
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let base = val_off.checked_add(idx.checked_mul(8)?)?;
+            let num = read_u32(base)? as f64;
+            let den = read_u32(base + 4)? as f64;
+            if den == 0.0 || !num.is_finite() || !den.is_finite() {
+                return None;
+            }
+            *slot = num / den;
+        }
+        Some(out)
+    };
+
+    for i in 0..gps_count.min(64) {
+        let entry = gps_off.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let tag = read_u16(entry)?;
+        let ty = read_u16(entry + 2)?;
+        let count = read_u32(entry + 4)?;
+        match tag {
+            0x0001 if ty == 2 && count >= 1 => {
+                lat_ref = tiff.get(entry + 8).copied();
+            }
+            0x0002 if ty == 5 && count >= 3 => {
+                let off = read_u32(entry + 8)? as usize;
+                lat_dms = read_dms(off);
+            }
+            0x0003 if ty == 2 && count >= 1 => {
+                lon_ref = tiff.get(entry + 8).copied();
+            }
+            0x0004 if ty == 5 && count >= 3 => {
+                let off = read_u32(entry + 8)? as usize;
+                lon_dms = read_dms(off);
+            }
+            _ => {}
+        }
+    }
+
+    let [ld, lm, ls] = lat_dms?;
+    let [od, om, os] = lon_dms?;
+    let mut lat = ld + lm / 60.0 + ls / 3600.0;
+    let mut lon = od + om / 60.0 + os / 3600.0;
+    if matches!(lat_ref, Some(b'S') | Some(b's')) {
+        lat = -lat;
+    }
+    if matches!(lon_ref, Some(b'W') | Some(b'w')) {
+        lon = -lon;
+    }
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
+        return None;
+    }
+    Some((lat, lon))
+}
+
 /// Strip leading ID3v2 and trailing ID3v1 (128-byte `TAG...`) blocks from MP3 bytes.
 pub fn strip_id3_metadata(data: &[u8]) -> Vec<u8> {
     let mut slice = data;
@@ -494,5 +648,69 @@ mod tests {
         // uuid box converted to free and zeroed.
         assert_eq!(&stripped[36..40], b"free");
         assert!(!stripped.windows(8).any(|w| w == b"XMP_UUID"));
+    }
+
+    #[test]
+    fn jpeg_exif_gps_extractor_reads_dms_before_strip() {
+        // Minimal little-endian TIFF with IFD0 -> GPS IFD (37°46'30" N, 122°25'10" W)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II"); // little-endian
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+        // IFD0 at 8: 1 entry (2 + 12 + 4 = 18 -> ends at 26)
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8825u16.to_le_bytes()); // GPSInfoIFDPointer
+        tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes()); // GPS IFD offset = 26
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        // GPS IFD at 26: 4 entries (2 + 48 + 4 = 54 -> ends at 80)
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        // LatRef = "N\0"
+        tiff.extend_from_slice(&0x0001u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"N\0\0\0");
+        // Lat = offset 80 (3 rationals = 24 bytes -> 80..104)
+        tiff.extend_from_slice(&0x0002u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&80u32.to_le_bytes());
+        // LonRef = "W\0"
+        tiff.extend_from_slice(&0x0003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"W\0\0\0");
+        // Lon = offset 104 (3 rationals = 24 bytes -> 104..128)
+        tiff.extend_from_slice(&0x0004u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&104u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        // Lat rationals: 37/1, 46/1, 30/1
+        for (n, d) in [(37u32, 1u32), (46, 1), (30, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+        // Lon rationals: 122/1, 25/1, 10/1
+        for (n, d) in [(122u32, 1u32), (25, 1), (10, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let seg_len = (app1.len() + 2) as u16;
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let (lat, lon) = extract_jpeg_exif_gps(&jpeg).expect("extracts GPS");
+        assert!((lat - 37.775).abs() < 1e-4);
+        assert!((lon - (-122.419444)).abs() < 1e-4);
+
+        let stripped = strip_jpeg_metadata(&jpeg).expect("strips");
+        assert!(extract_jpeg_exif_gps(&stripped).is_none());
     }
 }

@@ -105,17 +105,21 @@ fn peer_reputation_snapshot(peer: &mostro_core::prelude::Peer) -> Option<(String
             );
             None
         })?;
-    let rounded = info.rating.round().clamp(1.0, 5.0) as u8;
-    Some((
-        hex,
-        Rating::new(
-            info.reviews.max(0) as u64,
-            info.rating,
-            rounded,
-            rounded,
-            rounded,
-        ),
-    ))
+    let reviews = info.reviews.max(0) as u64;
+    let rounded = if reviews == 0 || !info.rating.is_finite() || info.rating <= 0.0 {
+        0
+    } else {
+        info.rating.round().clamp(1.0, 5.0) as u8
+    };
+    let mut rating = Rating::new(
+        reviews,
+        if reviews == 0 { 0.0 } else { info.rating },
+        rounded,
+        rounded,
+        rounded,
+    );
+    rating.since = info.since;
+    Some((hex, rating))
 }
 
 /// Build a subscription filter for a single user's rating event.
@@ -197,6 +201,7 @@ pub fn clear_ratings() {
 }
 
 /// Format a rating as a star string (e.g., "★★★☆☆" for 3.0).
+#[cfg(test)]
 pub fn format_stars(rating: f64) -> String {
     let rounded = rating.round() as u8;
     let stars: String = (1..=5)

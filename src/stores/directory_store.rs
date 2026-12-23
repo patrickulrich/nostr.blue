@@ -1,757 +1,549 @@
-//! Directory Store
-//! Handles NKBIP-04 Directory System - Kinds 30042-30045
+//! Directory Store — NKBIP-04 Public & Private Directories (`kind 30045`)
 //!
-//! Directory types:
-//! - Kind 30042: Drive event (root container)
-//! - Kind 30043: Traceback event (backward linking)
-//! - Kind 30044: Symlink event
-//! - Kind 30045: Directory event
+//! Strictly implements NKBIP-04 kind `30045` nested directories (removing legacy
+//! pre-spec kinds `30042–30044`):
+//! - Public children via ordered `a` / `e` tags with optional human labels
+//! - Private children via NIP-44 self-encrypted JSON array in `content`
+//! - Non-destructive updates: preserves any un-decryptable ciphertext verbatim
+//! - Standard `my-book-collection` bookshelf directory powering `/publications` Bookshelf lens
+//!   and "Add to Bookshelf" actions.
 #![allow(dead_code)]
+
+use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
+use crate::stores::publication_store::PublicationIndex;
+use crate::stores::relay;
+use crate::utils::nkbip04::{
+    build_directory_tags, build_directory_tree, parse_directory, parse_private_entries_json,
+    serialize_private_entries_json, Directory, DirectoryEntry, DirectoryTreeNode,
+    DIR_BOOK_COLLECTION, KIND_DIRECTORY, MAX_DIRECTORY_DEPTH,
+};
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::time::Duration;
+
 type StdResult<T, E> = std::result::Result<T, E>;
-use crate::utils::nip54::normalize_wiki_dtag;
-use crate::utils::nkbip06::generate_mime_tags;
-/// Kind 30042 - Drive Event
-pub const KIND_DRIVE: u16 = 30042;
-/// Kind 30043 - Traceback Event
-pub const KIND_TRACEBACK: u16 = 30043;
-/// Kind 30044 - Symlink Event
-pub const KIND_SYMLINK: u16 = 30044;
-/// Kind 30045 - Directory Event
-pub const KIND_DIRECTORY: u16 = 30045;
-/// Cache sizes
-const DRIVE_CACHE_SIZE: usize = 50;
+
 const DIRECTORY_CACHE_SIZE: usize = 200;
-/// Drive entry (root container)
-#[derive(Clone, Debug, PartialEq)]
-pub struct DriveEvent {
-    pub event: NostrEvent,
-    pub naddr: String,
-    pub a_tag: String,
-    pub d_tag: String,
-    pub description: Option<String>,
-    /// Ordered list of root directory addresses
-    pub root_directories: Vec<String>,
-}
-/// Directory entry (file or subdirectory reference)
-#[derive(Clone, Debug, PartialEq)]
-pub enum DirectoryEntry {
-    /// Reference to another event (file content)
-    File {
-        event_id: String,
-        relay_hint: Option<String>,
-    },
-    /// Reference to a subdirectory (kind 30045)
-    Subdirectory {
-        address: String,
-        relay_hint: Option<String>,
-    },
-}
-/// Directory event
-#[derive(Clone, Debug, PartialEq)]
-pub struct DirectoryEvent {
-    pub event: NostrEvent,
-    pub naddr: String,
-    pub a_tag: String,
-    pub d_tag: String,
-    pub name: Option<String>,
-    /// Ordered list of entries
-    pub entries: Vec<DirectoryEntry>,
-}
-/// Traceback event (backward linking for navigation)
-#[derive(Clone, Debug, PartialEq)]
-pub struct TracebackEvent {
-    pub event: NostrEvent,
-    pub naddr: String,
-    pub a_tag: String,
-    pub d_tag: String,
-    /// The directory this traceback links to
-    pub linked_directory: String,
-    /// The parent directory
-    pub parent_directory: String,
-}
-/// Symlink event
-#[derive(Clone, Debug, PartialEq)]
-pub struct SymlinkEvent {
-    pub event: NostrEvent,
-    pub naddr: String,
-    pub a_tag: String,
-    pub d_tag: String,
-    /// Target event or address
-    pub target: String,
-    pub target_is_address: bool,
-    /// Context directory
-    pub context_directory: Option<String>,
-    /// Drive this symlink belongs to
-    pub drive: Option<String>,
-}
-/// Directory tree node for UI
-#[derive(Clone, Debug, PartialEq)]
-pub struct DirectoryNode {
-    pub address: String,
-    pub name: String,
-    pub is_directory: bool,
-    pub children: Vec<DirectoryNode>,
-    pub depth: usize,
-    pub expanded: bool,
-}
-/// Complete drive structure
-#[derive(Clone, Debug)]
-pub struct DriveTree {
-    pub drive: DriveEvent,
-    pub directories: HashMap<String, DirectoryEvent>,
-    pub tracebacks: HashMap<String, TracebackEvent>,
-    pub symlinks: HashMap<String, SymlinkEvent>,
-}
-impl DriveTree {
-    pub fn new(drive: DriveEvent) -> Self {
-        Self {
-            drive,
-            directories: HashMap::new(),
-            tracebacks: HashMap::new(),
-            symlinks: HashMap::new(),
-        }
-    }
-    /// Build a tree representation for UI
-    pub fn build_tree(&self) -> Vec<DirectoryNode> {
-        self.drive
-            .root_directories
-            .iter()
-            .filter_map(|addr| self.build_node(addr, 0))
-            .collect()
-    }
-    fn build_node(&self, address: &str, depth: usize) -> Option<DirectoryNode> {
-        if let Some(dir) = self.directories.get(address) {
-            let children: Vec<DirectoryNode> = dir
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    DirectoryEntry::Subdirectory { address, .. } => {
-                        self.build_node(address, depth + 1)
-                    }
-                    DirectoryEntry::File { event_id, .. } => Some(DirectoryNode {
-                        address: event_id.clone(),
-                        name: event_id[..8].to_string(),
-                        is_directory: false,
-                        children: vec![],
-                        depth: depth + 1,
-                        expanded: false,
-                    }),
-                })
-                .collect();
-            Some(DirectoryNode {
-                address: address.to_string(),
-                name: dir.name.clone().unwrap_or_else(|| dir.d_tag.clone()),
-                is_directory: true,
-                children,
-                depth,
-                expanded: depth == 0,
-            })
-        } else {
-            None
-        }
+
+/// RAII guard guaranteeing `LOADING_DIRECTORY` resets on early return/cancel.
+struct ResetDirectoryLoading;
+impl Drop for ResetDirectoryLoading {
+    fn drop(&mut self) {
+        *LOADING_DIRECTORY.write() = false;
     }
 }
-/// Drive cache (keyed by a_tag)
-pub static DRIVES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, DriveEvent>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(DRIVE_CACHE_SIZE).unwrap())));
-/// Directory cache (keyed by a_tag)
-pub static DIRECTORIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, DirectoryEvent>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(DIRECTORY_CACHE_SIZE).unwrap())));
-/// Active drive tree
-pub static ACTIVE_DRIVE: GlobalSignal<Option<DriveTree>> = GlobalSignal::new(|| None);
-/// Current path (for breadcrumb navigation)
-pub static CURRENT_PATH: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
-/// Loading states
-pub static LOADING_DRIVES: GlobalSignal<bool> = GlobalSignal::new(|| false);
+
+/// Directory cache keyed by canonical coordinate (`"30045:<pubkey>:<d>"`).
+pub static DIRECTORIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Directory>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(
+            NonZeroUsize::new(DIRECTORY_CACHE_SIZE).unwrap(),
+        ))
+    });
+
+/// Signed-in user's NKBIP-04 `my-book-collection` bookshelf directory (cleared at logout).
+pub static BOOKSHELF_DIRECTORY: GlobalSignal<Option<Directory>> = GlobalSignal::new(|| None);
+/// Loading state (not cleared at logout).
 pub static LOADING_DIRECTORY: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization flag
+/// Initialization flag (cleared at logout).
 pub static DIRECTORY_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Get a drive from cache
-pub fn get_cached_drive(a_tag: &str) -> Option<DriveEvent> {
-    DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
-}
-/// Get a drive by naddr
-pub fn get_cached_drive_by_naddr(naddr: &str) -> Option<DriveEvent> {
-    let cache = DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .find(|(_, d)| d.naddr == naddr)
-        .map(|(_, d)| d.clone())
-}
-/// Cache a drive
-pub fn cache_drive(drive: DriveEvent) {
-    DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(drive.a_tag.clone(), drive);
-}
-/// Cache multiple drives
-pub fn cache_drives(drives: &[DriveEvent]) {
-    let mut cache = DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for drive in drives {
-        cache.put(drive.a_tag.clone(), drive.clone());
-    }
-}
-/// Get a directory from cache
-pub fn get_cached_directory(a_tag: &str) -> Option<DirectoryEvent> {
-    DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
-}
-/// Cache a directory
-pub fn cache_directory(directory: DirectoryEvent) {
+
+pub fn get_cached_directory(coordinate: &str) -> Option<Directory> {
     DIRECTORIES_CACHE
-        .lock().unwrap_or_else(|e| e.into_inner())
-        .put(directory.a_tag.clone(), directory);
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(coordinate)
+        .cloned()
 }
-/// Cache multiple directories
-pub fn cache_directories(directories: &[DirectoryEvent]) {
+
+pub fn cache_directory(directory: Directory) {
+    let mut cache = DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.peek(&directory.coordinate)
+        && existing.created_at > directory.created_at
+    {
+        return;
+    }
+    cache.put(directory.coordinate.clone(), directory);
+}
+
+pub fn cache_directories(directories: &[Directory]) {
     let mut cache = DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for dir in directories {
-        cache.put(dir.a_tag.clone(), dir.clone());
+        if let Some(existing) = cache.peek(&dir.coordinate)
+            && existing.created_at > dir.created_at
+        {
+            continue;
+        }
+        cache.put(dir.coordinate.clone(), dir.clone());
     }
 }
-/// Get all cached drives
-pub fn get_all_cached_drives() -> Vec<DriveEvent> {
-    let cache = DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.iter().map(|(_, d)| d.clone()).collect()
-}
-/// Clear all caches
+
 pub fn clear_cache() {
-    DRIVES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *ACTIVE_DRIVE.write() = None;
-    *CURRENT_PATH.write() = Vec::new();
+    DIRECTORIES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    *BOOKSHELF_DIRECTORY.write() = None;
     *DIRECTORY_STORE_INITIALIZED.write() = false;
 }
-/// Parse a Kind 30042 event into a DriveEvent
-pub fn parse_drive_event(event: &NostrEvent) -> Option<DriveEvent> {
-    if event.kind.as_u16() != KIND_DRIVE {
-        return None;
-    }
-    let d_tag = event.tags.identifier()?;
-    let a_tag = format!("{}:{}:{}", KIND_DRIVE, event.pubkey.to_hex(), d_tag);
-    let naddr = Coordinate::new(Kind::Custom(KIND_DRIVE), event.pubkey)
-        .identifier(d_tag.clone())
-        .to_bech32()
-        .ok()?;
-    let mut description = None;
-    let mut root_directories = Vec::new();
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        match slice.first().map(|s| s.as_str()) {
-            Some("description") => {
-                description = slice.get(1).map(|s| s.to_string());
-            }
-            Some("a") => {
-                if let Some(addr) = slice.get(1)
-                    && addr.starts_with("30045:") {
-                        root_directories.push(addr.to_string());
-                    }
-            }
-            _ => {}
-        }
-    }
-    Some(DriveEvent {
-        event: event.clone(),
-        naddr,
-        a_tag,
-        d_tag: d_tag.to_string(),
-        description,
-        root_directories,
-    })
+
+/// Check reactively whether a publication coordinate (`"30040:<pk>:<d>"`) is in the user's bookshelf.
+pub fn is_publication_in_bookshelf(publication_a_tag: &str) -> bool {
+    BOOKSHELF_DIRECTORY
+        .read()
+        .as_ref()
+        .is_some_and(|dir| {
+            dir.entries
+                .iter()
+                .any(|e| e.target_id() == publication_a_tag)
+        })
 }
-/// Parse a Kind 30045 event into a DirectoryEvent
-pub fn parse_directory_event(event: &NostrEvent) -> Option<DirectoryEvent> {
-    if event.kind.as_u16() != KIND_DIRECTORY {
-        return None;
+
+/// Attempt NIP-44 self-decryption of private entries when `dir.pubkey == current_user`.
+///
+/// If decryption fails (or the directory belongs to another user), `dir.raw_encrypted_content`
+/// stays intact so subsequent saves never destroy undecryptable private members.
+pub async fn try_decrypt_directory_entries(dir: &mut Directory) -> bool {
+    let Some(ref ciphertext) = dir.raw_encrypted_content else {
+        return false;
+    };
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return false;
     }
-    let d_tag = event.tags.identifier()?;
-    let a_tag = format!("{}:{}:{}", KIND_DIRECTORY, event.pubkey.to_hex(), d_tag);
-    let naddr = Coordinate::new(Kind::Custom(KIND_DIRECTORY), event.pubkey)
-        .identifier(d_tag.clone())
-        .to_bech32()
-        .ok()?;
-    let mut name = None;
-    let mut entries = Vec::new();
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        match slice.first().map(|s| s.as_str()) {
-            Some("name") | Some("title") => {
-                name = slice.get(1).map(|s| s.to_string());
-            }
-            Some("a") => {
-                if let Some(addr) = slice.get(1) {
-                    let relay_hint = slice.get(2).map(|s| s.to_string());
-                    entries.push(DirectoryEntry::Subdirectory {
-                        address: addr.to_string(),
-                        relay_hint,
-                    });
+    let Ok(my_pk) = nostr_client::get_cached_pubkey() else {
+        return false;
+    };
+    if my_pk.to_hex() != dir.pubkey {
+        return false;
+    }
+    let Some(signer) = crate::stores::signer::get_signer() else {
+        return false;
+    };
+    let nostr_signer = signer.as_nostr_signer();
+    match nostr_signer.nip44_decrypt(&my_pk, ciphertext).await {
+        Ok(plaintext) => {
+            match parse_private_entries_json(&plaintext, &dir.coordinate, &dir.event_id) {
+                Ok(private_entries) => {
+                    // Replace any previously merged private entries to avoid duplicates.
+                    dir.entries.retain(|e| !e.is_private());
+                    dir.entries.extend(private_entries);
+                    true
+                }
+                Err(e) => {
+                    log::warn!("NKBIP-04 private JSON parse failed for {}: {}", dir.coordinate, e);
+                    false
                 }
             }
-            Some("e") => {
-                if let Some(event_id) = slice.get(1) {
-                    let relay_hint = slice.get(2).map(|s| s.to_string());
-                    entries.push(DirectoryEntry::File {
-                        event_id: event_id.to_string(),
-                        relay_hint,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(DirectoryEvent {
-        event: event.clone(),
-        naddr,
-        a_tag,
-        d_tag: d_tag.to_string(),
-        name,
-        entries,
-    })
-}
-/// Parse a Kind 30043 event into a TracebackEvent
-pub fn parse_traceback_event(event: &NostrEvent) -> Option<TracebackEvent> {
-    if event.kind.as_u16() != KIND_TRACEBACK {
-        return None;
-    }
-    let d_tag = event.tags.identifier()?;
-    let a_tag = format!("{}:{}:{}", KIND_TRACEBACK, event.pubkey.to_hex(), d_tag);
-    let naddr = Coordinate::new(Kind::Custom(KIND_TRACEBACK), event.pubkey)
-        .identifier(d_tag.clone())
-        .to_bech32()
-        .ok()?;
-    let mut linked_directory = None;
-    let mut parent_directory = None;
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        match slice.first().map(|s| s.as_str()) {
-            Some("a") => {
-                linked_directory = slice.get(1).map(|s| s.to_string());
-            }
-            Some("A") => {
-                parent_directory = slice.get(1).map(|s| s.to_string());
-            }
-            _ => {}
-        }
-    }
-    Some(TracebackEvent {
-        event: event.clone(),
-        naddr,
-        a_tag,
-        d_tag: d_tag.to_string(),
-        linked_directory: linked_directory?,
-        parent_directory: parent_directory?,
-    })
-}
-/// Parse a Kind 30044 event into a SymlinkEvent
-pub fn parse_symlink_event(event: &NostrEvent) -> Option<SymlinkEvent> {
-    if event.kind.as_u16() != KIND_SYMLINK {
-        return None;
-    }
-    let d_tag = event.tags.identifier()?;
-    let a_tag = format!("{}:{}:{}", KIND_SYMLINK, event.pubkey.to_hex(), d_tag);
-    let naddr = Coordinate::new(Kind::Custom(KIND_SYMLINK), event.pubkey)
-        .identifier(d_tag.clone())
-        .to_bech32()
-        .ok()?;
-    let mut target = None;
-    let mut target_is_address = false;
-    let mut context_directory = None;
-    let mut drive = None;
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        match slice.first().map(|s| s.as_str()) {
-            Some("a") if target.is_none() => {
-                target = slice.get(1).map(|s| s.to_string());
-                target_is_address = true;
-            }
-            Some("e") if target.is_none() => {
-                target = slice.get(1).map(|s| s.to_string());
-                target_is_address = false;
-            }
-            Some("A") => {
-                if context_directory.is_none() {
-                    context_directory = slice.get(1).map(|s| s.to_string());
-                } else if drive.is_none() {
-                    drive = slice.get(1).map(|s| s.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    Some(SymlinkEvent {
-        event: event.clone(),
-        naddr,
-        a_tag,
-        d_tag: d_tag.to_string(),
-        target: target?,
-        target_is_address,
-        context_directory,
-        drive,
-    })
-}
-/// Build filter for drives
-pub fn drives_filter(limit: usize) -> Filter {
-    Filter::new().kind(Kind::Custom(KIND_DRIVE)).limit(limit)
-}
-/// Build filter for drives by author
-pub fn drives_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_DRIVE))
-        .author(pubkey)
-        .limit(limit)
-}
-/// Build filter for a specific drive
-pub fn drive_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_DRIVE))
-        .author(pubkey)
-        .identifier(identifier)
-}
-/// Build filter for directories
-pub fn directories_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_DIRECTORY))
-        .limit(limit)
-}
-/// Build filter for directories by author
-pub fn directories_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_DIRECTORY))
-        .author(pubkey)
-        .limit(limit)
-}
-/// Build filter for a specific directory
-pub fn directory_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_DIRECTORY))
-        .author(pubkey)
-        .identifier(identifier)
-}
-/// Build filter for tracebacks pointing to a directory
-pub fn tracebacks_filter(directory_address: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_TRACEBACK))
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), directory_address)
-        .limit(limit)
-}
-/// Build filter for symlinks
-pub fn symlinks_filter(limit: usize) -> Filter {
-    Filter::new().kind(Kind::Custom(KIND_SYMLINK)).limit(limit)
-}
-/// Fetch drives with pagination
-pub async fn fetch_drives(limit: usize, until: Option<u64>) -> StdResult<Vec<DriveEvent>, String> {
-    *LOADING_DRIVES.write() = true;
-    let mut filter = drives_filter(limit);
-    if let Some(ts) = until {
-        filter = filter.until(Timestamp::from(ts));
-    }
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    *LOADING_DRIVES.write() = false;
-    match result {
-        Ok(events) => {
-            let drives: Vec<DriveEvent> = events.iter().filter_map(parse_drive_event).collect();
-            cache_drives(&drives);
-            *DIRECTORY_STORE_INITIALIZED.write() = true;
-            log::info!("Fetched {} drives", drives.len());
-            Ok(drives)
         }
         Err(e) => {
-            log::error!("Failed to fetch drives: {}", e);
-            Err(e)
+            log::debug!("NKBIP-04 NIP-44 decrypt skipped for {}: {}", dir.coordinate, e);
+            false
         }
     }
 }
-/// Fetch a drive by naddr
-pub async fn fetch_drive_by_naddr(naddr: &str) -> StdResult<Option<DriveEvent>, String> {
-    if let Some(drive) = get_cached_drive_by_naddr(naddr) {
-        return Ok(Some(drive));
+
+async fn fetch_directory_events_with_kb(
+    filter: Filter,
+    relay_hints: &[String],
+) -> StdResult<Vec<NostrEvent>, String> {
+    let mut combined = nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(8))
+        .await
+        .unwrap_or_default();
+
+    if let Some(client) = nostr_client::get_client() {
+        let mut urls = relay::specialty::ensure_knowledge_relays_connected(
+            &client,
+            relay_hints,
+            Duration::from_secs(4),
+        )
+        .await;
+        for h in relay_hints {
+            if let Ok(u) = RelayUrl::parse(h)
+                && !urls.contains(&u)
+            {
+                urls.push(u);
+            }
+        }
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
+            .into_iter()
+            .map(|url| (url, vec![filter.clone()]))
+            .collect();
+        if !targets.is_empty()
+            && let Ok(extra) =
+                nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery).await
+        {
+            combined.extend(extra);
+        }
     }
-    let coord = Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
-    let identifier = coord.identifier;
-    if identifier.is_empty() {
-        return Err("No identifier in naddr".to_string());
+
+    let mut seen = HashSet::new();
+    combined.retain(|e| seen.insert(e.id));
+    Ok(combined)
+}
+
+/// Fetch a single kind `30045` directory by `(pubkey, d_tag)` with optional relay hints.
+pub async fn fetch_directory_by_coordinate(
+    pubkey: PublicKey,
+    d_tag: &str,
+    relay_hints: &[String],
+) -> StdResult<Option<Directory>, String> {
+    let coord = format!("{}:{}:{}", KIND_DIRECTORY, pubkey.to_hex(), d_tag);
+    if let Some(cached) = get_cached_directory(&coord) {
+        return Ok(Some(cached));
     }
-    let filter = drive_by_coord_filter(coord.public_key, &identifier);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            if let Some(event) = events.first()
-                && let Some(drive) = parse_drive_event(event) {
-                    cache_drive(drive.clone());
-                    return Ok(Some(drive));
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_DIRECTORY))
+        .author(pubkey)
+        .identifier(d_tag);
+    let events = fetch_directory_events_with_kb(filter, relay_hints).await?;
+    let Some(latest) = events.iter().max_by_key(|e| e.created_at) else {
+        return Ok(None);
+    };
+    let mut dir = parse_directory(latest)?;
+    try_decrypt_directory_entries(&mut dir).await;
+    cache_directory(dir.clone());
+    Ok(Some(dir))
+}
+
+/// Fetch a kind `30045` directory by NIP-19 `naddr`.
+pub async fn fetch_directory_by_naddr(naddr: &str) -> StdResult<Option<Directory>, String> {
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
+    if parsed.kind != KIND_DIRECTORY {
+        return Err(format!("Expected kind 30045 directory, got {}", parsed.kind));
+    }
+    let pk = PublicKey::from_hex(&parsed.pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    fetch_directory_by_coordinate(pk, &parsed.identifier, &parsed.relay_hints).await
+}
+
+/// Fetch all kind `30045` directories authored by `pubkey_hex` (deduped by newest per `d` tag).
+pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Directory>, String> {
+    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    *LOADING_DIRECTORY.write() = true;
+    let _reset = ResetDirectoryLoading;
+
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_DIRECTORY))
+        .author(pubkey)
+        .limit(100);
+    let events = fetch_directory_events_with_kb(filter, &[]).await?;
+    let mut latest_by_d: HashMap<String, NostrEvent> = HashMap::new();
+    for ev in events {
+        let Some(d) = ev.tags.identifier() else {
+            continue;
+        };
+        match latest_by_d.get(&d) {
+            Some(prev) if prev.created_at >= ev.created_at => {}
+            _ => {
+                latest_by_d.insert(d, ev);
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    for ev in latest_by_d.into_values() {
+        if let Ok(mut dir) = parse_directory(&ev) {
+            try_decrypt_directory_entries(&mut dir).await;
+            cache_directory(dir.clone());
+            dirs.push(dir);
+        }
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.created_at));
+    Ok(dirs)
+}
+
+/// Load the signed-in user's NKBIP-04 `my-book-collection` bookshelf directory (and nested shelves).
+pub async fn fetch_user_bookshelf() -> StdResult<Option<Directory>, String> {
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Ok(None);
+    }
+    let pk = nostr_client::get_cached_pubkey()?;
+    *LOADING_DIRECTORY.write() = true;
+    let _reset = ResetDirectoryLoading;
+
+    let dirs = fetch_directories_by_author(&pk.to_hex()).await?;
+    let shelf = dirs
+        .into_iter()
+        .find(|d| d.d_tag == DIR_BOOK_COLLECTION);
+    *BOOKSHELF_DIRECTORY.write() = shelf.clone();
+    *DIRECTORY_STORE_INITIALIZED.write() = true;
+    Ok(shelf)
+}
+
+/// Recursively resolve nested kind `30045` subdirectories up to `MAX_DIRECTORY_DEPTH`
+/// with strict cycle protection, returning a [`DirectoryTreeNode`].
+pub async fn fetch_directory_subtree(
+    root: &Directory,
+    max_depth: usize,
+) -> (DirectoryTreeNode, HashMap<String, Directory>) {
+    let bounded_depth = max_depth.min(MAX_DIRECTORY_DEPTH);
+    let mut map: HashMap<String, Directory> = HashMap::new();
+    map.insert(root.coordinate.clone(), root.clone());
+
+    let mut frontier: Vec<String> = root
+        .subdirectory_coordinates()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root.coordinate.clone());
+
+    for _depth in 0..bounded_depth {
+        let next_coords: Vec<String> = frontier
+            .into_iter()
+            .filter(|c| visited.insert(c.clone()))
+            .collect();
+        if next_coords.is_empty() {
+            break;
+        }
+        // Group subdirectories by author for batched `.identifiers(...)` queries.
+        let mut by_author: HashMap<PublicKey, Vec<String>> = HashMap::new();
+        let mut next_frontier = Vec::new();
+        for coord in &next_coords {
+            if let Some(cached) = get_cached_directory(coord) {
+                for sub in cached.subdirectory_coordinates() {
+                    next_frontier.push(sub.to_string());
                 }
-            Ok(None)
+                map.insert(cached.coordinate.clone(), cached);
+                continue;
+            }
+            let parts: Vec<&str> = coord.splitn(3, ':').collect();
+            if parts.len() == 3
+                && parts[0] == "30045"
+                && let Ok(pk) = PublicKey::from_hex(parts[1])
+            {
+                by_author.entry(pk).or_default().push(parts[2].to_string());
+            }
         }
-        Err(e) => Err(e),
-    }
-}
-/// Fetch a directory by address
-pub async fn fetch_directory_by_address(
-    address: &str,
-) -> StdResult<Option<DirectoryEvent>, String> {
-    if let Some(dir) = get_cached_directory(address) {
-        return Ok(Some(dir));
-    }
-    let parts: Vec<&str> = address.splitn(3, ':').collect();
-    if parts.len() < 3 {
-        return Err("Invalid directory address format".to_string());
-    }
-    let kind = parts[0]
-        .parse::<u16>()
-        .map_err(|_| "Invalid kind in address")?;
-    if kind != KIND_DIRECTORY {
-        return Err("Address is not a directory".to_string());
-    }
-    let pubkey = PublicKey::from_hex(parts[1]).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let d_tag = parts[2..].join(":");
-    let filter = directory_by_coord_filter(pubkey, &d_tag);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            if let Some(event) = events.first()
-                && let Some(dir) = parse_directory_event(event) {
-                    cache_directory(dir.clone());
-                    return Ok(Some(dir));
+        for (pk, d_tags) in by_author {
+            let filter = Filter::new()
+                .kind(Kind::Custom(KIND_DIRECTORY))
+                .author(pk)
+                .identifiers(d_tags);
+            if let Ok(events) = fetch_directory_events_with_kb(filter, &[]).await {
+                let mut latest: HashMap<String, NostrEvent> = HashMap::new();
+                for ev in events {
+                    if let Some(d) = ev.tags.identifier() {
+                        match latest.get(&d) {
+                            Some(prev) if prev.created_at >= ev.created_at => {}
+                            _ => {
+                                latest.insert(d, ev);
+                            }
+                        }
+                    }
                 }
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-/// Fetch drives by author
-pub async fn fetch_drives_by_author(
-    pubkey_hex: &str,
-    limit: usize,
-) -> StdResult<Vec<DriveEvent>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = drives_by_author_filter(pubkey, limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            let drives: Vec<DriveEvent> = events.iter().filter_map(parse_drive_event).collect();
-            cache_drives(&drives);
-            Ok(drives)
-        }
-        Err(e) => Err(e),
-    }
-}
-/// Build and fetch complete drive tree
-pub async fn fetch_drive_tree(naddr: &str) -> StdResult<DriveTree, String> {
-    let drive = fetch_drive_by_naddr(naddr)
-        .await?
-        .ok_or("Drive not found")?;
-    let mut tree = DriveTree::new(drive.clone());
-    for dir_addr in &drive.root_directories {
-        if let Ok(Some(dir)) = fetch_directory_by_address(dir_addr).await {
-            tree.directories.insert(dir_addr.clone(), dir.clone());
-            fetch_subdirectories_recursive(&mut tree, &dir).await;
-        }
-    }
-    *ACTIVE_DRIVE.write() = Some(tree.clone());
-    Ok(tree)
-}
-/// Recursively fetch subdirectories
-async fn fetch_subdirectories_recursive(tree: &mut DriveTree, directory: &DirectoryEvent) {
-    for entry in &directory.entries {
-        if let DirectoryEntry::Subdirectory { address, .. } = entry
-            && !tree.directories.contains_key(address)
-                && let Ok(Some(subdir)) = fetch_directory_by_address(address).await {
-                    tree.directories.insert(address.clone(), subdir.clone());
-                    Box::pin(fetch_subdirectories_recursive(tree, &subdir)).await;
+                for ev in latest.into_values() {
+                    if let Ok(mut dir) = parse_directory(&ev) {
+                        try_decrypt_directory_entries(&mut dir).await;
+                        for sub in dir.subdirectory_coordinates() {
+                            next_frontier.push(sub.to_string());
+                        }
+                        cache_directory(dir.clone());
+                        map.insert(dir.coordinate.clone(), dir);
+                    }
                 }
+            }
+        }
+        frontier = next_frontier;
     }
+
+    let tree = build_directory_tree(&root.coordinate, &map, bounded_depth).unwrap_or(
+        DirectoryTreeNode {
+            coordinate: root.coordinate.clone(),
+            name: root.display_name().to_string(),
+            is_directory: true,
+            is_private: false,
+            target_kind: Some(KIND_DIRECTORY),
+            depth: 0,
+            children: Vec::new(),
+        },
+    );
+    (tree, map)
 }
-/// Publish a new drive
-pub async fn publish_drive(
-    name: &str,
-    description: Option<&str>,
-    root_directories: &[String],
-) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let d_tag = normalize_wiki_dtag(name);
-    let mut tags: Vec<Tag> = vec![Tag::identifier(&d_tag)];
-    if let Some(desc) = description {
-        tags.push(Tag::custom("description",
-            vec![desc.to_string()],
-        ));
-    }
-    for dir_addr in root_directories {
-        tags.push(Tag::custom("a",
-            vec![dir_addr.clone()],
-        ));
-    }
-    for mime_tag in generate_mime_tags(KIND_DRIVE) {
-        tags.push(mime_tag);
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_DRIVE), "").tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
-}
-/// Publish a new directory
+
+/// Publish a NKBIP-04 Kind `30045` directory event.
+///
+/// - Public entries are emitted as ordered `a` / `e` tags.
+/// - Private entries are NIP-44 self-encrypted into `content` as JSON `[["a",...], ...]`.
+/// - If `private_entries` is empty and `preserved_ciphertext` is `Some(...)`, the original
+///   un-decryptable ciphertext is preserved verbatim so private items are never lost.
 pub async fn publish_directory(
-    name: &str,
-    entries: &[DirectoryEntry],
-) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    d_tag: &str,
+    title: Option<&str>,
+    public_entries: &[DirectoryEntry],
+    private_entries: &[DirectoryEntry],
+    preserved_ciphertext: Option<&str>,
+) -> StdResult<Directory, String> {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let d_tag = normalize_wiki_dtag(name);
-    let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("name", vec![name.to_string()]),
-    ];
-    for entry in entries {
-        match entry {
-            DirectoryEntry::File {
-                event_id,
-                relay_hint,
-            } => {
-                let mut values = vec![event_id.clone()];
-                if let Some(relay) = relay_hint {
-                    values.push(relay.clone());
-                }
-                tags.push(Tag::custom("e", values));
-            }
-            DirectoryEntry::Subdirectory {
-                address,
-                relay_hint,
-            } => {
-                let mut values = vec![address.clone()];
-                if let Some(relay) = relay_hint {
-                    values.push(relay.clone());
-                }
-                tags.push(Tag::custom("a", values));
-            }
-        }
-    }
-    for mime_tag in generate_mime_tags(KIND_DIRECTORY) {
-        tags.push(mime_tag);
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_DIRECTORY), "").tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
-}
-/// Publish a symlink
-pub async fn publish_symlink(
-    name: &str,
-    target: &str,
-    target_is_address: bool,
-    context_directory: Option<&str>,
-    drive: Option<&str>,
-) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let d_tag = normalize_wiki_dtag(name);
-    let mut tags: Vec<Tag> = vec![Tag::identifier(&d_tag)];
-    if target_is_address {
-        tags.push(Tag::custom("a",
-            vec![target.to_string()],
-        ));
+    let my_pk = nostr_client::get_cached_pubkey()?;
+    let norm_d = crate::utils::nip54::normalize_wiki_dtag(d_tag);
+    let effective_d = if norm_d.is_empty() {
+        d_tag.trim().to_string()
     } else {
-        tags.push(Tag::custom("e",
-            vec![target.to_string()],
-        ));
-    }
-    if let Some(ctx) = context_directory {
-        tags.push(Tag::custom("A",
-            vec![ctx.to_string()],
-        ));
-    }
-    if let Some(drv) = drive {
-        tags.push(Tag::custom("A",
-            vec![drv.to_string()],
-        ));
-    }
-    for mime_tag in generate_mime_tags(KIND_SYMLINK) {
-        tags.push(mime_tag);
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_SYMLINK), "").tags(tags);
+        norm_d
+    };
+    let self_coord = format!("{}:{}:{}", KIND_DIRECTORY, my_pk.to_hex(), effective_d);
+
+    let content = if !private_entries.is_empty() {
+        let json = serialize_private_entries_json(private_entries, Some(&self_coord))?;
+        let signer = crate::stores::signer::get_signer()
+            .ok_or("No signer available")?
+            .as_nostr_signer();
+        signer
+            .nip44_encrypt(&my_pk, &json)
+            .await
+            .map_err(|e| format!("Failed to encrypt private directory entries: {e}"))?
+    } else if let Some(cipher) = preserved_ciphertext {
+        cipher.to_string()
+    } else {
+        String::new()
+    };
+
+    let mut tags = build_directory_tags(&effective_d, title, public_entries, Some(&self_coord));
+    tags.push(Tag::custom(
+        "alt",
+        vec![format!(
+            "NKBIP-04 directory: {}",
+            title.unwrap_or(&effective_d)
+        )],
+    ));
+
+    let builder = EventBuilder::new(Kind::Custom(KIND_DIRECTORY), content).tags(tags);
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
     )
     .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
-}
-/// Navigate into a directory
-pub fn navigate_into(directory_address: &str) {
-    let mut path = CURRENT_PATH.write();
-    path.push(directory_address.to_string());
-}
-/// Navigate up one level
-pub fn navigate_up() {
-    let mut path = CURRENT_PATH.write();
-    path.pop();
-}
-/// Navigate to root
-pub fn navigate_to_root() {
-    *CURRENT_PATH.write() = Vec::new();
-}
-/// Get current directory address
-pub fn get_current_directory() -> Option<String> {
-    CURRENT_PATH.read().last().cloned()
-}
-/// Get breadcrumb path
-pub fn get_breadcrumb() -> Vec<String> {
-    CURRENT_PATH.read().clone()
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn test_directory_entry_file() {
-        let entry = DirectoryEntry::File {
-            event_id: "abc123".to_string(),
-            relay_hint: None,
-        };
-        match entry {
-            DirectoryEntry::File { event_id, .. } => assert_eq!(event_id, "abc123"),
-            _ => panic!("Expected File entry"),
-        }
+    .map_err(|e| format!("Failed to publish directory: {e}"))?;
+
+    crate::stores::event_cache::ingest_event(&event);
+    let mut parsed = parse_directory(&event)?;
+    if !private_entries.is_empty() {
+        parsed.entries.extend(private_entries.iter().cloned());
     }
-    #[test]
-    fn test_directory_entry_subdirectory() {
-        let entry = DirectoryEntry::Subdirectory {
-            address: "30045:pubkey:subdir".to_string(),
-            relay_hint: Some("wss://relay.example.com".to_string()),
-        };
-        match entry {
-            DirectoryEntry::Subdirectory {
-                address,
-                relay_hint,
-            } => {
-                assert_eq!(address, "30045:pubkey:subdir");
-                assert_eq!(relay_hint, Some("wss://relay.example.com".to_string()));
+    cache_directory(parsed.clone());
+    if parsed.d_tag == DIR_BOOK_COLLECTION {
+        *BOOKSHELF_DIRECTORY.write() = Some(parsed.clone());
+    }
+    Ok(parsed)
+}
+
+/// Add or remove a Kind `30040` publication in the signed-in user's NKBIP-04
+/// `my-book-collection` bookshelf directory. Returns `Ok(true)` if added, `Ok(false)` if removed.
+pub async fn toggle_publication_in_bookshelf(
+    publication: &PublicationIndex,
+    private: bool,
+) -> StdResult<bool, String> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("Sign in to manage your bookshelf".to_string());
+    }
+
+    let current = match BOOKSHELF_DIRECTORY.peek().clone() {
+        Some(dir) => Some(dir),
+        None => fetch_user_bookshelf().await?,
+    };
+
+    let mut public_entries: Vec<DirectoryEntry> = Vec::new();
+    let mut private_entries: Vec<DirectoryEntry> = Vec::new();
+    let mut preserved_ciphertext: Option<String> = None;
+    let mut title = Some("My Bookshelf".to_string());
+
+    if let Some(dir) = current {
+        title = dir.title.clone().or(title);
+        for e in &dir.entries {
+            if e.is_private() {
+                private_entries.push(e.clone());
+            } else {
+                public_entries.push(e.clone());
             }
-            _ => panic!("Expected Subdirectory entry"),
+        }
+        if private_entries.is_empty() && dir.has_encrypted_content {
+            // Ciphertext could not be decrypted; preserve it verbatim if we only touch public entries.
+            preserved_ciphertext = dir.raw_encrypted_content.clone();
         }
     }
+
+    let already_in_public = public_entries
+        .iter()
+        .any(|e| e.target_id() == publication.a_tag);
+    let already_in_private = private_entries
+        .iter()
+        .any(|e| e.target_id() == publication.a_tag);
+
+    let added = if already_in_public || already_in_private {
+        public_entries.retain(|e| e.target_id() != publication.a_tag);
+        private_entries.retain(|e| e.target_id() != publication.a_tag);
+        false
+    } else {
+        if private && preserved_ciphertext.is_some() {
+            return Err(
+                "Cannot add private entry while existing private bookshelf entries could not be decrypted."
+                    .to_string(),
+            );
+        }
+        let entry = DirectoryEntry::Address {
+            coordinate: publication.a_tag.clone(),
+            relay_hint: publication.seen_on.first().cloned(),
+            label: Some(publication.title.clone()),
+            is_private: private,
+        };
+        if private {
+            private_entries.push(entry);
+        } else {
+            public_entries.push(entry);
+        }
+        true
+    };
+
+    publish_directory(
+        DIR_BOOK_COLLECTION,
+        title.as_deref(),
+        &public_entries,
+        &private_entries,
+        preserved_ciphertext.as_deref(),
+    )
+    .await?;
+
+    Ok(added)
+}
+
+/// Collect all publication coordinates referenced directly by `root` and any resolved nested shelves.
+pub fn collect_bookshelf_publication_coords(
+    root: &Directory,
+    all_dirs: &HashMap<String, Directory>,
+) -> Vec<String> {
+    let mut coords: Vec<String> = Vec::new();
+    let mut seen_coords: HashSet<String> = HashSet::new();
+    let mut visited_dirs: HashSet<String> = HashSet::new();
+    let mut stack: Vec<(String, usize)> = vec![(root.coordinate.clone(), 0)];
+
+    while let Some((dir_coord, depth)) = stack.pop() {
+        if depth > MAX_DIRECTORY_DEPTH || !visited_dirs.insert(dir_coord.clone()) {
+            continue;
+        }
+        let dir = if dir_coord == root.coordinate {
+            Some(root)
+        } else {
+            all_dirs.get(&dir_coord)
+        };
+        if let Some(d) = dir {
+            for entry in &d.entries {
+                if entry.is_publication() {
+                    let target = entry.target_id().to_string();
+                    if seen_coords.insert(target.clone()) {
+                        coords.push(target);
+                    }
+                } else if entry.is_subdirectory() {
+                    stack.push((entry.target_id().to_string(), depth + 1));
+                }
+            }
+        }
+    }
+    coords
 }

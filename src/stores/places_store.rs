@@ -3,17 +3,37 @@ use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use nostrblue_protocol::places::OsmId;
+use nostrblue_services_api::btcmap::{Catalog, Client, Details};
+use std::sync::{Arc, LazyLock, RwLock};
 pub static PLACES: GlobalSignal<Vec<Place>> = Signal::global(Vec::new);
-pub static BTCMAP_PLACES: GlobalSignal<HashMap<OsmId, BtcMapPlace>> = Signal::global(HashMap::new);
-pub static USER_LOCATION: GlobalSignal<Option<(f64, f64)>> = Signal::global(|| None);
+static BTCMAP_PLACES_CACHE: LazyLock<RwLock<HashMap<OsmId, BtcMapPlace>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+pub static BTCMAP_CATALOG: GlobalSignal<Arc<Catalog>> = Signal::global(|| Arc::new(Catalog::default()));
+pub static BTCMAP_CATALOG_KEY: GlobalSignal<String> = Signal::global(String::new);
+pub static BTCMAP_LAST_SYNC_SECS: GlobalSignal<u64> = Signal::global(|| 0);
 pub static VIEWPORT: GlobalSignal<Option<(f64, f64, f64)>> = Signal::global(|| None);
-pub static FETCHED_GEOHASHES: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
+static FETCHED_GEOHASHES_CACHE: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+pub fn btcmap_place_by_osm(osm: &OsmId) -> Option<BtcMapPlace> {
+    BTCMAP_PLACES_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(osm)
+        .cloned()
+}
 
 const MAX_CACHED_PLACES: usize = 2_000;
 const MAX_FETCHED_GEOHASHES: usize = 500;
+const BTCMAP_SYNC_TTL_SECS: u64 = 600;
 
 pub fn merge_place(mut place: Place) {
-    place.btcmap_match = matched(&place, &BTCMAP_PLACES.peek());
+    {
+        let idx = BTCMAP_PLACES_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        place.btcmap_match = matched(&place, &idx);
+    }
     let viewport = *VIEWPORT.peek();
     let mut places = PLACES.write();
 
@@ -67,15 +87,29 @@ pub fn trim_places_caches(max_places: usize) {
     {
         let mut places = PLACES.write();
         if places.len() > max_places {
-            FETCHED_GEOHASHES.write().clear();
+            FETCHED_GEOHASHES_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         trim_places_vec(&mut places, max_places, viewport);
     }
     if max_places == 0 {
-        BTCMAP_PLACES.write().clear();
-        FETCHED_GEOHASHES.write().clear();
+        BTCMAP_PLACES_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *BTCMAP_CATALOG.write() = Arc::new(Catalog::default());
+        BTCMAP_CATALOG_KEY.write().clear();
+        *BTCMAP_LAST_SYNC_SECS.write() = 0;
+        FETCHED_GEOHASHES_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     } else {
-        let mut geohashes = FETCHED_GEOHASHES.write();
+        let mut geohashes = FETCHED_GEOHASHES_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if geohashes.len() > MAX_FETCHED_GEOHASHES / 2 {
             geohashes.clear();
         }
@@ -94,11 +128,15 @@ pub fn cross_ref_places_with_btcmap<'a>(rows: impl Iterator<Item = &'a BtcMapPla
     for place in PLACES.write().iter_mut() {
         place.btcmap_match = matched(place, &index);
     }
-    *BTCMAP_PLACES.write() = index;
+    *BTCMAP_PLACES_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = index;
 }
 
 pub fn mark_geohash_fetched(prefix: &str) {
-    let mut geohashes = FETCHED_GEOHASHES.write();
+    let mut geohashes = FETCHED_GEOHASHES_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if geohashes.len() >= MAX_FETCHED_GEOHASHES && !geohashes.contains(prefix) {
         geohashes.clear();
     }
@@ -106,5 +144,119 @@ pub fn mark_geohash_fetched(prefix: &str) {
 }
 
 pub fn is_geohash_fetched(prefix: &str) -> bool {
-    FETCHED_GEOHASHES.peek().contains(prefix)
+    FETCHED_GEOHASHES_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(prefix)
+}
+
+use super::map_cache as cache;
+
+pub fn cached_merchant(id: u64) -> Option<BtcMapPlace> {
+    BTCMAP_CATALOG.peek().merchants.get(&id).cloned()
+}
+
+pub fn merge_merchant_details(details: &Details) {
+    merge_merchant_details_batch(std::slice::from_ref(details));
+}
+
+/// Merge a batch of hydrated BTCMap details into the shared catalog in a single pass.
+pub fn merge_merchant_details_batch(items: &[Details]) {
+    if items.is_empty() {
+        return;
+    }
+    let mut next = (*BTCMAP_CATALOG.peek()).as_ref().clone();
+    for details in items {
+        next.merge_details(details);
+    }
+    let arc = Arc::new(next);
+    cross_ref_places_with_btcmap(arc.merchants.values());
+    *BTCMAP_CATALOG.write() = arc;
+}
+
+/// Local data first, shared across mounted surfaces with a TTL to avoid
+/// redundant IndexedDB/SQLite reads and 30k-row re-clones on route changes.
+pub fn use_merchants(base: String) -> (Signal<Arc<Catalog>>, Signal<String>) {
+    let initial = {
+        let key_ok = Client::new(&base)
+            .ok()
+            .is_some_and(|c| format!("{}/places", c.base()) == *BTCMAP_CATALOG_KEY.peek());
+        if key_ok {
+            BTCMAP_CATALOG.peek().clone()
+        } else {
+            Arc::new(Catalog::default())
+        }
+    };
+    let mut catalog = use_signal(move || initial);
+    let mut status = use_signal(|| {
+        if catalog.peek().merchants.is_empty() {
+            "Loading merchants…".to_string()
+        } else {
+            String::new()
+        }
+    });
+
+    use_future(move || {
+        let base = base.clone();
+        async move {
+            let Ok(client) = Client::new(&base) else {
+                status.set("Check BTCMap URL in Settings".into());
+                return;
+            };
+            let key = format!("{}/places", client.base());
+            let now = crate::platform::timestamp::now_secs();
+            if *BTCMAP_CATALOG_KEY.peek() == key
+                && !BTCMAP_CATALOG.peek().merchants.is_empty()
+                && now.saturating_sub(*BTCMAP_LAST_SYNC_SECS.peek()) < BTCMAP_SYNC_TTL_SECS
+            {
+                let shared = BTCMAP_CATALOG.peek().clone();
+                catalog.set(shared);
+                status.set(String::new());
+                return;
+            }
+            let mut data = cache::read::<Catalog>(key.clone()).await;
+            if data.is_none()
+                && base.trim().is_empty()
+                && let Ok(snapshot) = client.snapshot().await
+            {
+                let snapshot = Arc::new(snapshot);
+                catalog.set(snapshot.clone());
+                *BTCMAP_CATALOG.write() = snapshot.clone();
+                *BTCMAP_CATALOG_KEY.write() = key.clone();
+                cross_ref_places_with_btcmap(snapshot.merchants.values());
+                let _ = cache::write(key.clone(), snapshot.clone()).await;
+                data = Some(Arc::unwrap_or_clone(snapshot));
+            } else if let Some(cached) = &data {
+                let arc = Arc::new(cached.clone());
+                catalog.set(arc.clone());
+                *BTCMAP_CATALOG.write() = arc.clone();
+                *BTCMAP_CATALOG_KEY.write() = key.clone();
+                cross_ref_places_with_btcmap(arc.merchants.values());
+            }
+            let mut data = data.unwrap_or_default();
+            if client.sync(&mut data).await.is_err() {
+                status.set(
+                    if data.merchants.is_empty() {
+                        "Bitcoin pins unavailable"
+                    } else {
+                        "Showing cached merchants"
+                    }
+                    .into(),
+                );
+                return;
+            }
+            let data = Arc::new(data);
+            catalog.set(data.clone());
+            *BTCMAP_CATALOG.write() = data.clone();
+            *BTCMAP_CATALOG_KEY.write() = key.clone();
+            *BTCMAP_LAST_SYNC_SECS.write() = crate::platform::timestamp::now_secs();
+            cross_ref_places_with_btcmap(data.merchants.values());
+            status.set(if cache::write(key, data).await.is_err() {
+                "Offline storage unavailable".into()
+            } else {
+                String::new()
+            });
+        }
+    });
+    (catalog, status)
 }

@@ -1,14 +1,19 @@
 use dioxus::prelude::*;
 use nostrblue_services_api::weather::types::MinutelyForecast;
 use nostrblue_services_api::weather::units::*;
-use crate::stores::weather_settings::WEATHER_SETTINGS;
-use crate::components::charts::SvgBarChart;
+
 use crate::components::charts::color_scales::HorizontalLine;
+use crate::components::charts::SvgBarChart;
+use crate::stores::weather_settings::{format_iso_clock, WEATHER_SETTINGS};
 
 #[component]
 pub fn PrecipitationNowcast(minutely: Vec<MinutelyForecast>) -> Element {
     if minutely.is_empty() {
-        return rsx! { div {} };
+        return rsx! {};
+    }
+    let has_precip = minutely.iter().any(|m| m.precipitation > 0.05);
+    if !has_precip {
+        return rsx! {};
     }
 
     let settings = WEATHER_SETTINGS.read();
@@ -18,51 +23,95 @@ pub fn PrecipitationNowcast(minutely: Vec<MinutelyForecast>) -> Element {
             PrecipitationUnit::Inch => mm_to_inches(mm),
         }
     };
+    let unit_label = match settings.precipitation_unit {
+        PrecipitationUnit::Mm => "mm/h",
+        PrecipitationUnit::Inch => "in/h",
+    };
 
-    let has_precip = minutely.iter().any(|m| m.precipitation > 0.0);
-    if !has_precip {
-        return rsx! {
-            div { class: "bg-card border border-border rounded-2xl p-4",
-                div { class: "flex items-center gap-2 mb-2",
-                    nostrblue_icons::DropletIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
-                    span { class: "font-semibold", "Precipitation" }
-                }
-                p { class: "text-sm text-muted-foreground", "No precipitation expected in the next 2 hours" }
+    let lead_copy = if let Some(first_wet) = minutely.iter().position(|m| m.precipitation > 0.05) {
+        if first_wet == 0 {
+            if let Some(dry_idx) = minutely.iter().position(|m| m.precipitation <= 0.05) {
+                format!("Precipitation easing in about {} min", dry_idx * 15)
+            } else {
+                "Precipitation continuing over the next 2 hours".to_string()
             }
-        };
-    }
+        } else {
+            let at = format_iso_clock(&minutely[first_wet].time, settings.time_format);
+            format!(
+                "Precipitation starting in ~{} min ({at})",
+                first_wet * 15
+            )
+        }
+    } else {
+        "Light precipitation expected shortly".to_string()
+    };
 
-    let data: Vec<f64> = minutely.iter().map(|m| to_display(m.precipitation * 4.0)).collect();
-    let labels: Vec<String> = minutely.iter().map(|m| {
-        m.time.split('T').nth(1).unwrap_or(&m.time).trim_end_matches(":00").to_string()
-    }).collect();
-    let y_max = data.iter().cloned().fold(0.0_f64, f64::max).max(to_display(2.0)).ceil();
+    let data: Vec<f64> = minutely
+        .iter()
+        .map(|m| to_display(m.precipitation * 4.0))
+        .collect();
+    let labels: Vec<String> = minutely
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i == 0 {
+                "Now".to_string()
+            } else {
+                format_iso_clock(&m.time, settings.time_format)
+            }
+        })
+        .collect();
+    let y_max = data
+        .iter()
+        .cloned()
+        .fold(0.0_f64, f64::max)
+        .max(to_display(3.0))
+        .ceil();
+    let chart_width = (minutely.len() as f64 * 64.0).max(320.0);
 
     rsx! {
-        div { class: "bg-card border border-border rounded-2xl p-4",
-            div { class: "flex items-center gap-2 mb-3",
-                nostrblue_icons::DropletIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
-                span { class: "font-semibold", "Precipitation" }
-                span { class: "text-xs text-muted-foreground ml-auto", "Next 2 hours" }
+        div { class: "bg-card border border-border rounded-2xl p-4 shadow-xs",
+            div { class: "flex items-center justify-between gap-2 mb-1",
+                div { class: "flex items-center gap-2",
+                    nostrblue_icons::DropletIcon { class: "w-4 h-4 text-sky-500".to_string() }
+                    span { class: "text-sm font-semibold text-foreground", "Next 2 Hours" }
+                }
+                span { class: "text-xs text-muted-foreground tabular-nums", "{unit_label}" }
             }
+            p { class: "text-sm text-muted-foreground mb-3", "{lead_copy}" }
             div { class: "overflow-x-auto scrollbar-hide",
-                div { class: "min-w-[{minutely.len() * 70}px]",
+                div { style: "min-width: {chart_width}px;",
                     SvgBarChart {
-                        data: data,
+                        data,
                         x_labels: labels,
-                        y_max: y_max,
-                        bar_color: "#4dabf7".to_string(),
+                        y_max,
+                        bar_color: "#38bdf8".to_string(),
                         threshold_lines: vec![
-                            HorizontalLine { value: to_display(0.5), label: "Light".to_string(), color: "#69db7c".to_string(), dashed: true },
-                            HorizontalLine { value: to_display(2.5), label: "Moderate".to_string(), color: "#ffd43b".to_string(), dashed: true },
-                            HorizontalLine { value: to_display(10.0), label: "Heavy".to_string(), color: "#ff6b6b".to_string(), dashed: true },
+                            HorizontalLine {
+                                value: to_display(0.5),
+                                label: "Light".to_string(),
+                                color: "#34d399".to_string(),
+                                dashed: true,
+                            },
+                            HorizontalLine {
+                                value: to_display(2.5),
+                                label: "Moderate".to_string(),
+                                color: "#fbbf24".to_string(),
+                                dashed: true,
+                            },
+                            HorizontalLine {
+                                value: to_display(10.0),
+                                label: "Heavy".to_string(),
+                                color: "#f87171".to_string(),
+                                dashed: true,
+                            },
                         ],
-                        width: minutely.len() as f64 * 70.0,
-                        height: 250.0,
-                        padding_left: 50.0,
-                        padding_right: 45.0,
+                        width: chart_width,
+                        height: 170.0,
+                        padding_left: 42.0,
+                        padding_right: 28.0,
                         padding_top: 10.0,
-                        padding_bottom: 22.0,
+                        padding_bottom: 24.0,
                     }
                 }
             }

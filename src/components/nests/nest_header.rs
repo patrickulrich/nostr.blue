@@ -1,10 +1,12 @@
-use crate::components::icons::{ExternalLinkIcon, ShareIcon, UsersIcon};
-use crate::platform::clipboard::copy_to_clipboard;
+use crate::components::icons::{UsersIcon, WavesIcon};
+use crate::components::wot::WotAuthorCue;
+use crate::components::{ResilientImage, UserAvatar};
 use crate::routes::Route;
+use crate::stores::nest_room_store;
 use crate::stores::profiles;
+use crate::utils::format::format_npub_short;
 use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::nips::nip53::{MeetingSpace, RoomStatus};
-use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 
 #[derive(Props, Clone, PartialEq)]
@@ -18,41 +20,24 @@ pub struct NestHeaderProps {
 
 #[component]
 pub fn NestHeader(props: NestHeaderProps) -> Element {
-    // Phase 3.5: Title-tap toggles summary between clamped (2 lines) and
-    // fully expanded.
     let mut summary_expanded = use_signal(|| false);
-    let host_pubkey = props
-        .space
-        .providers
-        .first()
-        .map(|p| p.pubkey.clone())
-        .unwrap_or_default();
-    let pk_for_name = host_pubkey.clone();
-    let pk_for_profile = host_pubkey.clone();
-    let pk_for_fetch = host_pubkey.clone();
-    let host_metadata = use_memo(move || profiles::get_profile(&pk_for_fetch));
-    let host_name = use_memo(move || {
-        if let Some(ref meta) = *host_metadata.read() {
-            meta.display_name
-                .clone()
-                .or_else(|| meta.name.clone())
-                .unwrap_or_else(|| truncate_pubkey(&pk_for_name))
-        } else {
-            truncate_pubkey(&pk_for_name)
-        }
-    });
-    let host_avatar = use_memo(move || {
-        host_metadata
-            .read()
-            .as_ref()
-            .and_then(|m| m.picture.clone())
-    });
+    let host_pubkey = props.space.pubkey.clone();
+    let host_meta = profiles::get_profile_tracked(&host_pubkey);
+    if host_meta.is_none() {
+        profiles::queue_profile_request(host_pubkey.clone());
+    }
+    let host_name = host_meta
+        .as_ref()
+        .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format_npub_short(&host_pubkey));
+    let host_avatar = host_meta.and_then(|m| m.picture);
 
     let status_badge_class = match props.space.status {
-        RoomStatus::Open => "bg-red-500/20 text-red-500",
-        RoomStatus::Private => "bg-blue-500/20 text-blue-500",
-        RoomStatus::Planned => "bg-amber-500/20 text-amber-500",
-        RoomStatus::Closed => "bg-muted text-muted-foreground",
+        RoomStatus::Open => "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30",
+        RoomStatus::Private => "bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30",
+        RoomStatus::Planned => "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30",
+        RoomStatus::Closed => "bg-muted text-muted-foreground border-border",
     };
     let status_label = match props.space.status {
         RoomStatus::Open => "LIVE",
@@ -62,120 +47,104 @@ pub fn NestHeader(props: NestHeaderProps) -> Element {
     };
 
     rsx! {
-        div { class: "relative",
+        div { class: "rounded-2xl overflow-hidden border border-border/60 bg-card shadow-xs",
             if let Some(ref image) = props.space.image {
-                div { class: "aspect-[3/1] w-full overflow-hidden",
-                    img {
-                        src: "{image}",
-                        class: "w-full h-full object-cover",
-                        loading: "lazy",
+                div { class: "relative aspect-[4/1] max-h-40 w-full overflow-hidden bg-muted",
+                    ResilientImage {
+                        url: image.clone(),
+                        alt: props.space.room_name.clone(),
+                        class: "w-full h-full object-cover".to_string(),
+                        container_class: "w-full h-full".to_string(),
+                        author_pubkey: Some(host_pubkey.clone()),
+                        reserve_aspect: false,
                     }
-                    div { class: "absolute inset-0 bg-gradient-to-t from-background via-background/60 to-transparent" }
+                    div { class: "absolute inset-0 bg-gradient-to-t from-card via-card/30 to-transparent pointer-events-none" }
                 }
-            } else {
-                div { class: "aspect-[3/1] w-full bg-gradient-to-br from-blue-600/30 to-purple-600/30" }
-                div { class: "absolute inset-0 bg-gradient-to-t from-background via-background/60 to-transparent" }
             }
-            div { class: "absolute bottom-0 left-0 right-0 p-4",
-                div { class: "flex items-center gap-2 mb-2 flex-wrap",
-                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold {status_badge_class}",
+            div { class: "p-4 space-y-2.5",
+                div { class: "flex items-center gap-2 flex-wrap",
+                    span { class: "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border {status_badge_class}",
                         if props.space.status == RoomStatus::Open {
-                            span { class: "w-2 h-2 rounded-full bg-red-500 animate-pulse" }
+                            span { class: "w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" }
+                        } else {
+                            WavesIcon { class: "w-3 h-3".to_string() }
                         }
                         "{status_label}"
                     }
                     if props.listener_count > 0 {
-                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs bg-muted text-muted-foreground",
+                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs bg-muted/80 text-muted-foreground",
                             UsersIcon { class: "w-3.5 h-3.5".to_string() }
-                            "{props.listener_count}"
+                            "{props.listener_count} in room"
                         }
                     }
-                    if let Some(ref _recording_url) = props.space.recording {
-                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs bg-orange-500/20 text-orange-500",
-                            span { class: "w-2 h-2 rounded-full bg-orange-500" }
+                    if props.space.recording.is_some() {
+                        span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-600 dark:text-amber-400",
+                            span { class: "w-1.5 h-1.5 rounded-full bg-amber-500" }
                             "REC"
                         }
                     }
                 }
+
                 h1 {
-                    class: "text-2xl font-bold cursor-pointer select-none",
-                    title: if props.space.summary.is_some() { "Tap to {if *summary_expanded.read() { \"collapse\" } else { \"expand\" }} description" } else { "" },
+                    class: "text-xl sm:text-2xl font-bold text-foreground leading-tight cursor-pointer select-none",
+                    title: if props.space.summary.is_some() {
+                        if *summary_expanded.read() {
+                            "Tap to collapse description"
+                        } else {
+                            "Tap to expand description"
+                        }
+                    } else {
+                        ""
+                    },
                     onclick: move |_| {
                         if props.space.summary.is_some() {
-                            let current = *summary_expanded.read();
-                            summary_expanded.set(!current);
+                            let cur = *summary_expanded.peek();
+                            summary_expanded.set(!cur);
                         }
                     },
                     "{props.space.room_name}"
                 }
-                Link {
-                    to: Route::AddressViewer { address: profile_route_id(&pk_for_profile) },
-                    class: "flex items-center gap-2 mt-2 hover:opacity-80 transition",
-                    if let Some(ref avatar_url) = *host_avatar.read() {
-                        img {
-                            src: "{avatar_url}",
-                            class: "w-8 h-8 rounded-full object-cover",
-                            loading: "lazy",
+
+                div { class: "flex items-center justify-between gap-2 flex-wrap",
+                    Link {
+                        to: Route::AddressViewer { address: profile_route_id(&host_pubkey) },
+                        onclick: move |_| nest_room_store::set_minimized(true),
+                        class: "inline-flex items-center gap-2 hover:opacity-80 transition min-w-0",
+                        UserAvatar {
+                            picture: host_avatar,
+                            name: host_name.clone(),
+                            class: "w-6 h-6 rounded-full shrink-0".to_string(),
+                            author_pubkey: Some(host_pubkey.clone()),
                         }
-                    } else {
-                        div { class: "w-8 h-8 rounded-full bg-blue-600 flex items-center justify-center text-white text-xs font-bold" }
+                        span { class: "text-xs font-medium text-foreground truncate", "Hosted by {host_name}" }
+                        WotAuthorCue { author_pubkey: host_pubkey.clone() }
                     }
-                    span { class: "text-sm font-medium",
-                        "{host_name.read()}"
-                    }
-                }
-                if let Some(ref summary) = props.space.summary {
-                    p {
-                        class: if *summary_expanded.read() {
-                            "text-sm text-muted-foreground mt-2"
-                        } else {
-                            "text-sm text-muted-foreground mt-2 line-clamp-2"
-                        },
-                        "{summary}"
-                    }
-                }
-                if props.space.status == RoomStatus::Closed {
-                    if let Some(ref recording_url) = props.space.recording {
-                        if let Some(href) = crate::utils::validation::safe_external_href(recording_url) {
-                            a {
-                                href: "{href}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "inline-flex items-center gap-1.5 mt-3 px-3 py-1.5 bg-muted hover:bg-accent rounded-lg text-sm transition",
-                                ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
-                                "Watch Recording"
+
+                    if !props.space.hashtags.is_empty() {
+                        div { class: "flex flex-wrap gap-1",
+                            for tag in props.space.hashtags.iter().take(5) {
+                                span {
+                                    key: "hdr-tag-{tag}",
+                                    class: "px-2 py-0.5 rounded-full bg-muted/70 text-muted-foreground text-[11px]",
+                                    "#{tag}"
+                                }
                             }
                         }
                     }
                 }
-                // Phase 3.6: Share button — available to everyone. Copies
-                // the room's nostr:naddr URI to the clipboard.
-                {
-                    let naddr_for_share = format!("nostr:{}", props.space.naddr);
-                    let room_name_for_share = props.space.room_name.clone();
-                    rsx! {
-                        button {
-                            class: "inline-flex items-center gap-1.5 mt-3 ml-2 px-3 py-1.5 bg-muted hover:bg-accent rounded-lg text-sm transition",
-                            onclick: move |_| {
-                                let uri = naddr_for_share.clone();
-                                let name = room_name_for_share.clone();
-                                spawn(async move {
-                                    let text = if name.is_empty() { uri } else { format!("{name} — {uri}") };
-                                    if let Err(e) = copy_to_clipboard(&text).await {
-                                        log::warn!("Failed to copy room link: {e}");
-                                    }
-                                });
-                            },
-                            ShareIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Share"
-                        }
-                    }
-                }
-                if props.is_host && props.space.status != RoomStatus::Closed {
-                    Link {
-                        to: Route::NestCreate { naddr: Some(props.space.naddr.clone()) },
-                        class: "inline-flex items-center gap-1.5 mt-3 ml-2 px-3 py-1.5 bg-muted hover:bg-accent rounded-lg text-sm transition",
-                        "Edit Room"
+
+                if let Some(ref summary) = props.space.summary {
+                    p {
+                        class: if *summary_expanded.read() {
+                            "text-sm text-muted-foreground whitespace-pre-wrap"
+                        } else {
+                            "text-sm text-muted-foreground line-clamp-2 cursor-pointer"
+                        },
+                        onclick: move |_| {
+                            let cur = *summary_expanded.peek();
+                            summary_expanded.set(!cur);
+                        },
+                        "{summary}"
                     }
                 }
             }

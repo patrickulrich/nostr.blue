@@ -2,7 +2,7 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-pub use nostrblue_nests_audio::ConnectionState;
+pub use nostrblue_nests_audio::{AudioCapabilities, AudioDeviceInfo, ConnectionState};
 
 #[cfg(feature = "native_audio")]
 use nostrblue_nests_audio::native;
@@ -409,7 +409,7 @@ pub async fn js_poll_announced_participants(publisher_id: &str) -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     let result = document::eval(&format!(
-        "return JSON.stringify(window.nestAudioManager.pollAnnouncedParticipants({pid}));"
+        "return JSON.stringify(window.nestAudioManager && window.nestAudioManager.pollAnnouncedParticipants ? window.nestAudioManager.pollAnnouncedParticipants({pid}) : []);"
     ))
     .await;
     match result {
@@ -422,12 +422,14 @@ pub async fn js_poll_announced_participants(publisher_id: &str) -> Vec<String> {
 }
 
 #[cfg(feature = "native_audio")]
-pub async fn js_poll_announced_participants(_publisher_id: &str) -> Vec<String> {
-    Vec::new()
+pub async fn js_poll_announced_participants(publisher_id: &str) -> Vec<String> {
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.poll_announced_participants())
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3.2: Per-speaker volume (local hush).
+// Phase 3.2: Per-speaker volume (local hush), master volume, deafen, devices.
 // ---------------------------------------------------------------------------
 
 #[cfg(not(feature = "native_audio"))]
@@ -438,8 +440,11 @@ pub async fn js_set_volume(
 ) -> Result<(), String> {
     let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
     let ppk = serde_json::to_string(participant_pubkey).map_err(|e| e.to_string())?;
+    let vol = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
     eval_nest_js(
-        &format!("return window.nestAudioManager.setVolume({pid}, {ppk}, {volume});"),
+        &format!(
+            "return window.nestAudioManager && window.nestAudioManager.setVolume ? window.nestAudioManager.setVolume({pid}, {ppk}, {vol}) : {{ type: 'error', error: 'Audio manager not loaded' }};"
+        ),
         "Unknown setVolume error",
     )
     .await
@@ -457,6 +462,193 @@ pub async fn js_set_volume(
     Ok(())
 }
 
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_set_master_volume(publisher_id: &str, volume: f32) -> Result<(), String> {
+    let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
+    let vol = if volume.is_finite() { volume.clamp(0.0, 1.5) } else { 1.0 };
+    eval_nest_js(
+        &format!(
+            "return window.nestAudioManager && window.nestAudioManager.setMasterVolume ? window.nestAudioManager.setMasterVolume({pid}, {vol}) : {{ type: 'success' }};"
+        ),
+        "Unknown setMasterVolume error",
+    )
+    .await
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_set_master_volume(publisher_id: &str, volume: f32) -> Result<(), String> {
+    if let Some(bridge) = native::bridge_or_none(publisher_id) {
+        bridge.set_master_volume(volume);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_set_deafened(publisher_id: &str, deafened: bool) -> Result<(), String> {
+    let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
+    let flag = if deafened { "true" } else { "false" };
+    eval_nest_js(
+        &format!(
+            "return window.nestAudioManager && window.nestAudioManager.setDeafened ? window.nestAudioManager.setDeafened({pid}, {flag}) : {{ type: 'success' }};"
+        ),
+        "Unknown setDeafened error",
+    )
+    .await
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_set_deafened(publisher_id: &str, deafened: bool) -> Result<(), String> {
+    if let Some(bridge) = native::bridge_or_none(publisher_id) {
+        bridge.set_deafened(deafened);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "native_audio"))]
+#[derive(Deserialize)]
+struct JsAudioDevice {
+    #[serde(rename = "deviceId", alias = "device_id")]
+    device_id: String,
+    label: String,
+}
+
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_list_input_devices() -> Vec<AudioDeviceInfo> {
+    if ensure_nest_audio_js().await.is_err() {
+        return Vec::new();
+    }
+    let result = document::eval(
+        "return (async () => { if (!window.nestAudioManager || !window.nestAudioManager.listAudioInputDevices) return '[]'; const list = await window.nestAudioManager.listAudioInputDevices(); return JSON.stringify(list || []); })();",
+    )
+    .await;
+    match result {
+        Ok(val) => val
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Vec<JsAudioDevice>>(s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| AudioDeviceInfo {
+                device_id: d.device_id,
+                label: d.label,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_list_input_devices() -> Vec<AudioDeviceInfo> {
+    native::list_input_devices()
+}
+
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_set_input_device(
+    publisher_id: &str,
+    device_id: Option<&str>,
+) -> Result<(), String> {
+    let pid = serde_json::to_string(publisher_id).map_err(|e| e.to_string())?;
+    let dev = serde_json::to_string(&device_id).map_err(|e| e.to_string())?;
+    eval_nest_js(
+        &format!(
+            "return window.nestAudioManager && window.nestAudioManager.setInputDevice ? window.nestAudioManager.setInputDevice({pid}, {dev}) : {{ type: 'success' }};"
+        ),
+        "Unknown setInputDevice error",
+    )
+    .await
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_set_input_device(
+    publisher_id: &str,
+    device_id: Option<&str>,
+) -> Result<(), String> {
+    if let Some(bridge) = native::bridge_or_none(publisher_id) {
+        bridge.set_input_device(device_id).await?;
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_get_last_frame_ms(publisher_id: &str, participant_pubkey: &str) -> f64 {
+    let (Ok(pid), Ok(ppk)) = (
+        serde_json::to_string(publisher_id),
+        serde_json::to_string(participant_pubkey),
+    ) else {
+        return 0.0;
+    };
+    let result = document::eval(&format!(
+        "return window.nestAudioManager && window.nestAudioManager.getLastFrameMs ? window.nestAudioManager.getLastFrameMs({pid}, {ppk}) : 0;"
+    ))
+    .await;
+    match result {
+        Ok(val) => val.as_f64().unwrap_or(0.0),
+        Err(_) => 0.0,
+    }
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_get_last_frame_ms(publisher_id: &str, participant_pubkey: &str) -> f64 {
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.get_last_frame_ms(participant_pubkey))
+        .unwrap_or(0.0)
+}
+
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_get_all_last_frame_ms(publisher_id: &str) -> std::collections::HashMap<String, f64> {
+    let pid = match serde_json::to_string(publisher_id) {
+        Ok(p) => p,
+        Err(_) => return std::collections::HashMap::new(),
+    };
+    let result = document::eval(&format!(
+        "return JSON.stringify(window.nestAudioManager && window.nestAudioManager.getAllLastFrameMs ? window.nestAudioManager.getAllLastFrameMs({pid}) : {{}});"
+    ))
+    .await;
+    match result {
+        Ok(val) => val
+            .as_str()
+            .and_then(|s| serde_json::from_str::<std::collections::HashMap<String, f64>>(s).ok())
+            .unwrap_or_default(),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_get_all_last_frame_ms(publisher_id: &str) -> std::collections::HashMap<String, f64> {
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.get_all_last_frame_ms())
+        .unwrap_or_default()
+}
+
+#[cfg(not(feature = "native_audio"))]
+pub async fn js_check_audio_capabilities() -> AudioCapabilities {
+    let result = document::eval(
+        "return JSON.stringify({ can_listen: typeof window.AudioDecoder === 'function', can_speak: typeof window.AudioEncoder === 'function' && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) });",
+    )
+    .await;
+    match result {
+        Ok(val) => {
+            #[derive(Deserialize)]
+            struct JsCaps {
+                can_listen: bool,
+                can_speak: bool,
+            }
+            val.as_str()
+                .and_then(|s| serde_json::from_str::<JsCaps>(s).ok())
+                .map(|c| AudioCapabilities {
+                    can_listen: c.can_listen,
+                    can_speak: c.can_speak,
+                })
+                .unwrap_or_default()
+        }
+        Err(_) => AudioCapabilities::default(),
+    }
+}
+
+#[cfg(feature = "native_audio")]
+pub async fn js_check_audio_capabilities() -> AudioCapabilities {
+    AudioCapabilities::default()
+}
+
 // ---------------------------------------------------------------------------
 // Phase 3.7: Remote speaking detection (batch per-participant levels).
 // ---------------------------------------------------------------------------
@@ -470,7 +662,7 @@ pub async fn js_get_all_participant_levels(
         Err(_) => return std::collections::HashMap::new(),
     };
     let result = document::eval(&format!(
-        "return JSON.stringify(window.nestAudioManager.getAllParticipantLevels({pid}));"
+        "return JSON.stringify(window.nestAudioManager && window.nestAudioManager.getAllParticipantLevels ? window.nestAudioManager.getAllParticipantLevels({pid}) : {{}});"
     ))
     .await;
     match result {

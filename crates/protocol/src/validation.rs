@@ -1,5 +1,5 @@
 //! Validation utilities for common validation patterns across the codebase.
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use url::Url;
 /// Check if a string is a valid HTTP or HTTPS URL.
@@ -367,7 +367,7 @@ fn is_public_ipv6(addr: &std::net::Ipv6Addr) -> bool {
     !((s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00)
 }
 
-static CSS_DIMENSION_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static CSS_DIMENSION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^-?[0-9]*\.?[0-9]+(px|%|vh|vw|em|rem|pt|vmin|vmax)?$")
         .expect("Failed to compile CSS dimension regex")
 });

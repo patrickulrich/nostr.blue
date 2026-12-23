@@ -1,5 +1,6 @@
 // nostr.blue Service Worker
-const CACHE_NAME = 'nostr-blue-v4';
+const CACHE_NAME = 'nostr-blue-v5';
+const NSITE_CACHE_NAME = 'nostr-blue-nsite-v1';
 const DEFAULT_NOTIFICATION_PATH = '/notifications';
 const MAX_CACHED_NAV_ENTRIES = 20;
 const ROOT_NETWORK_FIRST = new Set([
@@ -11,6 +12,8 @@ const ROOT_NETWORK_FIRST = new Set([
   '/voice-recorder.js',
   '/spa-redirect.js',
   '/sw-register.js',
+  '/nsite-shim.js',
+  '/nsite-host-bridge.js',
   '/tailwind.css',
 ]);
 
@@ -100,7 +103,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME)
+          .filter((k) => k !== CACHE_NAME && k !== NSITE_CACHE_NAME)
           .map((k) => {
             console.log('[SW] Removing old cache:', k);
             return caches.delete(k);
@@ -139,11 +142,62 @@ self.addEventListener('fetch', (event) => {
   // Skip cross-origin requests (relay connections, APIs, etc.)
   if (!isSameOriginUrl(event.request.url)) return;
 
+  // Serve verified NIP-5A / NIP-5D nsite files from dedicated CacheStorage.
+  const pathname = new URL(event.request.url).pathname;
+  if (pathname.startsWith('/__nsite__/')) {
+    event.respondWith(
+      (async () => {
+        if (pathname.endsWith('/__nb_shim__.js')) {
+          const shimResp = await fetch('/nsite-shim.js').catch(() => caches.match('/nsite-shim.js'));
+          if (shimResp && shimResp.ok) {
+            return new Response(await shimResp.text(), {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cache-Control': 'no-store',
+              },
+            });
+          }
+        }
+        const nsiteCache = await caches.open(NSITE_CACHE_NAME);
+        const exact = await nsiteCache.match(pathname);
+        if (exact) return exact;
+        // SPA / directory index fallback within the same site_key prefix
+        const match = pathname.match(/^\/__nsite__\/(s-[a-f0-9]{32})(\/.*)?$/);
+        if (match) {
+          const sitePrefix = '/__nsite__/' + match[1];
+          const subPath = match[2] || '/';
+          const trimmed = subPath.replace(/\/+$/, '');
+          if (trimmed) {
+            const dirIndex = await nsiteCache.match(sitePrefix + trimmed + '/index.html');
+            if (dirIndex) return dirIndex;
+          }
+          const lastSeg = trimmed.split('/').pop() || '';
+          if (!lastSeg.includes('.')) {
+            const rootIndex = await nsiteCache.match(sitePrefix + '/index.html');
+            if (rootIndex) return rootIndex;
+          }
+          const notFound = await nsiteCache.match(sitePrefix + '/404.html');
+          if (notFound) {
+            return new Response(await notFound.arrayBuffer(), {
+              status: 404,
+              headers: notFound.headers,
+            });
+          }
+        }
+        return new Response('Nsite asset not cached yet', {
+          status: 404,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      })()
+    );
+    return;
+  }
+
   // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, or root JS
   // workers and compiled stylesheets), use network-first with cache fallback so
   // deploys never pair fresh WASM with stale workers/bundles (and local dev is
   // never poisoned across rebuilds).
-  const pathname = new URL(event.request.url).pathname;
   const isBuildArtifact =
     ROOT_NETWORK_FIRST.has(pathname) ||
     ((pathname.startsWith('/assets/') ||

@@ -19,8 +19,6 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -276,15 +274,15 @@ class MainActivity : WryActivity() {
     }
 
     // Google Drive OAuth consent resolution launcher - registered before STARTED
+    // Used by the `playstore` flavor CloudAuthBridge; harmless no-op on `mobile`.
     private val driveAuthLauncher: ActivityResultLauncher<IntentSenderRequest> =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-            val deferred = synchronized(lock) {
-                val current = pendingDriveAuthDeferred
-                pendingDriveAuthDeferred = null
-                current
-            }
-            deferred?.complete(result)
+            CloudAuthBridge.onAuthIntentResult(result)
         }
+
+    internal fun launchDriveConsentIntent(request: IntentSenderRequest) {
+        driveAuthLauncher.launch(request)
+    }
 
     // Note: `instance` can be briefly null during Activity recreation (e.g., config
     // changes). Callers like launchGetPublicKey() return "no_instance" so Rust callers
@@ -355,9 +353,8 @@ class MainActivity : WryActivity() {
             if (instance === this) {
                 instance = null
             }
-            pendingDriveAuthDeferred?.cancel()
-            pendingDriveAuthDeferred = null
         }
+        CloudAuthBridge.onDestroy()
         try {
             unregisterReceiver(pipReceiver)
         } catch (_: Exception) {}
@@ -447,10 +444,13 @@ class MainActivity : WryActivity() {
                 }
                 ACTION_PIP_LEAVE -> {
                     val activity = synchronized(lock) { instance }
-                    activity?.let {
-                        it.setNestActive(false)
-                        it.finish()
+                    activity?.setNestActive(false)
+                    try {
+                        context.stopService(Intent(context, NestForegroundService::class.java))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to stop NestForegroundService on leave", e)
                     }
+                    notifyPipLeaveRequested()
                 }
             }
         }
@@ -527,6 +527,9 @@ class MainActivity : WryActivity() {
 
         @JvmStatic
         external fun notifyPipMuteToggled()
+
+        @JvmStatic
+        external fun notifyPipLeaveRequested()
 
         @JvmStatic
         external fun notifyNetworkStateChanged(online: Boolean, networkHandle: Long, metered: Boolean)
@@ -622,24 +625,24 @@ class MainActivity : WryActivity() {
         private val NIP55_EVENT_KINDS = intArrayOf(
             0, 1, 3, 5, 6, 7, 8, 13, 14, 16, 17, 20,
             30, 31, 32, 33, 52, 62, 818,
-            1063, 1068, 1111, 1301, 1311,
+            1063, 1068, 1111, 1222, 1244, 1301, 1311,
             1617, 1618, 1619, 1620, 1621, 1622,
             1984, 1985, 1987,
-            4550, 4551, 4552, 4553, 4554,
+            4312, 4550, 4551, 4552, 4553, 4554,
             5300, 6969, 7001,
             7374, 7375, 7376, 9321,
             9734, 9802, 9805, 9806, 9807,
-            10000, 10001, 10002, 10003, 10004, 10006, 10007, 10012, 10013, 10019,
-            10030, 10050, 10063, 10073, 10086, 10087, 10088, 10089, 10312,
+            10000, 10001, 10002, 10003, 10004, 10006, 10007, 10008, 10012, 10013, 10019,
+            10030, 10050, 10063, 10073, 10086, 10087, 10088, 10089, 10112, 10312,
             22242, 24242, 27235,
-            30000, 30001, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
+            30000, 30001, 30003, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
             30042, 30044, 30045, 30054, 30067, 30078,
             30311, 30312, 30313,
             30402, 30405,
             30817, 30818, 30819,
             31234, 31237, 31555,
             31922, 31923, 31924, 31925, 31926, 31927,
-            33169, 34139, 34550, 34551, 36787, 38383, 39067
+            33169, 34139, 34550, 34551, 34552, 34553, 34554, 36787, 38383, 39067, 39701
         )
 
         private val NIP55_PERMISSIONS: String by lazy {
@@ -2042,6 +2045,16 @@ class MainActivity : WryActivity() {
         }
 
         @JvmStatic
+        fun setNativeSkipSilence(context: Context, enabled: Boolean): String {
+            return NativeAudioBridge.setSkipSilence(context, enabled)
+        }
+
+        @JvmStatic
+        fun setNativeVoiceBoost(context: Context, enabled: Boolean): String {
+            return NativeAudioBridge.setVoiceBoost(context, enabled)
+        }
+
+        @JvmStatic
         fun setNativeVolume(context: Context, volume: Float): String {
             return NativeAudioBridge.setVolume(context, volume)
         }
@@ -2063,24 +2076,12 @@ class MainActivity : WryActivity() {
 
         @JvmStatic
         fun saveBrowseCache(context: Context, key: String, json: String): String {
-            return try {
-                BrowseCache.save(context, key, json)
-                "ok"
-            } catch (e: Exception) {
-                Log.e(TAG, "saveBrowseCache failed", e)
-                "error:${e.message}"
-            }
+            return AutoMediaBridge.saveBrowseCache(context, key, json)
         }
 
         @JvmStatic
         fun saveBrowsePosition(context: Context, mediaId: String, positionMs: Long): String {
-            return try {
-                BrowseCache.savePosition(context, mediaId, positionMs)
-                "ok"
-            } catch (e: Exception) {
-                Log.e(TAG, "saveBrowsePosition failed", e)
-                "error:${e.message}"
-            }
+            return AutoMediaBridge.saveBrowsePosition(context, mediaId, positionMs)
         }
 
         @JvmStatic
@@ -2123,9 +2124,6 @@ class MainActivity : WryActivity() {
         private const val GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
         private const val NEST_CHANNEL_ID = "nostr_blue_nests"
         private const val NEST_NOTIFICATION_ID = 4102
-
-        @Volatile
-        private var pendingDriveAuthDeferred: CompletableDeferred<ActivityResult>? = null
 
         @Volatile
         private var driveHttpClient: okhttp3.OkHttpClient = buildDriveHttpClientForSpec(null)
@@ -2314,7 +2312,7 @@ class MainActivity : WryActivity() {
         fun setOkHttpProxy(spec: String?) {
             val client = buildDriveHttpClientForSpec(spec)
             driveHttpClient = client
-            WavlakeClient.setClient(client)
+            AutoMediaBridge.setHttpClient(client)
         }
 
         private fun jsonError(msg: String?): String =
@@ -2328,136 +2326,21 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun signInWithGoogle(context: Context): String {
             return try {
+                val activity = synchronized(lock) { instance }
+                    ?: return jsonError("No active MainActivity")
                 kotlinx.coroutines.runBlocking {
-                    signInWithGoogleInternal(context)
+                    CloudAuthBridge.signInWithGoogle(
+                        activity = activity,
+                        context = context,
+                        httpClient = driveHttpClient,
+                        webClientId = GOOGLE_WEB_CLIENT_ID,
+                        driveAppDataScope = DRIVE_APPDATA_SCOPE,
+                        tokenInfoUrl = GOOGLE_TOKENINFO_URL,
+                    )
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "signInWithGoogle failed", e)
                 jsonError(e.message)
-            }
-        }
-
-        private suspend fun signInWithGoogleInternal(context: Context): String {
-            return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                try {
-                    // Step 1: Get Google ID token via CredentialManager
-                    val credentialManager = androidx.credentials.CredentialManager.create(context)
-
-                    val activity = instance
-                        ?: return@withContext jsonError("No active MainActivity")
-
-                    val googleIdOption = com.google.android.libraries.identity.googleid.GetGoogleIdOption.Builder()
-                        .setServerClientId(GOOGLE_WEB_CLIENT_ID)
-                        .setFilterByAuthorizedAccounts(false)
-                        .setAutoSelectEnabled(false)
-                        .build()
-
-                    val response = try {
-                        val request = androidx.credentials.GetCredentialRequest.Builder()
-                            .addCredentialOption(googleIdOption)
-                            .build()
-                        credentialManager.getCredential(activity, request)
-                    } catch (e: androidx.credentials.exceptions.NoCredentialException) {
-                        val signInOption = com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption.Builder(GOOGLE_WEB_CLIENT_ID)
-                            .build()
-                        val fallbackRequest = androidx.credentials.GetCredentialRequest.Builder()
-                            .addCredentialOption(signInOption)
-                            .build()
-                        credentialManager.getCredential(activity, fallbackRequest)
-                    }
-                    val credential = response.credential
-                    if (credential !is androidx.credentials.CustomCredential ||
-                        credential.type != com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-                    ) {
-                        return@withContext jsonError("Unexpected credential type")
-                    }
-
-                    val parsed = com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
-                        .createFrom(credential.data)
-                    val idToken = parsed.idToken
-
-                    // Verify ID token signature, audience, and subject via POST so the token
-                    // never appears in URLs, proxy logs, or server access logs.
-                    val verifyReq = okhttp3.Request.Builder()
-                        .url(GOOGLE_TOKENINFO_URL)
-                        .post(okhttp3.FormBody.Builder().add("id_token", idToken).build())
-                        .build()
-                    val (sub, verifiedEmail) = driveHttpClient.newCall(verifyReq).execute().use { verifyResp ->
-                        if (!verifyResp.isSuccessful) {
-                            return@withContext jsonError("Google ID token verification failed: ${verifyResp.code}")
-                        }
-                        val infoBody = verifyResp.body?.string()
-                            ?: return@withContext jsonError("Empty tokeninfo response")
-                        val infoJson = org.json.JSONObject(infoBody)
-                        val aud = infoJson.optString("aud", "")
-                        if (aud != GOOGLE_WEB_CLIENT_ID) {
-                            return@withContext jsonError("Google ID token audience mismatch")
-                        }
-                        val verifiedSub = infoJson.optString("sub", "")
-                        if (verifiedSub.isBlank()) {
-                            return@withContext jsonError("Google ID token missing subject")
-                        }
-                        val email = infoJson.optString("email", "").ifBlank { parsed.id }
-                        verifiedSub to email
-                    }
-
-                    // Step 2: Get Drive access token via AuthorizationClient bound to the signed-in account
-                    val authClient = com.google.android.gms.auth.api.identity.Identity
-                        .getAuthorizationClient(activity)
-                    val authRequestBuilder = com.google.android.gms.auth.api.identity.AuthorizationRequest.Builder()
-                        .setRequestedScopes(listOf(com.google.android.gms.common.api.Scope(DRIVE_APPDATA_SCOPE)))
-                    if (verifiedEmail.isNotBlank()) {
-                        authRequestBuilder.setAccount(android.accounts.Account(verifiedEmail, "com.google"))
-                    }
-                    val authRequest = authRequestBuilder.build()
-
-                    val authResult = com.google.android.gms.tasks.Tasks.await(authClient.authorize(authRequest))
-                    val accessToken = if (authResult.hasResolution()) {
-                        val intentSender = authResult.pendingIntent?.intentSender
-                            ?: return@withContext jsonError("Google Drive consent required but no resolution intent provided")
-                        val deferred = CompletableDeferred<ActivityResult>()
-                        synchronized(lock) {
-                            if (pendingDriveAuthDeferred != null) {
-                                return@withContext jsonError("Google Drive authorization already in progress")
-                            }
-                            pendingDriveAuthDeferred = deferred
-                        }
-                        try {
-                            activity.runOnUiThread {
-                                try {
-                                    activity.driveAuthLauncher.launch(
-                                        IntentSenderRequest.Builder(intentSender).build()
-                                    )
-                                } catch (e: Exception) {
-                                    deferred.completeExceptionally(e)
-                                }
-                            }
-                            val consentResult = withTimeout(120_000L) { deferred.await() }
-                            if (consentResult.resultCode != Activity.RESULT_OK || consentResult.data == null) {
-                                return@withContext jsonError("Google Drive authorization was cancelled")
-                            }
-                            authClient.getAuthorizationResultFromIntent(consentResult.data).accessToken
-                                ?: return@withContext jsonError("No access token returned after authorization")
-                        } finally {
-                            synchronized(lock) {
-                                if (pendingDriveAuthDeferred === deferred) {
-                                    pendingDriveAuthDeferred = null
-                                }
-                            }
-                        }
-                    } else {
-                        authResult.accessToken
-                            ?: return@withContext jsonError("No access token returned")
-                    }
-
-                    org.json.JSONObject()
-                        .put("sub", sub)
-                        .put("accessToken", accessToken)
-                        .toString()
-                } catch (e: Exception) {
-                    Log.e(TAG, "signInWithGoogleInternal failed", e)
-                    jsonError(e.message)
-                }
             }
         }
 
@@ -2603,38 +2486,36 @@ class MainActivity : WryActivity() {
         }
 
         @JvmStatic
-        fun startNestNotification(context: Context, title: String): String {
+        fun startNestNotification(context: Context, payloadOrTitle: String): String {
             return try {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    ?: return "error:NotificationManager unavailable"
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                    nm.getNotificationChannel(NEST_CHANNEL_ID) == null
-                ) {
-                    val channel = NotificationChannel(
-                        NEST_CHANNEL_ID,
-                        "Live Audio Nests",
-                        NotificationManager.IMPORTANCE_LOW
-                    )
-                    nm.createNotificationChannel(channel)
+                var title = payloadOrTitle
+                var naddr: String? = null
+                var publishing = false
+                var muted = true
+                if (payloadOrTitle.trimStart().startsWith("{")) {
+                    try {
+                        val obj = org.json.JSONObject(payloadOrTitle)
+                        title = obj.optString("title", "Live Nest Audio")
+                        naddr = obj.optString("naddr", "").takeIf { it.isNotBlank() }
+                        publishing = obj.optBoolean("publishing", false)
+                        muted = obj.optBoolean("muted", true)
+                    } catch (_: Exception) {
+                        // Fall back to treating raw argument as title.
+                    }
                 }
-                val launchIntent = Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    putExtra("nostr_blue_route", "/nests")
+                val intent = Intent(context, NestForegroundService::class.java).apply {
+                    putExtra(NestForegroundService.EXTRA_TITLE, title.ifBlank { "Live Nest Audio" })
+                    if (naddr != null) {
+                        putExtra(NestForegroundService.EXTRA_NADDR, naddr)
+                    }
+                    putExtra(NestForegroundService.EXTRA_PUBLISHING, publishing)
+                    putExtra(NestForegroundService.EXTRA_MUTED, muted)
                 }
-                val pi = PendingIntent.getActivity(
-                    context,
-                    NEST_NOTIFICATION_ID,
-                    launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                val notif = androidx.core.app.NotificationCompat.Builder(context, NEST_CHANNEL_ID)
-                    .setContentTitle(title.ifBlank { "Live Nest Audio" })
-                    .setContentText("Connected to audio room")
-                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                    .setOngoing(true)
-                    .setContentIntent(pi)
-                    .build()
-                nm.notify(NEST_NOTIFICATION_ID, notif)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
                 "ok"
             } catch (e: Exception) {
                 Log.w(TAG, "startNestNotification failed", e)
@@ -2645,6 +2526,7 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun stopNestNotification(context: Context): String {
             return try {
+                context.stopService(Intent(context, NestForegroundService::class.java))
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(NEST_NOTIFICATION_ID)
                 "ok"

@@ -217,13 +217,14 @@ where
                             if is_intersecting {
                                 let now = crate::platform::timestamp::now_millis();
                                 let last = *last_check_for_callback.peek();
+                                let diff = now.saturating_sub(last);
                                 log::debug!(
                                     "[InfiniteScroll] Debounce check - now: {}, last: {}, diff: {}",
                                     now,
                                     last,
-                                    now - last
+                                    diff
                                 );
-                                if now - last > 1000 {
+                                if diff > 1000 {
                                     last_check_for_callback.set(now);
                                     trigger_clone.set(now);
                                     log::debug!("[InfiniteScroll] Triggered load more");
@@ -400,6 +401,7 @@ where
                     let script = format!(
                         r#"
                         return (() => {{
+                            if (document.hidden) return false;
                             const el = document.getElementById({id});
                             if (!el) return false;
                             const rect = el.getBoundingClientRect();
@@ -415,7 +417,7 @@ where
                             if result.as_bool().unwrap_or(false) {
                                 let now = crate::platform::timestamp::now_millis();
                                 let last = *last_check_for_polling.peek();
-                                if now - last > 1000 {
+                                if now.saturating_sub(last) > 1000 {
                                     last_check_for_polling.set(now);
                                     trigger_clone.set(now);
                                     log::debug!(
@@ -442,7 +444,9 @@ where
 
         use_drop(move || {
             polling_generation.bump();
-            if let Some(task) = polling_task.write().take() {
+            if let Ok(mut guard) = polling_task.try_write()
+                && let Some(task) = guard.take()
+            {
                 task.cancel();
             }
         });

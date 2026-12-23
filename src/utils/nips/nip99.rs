@@ -339,15 +339,31 @@ impl ProductPrice {
             frequency: Some(frequency.to_string()),
         }
     }
-    /// Display price with currency
+    /// Display price accurately in listing-native currency (exact sats, 8-decimal BTC,
+    /// zero-decimal & 2-decimal fiat).
     pub fn display(&self) -> String {
-        if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            format!("{:.0} sats", self.amount)
-        } else {
-            format!("{:.2} {}", self.amount, self.currency)
+        let base = nostrblue_protocol::nip99_commerce::format_market_price(
+            self.amount,
+            &self.currency,
+        );
+        match &self.frequency {
+            Some(freq) if !freq.trim().is_empty() => format!("{base} / {}", freq.trim()),
+            _ => base,
+        }
+    }
+    /// Compact price label for dense cards (e.g. `$29.00`, `45,000 sats`, `0.001 BTC`).
+    pub fn display_compact(&self) -> String {
+        let base = nostrblue_protocol::nip99_commerce::format_market_price_compact(
+            self.amount,
+            &self.currency,
+        );
+        match &self.frequency {
+            Some(freq) if !freq.trim().is_empty() => format!("{base}/{}", freq.trim()),
+            _ => base,
         }
     }
     /// Check if this is a subscription product
+    #[allow(dead_code)]
     pub fn is_subscription(&self) -> bool {
         self.frequency.is_some()
     }
@@ -568,7 +584,14 @@ pub struct ShippingOption {
 impl ShippingOption {
     /// Display price with currency
     pub fn display_price(&self) -> String {
-        format!("{:.2} {}", self.base_price, self.currency)
+        if self.base_price <= 0.0 {
+            "Free".to_string()
+        } else {
+            nostrblue_protocol::nip99_commerce::format_market_price(
+                self.base_price,
+                &self.currency,
+            )
+        }
     }
     /// Convert shipping price to satoshis
     /// Returns None if currency is not supported or conversion fails
@@ -669,6 +692,15 @@ pub struct CartItem {
     pub product: Product,
     pub quantity: u32,
     pub selected_shipping: Option<String>,
+    /// Optional Event Market roster coordinate (`30409:<org>:<d>`) when added from an Event Market.
+    #[serde(default)]
+    pub event_market_coord: Option<String>,
+    /// Optional NIP-52 occurrence coordinate (`31922/31923:<org>:<d>`) for Event Market pickup.
+    #[serde(default)]
+    pub event_occurrence_coord: Option<String>,
+    /// Optional fulfillment mode override (`"pickup"`, `"shipping"`, `"digital"`).
+    #[serde(default)]
+    pub fulfillment_mode: Option<String>,
 }
 impl CartItem {
     /// Calculate line total in original currency
@@ -700,6 +732,24 @@ pub struct ShopOrder {
     pub note: Option<String>,
     pub download_url: Option<String>,
     pub license_key: Option<String>,
+    /// Payment rail/method used (e.g. "lightning", "cashu", "pay_later", "payto").
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    /// Payment proof (Lightning preimage, Cashu token, txid, etc.).
+    #[serde(default)]
+    pub payment_proof: Option<String>,
+    /// Pending payment request sent by merchant (Kind-16 Type-2 BOLT11 / Cashu / PayTo).
+    #[serde(default)]
+    pub payment_request: Option<String>,
+    /// Optional Event Market roster coordinate (`30409:<org>:<d>`).
+    #[serde(default)]
+    pub event_market_coord: Option<String>,
+    /// Optional NIP-52 occurrence coordinate (`31922/31923:<org>:<d>`).
+    #[serde(default)]
+    pub event_occurrence_coord: Option<String>,
+    /// Fulfillment mode (`"shipping"`, `"digital"`, `"pickup"`).
+    #[serde(default)]
+    pub fulfillment_mode: Option<String>,
 }
 /// Parse a Kind 30402 event into a Product
 pub fn parse_product(event: &Event) -> Result<Product, String> {
@@ -726,7 +776,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     let specs = parse_spec_tags(event);
     let categories = tag_values(event, "t");
     // Shipping option references (spec `shipping_option` coords), plus a lenient
-    // fallback to the flat `shipping` tag emitted by Shopstr/older clients (display-only).
+    // fallback to legacy flat `shipping` region tags (display-only).
     let mut shipping_options = tag_values(event, "shipping_option");
     for region in tag_values(event, "shipping") {
         if !shipping_options.contains(&region) {
@@ -1123,9 +1173,11 @@ mod tests {
     #[test]
     fn test_product_price_display() {
         let price = ProductPrice::new(100.0, "USD");
-        assert_eq!(price.display(), "100.00 USD");
+        assert_eq!(price.display(), "$100.00 USD");
         let sats_price = ProductPrice::new(10000.0, "sats");
-        assert_eq!(sats_price.display(), "10000 sats");
+        assert_eq!(sats_price.display(), "10,000 sats");
+        let btc_price = ProductPrice::new(0.001, "BTC");
+        assert_eq!(btc_price.display(), "0.001 BTC");
     }
     #[test]
     fn test_order_status_from_str() {
@@ -1261,7 +1313,7 @@ mod tests {
         assert_eq!(product.product_type, ProductType::Simple);
     }
 
-    /// B2 lenient: Shopstr/older flat `["shipping","Worldwide"]` tags are still read
+    /// B2 lenient: legacy flat `["shipping","Worldwide"]` tags are still read
     /// (display-only) alongside spec `shipping_option` coordinates.
     #[test]
     fn test_parse_lenient_flat_shipping() {

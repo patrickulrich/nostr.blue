@@ -156,7 +156,7 @@ pub fn CloneHelpModal(
                     "nostr" => rsx! {
                         CloneUrlRow { url: nostr_url.clone() }
                         p { class: "text-xs text-muted-foreground mt-2",
-                            "Use a Nostr-aware Git client like ngit to clone via the Nostr network."
+                            "Use a NIP-34 compatible Git remote helper to clone via Nostr relays."
                         }
                     },
                     _ => rsx! {

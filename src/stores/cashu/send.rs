@@ -237,6 +237,18 @@ pub async fn send_tokens_p2pk(
         _ => None,
     };
     let spending_conditions = SpendingConditions::new_p2pk(cdk_pubkey, conditions);
+    send_tokens_with_conditions(mint_url, amount, spending_conditions, use_p2bk).await
+}
+
+/// Send ecash tokens locked under custom NUT-10/11 [`SpendingConditions`]
+/// (e.g. 2-of-3 P2PK multisig with seller-recovery locktime for Mostro Cashu escrow).
+pub async fn send_tokens_with_conditions(
+    mint_url: String,
+    amount: u64,
+    spending_conditions: cdk::nuts::SpendingConditions,
+    use_p2bk: bool,
+) -> Result<String, String> {
+    let mint_url = normalize_mint_url(&mint_url);
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     let all_proofs = get_proofs_for_mint(&mint_url)?;
@@ -343,9 +355,9 @@ pub async fn send_tokens_p2pk(
         );
     }
     log::info!(
-        "P2PK send complete: {} sats locked to {}",
+        "Conditional P2PK send complete: {} sats on {}",
         amount,
-        recipient_pubkey
+        mint_url
     );
     Ok(token_string)
 }

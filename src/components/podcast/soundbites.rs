@@ -84,10 +84,21 @@ fn SoundbiteCard(props: SoundbiteCardProps) -> Element {
         let on_play = props.on_play;
         let play_gen = play_generation;
         move |_| {
+            if *is_playing.read() {
+                play_gen.bump();
+                is_playing.set(false);
+                if music_player::MUSIC_PLAYER.peek().is_playing {
+                    music_player::toggle_play();
+                }
+                return;
+            }
             if let Some(handler) = &on_play {
                 handler.call(sb.clone());
             } else {
                 music_player::seek_to(sb.start_time);
+                if !music_player::MUSIC_PLAYER.peek().is_playing {
+                    music_player::toggle_play();
+                }
             }
             is_playing.set(true);
             play_gen.bump();
@@ -97,6 +108,9 @@ fn SoundbiteCard(props: SoundbiteCardProps) -> Element {
                 crate::platform::timer::sleep_ms(safe_duration_millis(duration)).await;
                 if generation == play_gen.current() {
                     is_playing.set(false);
+                    if music_player::MUSIC_PLAYER.peek().is_playing {
+                        music_player::toggle_play();
+                    }
                 }
             });
         }
@@ -327,10 +341,21 @@ pub fn FeaturedSoundbite(props: FeaturedSoundbiteProps) -> Element {
         let on_play = props.on_play;
         let play_gen = play_generation;
         move |_| {
+            if *is_playing.read() {
+                play_gen.bump();
+                is_playing.set(false);
+                if music_player::MUSIC_PLAYER.peek().is_playing {
+                    music_player::toggle_play();
+                }
+                return;
+            }
             if let Some(handler) = &on_play {
                 handler.call(sb.clone());
             } else {
                 music_player::seek_to(sb.start_time);
+                if !music_player::MUSIC_PLAYER.peek().is_playing {
+                    music_player::toggle_play();
+                }
             }
             is_playing.set(true);
             play_gen.bump();
@@ -340,6 +365,9 @@ pub fn FeaturedSoundbite(props: FeaturedSoundbiteProps) -> Element {
                 crate::platform::timer::sleep_ms(safe_duration_millis(duration)).await;
                 if generation == play_gen.current() {
                     is_playing.set(false);
+                    if music_player::MUSIC_PLAYER.peek().is_playing {
+                        music_player::toggle_play();
+                    }
                 }
             });
         }

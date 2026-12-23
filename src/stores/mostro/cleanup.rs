@@ -150,55 +150,22 @@ async fn run_orphan_cleanup_once() {
 
 fn cleanup_expired() -> usize {
     let now = timestamp::now_secs() as i64;
-    // Phase 3.5 (F15): check whether the daemon has bonds enabled so we
-    // can apply the admin-cancel grace window only when relevant. Reading
-    // `MOSTRO_NODE_INFO` is best-effort — if it's None (e.g., the user
-    // hasn't picked a daemon yet), we default to false (no grace) which
-    // matches the original "delete on the 30-day sweep" behavior.
-    let bonds_enabled = crate::stores::mostro::node_config::MOSTRO_NODE_INFO
-        ()
-        .as_ref()
-        .map(|info| info.bond_enabled)
+    // Read persisted `node_config` first, falling back to live `MOSTRO_NODE_INFO`,
+    // so the admin-cancel bond grace window works even right after restart.
+    let bonds_enabled = crate::stores::mostro::node_config::try_get()
+        .map(|cfg| cfg.bond_enabled)
+        .or_else(|| {
+            crate::stores::mostro::node_config::MOSTRO_NODE_INFO()
+                .as_ref()
+                .map(|info| info.bond_enabled)
+        })
         .unwrap_or(false);
 
+    let max_age = effective_max_age_secs();
     let trades = trade_store::TRADES();
     let expired_ids: Vec<String> = trades
         .iter()
-        .filter(|t| {
-            if !t.status.is_terminal() {
-                return false;
-            }
-            let age = now - t.updated_at;
-
-            // Phase 3.5 (F15): user/peer-initiated cancels are deleted
-            // instantly (no slash expected from a cancel the user
-            // themselves triggered or accepted from the peer). The 30-day
-            // sweep would otherwise leave stale "CooperativelyCanceled"
-            // entries cluttering the history view.
-            if matches!(
-                t.cancel_initiator,
-                Some(CancelInitiator::User) | Some(CancelInitiator::Peer)
-            ) && age >= ADMIN_CANCEL_BOND_GRACE_SECS
-            {
-                return true;
-            }
-
-            // Admin/Daemon cancels with bonds enabled: keep for the grace
-            // window so a trailing `Action::BondSlashed` can arrive. After
-            // the grace window, fall through to the MAX_AGE_SECS check
-            // below (which they won't pass for ~30 days).
-            if matches!(
-                t.cancel_initiator,
-                Some(CancelInitiator::Admin) | Some(CancelInitiator::Daemon)
-            ) && bonds_enabled
-                && age < ADMIN_CANCEL_BOND_GRACE_SECS
-            {
-                return false;
-            }
-
-            // Default: keep terminal trades for the user-configured history window.
-            is_past_history_window(age, effective_max_age_secs())
-        })
+        .filter(|t| should_expire_terminal_trade(t, now, max_age, bonds_enabled))
         .map(|t| t.order_id.clone())
         .collect();
 
@@ -207,6 +174,63 @@ fn cleanup_expired() -> usize {
         trade_store::remove(id);
     }
     removed
+}
+
+/// Pure predicate: should this terminal trade be deleted during GC?
+fn should_expire_terminal_trade(
+    t: &trade_store::Trade,
+    now: i64,
+    max_age: Option<u64>,
+    bonds_enabled: bool,
+) -> bool {
+    if !t.status.is_terminal() {
+        return false;
+    }
+    // Never delete a terminal trade with an unclaimed slashed-bond payout!
+    if t.needs_bond_payout && !t.bond_payout_accepted {
+        return false;
+    }
+    // Honor "never expire" (trade_history_expiration_days == 0) consistently
+    // across ALL terminal trades, including user/peer cancels.
+    if max_age.is_none() {
+        return false;
+    }
+    let age = now - t.updated_at;
+
+    // Fast 60s cleanup applies ONLY to actually canceled trades — NEVER to
+    // completed `TradeStatus::Success` trades (even if cooperative cancel was
+    // attempted earlier before the trade succeeded).
+    let is_canceled_status = matches!(
+        t.status,
+        TradeStatus::Canceled
+            | TradeStatus::CooperativelyCanceled
+            | TradeStatus::CanceledByAdmin
+    );
+    if is_canceled_status
+        && matches!(
+            t.cancel_initiator,
+            Some(CancelInitiator::User) | Some(CancelInitiator::Peer)
+        )
+        && age >= ADMIN_CANCEL_BOND_GRACE_SECS
+    {
+        return true;
+    }
+
+    // Admin/Daemon cancels with bonds enabled: keep for the grace window so a
+    // trailing `Action::BondSlashed` can arrive.
+    if is_canceled_status
+        && matches!(
+            t.cancel_initiator,
+            Some(CancelInitiator::Admin) | Some(CancelInitiator::Daemon)
+        )
+        && bonds_enabled
+        && age < ADMIN_CANCEL_BOND_GRACE_SECS
+    {
+        return false;
+    }
+
+    // Default: keep terminal trades for the user-configured history window.
+    is_past_history_window(age, max_age)
 }
 
 /// Predicate: is this trade an orphan that should be cleaned up?
@@ -259,32 +283,32 @@ fn is_live_on_board(order_id: &str) -> bool {
     crate::stores::social::p2p_store::get_all_cached_orders()
         .iter()
         .any(|o| {
-            o.order_id == order_id
-                && !matches!(
-                    o.status,
-                    crate::utils::nip69::OrderStatus::Canceled
-                        | crate::utils::nip69::OrderStatus::Success
-                        | crate::utils::nip69::OrderStatus::Expired
-                )
+            o.order_id == order_id && !o.status.is_terminal()
         })
 }
 
-/// Returns true if `id` is a `maker-{N}` placeholder assigned locally
-/// when the daemon's NewOrder ACK never arrived. See `create_order.rs:440-442`.
+/// Returns true if `id` is a local placeholder (`maker-{N}`, `maker-priv-{N}`,
+/// or `range-child-pending-{N}`) that was never ACKed into a canonical UUID.
 fn is_placeholder_maker_id(id: &str) -> bool {
-    id.starts_with("maker-") && id["maker-".len()..].parse::<u32>().is_ok()
+    (id.starts_with("maker-") && id["maker-".len()..].parse::<u32>().is_ok())
+        || id.starts_with("maker-priv-")
+        || id.starts_with("range-child-pending-")
 }
 
 fn cleanup_orphans() -> usize {
     let now = timestamp::now_secs() as i64;
     let trades = trade_store::TRADES();
-    let ledger_ids: std::collections::HashSet<String> = creation_ledger::CREATION_LEDGER()
-        .iter()
-        .map(|e| e.order_id.clone())
-        .collect();
+    // Only exempt *confirmed* ledger entries — unconfirmed pre-send placeholder
+    // entries whose daemon ACK never arrived must still be eligible for orphan cleanup.
+    let confirmed_ledger_ids: std::collections::HashSet<String> =
+        creation_ledger::CREATION_LEDGER()
+            .iter()
+            .filter(|e| e.confirmed)
+            .map(|e| e.order_id.clone())
+            .collect();
     let orphan_ids: Vec<String> = trades
         .iter()
-        .filter(|t| is_orphan(t, now, ledger_ids.contains(&t.order_id)))
+        .filter(|t| is_orphan(t, now, confirmed_ledger_ids.contains(&t.order_id)))
         .map(|t| t.order_id.clone())
         .collect();
 

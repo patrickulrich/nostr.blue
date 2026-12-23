@@ -1052,7 +1052,7 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
     }
     Ok(())
 }
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::HashMap;
 /// Per-mint recovery state - combines lock flag and pending queue atomically
 /// CDK pattern: single lock per wallet, but we need per-mint for parallel recovery
@@ -1065,8 +1065,8 @@ struct MintRecoveryState {
 }
 /// Per-mint recovery coordination - mutex ensures atomic check-and-enqueue
 /// Key is normalized mint URL
-static MINT_RECOVERY_STATE: Lazy<Mutex<HashMap<String, MintRecoveryState>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static MINT_RECOVERY_STATE: LazyLock<Mutex<HashMap<String, MintRecoveryState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// CDK pattern: batch proof syncs to avoid overwhelming mint API
 const BATCH_PROOF_SIZE: usize = 100;
 /// Execute an operation with automatic proof state recovery on failure

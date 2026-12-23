@@ -127,6 +127,7 @@ where
         }
     }
 
+    let mut raw_seen: HashSet<EventId> = first.events.iter().map(|e| e.id).collect();
     let mut oldest_cursor = raw_page_cursor(&first.events);
     let mut last_raw_full = first.full;
     let mut rounds = 1usize;
@@ -135,13 +136,23 @@ where
         let Some(cursor) = oldest_cursor else {
             break;
         };
+        if cursor == 0 {
+            last_raw_full = false;
+            break;
+        }
         rounds += 1;
         match fetch_raw(Some(cursor)).await {
             Ok(raw) => {
+                let mut new_raw = 0usize;
+                for event in &raw.events {
+                    if raw_seen.insert(event.id) {
+                        new_raw += 1;
+                    }
+                }
                 if let Some(c) = raw_page_cursor(&raw.events) {
                     oldest_cursor = Some(cursor.min(c));
                 }
-                last_raw_full = raw.full && !raw.events.is_empty();
+                last_raw_full = raw.full && !raw.events.is_empty() && new_raw > 0;
                 let mut round_kept = Vec::new();
                 for event in raw.events {
                     if keep(&event) && seen.insert(event.id) {
@@ -186,9 +197,9 @@ async fn load_following_polls(
         .authors(authors)
         .limit(PAGE_SIZE);
     if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts));
+        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
     }
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch polls: {}", e))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();
@@ -203,9 +214,9 @@ async fn load_following_polls(
 async fn load_global_polls(until: Option<u64>) -> Result<RawPage, String> {
     let mut filter = Filter::new().kinds(poll_kinds()).limit(PAGE_SIZE);
     if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts));
+        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
     }
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch polls: {}", e))?;
     let mut event_vec: Vec<Event> = events.into_iter().collect();

@@ -51,7 +51,14 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     // Screen-scoped SubscriptionCoordinator coalescer for quoted/referenced
     // events plus lifecycle-aware visibility watcher (pauses coalescers after
     // 30s in background and triggers a moderate cache trim after 60s hidden).
-    let _coord_event_refs = use_future(crate::stores::subscription_coordinator::run_event_ref_finder_loop);
+    let _coord_event_refs =
+        use_future(crate::stores::subscription_coordinator::run_event_ref_finder_loop);
+    let _coord_addr_refs =
+        use_future(crate::stores::subscription_coordinator::run_coord_ref_finder_loop);
+    let _coord_poll_votes =
+        use_future(crate::stores::subscription_coordinator::run_poll_votes_coalescer_loop);
+    let _coord_poll_votes_live =
+        use_future(crate::stores::subscription_coordinator::run_poll_votes_live_loop);
     let _visibility_watcher = use_future(|| async move {
         let hidden_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let mut eval = document::eval(
@@ -182,13 +189,13 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     #[cfg(feature = "mostro")]
     let _mostro_restore = use_future(move || async move {
         use crate::stores::mostro::restore::RestoreStage;
-        let mut done = false;
         let mut failed_attempts = 0u32;
+        // Stay alive for the lifetime of the app shell (never `break` on Done)
+        // so logout/login, account switches, daemon switches, and mnemonic
+        // imports automatically re-trigger session restore when stage resets
+        // back to `Idle`.
         loop {
             crate::platform::timer::sleep(std::time::Duration::from_secs(3)).await;
-            if done {
-                break;
-            }
             if !*crate::stores::nostr_client::CLIENT_INITIALIZED.peek() {
                 continue;
             }
@@ -201,7 +208,8 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             let stage = crate::stores::mostro::restore::RESTORE_STATE.peek().stage;
             match stage {
                 RestoreStage::Done => {
-                    done = true;
+                    failed_attempts = 0;
+                    crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
                 }
                 RestoreStage::Idle => {
                     let relays_ready = crate::stores::relay::wait_for_user_relays(
@@ -490,6 +498,69 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         },
     );
 
-    rsx! {}
+    // Immediately hydrate Kind-0 metadata for the active signed-in user AND
+    // every saved roster account as soon as the Nostr client initializes (or
+    // when switching accounts / entering a password-locked preview), so the
+    // sidebar, mobile drawer, and Settings → Saved Accounts never linger on
+    // raw pubkey placeholders until visiting a profile page.
+    let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    let active_auth_pubkey = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
+    let account_hydrate_guard = crate::hooks::use_stale_guard();
+    use_effect(use_reactive(
+        (&client_initialized, &active_auth_pubkey),
+        move |(client_ready, active_pk)| {
+            if !client_ready {
+                return;
+            }
+            let mut target_pks: std::collections::HashSet<nostr::key::PublicKey> =
+                std::collections::HashSet::new();
+            if let Some(ref pk_hex) = active_pk
+                && let Ok(pk) = nostr::key::PublicKey::parse(pk_hex)
+            {
+                target_pks.insert(pk);
+            }
+            for acct in crate::stores::account_roster::load_roster() {
+                if let Ok(pk) = nostr::key::PublicKey::parse(&acct.pubkey_hex) {
+                    target_pks.insert(pk);
+                }
+            }
+            if target_pks.is_empty() {
+                return;
+            }
+            let stamp = account_hydrate_guard.bump();
+            spawn(async move {
+                // Local SDK DB first for instant frame-0 paint before indexers connect.
+                if let Some(ref pk_hex) = active_pk
+                    && let Ok(pk) = nostr::key::PublicKey::parse(pk_hex)
+                {
+                    let _ = crate::stores::profiles::warm_profile_from_db(pk).await;
+                }
+                if account_hydrate_guard.is_stale(stamp) {
+                    return;
+                }
+                if let Err(e) =
+                    crate::stores::profiles::fetch_profiles_batch_native(target_pks).await
+                {
+                    log::debug!("Account/roster Kind-0 hydration failed: {e}");
+                }
+                if !account_hydrate_guard.is_stale(stamp) {
+                    crate::stores::profiles::bump_cache_version();
+                }
+            });
+        },
+    ));
+
+    rsx! {
+        {
+            #[cfg(feature = "nests")]
+            {
+                rsx! { crate::components::nests::NestSessionHost {} }
+            }
+            #[cfg(not(feature = "nests"))]
+            {
+                rsx! {}
+            }
+        }
+    }
 }
 

@@ -50,33 +50,30 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         );
         let tx = self
             .db
-            .transaction_on_multi_with_mode(
-                &[
-                    STORE_MINTS,
-                    STORE_KEYSETS,
-                    STORE_PROOFS,
-                    STORE_MINT_QUOTES,
-                    // Melt quotes are keyed by mint URL too; leaving them out
-                    // kept them under the old URL after a rename.
-                    STORE_MELT_QUOTES,
-                    STORE_TRANSACTIONS,
-                ],
-                IdbTransactionMode::Readwrite,
-            )
+            .transaction([
+                STORE_MINTS,
+                STORE_KEYSETS,
+                STORE_PROOFS,
+                STORE_MINT_QUOTES,
+                // Melt quotes are keyed by mint URL too; leaving them out
+                // kept them under the old URL after a rename.
+                STORE_MELT_QUOTES,
+                STORE_TRANSACTIONS,
+            ])
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let old_url_str = old_mint_url.to_string();
         let new_url_str = new_mint_url.to_string();
         let migrate_result: Result<(), database::Error> = async {
             {
-                let new_key = JsValue::from_str(&new_url_str);
                 let mints_store = tx
                     .object_store(STORE_MINTS)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
                 if mints_store
-                    .get(&new_key)
-                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .get::<JsValue, _, _>(new_url_str.as_str())
                     .await
-                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
                     .is_some()
                 {
                     return Err(Self::make_error(format!(
@@ -89,10 +86,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .object_store(STORE_KEYSETS)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
                 if keysets_store
-                    .get(&new_key)
-                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .get::<JsValue, _, _>(new_url_str.as_str())
                     .await
-                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
                     .is_some()
                 {
                     return Err(Self::make_error(format!(
@@ -109,20 +105,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 let store = tx
                     .object_store(STORE_MINTS)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-                let old_key = JsValue::from_str(&old_url_str);
                 if let Some(value) = store
-                    .get(&old_key)
-                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .get::<JsValue, _, _>(old_url_str.as_str())
                     .await
-                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
                 {
-                    let new_key = JsValue::from_str(&new_url_str);
-                    store
-                        .put_key_val(&new_key, &value)
-                        .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                    store
-                        .delete(&old_key)
-                        .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
+                    drop(store
+                        .put(&value)
+                        .with_key(new_url_str.as_str())
+                        .without_key_type()
+                        .build()
+                        .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+                    drop(store
+                        .delete(old_url_str.as_str())
+                        .build()
+                        .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?);
                     log::debug!("Migrated mint info");
                 }
             }
@@ -130,20 +127,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 let store = tx
                     .object_store(STORE_KEYSETS)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-                let old_key = JsValue::from_str(&old_url_str);
                 if let Some(value) = store
-                    .get(&old_key)
-                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .get::<JsValue, _, _>(old_url_str.as_str())
                     .await
-                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
                 {
-                    let new_key = JsValue::from_str(&new_url_str);
-                    store
-                        .put_key_val(&new_key, &value)
-                        .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                    store
-                        .delete(&old_key)
-                        .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
+                    drop(store
+                        .put(&value)
+                        .with_key(new_url_str.as_str())
+                        .without_key_type()
+                        .build()
+                        .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+                    drop(store
+                        .delete(old_url_str.as_str())
+                        .build()
+                        .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?);
                     log::debug!("Migrated keysets");
                 }
             }
@@ -152,20 +150,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .object_store(STORE_PROOFS)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
                 let get_all_request = store
-                    .get_all()
+                    .get_all::<JsValue>()
+                    .build()
                     .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys::<JsValue>()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_values = get_all_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let get_all_keys_request = store
-                    .get_all_keys()
-                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_keys = get_all_keys_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
                 let mut migrated_count = 0;
-                for (i, value) in all_values.iter().enumerate() {
-                    let key = all_keys.get(i as u32);
+                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -179,9 +178,12 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                             let json = serde_json::to_string(&updated_proof).map_err(|e| {
                                 Self::make_error(format!("JSON serialization error: {}", e))
                             })?;
-                            store
-                                .put_key_val(&key, &JsValue::from_str(&json))
-                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            drop(store
+                                .put(json.as_str())
+                                .with_key(&key)
+                                .without_key_type()
+                                .build()
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
                             migrated_count += 1;
                         }
                     }
@@ -193,20 +195,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .object_store(STORE_MINT_QUOTES)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
                 let get_all_request = store
-                    .get_all()
+                    .get_all::<JsValue>()
+                    .build()
                     .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys::<JsValue>()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_values = get_all_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let get_all_keys_request = store
-                    .get_all_keys()
-                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_keys = get_all_keys_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
                 let mut migrated_count = 0;
-                for (i, value) in all_values.iter().enumerate() {
-                    let key = all_keys.get(i as u32);
+                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -220,9 +223,12 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                             let json = serde_json::to_string(&updated_quote).map_err(|e| {
                                 Self::make_error(format!("JSON serialization error: {}", e))
                             })?;
-                            store
-                                .put_key_val(&key, &JsValue::from_str(&json))
-                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            drop(store
+                                .put(json.as_str())
+                                .with_key(&key)
+                                .without_key_type()
+                                .build()
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
                             migrated_count += 1;
                         }
                     }
@@ -236,20 +242,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .object_store(STORE_MELT_QUOTES)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
                 let get_all_request = store
-                    .get_all()
+                    .get_all::<JsValue>()
+                    .build()
                     .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys::<JsValue>()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_values = get_all_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let get_all_keys_request = store
-                    .get_all_keys()
-                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_keys = get_all_keys_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
                 let mut migrated_count = 0;
-                for (i, value) in all_values.iter().enumerate() {
-                    let key = all_keys.get(i as u32);
+                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -262,9 +269,12 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                             let json = serde_json::to_string(&melt_quote).map_err(|e| {
                                 Self::make_error(format!("JSON serialization error: {}", e))
                             })?;
-                            store
-                                .put_key_val(&key, &JsValue::from_str(&json))
-                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            drop(store
+                                .put(json.as_str())
+                                .with_key(&key)
+                                .without_key_type()
+                                .build()
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
                             migrated_count += 1;
                         }
                     }
@@ -276,20 +286,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .object_store(STORE_TRANSACTIONS)
                     .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
                 let get_all_request = store
-                    .get_all()
+                    .get_all::<JsValue>()
+                    .build()
                     .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+                let get_all_keys_request = store
+                    .get_all_keys::<JsValue>()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_values = get_all_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
-                let get_all_keys_request = store
-                    .get_all_keys()
-                    .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
                 let all_keys = get_all_keys_request
                     .await
                     .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
                 let mut migrated_count = 0;
-                for (i, value) in all_values.iter().enumerate() {
-                    let key = all_keys.get(i as u32);
+                for (key, value) in all_keys.flatten().zip(all_values.flatten()) {
                     if !key.is_undefined() && !key.is_null() {
                         let json_str = value
                             .as_string()
@@ -304,9 +315,12 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                             let json = serde_json::to_string(&updated_tx).map_err(|e| {
                                 Self::make_error(format!("JSON serialization error: {}", e))
                             })?;
-                            store
-                                .put_key_val(&key, &JsValue::from_str(&json))
-                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                            drop(store
+                                .put(json.as_str())
+                                .with_key(&key)
+                                .without_key_type()
+                                .build()
+                                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
                             migrated_count += 1;
                         }
                     }
@@ -317,11 +331,11 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         }
         .await;
         if let Err(err) = migrate_result {
-            let _ = tx.abort();
+            let _ = tx.abort().await;
             return Err(err);
         }
-        tx.await
-            .into_result()
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         log::info!(
             "Successfully migrated all data from {} to {}",
@@ -337,10 +351,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     ) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_multi_with_mode(
-                &[STORE_KEYSETS, STORE_KEYSET_BY_ID],
-                IdbTransactionMode::Readwrite,
-            )
+            .transaction([STORE_KEYSETS, STORE_KEYSET_BY_ID])
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let keysets_store = tx
             .object_store(STORE_KEYSETS)
@@ -349,12 +362,10 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .object_store(STORE_KEYSET_BY_ID)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let key = mint_url.to_string();
-        let js_key = JsValue::from_str(&key);
         let existing_keysets: Vec<KeySetInfo> = match keysets_store
-            .get(&js_key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(key.as_str())
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
             .and_then(|v| v.as_string())
         {
             Some(s) => serde_json::from_str(&s).unwrap_or_default(),
@@ -377,21 +388,24 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             let keyset_key = entry.id.to_string();
             let keyset_json = serde_json::to_string(entry)
                 .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-            let js_keyset_key = JsValue::from_str(&keyset_key);
-            let js_keyset_value = JsValue::from_str(&keyset_json);
-            keyset_by_id_store
-                .put_key_val(&js_keyset_key, &js_keyset_value)
-                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+            drop(keyset_by_id_store
+                .put(keyset_json.as_str())
+                .with_key(keyset_key.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
         }
         let merged_vec: Vec<KeySetInfo> = merged_by_id.into_values().collect();
         let json_str = serde_json::to_string(&merged_vec)
             .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-        let js_value = JsValue::from_str(&json_str);
-        keysets_store
-            .put_key_val(&js_key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        drop(keysets_store
+            .put(json_str.as_str())
+            .with_key(key.as_str())
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -412,17 +426,17 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     async fn add_mint_quote(&self, quote: MintQuote) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_MINT_QUOTES, IdbTransactionMode::Readwrite)
+            .transaction(STORE_MINT_QUOTES)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_MINT_QUOTES)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_key = JsValue::from_str(&quote.id);
         let existing: Option<MintQuote> = store
-            .get(&js_key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(quote.id.as_str())
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
             .and_then(|v| v.as_string())
             .and_then(|s| serde_json::from_str(&s).ok());
         let mut quote_to_save = quote;
@@ -432,15 +446,16 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             }
             quote_to_save.version = quote_to_save.version.wrapping_add(1);
         }
-        let js_value = JsValue::from_str(
-            &serde_json::to_string(&quote_to_save)
-                .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?,
-        );
-        store
-            .put_key_val(&js_key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        let json_str = serde_json::to_string(&quote_to_save)
+            .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+        drop(store
+            .put(json_str.as_str())
+            .with_key(quote_to_save.id.as_str())
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -460,17 +475,17 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     async fn add_melt_quote(&self, quote: MeltQuote) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_MELT_QUOTES, IdbTransactionMode::Readwrite)
+            .transaction(STORE_MELT_QUOTES)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_MELT_QUOTES)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_key = JsValue::from_str(&quote.id);
         let existing: Option<MeltQuote> = store
-            .get(&js_key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(quote.id.as_str())
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
             .and_then(|v| v.as_string())
             .and_then(|s| serde_json::from_str(&s).ok());
         let mut quote_to_save = quote;
@@ -480,15 +495,16 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             }
             quote_to_save.version = quote_to_save.version.wrapping_add(1);
         }
-        let js_value = JsValue::from_str(
-            &serde_json::to_string(&quote_to_save)
-                .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?,
-        );
-        store
-            .put_key_val(&js_key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        let json_str = serde_json::to_string(&quote_to_save)
+            .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+        drop(store
+            .put(json_str.as_str())
+            .with_key(quote_to_save.id.as_str())
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -526,17 +542,18 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         );
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_KEYSET_COUNTERS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_KEYSET_COUNTERS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_KEYSET_COUNTERS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let key = JsValue::from_str(&keyset_id.to_string());
+        let key = keyset_id.to_string();
         let value_opt = store
-            .get(&key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(key.as_str())
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?;
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
         let current: u32 = if let Some(value) = value_opt {
             value.as_f64().map(|f| f as u32).unwrap_or(0)
         } else {
@@ -545,12 +562,14 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let new_value = current
             .checked_add(count)
             .ok_or(database::Error::AmountOverflow)?;
-        let js_value = JsValue::from_f64(new_value as f64);
-        store
-            .put_key_val(&key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        drop(store
+            .put(new_value as f64)
+            .with_key(key.as_str())
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         log::info!(
             "Counter for keyset {} incremented: {} → {}",
@@ -578,17 +597,17 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         );
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_DERIVATION_COUNTERS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_DERIVATION_COUNTERS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_DERIVATION_COUNTERS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let key = JsValue::from_str(namespace);
         let value_opt = store
-            .get(&key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(namespace)
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?;
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
         let current: u32 = if let Some(value) = value_opt {
             value.as_f64().map(|f| f as u32).unwrap_or(0)
         } else {
@@ -597,12 +616,14 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let new_value = current
             .checked_add(count)
             .ok_or(database::Error::AmountOverflow)?;
-        let js_value = JsValue::from_f64(new_value as f64);
-        store
-            .put_key_val(&key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        drop(store
+            .put(new_value as f64)
+            .with_key(namespace)
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         log::debug!(
             "Derivation counter for {} incremented: {} → {}",
@@ -619,7 +640,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     ) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_PROOFS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_PROOFS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_PROOFS)
@@ -630,12 +653,10 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             // (legacy or reconstructed metadata) must not erase a stored
             // index — mirrors cdk-redb's update_proofs.
             if proof_info.derivation_index.is_none() {
-                let js_key = JsValue::from_str(&key);
                 let stored: Option<ProofInfo> = store
-                    .get(&js_key)
-                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                    .get::<JsValue, _, _>(key.as_str())
                     .await
-                    .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                    .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
                     .and_then(|v| v.as_string())
                     .and_then(|s| serde_json::from_str(&s).ok());
                 if let Some(stored) = stored {
@@ -644,21 +665,22 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             }
             let json_str = serde_json::to_string(&proof_info)
                 .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-            let js_key = JsValue::from_str(&key);
-            let js_value = JsValue::from_str(&json_str);
-            store
-                .put_key_val(&js_key, &js_value)
-                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+            drop(store
+                .put(json_str.as_str())
+                .with_key(key.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
         }
         for y in removed_ys {
             let key = y.to_string();
-            let js_key = JsValue::from_str(&key);
-            store
-                .delete(&js_key)
-                .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
+            drop(store
+                .delete(key.as_str())
+                .build()
+                .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?);
         }
-        tx.await
-            .into_result()
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -719,19 +741,19 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     ) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_PROOFS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_PROOFS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_PROOFS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         for y in ys {
             let key = y.to_string();
-            let js_key = JsValue::from_str(&key);
             let value_opt = store
-                .get(&js_key)
-                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                .get::<JsValue, _, _>(key.as_str())
                 .await
-                .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?;
+                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
             if let Some(value) = value_opt {
                 let json_str = value
                     .as_string()
@@ -741,14 +763,16 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 proof_info.state = state;
                 let updated_json = serde_json::to_string(&proof_info)
                     .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-                let js_value = JsValue::from_str(&updated_json);
-                store
-                    .put_key_val(&js_key, &js_value)
-                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                drop(store
+                    .put(updated_json.as_str())
+                    .with_key(key.as_str())
+                    .without_key_type()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
             }
         }
-        tx.await
-            .into_result()
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -829,17 +853,18 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     async fn update_saga(&self, saga: WalletSaga) -> Result<bool, database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_SAGAS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_SAGAS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_SAGAS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let key = JsValue::from_str(&saga.id.to_string());
+        let key = saga.id.to_string();
         let existing_opt = store
-            .get(&key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(key.as_str())
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?;
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
         match existing_opt {
             Some(existing_val) => {
                 let json_str = existing_val
@@ -852,12 +877,14 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 }
                 let saga_json = serde_json::to_string(&saga)
                     .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-                let js_value = JsValue::from_str(&saga_json);
-                store
-                    .put_key_val(&key, &js_value)
-                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-                tx.await
-                    .into_result()
+                drop(store
+                    .put(saga_json.as_str())
+                    .with_key(key.as_str())
+                    .without_key_type()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+                tx.commit()
+                    .await
                     .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
                 Ok(true)
             }
@@ -881,33 +908,35 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         // (State::Reserved + used_by_operation), so `get_proofs` state
         // filters and crash-recovery sweeps see it.
         //
-        // Atomicity on IndexedDB needs care: an early `Err` return leaves
-        // already-issued puts to auto-commit, so ALL reads/validations happen
-        // before the first write, and any error aborts the transaction
-        // explicitly.
+        // All reads/validations happen before the first write, and any error
+        // aborts the transaction explicitly (and indexed_db_futures 0.6 also
+        // rolls back uncommitted transactions on drop).
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_PROOFS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_PROOFS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_PROOFS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let mut to_write: Vec<ProofInfo> = Vec::with_capacity(ys.len());
         for y in &ys {
-            let js_key = JsValue::from_str(&y.to_string());
+            let key = y.to_string();
             let stored: Option<ProofInfo> = store
-                .get(&js_key)
-                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+                .get::<JsValue, _, _>(key.as_str())
                 .await
-                .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+                .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
                 .and_then(|v| v.as_string())
                 .and_then(|s| serde_json::from_str(&s).ok());
             let Some(mut proof) = stored else {
-                let _ = tx.abort();
+                drop(store);
+                let _ = tx.abort().await;
                 return Err(database::Error::ProofNotUnspent);
             };
             if proof.state != State::Unspent {
-                let _ = tx.abort();
+                drop(store);
+                let _ = tx.abort().await;
                 return Err(database::Error::ProofNotUnspent);
             }
             proof.state = State::Reserved;
@@ -915,17 +944,19 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             to_write.push(proof);
         }
         for proof in to_write {
-            let js_key = JsValue::from_str(&proof.y.to_string());
-            let js_value = JsValue::from_str(
-                &serde_json::to_string(&proof)
-                    .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?,
-            );
-            store
-                .put_key_val(&js_key, &js_value)
-                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+            let key = proof.y.to_string();
+            let json_str = serde_json::to_string(&proof)
+                .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+            drop(store
+                .put(json_str.as_str())
+                .with_key(key.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
         }
-        tx.await
-            .into_result()
+        drop(store);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -935,17 +966,18 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         // stays Spent), mirroring cdk-redb.
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_PROOFS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_PROOFS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_PROOFS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let all: Vec<ProofInfo> = store
-            .get_all()
-            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?
+            .get_all::<JsValue>()
             .await
-            .map_err(|e| Self::make_error(format!("GetAll await error: {:?}", e)))?
-            .into_iter()
+            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?
+            .flatten()
             .filter_map(|v| v.as_string())
             .filter_map(|s| serde_json::from_str(&s).ok())
             .collect();
@@ -955,18 +987,20 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             {
                 proof.state = State::Unspent;
                 proof.used_by_operation = None;
-                let js_key = JsValue::from_str(&proof.y.to_string());
-                let js_value =
-                    JsValue::from_str(&serde_json::to_string(&proof).map_err(|e| {
-                        Self::make_error(format!("JSON serialization error: {}", e))
-                    })?);
-                store
-                    .put_key_val(&js_key, &js_value)
-                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                let key = proof.y.to_string();
+                let json_str = serde_json::to_string(&proof)
+                    .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+                drop(store
+                    .put(json_str.as_str())
+                    .with_key(key.as_str())
+                    .without_key_type()
+                    .build()
+                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
             }
         }
-        tx.await
-            .into_result()
+        drop(store);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -1127,17 +1161,17 @@ impl IndexedDbDatabase {
     ) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readwrite)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_key = JsValue::from_str(quote_id);
         let existing: Option<serde_json::Value> = store
-            .get(&js_key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(quote_id)
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
             .and_then(|v| v.as_string())
             .and_then(|s| serde_json::from_str(&s).ok());
         let Some(mut quote) = existing else {
@@ -1156,12 +1190,16 @@ impl IndexedDbDatabase {
                 serde_json::Value::from(operation_id.to_string()),
             );
         }
-        let js_value = JsValue::from_str(&quote.to_string());
-        store
-            .put_key_val(&js_key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        let json_str = quote.to_string();
+        drop(store
+            .put(json_str.as_str())
+            .with_key(quote_id)
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        drop(store);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -1175,17 +1213,18 @@ impl IndexedDbDatabase {
         let op = operation_id.to_string();
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readwrite)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let all: Vec<serde_json::Value> = store
-            .get_all()
-            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?
+            .get_all::<JsValue>()
             .await
-            .map_err(|e| Self::make_error(format!("GetAll await error: {:?}", e)))?
-            .into_iter()
+            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?
+            .flatten()
             .filter_map(|v| v.as_string())
             .filter_map(|s| serde_json::from_str(&s).ok())
             .collect();
@@ -1206,14 +1245,17 @@ impl IndexedDbDatabase {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| Self::make_error("quote row missing id".to_string()))?
                 .to_string();
-            let js_key = JsValue::from_str(&id);
-            let js_value = JsValue::from_str(&quote.to_string());
-            store
-                .put_key_val(&js_key, &js_value)
-                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+            let json_str = quote.to_string();
+            drop(store
+                .put(json_str.as_str())
+                .with_key(id.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
         }
-        tx.await
-            .into_result()
+        drop(store);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -1223,17 +1265,18 @@ impl IndexedDbDatabase {
     pub async fn get_keyset_counter(&self, keyset_id: &Id) -> Result<u32, database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_KEYSET_COUNTERS, IdbTransactionMode::Readonly)
+            .transaction(STORE_KEYSET_COUNTERS)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_KEYSET_COUNTERS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let key = JsValue::from_str(&keyset_id.to_string());
+        let key = keyset_id.to_string();
         let value_opt = store
-            .get(&key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(key.as_str())
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?;
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
         let counter = if let Some(value) = value_opt {
             value.as_f64().map(|f| f as u32).unwrap_or(0)
         } else {
@@ -1251,18 +1294,23 @@ impl IndexedDbDatabase {
     ) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_KEYSET_COUNTERS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_KEYSET_COUNTERS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_KEYSET_COUNTERS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let key = JsValue::from_str(&keyset_id.to_string());
-        let js_value = JsValue::from_f64(value as f64);
-        store
-            .put_key_val(&key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        let key = keyset_id.to_string();
+        drop(store
+            .put(value as f64)
+            .with_key(key.as_str())
+            .without_key_type()
+            .build()
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
+        drop(store);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         log::info!("Counter for keyset {} set to {}", keyset_id, value);
         Ok(())
@@ -1273,23 +1321,29 @@ impl IndexedDbDatabase {
     pub async fn get_all_keyset_counters(&self) -> Result<HashMap<String, u32>, database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_KEYSET_COUNTERS, IdbTransactionMode::Readonly)
+            .transaction(STORE_KEYSET_COUNTERS)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_KEYSET_COUNTERS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let keys = store
-            .get_all_keys()
-            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+        let keys_req = store
+            .get_all_keys::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+        let values_req = store
+            .get_all::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+        let keys = keys_req
             .await
             .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-        let values = store
-            .get_all()
-            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?
+        let values = values_req
             .await
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
         let mut counters = HashMap::new();
-        for (key_js, value_js) in keys.into_iter().zip(values) {
+        for (key_js, value_js) in keys.flatten().zip(values.flatten()) {
             if let Some(key_str) = key_js.as_string() {
                 let counter = value_js.as_f64().map(|f| f as u32).unwrap_or(0);
                 counters.insert(key_str, counter);
@@ -1307,20 +1361,24 @@ impl IndexedDbDatabase {
     ) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(STORE_KEYSET_COUNTERS, IdbTransactionMode::Readwrite)
+            .transaction(STORE_KEYSET_COUNTERS)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(STORE_KEYSET_COUNTERS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         for (keyset_id, counter) in counters {
-            let key = JsValue::from_str(keyset_id);
-            let js_value = JsValue::from_f64(*counter as f64);
-            store
-                .put_key_val(&key, &js_value)
-                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+            drop(store
+                .put(*counter as f64)
+                .with_key(keyset_id.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
         }
-        tx.await
-            .into_result()
+        drop(store);
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         log::info!("Restored {} keyset counters", counters.len());
         Ok(())

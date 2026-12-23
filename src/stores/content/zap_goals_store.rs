@@ -160,7 +160,7 @@ async fn fetch_zap_goal_events_paginated(
     let mut previous_oldest_created_at = None;
 
     loop {
-        let page = nostr_client::fetch_events_aggregated(filter.clone().limit(batch_size), timeout)
+        let page = nostr_client::fetch_events_db_merge(filter.clone().limit(batch_size), timeout)
             .await?;
         if page.is_empty() {
             break;
@@ -194,7 +194,7 @@ async fn fetch_zap_goal_events_paginated(
             break;
         }
         previous_oldest_created_at = Some(oldest_created_at);
-        filter = filter.until(Timestamp::from(oldest_created_at));
+        filter = filter.until(Timestamp::from(oldest_created_at.saturating_sub(1)));
     }
 
     Ok(events)
@@ -211,7 +211,7 @@ async fn fetch_zap_receipts_paginated(goal_event_id: EventId) -> Result<Vec<Even
 
     loop {
         let page =
-            nostr_client::fetch_events_aggregated(filter.clone().limit(500), timeout).await?;
+            nostr_client::fetch_events_db_merge(filter.clone().limit(500), timeout).await?;
         if page.is_empty() {
             break;
         }
@@ -244,7 +244,7 @@ async fn fetch_zap_receipts_paginated(goal_event_id: EventId) -> Result<Vec<Even
             break;
         }
         previous_oldest_created_at = Some(oldest_created_at);
-        filter = filter.until(Timestamp::from(oldest_created_at));
+        filter = filter.until(Timestamp::from(oldest_created_at.saturating_sub(1)));
     }
 
     Ok(receipts)

@@ -1,84 +1,157 @@
+//! NIP-29 Relay-Hosted Group Detail Route & Reusable Split-Pane Workspace.
+//!
+//! Features:
+//! - Unified `52px` frosted header (SVG chrome only, zero raw emojis)
+//! - Public groups are readable without joining; non-blocking bottom Join/Invite bar
+//!   with `?invite=<code>` prefill and real NIP-29 relay `OK` handling (`duplicate:` -> member)
+//! - Cross-relay Migration & Fork Detector banner (`detect_migrations_for_group`)
+//! - Real server-backed Pinned Messages (`kind:39005` / `kind:9010`) bar + `Sheet`
+//! - LiveKit AV presence badge (`kind:39004`)
+//! - Visible cryptographically verified live Zaps (`SystemMessageType::ZapReceived`)
+//! - Subgroup parent/child quick-jump strip + Create Subgroup shortcut
+//! - Chat (`9`/`10`/`1068`), Threads (`11`/`1111`/`12`), Members (`39002`), and Settings tabs
+
 use crate::components::groups::chat::{GroupChatComposer, GroupChatView};
 use crate::components::groups::members::GroupMembersList;
 use crate::components::groups::posts::GroupPostsView;
 use crate::components::groups::settings::GroupSettings;
-use crate::hooks::use_relay_subscription_to;
-use crate::hooks::use_infinite_scroll_with_generation;
-use crate::stores::auth_store;
-use crate::stores::nostr_client::CLIENT_INITIALIZED;
-use crate::utils::format::safe_slice;
-use crate::stores::social::group_store::{
-    add_group_to_user_list, cache_roles, check_membership_status, decode_relay_url,
-    fetch_group_full, fetch_group_messages, fetch_group_notes, get_cached_pinned, is_group_muted,
-    join_group, leave_group, parse_group_note, remove_group_from_user_list,
-    toggle_group_mute, track_previous_event, Group, GroupAdmin,
-    GroupMembershipStatus, GroupMessage, GroupNote, GroupRole, SystemMessageType,
-    KIND_GROUP_NOTE, KIND_GROUP_NOTE_REPLY, KIND_ZAP_RECEIPT,
+use crate::components::icons::{
+    AlertTriangleIcon, ArrowLeftIcon, BellIcon, ExternalLinkIcon, LockIcon, PinIcon, PlusIcon,
+    ShareIcon, ShieldIcon, TrashIcon, UsersIcon, VideoIcon, VolumeXIcon,
 };
+use crate::components::{
+    ActionMenuPanel, ActionMenuTrigger, ClientInitializing, ConfirmModal, ShareModal, ShareTarget,
+    Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle,
+};
+use crate::hooks::{use_relay_subscription_to, use_stale_guard};
+use crate::routes::Route;
+use crate::stores::auth_store;
+use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
+use crate::stores::social::group_store::{
+    add_group_to_user_list, cache_admins, cache_live_presence, cache_members, cache_pinned,
+    cache_roles, check_membership_status, decode_relay_url, detect_migrations_for_group,
+    encode_relay_url, fetch_group_admins, fetch_group_full_fresh, fetch_group_members,
+    fetch_group_messages, fetch_group_notes, get_cached_pinned, get_live_presence_tracked,
+    is_authorized_moderation_event, is_group_muted, join_group, leave_group, parse_group_admins,
+    parse_group_live_presence, parse_group_members, parse_group_message, parse_group_metadata,
+    parse_group_note, parse_group_pins, parse_group_roles, remove_group_from_user_list,
+    toggle_group_mute, toggle_server_pin_message, track_previous_event, Group, GroupAdmin,
+    GroupMembershipStatus, GroupMessage, GroupMigrationAlert, GroupNote, GroupPin,
+    JoinOutcome, SystemMessageType, KIND_GROUP_LIVEKIT, KIND_GROUP_METADATA, KIND_GROUP_NOTE,
+    KIND_GROUP_NOTE_REPLY, KIND_GROUP_PINNED, KIND_NIP22_COMMENT, KIND_PIN_EVENT, KIND_POLL,
+    KIND_ZAP_RECEIPT,
+};
+use crate::utils::{is_valid_http_url, profile_prefetch};
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::{ShareModal, ShareTarget};
+use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostr::key::PublicKey;
+use std::collections::HashSet;
+use std::time::Duration;
+
+const MESSAGES_PAGE_SIZE: usize = 60;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroupTab {
+    Chat,
+    Threads,
+    Members,
+    Settings,
+}
 
 #[component]
-pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
+pub fn GroupDetail(
+    encoded_relay: String,
+    group_id: String,
+    invite: Option<String>,
+) -> Element {
     let relay_url = decode_relay_url(&encoded_relay).unwrap_or_default();
+    if relay_url.is_empty() {
+        return rsx! {
+            div { class: "min-h-dynamic-screen flex flex-col items-center justify-center p-6 text-center text-muted-foreground",
+                p { class: "text-sm font-semibold text-foreground", "Invalid group relay URL" }
+                Link {
+                    to: Route::Groups {},
+                    class: "mt-4 px-4 py-2 rounded-xl bg-blue-500 text-white text-xs font-medium",
+                    "Back to Groups"
+                }
+            }
+        };
+    }
+
+    rsx! {
+        GroupWorkspace {
+            key: "{relay_url}|{group_id}",
+            relay_url,
+            group_id,
+            invite,
+            embedded: false,
+        }
+    }
+}
+
+/// Reusable NIP-29 group workspace hosted either full-screen (`GroupDetail`)
+/// or inside the desktop `xl:` split-pane (`Groups`).
+#[component]
+pub fn GroupWorkspace(
+    relay_url: String,
+    group_id: String,
+    invite: Option<String>,
+    #[props(default = false)] embedded: bool,
+) -> Element {
+    let toast = consume_toast();
+    let nav = use_navigator();
+    let client_ready = *CLIENT_INITIALIZED.read();
+    let has_signer = *HAS_SIGNER.read();
+
     let mut group = use_signal(|| None::<Group>);
     let mut messages = use_signal(Vec::<GroupMessage>::new);
-    let sorted_messages = use_memo(move || {
-        let mut sorted = messages.read().clone();
-        sorted.sort_by_key(|a| a.created_at);
-        sorted
-    });
     let mut notes_list = use_signal(Vec::<GroupNote>::new);
     let mut members_list = use_signal(Vec::<String>::new);
     let mut admins_list = use_signal(Vec::<GroupAdmin>::new);
     let mut membership = use_signal(|| GroupMembershipStatus::NotInGroup);
-    let mut active_tab = use_signal(|| 0u8);
+    let mut active_tab = use_signal(|| GroupTab::Chat);
     let mut loading = use_signal(|| true);
+    let mut loading_older = use_signal(|| false);
+    let mut has_more = use_signal(|| true);
+    let mut oldest_ts = use_signal(|| None::<u64>);
+
     let mut joining = use_signal(|| false);
+    let initial_invite = invite.unwrap_or_default();
+    let initial_show_invite = !initial_invite.is_empty();
+    let mut invite_code = use_signal(move || initial_invite);
+    let mut show_invite_input = use_signal(move || initial_show_invite);
+
     let mut reply_to: Signal<Option<GroupMessage>> = use_signal(|| None);
     let mut editing: Signal<Option<GroupMessage>> = use_signal(|| None);
+
+    let mut show_menu = use_signal(|| false);
     let mut show_leave_confirm = use_signal(|| false);
+    let mut leaving = use_signal(|| false);
     let mut show_share = use_signal(|| false);
-    let invite_code = use_signal(String::new);
-    let show_invite_field = use_signal(|| false);
-    let mut has_more = use_signal(|| true);
-    let feed_reset_generation = use_stale_guard();
-    // The chat sentinel lives in the Chat tab; switching tabs unmounts it while
-    // `has_more` stays true. Bump the generation on every tab change so the
-    // infinite-scroll observer re-attaches to the sentinel that re-mounts.
-    use_effect(move || {
-        let _ = *active_tab.read();
-        feed_reset_generation.bump();
-    });
-    let mut pagination_loading = use_signal(|| false);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
+    let mut show_pins_sheet = use_signal(|| false);
 
-    let user_pubkey = auth_store::get_pubkey();
+    let load_guard = use_stale_guard();
 
-    // The group's relay is a subscription-target relay: in the pool only to
-    // be read from, for as long as this view is open. It is added before the
-    // subscription starts — the filter stays `None` until then and the hook
-    // subscribes on the `None` -> `Some` transition — tracked for cleanup,
-    // and exempt from the dormant-relay sweep while this view holds it.
+    // Subscription-target relay lifecycle
     let group_relays_ready = use_signal(|| false);
     let mut added_group_relays: Signal<Vec<String>> = use_signal(Vec::new);
     {
         let relay_for_pool = relay_url.clone();
         let mut relays_ready = group_relays_ready;
         let mut added = added_group_relays;
-        use_effect(use_reactive(&relay_for_pool, move |relay_url: String| {
+        use_effect(use_reactive(&relay_for_pool, move |r_url: String| {
             relays_ready.set(false);
             spawn(async move {
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     return;
                 };
+                crate::services::admission_policy::record_relay_purpose(
+                    &r_url,
+                    crate::services::admission_policy::AuthRelayPurpose::Group,
+                );
                 let membership =
-                    crate::stores::relay::room_relays::ensure_room_relays(&client, &[relay_url])
-                        .await;
+                    crate::stores::relay::room_relays::ensure_room_relays(&client, &[r_url]).await;
                 crate::stores::relay::room_relays::retain_view_relays(&membership.newly_added);
-                // Accumulated across relay switches: the view still owns what
-                // it added for an earlier relay until it unmounts.
                 let mut tracked = added.peek().clone();
                 for url in membership.newly_added {
                     if !tracked.contains(&url) {
@@ -91,46 +164,132 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
         }));
     }
     use_drop(move || {
-        // Take the tracked relays out of the signal first, then clean up on
-        // the root scope: a task spawned on the component's own scope inside
-        // `use_drop` is never polled.
         let added = added_group_relays
             .try_write()
             .ok()
             .map(|mut w| std::mem::take(&mut *w))
             .unwrap_or_default();
-        crate::platform::spawn::spawn_forever_catch_unwind("group_relays_cleanup", async move {
-            crate::stores::relay::room_relays::release_view_relays(&added);
-            if let Some(client) = crate::stores::nostr_client::get_client() {
-                crate::stores::relay::room_relays::cleanup_room_relays(&client, &added).await;
-            }
-        });
+        if !added.is_empty() {
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "group_relays_cleanup",
+                async move {
+                    crate::stores::relay::room_relays::release_view_relays(&added);
+                    if let Some(client) = crate::stores::nostr_client::get_client() {
+                        crate::stores::relay::room_relays::cleanup_room_relays(&client, &added)
+                            .await;
+                    }
+                },
+            );
+        }
     });
 
+    // Initial full load (metadata, admins, members, roles, pins, livekit, chat history, threads)
+    use_effect(use_reactive(
+        (&relay_url, &group_id, &client_ready),
+        move |(r_url, gid, ready)| {
+            if !ready {
+                return;
+            }
+            let stamp = load_guard.bump();
+            loading.set(true);
+            messages.write().clear();
+            notes_list.write().clear();
+            reply_to.set(None);
+            editing.set(None);
+            oldest_ts.set(None);
+            has_more.set(true);
+
+            spawn(async move {
+                if let Ok(g) = fetch_group_full_fresh(&r_url, &gid).await {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    group.set(Some(g));
+                }
+
+                // Populate admins & members (already cached by fetch_group_full_fresh; fallback if missing)
+                let mut adms = crate::stores::social::group_store::get_cached_admins(&r_url, &gid);
+                if adms.is_empty()
+                    && let Ok(fetched) = fetch_group_admins(&r_url, &gid).await
+                {
+                    adms = fetched;
+                }
+                let mut mems: Vec<String> =
+                    crate::stores::social::group_store::get_cached_members(&r_url, &gid)
+                        .into_iter()
+                        .collect();
+                if mems.is_empty()
+                    && let Ok(fetched) = fetch_group_members(&r_url, &gid).await
+                {
+                    mems = fetched.into_iter().collect();
+                }
+
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+                admins_list.set(adms.clone());
+                members_list.set(mems.clone());
+
+                if let Some(pk) = auth_store::get_pubkey()
+                    && let Ok(status) = check_membership_status(&r_url, &gid, &pk).await
+                    && !load_guard.is_stale(stamp)
+                {
+                    membership.set(status);
+                }
+
+                // Fetch chat history & threads in parallel (even for non-members on public groups!)
+                let (msgs_res, notes_res) = futures::join!(
+                    fetch_group_messages(&r_url, &gid, MESSAGES_PAGE_SIZE, None),
+                    fetch_group_notes(&r_url, &gid, 50, None),
+                );
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+                if let Ok(mut fetched_msgs) = msgs_res {
+                    fetched_msgs.sort_by_key(|m| (m.created_at, m.id.clone()));
+                    has_more.set(fetched_msgs.len() >= MESSAGES_PAGE_SIZE / 2);
+                    oldest_ts.set(fetched_msgs.first().map(|m| m.created_at));
+                    let pks: Vec<PublicKey> = fetched_msgs
+                        .iter()
+                        .filter_map(|m| PublicKey::from_hex(&m.author).ok())
+                        .collect();
+                    messages.set(fetched_msgs);
+                    spawn(async move {
+                        profile_prefetch::prefetch_pubkeys(pks).await;
+                    });
+                }
+                if let Ok(fetched_notes) = notes_res {
+                    notes_list.set(fetched_notes);
+                }
+                loading.set(false);
+            });
+        },
+    ));
+
+    // Live relay-authored metadata/state subscription (`39000`–`39005`)
     let relays_ready = *group_relays_ready.read();
     let cached_relay_pk =
         crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&relay_url);
-    let subscription_filter = relays_ready
-        .then(|| crate::stores::social::group_store::group_subscription_filter(&group_id));
-    let metadata_subscription_filter = relays_ready.then(|| {
+    let metadata_sub_filter = relays_ready.then(|| {
         crate::stores::social::group_store::group_metadata_subscription_filter(
             &group_id,
             cached_relay_pk,
         )
     });
-    let mut state_ts_admins = use_signal(|| 0u64);
-    let mut state_ts_members = use_signal(|| 0u64);
-    let mut state_ts_roles = use_signal(|| 0u64);
-    // Live `#d`-tagged relay-authored metadata/admin/member/role updates (39000..=39003),
-    // verified against the relay's NIP-11 signing pubkey (`self` or `pubkey`) when available.
+    let events_sub_filter = relays_ready
+        .then(|| crate::stores::social::group_store::group_subscription_filter(&group_id));
+
+    let mut ts_admins = use_signal(|| 0u64);
+    let mut ts_members = use_signal(|| 0u64);
+    let mut ts_roles = use_signal(|| 0u64);
+    let mut ts_pins = use_signal(|| 0u64);
+    let mut ts_livekit = use_signal(|| 0u64);
+
     {
-        let mut group_signal = group;
-        let mut members_signal = members_list;
-        let mut admins_signal = admins_list;
         let sub_relay = relay_url.clone();
-        let sub_group_id = group_id.clone();
+        let sub_gid = group_id.clone();
         use_relay_subscription_to(
-            metadata_subscription_filter,
+            metadata_sub_filter,
             None,
             vec![relay_url.clone()],
             move |event| {
@@ -143,518 +302,638 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                 }
                 let ev_ts = event.created_at.as_secs();
                 match event.kind.as_u16() {
-                    39000 => {
-                        if let Some(mut g) =
-                            crate::stores::social::group_store::parse_group_metadata(event, &sub_relay)
-                        {
+                    KIND_GROUP_METADATA => {
+                        if let Some(mut g) = parse_group_metadata(event, &sub_relay) {
                             g.relay_verified = relay_pk.is_some();
-                            let is_newer = group_signal
+                            let is_newer = group
                                 .peek()
                                 .as_ref()
                                 .is_none_or(|cur| g.created_at >= cur.created_at);
                             if is_newer {
-                                group_signal.set(Some(g));
+                                group.set(Some(g));
                             }
                         }
                     }
-                    39001 if ev_ts >= *state_ts_admins.peek() => {
-                        state_ts_admins.set(ev_ts);
-                        let admins = crate::stores::social::group_store::parse_group_admins(event);
-                        admins_signal.set(admins);
+                    39001 if ev_ts >= *ts_admins.peek() => {
+                        ts_admins.set(ev_ts);
+                        let adms = parse_group_admins(event);
+                        cache_admins(&sub_relay, &sub_gid, adms.clone());
+                        admins_list.set(adms);
                     }
-                    39002 if ev_ts >= *state_ts_members.peek() => {
-                        state_ts_members.set(ev_ts);
-                        let members: Vec<String> =
-                            crate::stores::social::group_store::parse_group_members(event);
-                        members_signal.set(members);
+                    39002 if ev_ts >= *ts_members.peek() => {
+                        ts_members.set(ev_ts);
+                        let mems = parse_group_members(event);
+                        let set: HashSet<String> = mems.iter().cloned().collect();
+                        cache_members(&sub_relay, &sub_gid, set);
+                        if let Some(me) = auth_store::get_pubkey()
+                            && mems.iter().any(|m| m.eq_ignore_ascii_case(&me))
+                            && matches!(
+                                *membership.peek(),
+                                GroupMembershipStatus::NotInGroup
+                                    | GroupMembershipStatus::Pending
+                                    | GroupMembershipStatus::NotInGroupButKnown
+                            )
+                        {
+                            membership.set(GroupMembershipStatus::Member);
+                        }
+                        members_list.set(mems);
                     }
-                    39003 if ev_ts >= *state_ts_roles.peek() => {
-                        state_ts_roles.set(ev_ts);
-                        let roles: Vec<GroupRole> =
-                            crate::stores::social::group_store::parse_group_roles(event);
-                        cache_roles(&sub_relay, &sub_group_id, roles);
+                    39003 if ev_ts >= *ts_roles.peek() => {
+                        ts_roles.set(ev_ts);
+                        cache_roles(&sub_relay, &sub_gid, parse_group_roles(event));
+                    }
+                    KIND_GROUP_LIVEKIT if ev_ts >= *ts_livekit.peek() => {
+                        ts_livekit.set(ev_ts);
+                        cache_live_presence(&sub_relay, &sub_gid, parse_group_live_presence(event));
+                    }
+                    KIND_GROUP_PINNED if ev_ts >= *ts_pins.peek() => {
+                        ts_pins.set(ev_ts);
+                        cache_pinned(&sub_relay, &sub_gid, parse_group_pins(event));
                     }
                     _ => {}
                 }
             },
         );
     }
-    {
-        let mut messages_signal = messages;
-        let mut membership_signal = membership;
-        let mut notes_signal = notes_list;
-        let user_pk = user_pubkey.clone();
-        let sub_relay = relay_url.clone();
-        let sub_group_id = group_id.clone();
 
-        use_relay_subscription_to(subscription_filter, None, vec![relay_url.clone()], move |event| {
-            let kind = event.kind.as_u16();
-            match kind {
-                9 | 10 => {
-                    if let Some(msg) =
-                        crate::stores::social::group_store::parse_group_message(event)
-                    {
-                        track_previous_event(&sub_relay, &sub_group_id, &msg.id);
-                        let mut current = messages_signal.write();
-                        if !current.iter().any(|m: &GroupMessage| m.id == msg.id) {
-                            current.insert(0, msg);
+    // Live `#h`-tagged group activity subscription
+    {
+        let sub_relay = relay_url.clone();
+        let sub_gid = group_id.clone();
+        use_relay_subscription_to(
+            events_sub_filter,
+            None,
+            vec![relay_url.clone()],
+            move |event| {
+                match event.kind.as_u16() {
+                    9 | 10 | KIND_POLL => {
+                        if let Some(msg) = parse_group_message(event) {
+                            track_previous_event(&sub_relay, &sub_gid, &msg.id, &msg.author);
+                            let mut current = messages.write();
+                            if !current.iter().any(|m| m.id == msg.id) {
+                                let pos = current
+                                    .iter()
+                                    .position(|m| m.created_at > msg.created_at)
+                                    .unwrap_or(current.len());
+                                current.insert(pos, msg);
+                            }
                         }
                     }
-                }
-                7 => {
-                    let target_id = event.tags.iter().find(|t| {
-                        let s = t.as_slice();
-                        s.first().map(|s| s.as_str()) == Some("e")
-                    }).and_then(|t| t.as_slice().get(1).cloned());
-                    if let Some(target_id) = target_id {
-                        let reaction_content = if event.content.trim().is_empty() {
-                            "+".to_string()
-                        } else {
-                            event.content.trim().to_string()
-                        };
-                        let reactor = event.pubkey.to_hex();
-                        let mut current = messages_signal.write();
-                        if let Some(msg) = current.iter_mut().find(|m| m.id == target_id) {
-                            msg.reactions.entry(reaction_content).or_default().push(reactor);
+                    7 => {
+                        let target_id = event
+                            .tags
+                            .iter()
+                            .find(|t| t.as_slice().first().map(String::as_str) == Some("e"))
+                            .and_then(|t| t.as_slice().get(1).cloned());
+                        if let Some(tid) = target_id {
+                            let rx = if event.content.trim().is_empty() {
+                                "❤️".to_string()
+                            } else {
+                                event.content.trim().to_string()
+                            };
+                            let reactor = event.pubkey.to_hex();
+                            let mut current = messages.write();
+                            if let Some(msg) = current.iter_mut().find(|m| m.id == tid) {
+                                let entry = msg.reactions.entry(rx).or_default();
+                                if !entry.contains(&reactor) {
+                                    entry.push(reactor);
+                                }
+                            }
                         }
                     }
-                }
-                KIND_GROUP_NOTE | KIND_GROUP_NOTE_REPLY => {
-                    if let Some(note) = parse_group_note(event) {
-                        let mut current = notes_signal.write();
-                        if !current.iter().any(|n| n.id == note.id) {
-                            current.insert(0, note);
+                    KIND_GROUP_NOTE | KIND_NIP22_COMMENT | KIND_GROUP_NOTE_REPLY => {
+                        if let Some(note) = parse_group_note(event) {
+                            let mut current = notes_list.write();
+                            if !current.iter().any(|n| n.id == note.id) {
+                                current.insert(0, note);
+                            }
                         }
                     }
-                }
-                KIND_ZAP_RECEIPT => {
-                    // A zap receipt is remote input: the amount is shown only
-                    // from a receipt that verifies — its invoice matches its
-                    // zap request and it is signed by the recipient's LNURL
-                    // provider. That key may not be cached yet, so the check
-                    // runs after a bounded key lookup instead of dropping the
-                    // zap.
-                    let zapped = event
-                        .tags
-                        .iter()
-                        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("e"))
-                        .and_then(|t| t.as_slice().get(1).cloned())
-                        .and_then(|id| nostr::event::EventId::parse(&id).ok());
-                    if let Some(zapped) = zapped {
-                        let receipt = event.clone();
-                        let group_for_zap = sub_group_id.clone();
-                        let zapped_hex = zapped.to_hex();
-                        let cached_target_event = messages_signal
+                    KIND_PIN_EVENT => {
+                        let relay_pk = crate::stores::relay::nip11_info::cached_relay_signing_pubkey(
+                            &sub_relay,
+                        );
+                        let admin_pks: HashSet<String> = admins_list
                             .peek()
                             .iter()
-                            .find(|m| m.id == zapped_hex)
-                            .map(|m| m.event.clone());
-                        crate::platform::spawn::spawn_forever_catch_unwind(
-                            "group_zap_receipt",
-                            async move {
-                                let target_event = match cached_target_event {
-                                    Some(ev) => Some(ev),
-                                    None => match crate::stores::nostr_client::get_client() {
-                                        Some(c) => c.database().event_by_id(&zapped).await.ok().flatten(),
-                                        None => None,
-                                    },
-                                };
-                                let Some(target_event) = target_event else {
-                                    // Fail closed: cannot verify recipient binding for an unknown message.
-                                    return;
-                                };
-                                let allowed =
-                                    crate::services::aggregation::allowed_zap_recipients(&target_event);
-                                crate::services::aggregation::prime_zap_recipient_pubkeys(&allowed)
-                                    .await;
-                                let Some(zap) =
-                                    crate::services::aggregation::verified_zap_for_recipients(
-                                        &receipt,
-                                        Some(&zapped),
+                            .map(|a| a.pubkey.to_ascii_lowercase())
+                            .collect();
+                        if is_authorized_moderation_event(event, relay_pk, &admin_pks) {
+                            cache_pinned(&sub_relay, &sub_gid, parse_group_pins(event));
+                        }
+                    }
+                    KIND_ZAP_RECEIPT => {
+                        let zapped = event
+                            .tags
+                            .iter()
+                            .find(|t| t.as_slice().first().map(String::as_str) == Some("e"))
+                            .and_then(|t| t.as_slice().get(1).cloned())
+                            .and_then(|id| nostr::event::EventId::parse(&id).ok());
+                        if let Some(zapped) = zapped {
+                            let receipt = event.clone();
+                            let group_for_zap = sub_gid.clone();
+                            let zapped_hex = zapped.to_hex();
+                            let cached_target_event = messages
+                                .peek()
+                                .iter()
+                                .find(|m| m.id == zapped_hex)
+                                .map(|m| m.event.clone());
+                            let mut messages_sig = messages;
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "group_zap_receipt",
+                                async move {
+                                    let target_event = match cached_target_event {
+                                        Some(ev) => Some(ev),
+                                        None => match crate::stores::nostr_client::get_client() {
+                                            Some(c) => {
+                                                c.database().event_by_id(&zapped).await.ok().flatten()
+                                            }
+                                            None => None,
+                                        },
+                                    };
+                                    let Some(target_event) = target_event else {
+                                        return;
+                                    };
+                                    let allowed =
+                                        crate::services::aggregation::allowed_zap_recipients(
+                                            &target_event,
+                                        );
+                                    crate::services::aggregation::prime_zap_recipient_pubkeys(
                                         &allowed,
                                     )
-                                else {
-                                    return;
-                                };
-                                let amount = zap.amount_sats();
-                                if amount == 0 {
-                                    return;
+                                    .await;
+                                    let Some(zap) =
+                                        crate::services::aggregation::verified_zap_for_recipients(
+                                            &receipt,
+                                            Some(&zapped),
+                                            &allowed,
+                                        )
+                                    else {
+                                        return;
+                                    };
+                                    let amount = zap.amount_sats();
+                                    if amount == 0 {
+                                        return;
+                                    }
+                                    let sender_hex = zap
+                                        .sender
+                                        .map(|pk| pk.to_hex())
+                                        .unwrap_or_else(|| receipt.pubkey.to_hex());
+                                    let recipient_hex = zap.recipient.to_hex();
+                                    let zap_id = format!("zap-{}-{}", receipt.id.to_hex(), amount);
+                                    let zap_msg = GroupMessage {
+                                        id: zap_id.clone(),
+                                        group_id: group_for_zap,
+                                        author: sender_hex.clone(),
+                                        content: format!("zapped {amount} sats"),
+                                        created_at: receipt.created_at.as_secs(),
+                                        reply_to: None,
+                                        reactions: std::collections::HashMap::new(),
+                                        event: receipt,
+                                        is_system: true,
+                                        system_type: Some(SystemMessageType::ZapReceived {
+                                            sender: sender_hex,
+                                            recipient: recipient_hex,
+                                            amount_sats: amount,
+                                            comment: String::new(),
+                                        }),
+                                        edited: false,
+                                    };
+                                    let mut cur = messages_sig.write();
+                                    if !cur.iter().any(|m| m.id == zap_id) {
+                                        let pos = cur
+                                            .iter()
+                                            .position(|m| m.created_at > zap_msg.created_at)
+                                            .unwrap_or(cur.len());
+                                        cur.insert(pos, zap_msg);
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    9000 | 9001 | 9005 => {
+                        let relay_pk = crate::stores::relay::nip11_info::cached_relay_signing_pubkey(
+                            &sub_relay,
+                        );
+                        let admin_pks: HashSet<String> = admins_list
+                            .peek()
+                            .iter()
+                            .map(|a| a.pubkey.to_ascii_lowercase())
+                            .collect();
+                        if !is_authorized_moderation_event(event, relay_pk, &admin_pks) {
+                            return;
+                        }
+                        if event.kind.as_u16() == 9005 {
+                            let mut deleted_any = false;
+                            for tag in event.tags.iter() {
+                                if tag.kind() == "e"
+                                    && let Some(del_id) = tag.content()
+                                {
+                                    messages.write().retain(|m| m.id != del_id);
+                                    deleted_any = true;
                                 }
-                                let zap_msg = GroupMessage {
-                                    id: format!("zap-{}-{}", receipt.id.to_hex(), amount),
-                                    group_id: group_for_zap,
-                                    author: receipt.pubkey.to_hex(),
-                                    content: format!("⚡ zapped {} sats", amount),
-                                    created_at: receipt.created_at.as_secs(),
+                            }
+                            if deleted_any {
+                                let sys = GroupMessage {
+                                    id: event.id.to_hex(),
+                                    group_id: sub_gid.clone(),
+                                    author: event.pubkey.to_hex(),
+                                    content: String::new(),
+                                    created_at: event.created_at.as_secs(),
                                     reply_to: None,
                                     reactions: std::collections::HashMap::new(),
-                                    event: receipt,
+                                    event: event.clone(),
                                     is_system: true,
-                                    system_type: None,
+                                    system_type: Some(SystemMessageType::MessageDeleted {
+                                        by: event.pubkey.to_hex(),
+                                    }),
                                     edited: false,
                                 };
-                                messages_signal.write().insert(0, zap_msg);
-                            },
-                        );
-                    }
-                }
-                9000 => {
-                    let relay_pk =
-                        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
-                    let admin_pks: std::collections::HashSet<String> = admins_list
-                        .peek()
-                        .iter()
-                        .map(|a| a.pubkey.to_ascii_lowercase())
-                        .collect();
-                    if !crate::stores::social::group_store::is_authorized_moderation_event(
-                        event,
-                        relay_pk,
-                        &admin_pks,
-                    ) {
-                        return;
-                    }
-                    if let Some(ref pk) = user_pk {
-                        let relay = sub_relay.clone();
-                        let gid = sub_group_id.clone();
-                        let pk = pk.clone();
-                        spawn(async move {
-                            if let Ok(status) =
-                                check_membership_status(&relay, &gid, &pk).await
-                            {
-                                membership_signal.set(status);
+                                let mut cur = messages.write();
+                                if !cur.iter().any(|m| m.id == sys.id) {
+                                    cur.push(sys);
+                                }
                             }
-                        });
-                    }
-                    let added_pubkeys: Vec<String> = event.tags.iter()
-                        .filter(|t| t.kind() == "p")
-                        .filter_map(|t| t.content().map(|s| s.to_string()))
-                        .collect();
-                    for pk in added_pubkeys {
-                        let is_self = user_pk.as_ref().map(|u| u == &pk).unwrap_or(false);
-                        if !is_self {
-                            let msg = GroupMessage {
-                                id: format!("sys-join-{}-{}", event.id.to_hex(), safe_slice(&pk, 8)),
-                                group_id: sub_group_id.clone(),
-                                author: pk.clone(),
+                        } else if event.kind.as_u16() == 9000 {
+                            if let Some(p) = event.tags.iter().find(|t| t.kind() == "p").and_then(|t| t.content()) {
+                                if auth_store::get_pubkey()
+                                    .as_deref()
+                                    .is_some_and(|me| me.eq_ignore_ascii_case(p))
+                                {
+                                    membership.set(GroupMembershipStatus::Member);
+                                }
+                                let sys = GroupMessage {
+                                    id: event.id.to_hex(),
+                                    group_id: sub_gid.clone(),
+                                    author: event.pubkey.to_hex(),
+                                    content: String::new(),
+                                    created_at: event.created_at.as_secs(),
+                                    reply_to: None,
+                                    reactions: std::collections::HashMap::new(),
+                                    event: event.clone(),
+                                    is_system: true,
+                                    system_type: Some(SystemMessageType::UserJoined {
+                                        pubkey: p.to_string(),
+                                    }),
+                                    edited: false,
+                                };
+                                let mut cur = messages.write();
+                                if !cur.iter().any(|m| m.id == sys.id) {
+                                    cur.push(sys);
+                                }
+                            }
+                        } else if event.kind.as_u16() == 9001
+                            && let Some(p) = event.tags.iter().find(|t| t.kind() == "p").and_then(|t| t.content())
+                        {
+                            if auth_store::get_pubkey()
+                                .as_deref()
+                                .is_some_and(|me| me.eq_ignore_ascii_case(p))
+                            {
+                                membership.set(GroupMembershipStatus::NotInGroup);
+                            }
+                            let sys = GroupMessage {
+                                id: event.id.to_hex(),
+                                group_id: sub_gid.clone(),
+                                author: event.pubkey.to_hex(),
                                 content: String::new(),
                                 created_at: event.created_at.as_secs(),
                                 reply_to: None,
                                 reactions: std::collections::HashMap::new(),
                                 event: event.clone(),
                                 is_system: true,
-                                system_type: Some(SystemMessageType::UserJoined { pubkey: pk }),
+                                system_type: Some(SystemMessageType::UserLeft {
+                                    pubkey: p.to_string(),
+                                }),
                                 edited: false,
                             };
-                            let mut current = messages_signal.write();
-                            current.insert(0, msg);
+                            let mut cur = messages.write();
+                            if !cur.iter().any(|m| m.id == sys.id) {
+                                cur.push(sys);
+                            }
                         }
                     }
+                    _ => {}
                 }
-                9001 => {
-                    let relay_pk =
-                        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
-                    let admin_pks: std::collections::HashSet<String> = admins_list
-                        .peek()
-                        .iter()
-                        .map(|a| a.pubkey.to_ascii_lowercase())
-                        .collect();
-                    if !crate::stores::social::group_store::is_authorized_moderation_event(
-                        event,
-                        relay_pk,
-                        &admin_pks,
-                    ) {
-                        return;
-                    }
-                    if let Some(ref pk) = user_pk {
-                        let relay = sub_relay.clone();
-                        let gid = sub_group_id.clone();
-                        let pk = pk.clone();
-                        spawn(async move {
-                            if let Ok(status) =
-                                check_membership_status(&relay, &gid, &pk).await
-                            {
-                                membership_signal.set(status);
-                            }
-                        });
-                    }
-                }
-                9005 => {
-                    let relay_pk =
-                        crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
-                    let admin_pks: std::collections::HashSet<String> = admins_list
-                        .peek()
-                        .iter()
-                        .map(|a| a.pubkey.to_ascii_lowercase())
-                        .collect();
-                    if !crate::stores::social::group_store::is_authorized_moderation_event(
-                        event,
-                        relay_pk,
-                        &admin_pks,
-                    ) {
-                        return;
-                    }
-                    let deleted_by = event.pubkey.to_hex();
-                    let msg = GroupMessage {
-                        id: format!("sys-del-{}", event.id.to_hex()),
-                        group_id: sub_group_id.clone(),
-                        author: deleted_by,
-                        content: String::new(),
-                        created_at: event.created_at.as_secs(),
-                        reply_to: None,
-                        reactions: std::collections::HashMap::new(),
-                        event: event.clone(),
-                        is_system: true,
-                        system_type: Some(SystemMessageType::MessageDeleted { by: event.pubkey.to_hex() }),
-                        edited: false,
-                    };
-                    messages_signal.write().insert(0, msg);
-                }
-                9022 => {
-                    let leaver = event.pubkey.to_hex();
-                    let is_self = user_pk.as_ref().map(|u| u == &leaver).unwrap_or(false);
-                    if !is_self {
-                        let msg = GroupMessage {
-                            id: format!("sys-leave-{}", event.id.to_hex()),
-                            group_id: sub_group_id.clone(),
-                            author: leaver.clone(),
-                            content: String::new(),
-                            created_at: event.created_at.as_secs(),
-                            reply_to: None,
-                            reactions: std::collections::HashMap::new(),
-                            event: event.clone(),
-                            is_system: true,
-                            system_type: Some(SystemMessageType::UserLeft { pubkey: leaver }),
-                            edited: false,
-                        };
-                        messages_signal.write().insert(0, msg);
-                    }
-                }
-                _ => {}
-            }
-        });
+            },
+        );
     }
 
-    {
-        let relay_url = relay_url.clone();
-        let group_id = group_id.clone();
-        let user_pubkey = user_pubkey.clone();
-        use_effect(move || {
-            if !*CLIENT_INITIALIZED.read() {
-                return;
-            }
-            let relay_url = relay_url.clone();
-            let group_id = group_id.clone();
-            let user_pubkey = user_pubkey.clone();
-            spawn(async move {
-                loading.set(true);
-
-                let (group_result, messages_result, members_result, admins_result) =
-                    futures::join!(
-                        fetch_group_full(&relay_url, &group_id),
-                        fetch_group_messages(&relay_url, &group_id, 50, None),
-                        async {
-                            let r = crate::stores::social::group_store::fetch_group_members(
-                                &relay_url, &group_id,
-                            )
-                            .await;
-                            r.map(|s| s.into_iter().collect::<Vec<_>>())
-                        },
-                        crate::stores::social::group_store::fetch_group_admins(
-                            &relay_url, &group_id
-                        ),
-                    );
-
-                match group_result {
-                    Ok(g) => group.set(Some(g)),
-                    Err(_) => group.set(Some(Group {
-                        id: group_id.clone(),
-                        relay_url: relay_url.clone(),
-                        name: None,
-                        about: None,
-                        picture: None,
-                        is_private: false,
-                        is_restricted: false,
-                        is_hidden: false,
-                        is_closed: false,
-                        created_at: 0,
-                        event: None,
-                        relay_verified: false,
-                    })),
-                }
-                if let Ok(msgs) = messages_result {
-                    if let Some(oldest) = msgs.iter().map(|m| m.created_at).min() {
-                        oldest_timestamp.set(Some(oldest));
+    // Load older messages handler (chronological prepend)
+    let relay_for_older = relay_url.clone();
+    let gid_for_older = group_id.clone();
+    let handle_load_older = use_callback(move |_: ()| {
+        if *loading_older.peek() || !*has_more.peek() {
+            return;
+        }
+        let Some(until_sec) = *oldest_ts.peek() else {
+            has_more.set(false);
+            return;
+        };
+        if until_sec <= 1 {
+            has_more.set(false);
+            return;
+        }
+        let r = relay_for_older.clone();
+        let g = gid_for_older.clone();
+        let stamp = load_guard.current();
+        loading_older.set(true);
+        spawn(async move {
+            match fetch_group_messages(&r, &g, MESSAGES_PAGE_SIZE, Some(until_sec.saturating_sub(1)))
+                .await
+            {
+                Ok(older) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
                     }
-                    has_more.set(msgs.len() >= 50);
-                    messages.set(msgs);
-                }
-                if let Ok(m) = members_result {
-                    members_list.set(m);
-                }
-                if let Ok(a) = admins_result {
-                    admins_list.set(a);
-                }
-
-                if let Ok(notes) = fetch_group_notes(&relay_url, &group_id, 50, None).await {
-                    notes_list.set(notes);
-                }
-
-                if let Some(ref pk) = user_pubkey
-                    && let Ok(status) =
-                        check_membership_status(&relay_url, &group_id, pk).await
-                    {
-                        membership.set(status);
-                    }
-
-                loading.set(false);
-            });
-        });
-    }
-
-    let load_more = {
-        let relay_url = relay_url.clone();
-        let group_id = group_id.clone();
-        move || {
-            if *pagination_loading.read() || !*has_more.read() {
-                return;
-            }
-            let until = *oldest_timestamp.read();
-            if until.is_none() {
-                return;
-            }
-            let relay_url = relay_url.clone();
-            let group_id = group_id.clone();
-            pagination_loading.set(true);
-            spawn(async move {
-                if let Ok(new_msgs) =
-                    fetch_group_messages(&relay_url, &group_id, 50, until).await
-                {
-                    if new_msgs.is_empty() {
+                    if older.is_empty() {
                         has_more.set(false);
                     } else {
-                        if let Some(oldest) = new_msgs.iter().map(|m| m.created_at).min() {
-                            oldest_timestamp.set(Some(oldest));
-                        }
-                        has_more.set(new_msgs.len() >= 50);
-                        let mut current = messages.write();
-                        let existing_ids: std::collections::HashSet<String> =
-                            current.iter().map(|m| m.id.clone()).collect();
-                        for msg in new_msgs {
-                            if !existing_ids.contains(&msg.id) {
-                                current.push(msg);
+                        let existing: HashSet<String> =
+                            messages.peek().iter().map(|m| m.id.clone()).collect();
+                        let fresh: Vec<GroupMessage> = older
+                            .into_iter()
+                            .filter(|m| !existing.contains(&m.id))
+                            .collect();
+                        if fresh.is_empty() {
+                            has_more.set(false);
+                        } else {
+                            if let Some(first) = fresh.first() {
+                                oldest_ts.set(Some(first.created_at));
                             }
+                            let mut cur = messages.write();
+                            let mut merged = fresh;
+                            merged.append(&mut *cur);
+                            merged.sort_by_key(|m| (m.created_at, m.id.clone()));
+                            *cur = merged;
                         }
                     }
                 }
-                pagination_loading.set(false);
-            });
-        }
-    };
+                Err(e) => log::warn!("Failed to load older group messages: {e}"),
+            }
+            if !load_guard.is_stale(stamp) {
+                loading_older.set(false);
+            }
+        });
+    });
 
-    let sentinel_id = use_infinite_scroll_with_generation(
-        load_more,
-        has_more,
-        pagination_loading,
-        feed_reset_generation,
-    );
+    if !client_ready {
+        return rsx! { ClientInitializing {} };
+    }
 
+    let cur_group = group.read().clone();
+    let cur_membership = membership.read().clone();
     let is_member = matches!(
-        *membership.read(),
+        cur_membership,
         GroupMembershipStatus::Admin { .. } | GroupMembershipStatus::Member
     );
-    let is_admin = matches!(*membership.read(), GroupMembershipStatus::Admin { .. });
+    let is_admin = matches!(cur_membership, GroupMembershipStatus::Admin { .. });
+    let is_private = cur_group.as_ref().is_some_and(|g| g.is_private);
+    let is_restricted = cur_group.as_ref().is_some_and(|g| g.is_restricted);
+    let is_closed = cur_group.as_ref().is_some_and(|g| g.is_closed);
+    // Public groups are ALWAYS readable; only private groups block non-members!
+    let can_read = !is_private || is_member;
+    let can_write = has_signer && (is_member || (!is_private && !is_restricted));
+
     let muted = is_group_muted(&relay_url, &group_id);
-    let group_name = group
-        .read()
+    let pinned = get_cached_pinned(&relay_url, &group_id);
+    let live_presence = get_live_presence_tracked(&relay_url, &group_id);
+    let live_count = live_presence
+        .as_ref()
+        .map(|p| p.participants.len())
+        .unwrap_or(0);
+
+    let group_name = cur_group
         .as_ref()
         .and_then(|g| g.name.clone())
         .unwrap_or_else(|| group_id.clone());
-    let is_closed_group = group.read().as_ref().map(|g| g.is_closed).unwrap_or(false);
+    let valid_pic = cur_group
+        .as_ref()
+        .and_then(|g| g.picture.as_ref())
+        .filter(|u| is_valid_http_url(u))
+        .cloned();
 
-    let handle_reply = move |msg: GroupMessage| {
-        reply_to.set(Some(msg));
+    // Migration & Fork Detector
+    let migration_alert: Option<GroupMigrationAlert> = cur_group.as_ref().and_then(|g| {
+        let adm_pks: Vec<String> = admins_list
+            .read()
+            .iter()
+            .map(|a| a.pubkey.clone())
+            .collect();
+        detect_migrations_for_group(g, &adm_pks, &[]).into_iter().next()
+    });
+
+    let encoded_relay_now = encode_relay_url(&relay_url);
+    let relay_host = relay_url
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
+        .trim_end_matches('/')
+        .to_string();
+    let cur_tab = *active_tab.read();
+    let user_pk = auth_store::get_pubkey();
+
+    // Shared join action handler
+    let relay_join = relay_url.clone();
+    let gid_join = group_id.clone();
+    let perform_join = use_callback(move |code_opt: Option<String>| {
+        if *joining.peek() {
+            return;
+        }
+        let r = relay_join.clone();
+        let g = gid_join.clone();
+        let toast_c = toast;
+        joining.set(true);
+        spawn(async move {
+            match join_group(&r, &g, None, code_opt.as_deref()).await {
+                Ok(JoinOutcome::AlreadyMember) => {
+                    let _ = add_group_to_user_list(&r, &g).await;
+                    membership.set(GroupMembershipStatus::Member);
+                    toast_c.success(
+                        "You are already a member — added to My Groups".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                }
+                Ok(JoinOutcome::Accepted { .. }) => {
+                    let _ = add_group_to_user_list(&r, &g).await;
+                    // Re-check membership immediately (open groups admit right away)
+                    if let Some(pk) = auth_store::get_pubkey()
+                        && let Ok(st) = check_membership_status(&r, &g, &pk).await
+                    {
+                        membership.set(st);
+                    }
+                    toast_c.success(
+                        "Join request accepted by relay".to_string(),
+                        ToastOptions::new().duration(Duration::from_secs(2)),
+                    );
+                }
+                Err(err) => {
+                    toast_c.error(
+                        format!("Join rejected: {err}"),
+                        ToastOptions::new().duration(Duration::from_secs(4)),
+                    );
+                }
+            }
+            joining.set(false);
+        });
+    });
+
+    let root_height_cls = if embedded {
+        "flex-1 min-h-0 flex flex-col bg-background"
+    } else {
+        "h-dynamic-screen pb-mobile-shell lg:pb-0 flex flex-col bg-background"
     };
-
-    let handle_edit = move |msg: GroupMessage| {
-        editing.set(Some(msg));
-    };
-
-    let handle_delete = move |event_id: String| {
-        messages.write().retain(|m| m.id != event_id);
-    };
-
-    let pinned = get_cached_pinned(&relay_url, &group_id);
 
     rsx! {
-        div { class: "min-h-screen flex flex-col",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-3 px-4 py-3",
-                    button {
-                        class: "p-1 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| {
-                            let nav = use_navigator();
-                            nav.push(crate::routes::Route::Groups {});
-                        },
-                        "←"
-                    }
-                    h1 { class: "text-lg font-semibold text-foreground truncate flex-1", "{group_name}" }
-                    if group.read().as_ref().map(|g| g.is_private).unwrap_or(false) {
-                        span { class: "text-xs px-2 py-0.5 rounded bg-yellow-500/20 text-yellow-600 dark:text-yellow-400", "Private" }
-                    }
-                    if group.read().as_ref().map(|g| g.name.is_none()).unwrap_or(false) {
-                        span { class: "text-xs px-2 py-0.5 rounded bg-muted text-muted-foreground", "Unmanaged" }
-                    }
-                    if group
-                        .read()
-                        .as_ref()
-                        .is_some_and(|g| g.event.is_some() && !g.relay_verified)
-                    {
-                        span {
-                            class: "text-xs px-2 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300",
-                            title: "Could not verify relay signing key via NIP-11 (often due to missing CORS headers on Web). Privileged moderation actions require a verified key.",
-                            "Unverified relay key (CORS)"
-                        }
-                    }
-                    if is_member && !*loading.read() {
-                        button {
-                            class: "p-1 hover:bg-accent rounded-lg transition text-muted-foreground",
-                            onclick: {
-                                let r = relay_url.clone();
-                                let g = group_id.clone();
-                                move |_| { toggle_group_mute(&r, &g); }
-                            },
-                            if muted { "🔇" } else { "🔔" }
-                        }
-                        button {
-                            class: "p-1 hover:bg-accent rounded-lg transition text-muted-foreground text-sm",
-                            onclick: move |_| show_share.set(true),
-                            "↗"
-                        }
-                        div { class: "relative",
-                            button {
-                                class: "p-1 hover:bg-accent rounded-lg transition text-muted-foreground text-sm",
-                                onclick: move |_| show_leave_confirm.set(!show_leave_confirm()),
-                                "..."
+        div { class: "{root_height_cls}",
+            // Single unified 52px frosted header (Design System §8A, SVG chrome only)
+            header { class: "shrink-0 sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "px-3 sm:px-4 h-[52px] flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                        if !embedded {
+                            Link {
+                                to: Route::Groups {},
+                                aria_label: "Back to Groups",
+                                class: "p-2 -ml-1 rounded-xl text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                                ArrowLeftIcon { class: "w-4 h-4".to_string() }
                             }
-                            if show_leave_confirm() {
-                                {
-                                    let relay_leave = relay_url.clone();
-                                    let gid_leave = group_id.clone();
-                                    rsx! {
-                                        div { class: "absolute right-0 top-full mt-1 bg-card border border-border rounded-lg shadow-lg z-50 py-1 min-w-[140px]",
-                                            button {
-                                                class: "w-full text-left px-3 py-2 text-sm text-red-600 dark:text-red-400 hover:bg-accent/50 transition",
-                                                onclick: move |_| {
-                                                    let relay = relay_leave.clone();
-                                                    let gid = gid_leave.clone();
-                                                    show_leave_confirm.set(false);
-                                                    spawn(async move {
-                                                        let _ = leave_group(&relay, &gid, None).await;
-                                                        let _ = remove_group_from_user_list(&relay, &gid).await;
-                                                    });
+                        }
+                        if let Some(ref pic) = valid_pic {
+                            img {
+                                src: "{pic}",
+                                class: "w-8 h-8 rounded-xl object-cover bg-muted shrink-0",
+                                alt: "{group_name}",
+                            }
+                        } else {
+                            div { class: "w-8 h-8 rounded-xl bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0",
+                                UsersIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                        div { class: "min-w-0 flex-1",
+                            div { class: "flex items-center gap-1.5 min-w-0",
+                                h1 { class: "text-sm sm:text-base font-bold text-foreground truncate",
+                                    "{group_name}"
+                                }
+                                if is_private {
+                                    LockIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0".to_string() }
+                                }
+                                if cur_group.as_ref().is_some_and(|g| g.relay_verified) {
+                                    ShieldIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
+                                }
+                            }
+                            p { class: "text-[11px] text-muted-foreground truncate",
+                                "{relay_host}"
+                                if !members_list.read().is_empty() {
+                                    " · {members_list.read().len()} members"
+                                }
+                            }
+                        }
+                    }
+
+                    // Right action chrome (all SVG icons — zero raw emojis)
+                    div { class: "flex items-center gap-1 shrink-0",
+                        // Presence-only LiveKit AV badge (kind:39004)
+                        if live_count > 0 || cur_group.as_ref().is_some_and(|g| g.has_livekit) {
+                            span {
+                                class: "inline-flex items-center gap-1 px-2 py-1 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[11px] font-medium",
+                                title: "Live audio/video room active on this group relay",
+                                VideoIcon { class: "w-3.5 h-3.5".to_string() }
+                                if live_count > 0 {
+                                    span { "{live_count} live" }
+                                } else {
+                                    span { class: "hidden sm:inline", "AV" }
+                                }
+                            }
+                        }
+
+                        // Server-backed Pins trigger (kind:39005)
+                        if !pinned.is_empty() {
+                            button {
+                                r#type: "button",
+                                title: "Pinned messages",
+                                aria_label: "View pinned messages",
+                                class: "inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 transition cursor-pointer",
+                                onclick: move |_| show_pins_sheet.set(true),
+                                PinIcon { class: "w-3.5 h-3.5".to_string() }
+                                span { "{pinned.len()}" }
+                            }
+                        }
+
+                        if embedded {
+                            Link {
+                                to: Route::GroupDetail {
+                                    encoded_relay: encoded_relay_now.clone(),
+                                    group_id: group_id.clone(),
+                                    invite: None,
+                                },
+                                title: "Open full view",
+                                aria_label: "Open group full screen",
+                                class: "p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                ExternalLinkIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+
+                        if is_member {
+                            button {
+                                r#type: "button",
+                                title: if muted { "Unmute group" } else { "Mute group" },
+                                aria_label: if muted { "Unmute group" } else { "Mute group" },
+                                class: "p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: {
+                                    let r = relay_url.clone();
+                                    let g = group_id.clone();
+                                    move |_| toggle_group_mute(&r, &g)
+                                },
+                                if muted {
+                                    VolumeXIcon { class: "w-4 h-4".to_string() }
+                                } else {
+                                    BellIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                        }
+
+                        if cur_group.as_ref().and_then(|g| g.event.as_ref()).is_some() {
+                            button {
+                                r#type: "button",
+                                title: "Share group",
+                                aria_label: "Share group",
+                                class: "p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| show_share.set(true),
+                                ShareIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+
+                        if is_member {
+                            div { class: "relative",
+                                ActionMenuTrigger {
+                                    label: "Group options".to_string(),
+                                    is_open: show_menu,
+                                    class: Some("p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer".to_string()),
+                                    icon_class: "w-4 h-4".to_string(),
+                                }
+                                if *show_menu.read() {
+                                    ActionMenuPanel {
+                                        label: "Group options".to_string(),
+                                        is_open: show_menu,
+                                        class: Some("absolute right-0 top-full mt-1 bg-card border border-border rounded-xl shadow-xl py-1 min-w-[165px] z-50".to_string()),
+                                        if is_admin {
+                                            Link {
+                                                to: Route::GroupNew {
+                                                    relay: Some(relay_url.clone()),
+                                                    parent: Some(group_id.clone()),
                                                 },
-                                                "Leave Group"
+                                                class: "w-full px-3 py-2 text-left hover:bg-accent text-xs font-medium flex items-center gap-2 text-foreground",
+                                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                                span { "Create Subgroup" }
                                             }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "w-full px-3 py-2 text-left hover:bg-destructive/10 text-xs font-medium flex items-center gap-2 text-destructive cursor-pointer",
+                                            onclick: move |_| {
+                                                show_menu.set(false);
+                                                show_leave_confirm.set(true);
+                                            },
+                                            TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                            span { "Leave Group" }
                                         }
                                     }
                                 }
@@ -662,43 +941,36 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                         }
                     }
                 }
-                if is_member {
-                    div { class: "flex border-t border-border",
-                        button {
-                            class: if active_tab() == 0 {
-                                "flex-1 px-4 py-2 text-sm font-medium text-foreground border-b-2 border-primary"
-                            } else {
-                                "flex-1 px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition"
-                            },
-                            onclick: move |_| active_tab.set(0),
-                            "Chat"
-                        }
-                        button {
-                            class: if active_tab() == 1 {
-                                "flex-1 px-4 py-2 text-sm font-medium text-foreground border-b-2 border-primary"
-                            } else {
-                                "flex-1 px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition"
-                            },
-                            onclick: move |_| active_tab.set(1),
-                            "Posts"
-                        }
-                        button {
-                            class: if active_tab() == 2 {
-                                "flex-1 px-4 py-2 text-sm font-medium text-foreground border-b-2 border-primary"
-                            } else {
-                                "flex-1 px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition"
-                            },
-                            onclick: move |_| active_tab.set(2),
-                            "Members"
+
+                // Tabs row (visible whenever group is readable)
+                if can_read {
+                    div { class: "px-3 sm:px-4 flex items-center gap-1 border-t border-border/50 overflow-x-auto scrollbar-none",
+                        for (tab_opt, label) in [
+                            (GroupTab::Chat, "Chat"),
+                            (GroupTab::Threads, "Threads"),
+                            (GroupTab::Members, "Members"),
+                        ] {
+                            button {
+                                key: "tab-{label}",
+                                r#type: "button",
+                                class: if cur_tab == tab_opt {
+                                    "px-3 py-2 text-xs font-semibold text-blue-600 dark:text-blue-400 border-b-2 border-blue-500 whitespace-nowrap transition cursor-pointer"
+                                } else {
+                                    "px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent whitespace-nowrap transition cursor-pointer"
+                                },
+                                onclick: move |_| active_tab.set(tab_opt),
+                                "{label}"
+                            }
                         }
                         if is_admin {
                             button {
-                                class: if active_tab() == 3 {
-                                    "flex-1 px-4 py-2 text-sm font-medium text-foreground border-b-2 border-primary"
+                                r#type: "button",
+                                class: if cur_tab == GroupTab::Settings {
+                                    "px-3 py-2 text-xs font-semibold text-blue-600 dark:text-blue-400 border-b-2 border-blue-500 whitespace-nowrap transition cursor-pointer"
                                 } else {
-                                    "flex-1 px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition"
+                                    "px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent whitespace-nowrap transition cursor-pointer"
                                 },
-                                onclick: move |_| active_tab.set(3),
+                                onclick: move |_| active_tab.set(GroupTab::Settings),
                                 "Settings"
                             }
                         }
@@ -706,172 +978,393 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                 }
             }
 
-            if *loading.read() {
-                div { class: "flex-1 flex items-center justify-center",
-                    p { class: "text-muted-foreground", "Loading..." }
-                }
-            } else if !is_member {
-                {
-                    let relay_url_join = relay_url.clone();
-                    let group_id_join = group_id.clone();
-                    let about_text = group.read().as_ref().and_then(|g| g.about.clone());
-                    let mut show_invite = show_invite_field;
-                    let mut inv_code = invite_code;
-                    rsx! {
-                        div { class: "flex-1 flex flex-col items-center justify-center p-8 space-y-4",
-                            if let Some(about) = about_text {
-                                p { class: "text-muted-foreground text-center max-w-md", "{about}" }
-                            }
-                            match (*membership.read()).clone() {
-                                GroupMembershipStatus::Pending => {
-                                    rsx! {
-                                        span { class: "px-4 py-2 rounded-lg text-sm bg-yellow-500/20 text-yellow-600 dark:text-yellow-400",
-                                            "Join request pending"
-                                        }
-                                    }
-                                }
-                                GroupMembershipStatus::NotInGroupButKnown => {
-                                    rsx! {
-                                        button {
-                                            class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                            disabled: *joining.read(),
-                                            onclick: {
-                                                let relay = relay_url_join.clone();
-                                                let gid = group_id_join.clone();
-                                                move |_| {
-                                                    let relay = relay.clone();
-                                                    let gid = gid.clone();
-                                                    joining.set(true);
-                                                    spawn(async move {
-                                                        let _ = add_group_to_user_list(&relay, &gid).await;
-                                                        let _ = join_group(&relay, &gid, None, None).await;
-                                                        joining.set(false);
-                                                    });
-                                                }
-                                            },
-                                            if *joining.read() { "Joining..." } else { "Join Group" }
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    rsx! {
-                                        div { class: "space-y-3 flex flex-col items-center",
-                                            if is_closed_group {
-                                                button {
-                                                    class: "text-sm text-primary hover:underline",
-                                                    onclick: move |_| show_invite.set(!show_invite()),
-                                                    if show_invite() { "Hide invite code" } else { "Have an invite code?" }
-                                                }
-                                                if show_invite() {
-                                                    input {
-                                                        class: "w-full max-w-xs px-3 py-2 bg-background border border-border rounded-lg text-foreground text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
-                                                        placeholder: "Enter invite code",
-                                                        value: "{inv_code}",
-                                                        oninput: move |e| inv_code.set(e.value()),
-                                                    }
-                                                }
-                                            }
-                                            button {
-                                                class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                                disabled: *joining.read(),
-                                                onclick: {
-                                                    let relay = relay_url_join.clone();
-                                                    let gid = group_id_join.clone();
-                                                    move |_| {
-                                                        let relay = relay.clone();
-                                                        let gid = gid.clone();
-                                                        let code = if inv_code().is_empty() { None } else { Some(inv_code()) };
-                                                        joining.set(true);
-                                                        spawn(async move {
-                                                            let _ = join_group(&relay, &gid, None, code.as_deref()).await;
-                                                            joining.set(false);
-                                                        });
-                                                    }
-                                                },
-                                                if *joining.read() { "Requesting..." } else { "Request to Join" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+            // Subgroup parent / child quick-jump strip
+            if let Some(ref g) = cur_group
+                && (g.parent_id.is_some() || !g.child_ids.is_empty())
+            {
+                div { class: "shrink-0 px-3 sm:px-4 py-1.5 bg-muted/35 border-b border-border/50 flex items-center gap-1.5 overflow-x-auto scrollbar-none text-xs",
+                    if let Some(ref pid) = g.parent_id {
+                        Link {
+                            to: Route::GroupDetail {
+                                encoded_relay: encoded_relay_now.clone(),
+                                group_id: pid.clone(),
+                                invite: None,
+                            },
+                            class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-background border border-border text-muted-foreground hover:text-foreground whitespace-nowrap",
+                            ArrowLeftIcon { class: "w-3 h-3".to_string() }
+                            span { "Parent: {pid}" }
+                        }
+                    }
+                    for child_id in g.child_ids.iter() {
+                        Link {
+                            key: "child-{child_id}",
+                            to: Route::GroupDetail {
+                                encoded_relay: encoded_relay_now.clone(),
+                                group_id: child_id.clone(),
+                                invite: None,
+                            },
+                            class: "px-2.5 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 font-medium whitespace-nowrap",
+                            "#{child_id}"
                         }
                     }
                 }
-            } else {
+            }
+
+            // Cross-relay Migration & Fork Detector Banner
+            if let Some(ref alert) = migration_alert {
                 {
-                    let sorted_messages = sorted_messages.read().clone();
+                    let target_host = alert
+                        .target_relay
+                        .trim_start_matches("wss://")
+                        .trim_start_matches("ws://")
+                        .trim_end_matches('/')
+                        .to_string();
                     rsx! {
-                        div { class: "flex-1 flex flex-col",
-                            match active_tab() {
-                                0 => rsx! {
-                                    if !pinned.is_empty() {
-                                        div { class: "border-b border-border bg-primary/5 px-4 py-2",
-                                            div { class: "flex items-center gap-2 text-xs font-medium text-primary",
-                                                "📌 Pinned ({pinned.len()})"
-                                            }
-                                            for id in &pinned {
-                                                div { class: "text-sm text-muted-foreground truncate mt-0.5", "{id}" }
-                                            }
-                                        }
+                        div { class: "shrink-0 px-3 sm:px-4 py-2 bg-amber-500/10 border-b border-amber-500/25 flex items-center justify-between gap-3 text-xs",
+                            div { class: "flex items-center gap-2 min-w-0 text-amber-800 dark:text-amber-200",
+                                AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                                span { class: "truncate",
+                                    "Shared admins detected on "
+                                    strong { "{target_host}" }
+                                    if let Some(ref tn) = alert.target_name {
+                                        " ({tn})"
                                     }
-                                    GroupChatView {
-                                        messages: sorted_messages,
-                                        is_admin,
-                                        relay_url: relay_url.clone(),
-                                        group_id: group_id.clone(),
-                                        sentinel_id: sentinel_id.clone(),
-                                        has_more: *has_more.read(),
-                                        pagination_loading: *pagination_loading.read(),
-                                        on_reply: handle_reply,
-                                        on_edit: handle_edit,
-                                        on_delete: handle_delete,
-                                    }
-                                    GroupChatComposer {
-                                        relay_url: relay_url.clone(),
-                                        group_id: group_id.clone(),
-                                        reply_to,
-                                        editing,
-                                    }
-                                },
-                                1 => rsx! {
-                                    GroupPostsView {
-                                        notes: notes_list(),
-                                        relay_url: relay_url.clone(),
-                                        group_id: group_id.clone(),
-                                    }
-                                },
-                                2 => rsx! {
-                                    GroupMembersList {
-                                        members: members_list(),
-                                        admins: admins_list(),
-                                        current_user: user_pubkey.clone(),
-                                        is_admin,
-                                        relay_url: relay_url.clone(),
-                                        group_id: group_id.clone(),
-                                    }
-                                },
-                                3 if is_admin => {
-                                    if let Some(g) = group() {
-                                        let pk = user_pubkey.unwrap_or_default();
-                                        rsx! {
-                                            GroupSettings { group: g, current_user: pk }
-                                        }
+                                    if alert.target_newer {
+                                        " — this group may have moved."
                                     } else {
-                                        rsx! { div { class: "p-4 text-muted-foreground", "Loading settings..." } }
+                                        " — possible sibling group."
                                     }
+                                }
+                            }
+                            Link {
+                                to: Route::GroupDetail {
+                                    encoded_relay: encode_relay_url(&alert.target_relay),
+                                    group_id: alert.target_group_id.clone(),
+                                    invite: None,
                                 },
-                                _ => rsx! { div {} },
+                                class: "px-2.5 py-1 rounded-lg bg-amber-500 text-white font-medium hover:bg-amber-600 transition shrink-0",
+                                "Open"
                             }
                         }
                     }
                 }
             }
-        }
 
-        if show_share() {
-            if let Some(g) = group() {
+            // Body
+            if !can_read && !*loading.read() {
+                // Private group lock gate
+                div { class: "flex-1 flex flex-col items-center justify-center p-8 text-center max-w-md mx-auto space-y-4",
+                    div { class: "w-14 h-14 rounded-2xl bg-amber-500/12 text-amber-500 flex items-center justify-center",
+                        LockIcon { class: "w-7 h-7".to_string() }
+                    }
+                    div { class: "space-y-1",
+                        h2 { class: "text-base font-bold text-foreground", "Private Group" }
+                        if let Some(ref about) = cur_group.as_ref().and_then(|g| g.about.clone()) {
+                            p { class: "text-xs text-muted-foreground leading-relaxed", "{about}" }
+                        } else {
+                            p { class: "text-xs text-muted-foreground", "Membership is required by this relay to read messages." }
+                        }
+                    }
+                    if has_signer {
+                        if matches!(cur_membership, GroupMembershipStatus::Pending) {
+                            span { class: "px-4 py-2 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 text-xs font-medium",
+                                "Join request pending admin approval"
+                            }
+                        } else {
+                            div { class: "w-full space-y-2.5",
+                                if is_closed || *show_invite_input.read() {
+                                    input {
+                                        r#type: "text",
+                                        class: "w-full px-3 py-2 text-xs font-mono rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                                        placeholder: "Invite code (optional or required by relay)",
+                                        value: "{invite_code}",
+                                        oninput: move |e| invite_code.set(e.value()),
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *joining.read(),
+                                    class: "w-full py-2.5 px-4 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-sm font-medium transition cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        let code = invite_code.peek().trim().to_string();
+                                        perform_join.call((!code.is_empty()).then_some(code));
+                                    },
+                                    if *joining.read() { "Requesting Access…" } else { "Request to Join Group" }
+                                }
+                            }
+                        }
+                    } else {
+                        p { class: "text-xs text-muted-foreground", "Sign in to request access to this private group." }
+                    }
+                }
+            } else {
+                // Readable workspace tabs
+                match cur_tab {
+                    GroupTab::Chat => rsx! {
+                        div { class: "flex-1 min-h-0 flex flex-col",
+                            GroupChatView {
+                                messages: messages.read().clone(),
+                                admins: admins_list.read().clone(),
+                                is_admin,
+                                relay_url: relay_url.clone(),
+                                group_id: group_id.clone(),
+                                loading: *loading.read(),
+                                has_more: *has_more.read(),
+                                pagination_loading: *loading_older.read(),
+                                on_load_older: handle_load_older,
+                                on_reply: move |msg: GroupMessage| reply_to.set(Some(msg)),
+                                on_edit: move |msg: GroupMessage| editing.set(Some(msg)),
+                                on_delete: move |eid: String| {
+                                    messages.write().retain(|m| m.id != eid);
+                                },
+                            }
+
+                            if can_write {
+                                GroupChatComposer {
+                                    relay_url: relay_url.clone(),
+                                    group_id: group_id.clone(),
+                                    reply_to: reply_to.read().clone(),
+                                    editing: editing.read().clone(),
+                                    on_clear_reply: move |_| reply_to.set(None),
+                                    on_clear_edit: move |_| editing.set(None),
+                                    on_sent: move |msg: GroupMessage| {
+                                        let mut cur = messages.write();
+                                        if !cur.iter().any(|m| m.id == msg.id) {
+                                            cur.push(msg);
+                                        }
+                                    },
+                                }
+                            } else if has_signer && !is_member {
+                                // Non-blocking Join / Invite footer bar for public groups
+                                div { class: "shrink-0 border-t border-border/70 bg-muted/40 backdrop-blur-md px-3 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2",
+                                    div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                        if matches!(cur_membership, GroupMembershipStatus::Pending) {
+                                            span { class: "text-xs font-medium text-amber-600 dark:text-amber-400",
+                                                "Your join request is pending review."
+                                            }
+                                        } else {
+                                            span { class: "text-xs text-muted-foreground truncate",
+                                                "Join this group to participate & sync it in My Groups."
+                                            }
+                                        }
+                                    }
+                                    if !matches!(cur_membership, GroupMembershipStatus::Pending) {
+                                        div { class: "flex items-center gap-1.5 shrink-0",
+                                            if is_closed || *show_invite_input.read() {
+                                                input {
+                                                    r#type: "text",
+                                                    class: "w-36 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                                                    placeholder: "Invite code",
+                                                    value: "{invite_code}",
+                                                    oninput: move |e| invite_code.set(e.value()),
+                                                }
+                                            } else {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "text-xs text-muted-foreground hover:text-foreground px-2 py-1.5 cursor-pointer",
+                                                    onclick: move |_| show_invite_input.set(true),
+                                                    "Invite code?"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                disabled: *joining.read(),
+                                                class: "px-3.5 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-medium transition cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    let code = invite_code.peek().trim().to_string();
+                                                    perform_join.call((!code.is_empty()).then_some(code));
+                                                },
+                                                if *joining.read() { "Joining…" } else { "Join Group" }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "shrink-0 border-t border-border/70 px-4 py-3 text-center text-xs text-muted-foreground",
+                                    "Sign in to join and post in this group"
+                                }
+                            }
+                        }
+                    },
+                    GroupTab::Threads => rsx! {
+                        GroupPostsView {
+                            notes: notes_list.read().clone(),
+                            relay_url: relay_url.clone(),
+                            group_id: group_id.clone(),
+                            can_write,
+                            on_note_published: move |note: GroupNote| {
+                                let mut cur = notes_list.write();
+                                if !cur.iter().any(|n| n.id == note.id) {
+                                    cur.insert(0, note);
+                                }
+                            },
+                        }
+                    },
+                    GroupTab::Members => rsx! {
+                        GroupMembersList {
+                            members: members_list.read().clone(),
+                            admins: admins_list.read().clone(),
+                            current_user: user_pk.clone(),
+                            is_admin,
+                            relay_url: relay_url.clone(),
+                            group_id: group_id.clone(),
+                        }
+                    },
+                    GroupTab::Settings => rsx! {
+                        if let Some(ref g) = cur_group
+                            && let Some(ref pk) = user_pk
+                        {
+                            GroupSettings {
+                                group: g.clone(),
+                                current_user: pk.clone(),
+                            }
+                        }
+                    },
+                }
+            }
+
+            // Server-Backed Pinned Messages Sheet (kind:39005)
+            if *show_pins_sheet.read() {
+                Sheet {
+                    open: *show_pins_sheet.read(),
+                    on_open_change: move |open: bool| show_pins_sheet.set(open),
+                    SheetContent {
+                        side: SheetSide::Right,
+                        class: Some("w-full max-w-md overflow-y-auto".to_string()),
+                        SheetHeader {
+                            SheetTitle { "Pinned Messages ({pinned.len()})" }
+                        }
+                        div { class: "p-4 space-y-2.5",
+                            if pinned.is_empty() {
+                                p { class: "text-xs text-muted-foreground", "No pinned messages in this group." }
+                            } else {
+                                for pin in pinned.iter() {
+                                    {
+                                        let msgs_snap = messages.read();
+                                        let (label, body_preview, event_id_opt) = match pin {
+                                            GroupPin::Event { id, .. } => {
+                                                let found = msgs_snap.iter().find(|m| m.id.eq_ignore_ascii_case(id));
+                                                let preview = found
+                                                    .map(|m| m.content.chars().take(180).collect::<String>())
+                                                    .unwrap_or_else(|| format!("Event {}…", &id[..id.len().min(12)]));
+                                                ("Pinned Message".to_string(), preview, Some(id.clone()))
+                                            }
+                                            GroupPin::Address { coordinate, .. } => {
+                                                ("Pinned Reference".to_string(), coordinate.clone(), None)
+                                            }
+                                        };
+                                        let r_unpin = relay_url.clone();
+                                        let g_unpin = group_id.clone();
+                                        rsx! {
+                                            div {
+                                                key: "pin-item-{body_preview}",
+                                                class: "p-3 rounded-xl bg-muted/45 border border-border/60 space-y-1.5",
+                                                div { class: "flex items-center justify-between gap-2",
+                                                    span { class: "inline-flex items-center gap-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400",
+                                                        PinIcon { class: "w-3 h-3".to_string() }
+                                                        "{label}"
+                                                    }
+                                                    if is_admin
+                                                        && let Some(ref eid) = event_id_opt
+                                                    {
+                                                        {
+                                                            let eid_c = eid.clone();
+                                                            rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "text-[11px] text-muted-foreground hover:text-destructive transition cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        let r = r_unpin.clone();
+                                                                        let g = g_unpin.clone();
+                                                                        let e = eid_c.clone();
+                                                                        let toast_c = toast;
+                                                                        spawn(async move {
+                                                                            match toggle_server_pin_message(&r, &g, &e).await {
+                                                                                Ok(_) => toast_c.success(
+                                                                                    "Message unpinned".to_string(),
+                                                                                    ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                                ),
+                                                                                Err(err) => toast_c.error(
+                                                                                    err,
+                                                                                    ToastOptions::new().duration(Duration::from_secs(3)),
+                                                                                ),
+                                                                            }
+                                                                        });
+                                                                    },
+                                                                    "Unpin"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                p { class: "text-xs text-foreground leading-relaxed break-words",
+                                                    "{body_preview}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Leave Group ConfirmModal
+            if *show_leave_confirm.read() {
+                ConfirmModal {
+                    title: "Leave Group".to_string(),
+                    message: format!("Leave “{group_name}” and remove it from your NIP-51 groups list?"),
+                    confirm_text: Some(if *leaving.read() {
+                        "Leaving…".to_string()
+                    } else {
+                        "Leave Group".to_string()
+                    }),
+                    cancel_text: None,
+                    on_confirm: {
+                        let r = relay_url.clone();
+                        let g = group_id.clone();
+                        move |_| {
+                            if *leaving.peek() {
+                                return;
+                            }
+                            let r = r.clone();
+                            let g = g.clone();
+                            let toast_c = toast;
+                            leaving.set(true);
+                            spawn(async move {
+                                let leave_res = leave_group(&r, &g, None).await;
+                                let list_res = remove_group_from_user_list(&r, &g).await;
+                                leaving.set(false);
+                                show_leave_confirm.set(false);
+                                membership.set(GroupMembershipStatus::NotInGroup);
+                                if let Err(err) = leave_res.and(list_res) {
+                                    toast_c.error(
+                                        err,
+                                        ToastOptions::new().duration(Duration::from_secs(3)),
+                                    );
+                                } else {
+                                    toast_c.success(
+                                        "Left group".to_string(),
+                                        ToastOptions::new().duration(Duration::from_secs(2)),
+                                    );
+                                    if !embedded {
+                                        nav.push(Route::Groups {});
+                                    }
+                                }
+                            });
+                        }
+                    },
+                    on_cancel: move |_| show_leave_confirm.set(false),
+                }
+            }
+
+            // Share Modal
+            if *show_share.read()
+                && let Some(ref g) = cur_group
+            {
                 ShareModal {
-                    target: ShareTarget::group(&g),
+                    target: ShareTarget::group(g),
                     on_close: move |_| show_share.set(false),
                 }
             }

@@ -1,55 +1,131 @@
-//! Citation Store
-//! Handles NKBIP-03 Citations - Kinds 30, 31, 32, 33
+//! Citation Store — NKBIP-03 Citations (Regular Kinds 30, 31, 32, 33)
 //!
 //! Citation types:
-//! - Kind 30: Internal Nostr reference
-//! - Kind 31: External web reference
-//! - Kind 32: Hardcopy (book/journal) reference
-//! - Kind 33: Prompt (AI) reference
+//! - Kind 30: Internal Nostr reference (`c` tag = `kind:pubkey:d` or `kind:pubkey:id` + optional relay)
+//! - Kind 31: External web reference (`u` tag)
+//! - Kind 32: Hardcopy (book/journal) reference (`page_range`, `published_by`, `doi`, etc.)
+//! - Kind 33: Prompt / AI reference (`llm`, `version`, `u`, `summary`)
+//!
+//! Regular kinds `30–33` are immutable events addressed canonically by `nevent1…`
+//! (never fake `d`-tag/`naddr` coordinates).
 #![allow(dead_code)]
-use crate::utils::format::safe_slice;
-use dioxus::prelude::*;
-use lru::LruCache;
-use nostr::event::Event as NostrEvent;
-use nostr_sdk::prelude::*;
-use std::num::NonZeroUsize;
-use std::time::Duration;
-type StdResult<T, E> = std::result::Result<T, E>;
+
+use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
+use crate::stores::relay;
 use crate::utils::nkbip03::{
     parse_citation, Citation, CitationType, KIND_EXTERNAL_WEB, KIND_HARDCOPY, KIND_INTERNAL_REF,
     KIND_PROMPT,
 };
 use crate::utils::nkbip06::generate_mime_tags;
-use std::collections::HashMap;
+use dioxus::prelude::*;
+use lru::LruCache;
+use nostr::event::Event as NostrEvent;
+use nostr::nips::nip19::{FromBech32, Nip19, Nip19Coordinate, Nip19Event, ToBech32};
+use nostr_sdk::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::time::Duration;
 
-fn ensure_relay_acceptance<T: std::fmt::Debug>(
-    output: &nostr_sdk::client::Output<T>,
-    action: &str,
-) -> std::result::Result<(), String> {
-    if output.success.is_empty() {
-        let suffix = if action.is_empty() {
-            String::new()
-        } else {
-            format!(" ({action})")
-        };
-        Err(format!(
-            "Failed to publish citation: no relays accepted the event{}",
-            suffix
-        ))
-    } else {
-        Ok(())
+type StdResult<T, E> = std::result::Result<T, E>;
+
+const CITATION_CACHE_SIZE: usize = 300;
+
+/// RAII guard guaranteeing `LOADING_CITATIONS` resets on early return/cancel.
+struct ResetCitationsLoading;
+impl Drop for ResetCitationsLoading {
+    fn drop(&mut self) {
+        *LOADING_CITATIONS.write() = false;
     }
 }
-/// Cache sizes
-const CITATION_CACHE_SIZE: usize = 200;
-/// Cached citation with event data
+
+/// Convert Unix epoch seconds into an ISO 8601 UTC date string (`YYYY-MM-DD`).
+/// Uses Howard Hinnant's civil-from-days algorithm with zero external clock dependencies.
+pub fn format_iso_date_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Normalize a user-supplied internal citation reference (`naddr1…`, `nevent1…`, `note1…`,
+/// or raw `kind:pubkey:id`) into NKBIP-03 `c` tag values (`[coord_or_ref, optional_relay]`).
+pub fn normalize_internal_c_tag(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().strip_prefix("nostr:").unwrap_or(raw.trim()).trim();
+    if trimmed.starts_with("naddr1")
+        && let Ok(naddr) = Nip19Coordinate::from_bech32(trimmed)
+    {
+        let coord = format!(
+            "{}:{}:{}",
+            naddr.coordinate.kind.as_u16(),
+            naddr.coordinate.public_key.to_hex(),
+            naddr.coordinate.identifier,
+        );
+        let mut out = vec![coord];
+        if let Some(r) = naddr.relays.first() {
+            out.push(r.to_string());
+        }
+        return out;
+    }
+    if trimmed.starts_with("nevent1")
+        && let Ok(nev) = Nip19Event::from_bech32(trimmed)
+    {
+        let mut out = if let (Some(kind), Some(author)) = (nev.kind, nev.author) {
+            vec![format!(
+                "{}:{}:{}",
+                kind.as_u16(),
+                author.to_hex(),
+                nev.event_id.to_hex()
+            )]
+        } else {
+            vec![nev.event_id.to_hex()]
+        };
+        if let Some(r) = nev.relays.first() {
+            out.push(r.to_string());
+        }
+        return out;
+    }
+    if trimmed.starts_with("note1")
+        && let Ok(Nip19::EventId(ev_id)) = Nip19::from_bech32(trimmed)
+    {
+        return vec![ev_id.to_hex()];
+    }
+    vec![trimmed.to_string()]
+}
+
+fn encode_citation_nevent(event: &NostrEvent, relay_hints: &[String]) -> String {
+    let mut nev = Nip19Event::new(event.id)
+        .author(event.pubkey)
+        .kind(event.kind);
+    let relays: Vec<RelayUrl> = relay_hints
+        .iter()
+        .take(3)
+        .filter_map(|r| RelayUrl::parse(r).ok())
+        .collect();
+    if !relays.is_empty() {
+        nev = nev.relays(relays);
+    }
+    nev.to_bech32().unwrap_or_else(|_| event.id.to_hex())
+}
+
+/// Cached NKBIP-03 citation event (regular kind `30..=33`).
 #[derive(Clone, Debug)]
 pub struct CachedCitation {
     pub event: NostrEvent,
     pub citation: Citation,
-    pub naddr: Option<String>,
-    pub a_tag: Option<String>,
+    /// Canonical NIP-19 `nevent1…` identifier (with author, kind, and relay hints).
+    pub nevent: String,
+    /// Relays where this citation was observed or published.
+    pub seen_on: Vec<String>,
 }
+
 impl PartialEq for CachedCitation {
     fn eq(&self, other: &Self) -> bool {
         self.event.id == other.event.id
@@ -57,77 +133,96 @@ impl PartialEq for CachedCitation {
 }
 
 impl CachedCitation {
-    /// Get the best identifier for this citation
-    /// Returns naddr if available, otherwise nevent (bech32), falling back to hex
+    /// Canonical NKBIP-03 citation identifier (`nevent1…` with hex fallback).
     pub fn identifier(&self) -> String {
-        self.naddr.clone().unwrap_or_else(|| {
-            self.event
-                .id
-                .to_bech32()
-                .unwrap_or_else(|_| self.event.id.to_hex())
-        })
+        if !self.nevent.is_empty() {
+            self.nevent.clone()
+        } else {
+            encode_citation_nevent(&self.event, &self.seen_on)
+        }
     }
 }
 
-/// Citation list for display (grouped by type)
-#[derive(Clone, Debug, Default)]
+/// Citations grouped by NKBIP-03 kind (`30`, `31`, `32`, `33`).
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CitationGroup {
     pub internal: Vec<CachedCitation>,
     pub external: Vec<CachedCitation>,
     pub hardcopy: Vec<CachedCitation>,
     pub prompt: Vec<CachedCitation>,
 }
+
 impl CitationGroup {
     pub fn total_count(&self) -> usize {
         self.internal.len() + self.external.len() + self.hardcopy.len() + self.prompt.len()
     }
+
     pub fn all(&self) -> Vec<CachedCitation> {
-        let mut all = Vec::new();
+        let mut all = Vec::with_capacity(self.total_count());
         all.extend(self.internal.clone());
         all.extend(self.external.clone());
         all.extend(self.hardcopy.clone());
         all.extend(self.prompt.clone());
+        all.sort_by_key(|c| std::cmp::Reverse(c.event.created_at));
         all
     }
 }
-/// Citation cache (keyed by event ID)
-pub static CITATIONS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedCitation>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(CITATION_CACHE_SIZE).unwrap())));
-/// User's citations (grouped by type)
+
+/// Citation cache keyed by lowercase hex event ID.
+pub static CITATIONS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, CachedCitation>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(CITATION_CACHE_SIZE).unwrap(),
+    ))
+});
+
+/// Signed-in user's citations grouped by type (cleared at logout).
 pub static USER_CITATIONS: GlobalSignal<CitationGroup> = GlobalSignal::new(CitationGroup::default);
-/// Loading state
+/// Loading state (not cleared at logout).
 pub static LOADING_CITATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization flag
+/// Store initialization flag (cleared at logout).
 pub static CITATION_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Get a citation from cache by event ID
+
 pub fn get_cached_citation(event_id: &str) -> Option<CachedCitation> {
-    CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(event_id).cloned()
-}
-/// Cache a citation
-pub fn cache_citation(citation: CachedCitation) {
     CITATIONS_CACHE
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&event_id.to_ascii_lowercase())
+        .cloned()
+}
+
+pub fn cache_citation(citation: CachedCitation) {
+    crate::stores::event_cache::ingest_event(&citation.event);
+    CITATIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .put(citation.event.id.to_hex(), citation);
 }
-/// Cache multiple citations
+
 pub fn cache_citations(citations: &[CachedCitation]) {
     let mut cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for citation in citations {
+        crate::stores::event_cache::ingest_event(&citation.event);
         cache.put(citation.event.id.to_hex(), citation.clone());
     }
 }
-/// Get all cached citations
+
 pub fn get_all_cached_citations() -> Vec<CachedCitation> {
     let cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, c)| c.clone()).collect()
 }
-/// Clear cache
+
 pub fn clear_cache() {
-    CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CITATIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *USER_CITATIONS.write() = CitationGroup::default();
     *CITATION_STORE_INITIALIZED.write() = false;
 }
-/// Parse a citation event into a CachedCitation
+
+/// Parse a NKBIP-03 regular event (`kind 30..=33`) into a [`CachedCitation`].
 pub fn parse_citation_event(event: &NostrEvent) -> Option<CachedCitation> {
     let event_kind = event.kind.as_u16();
     if ![
@@ -141,28 +236,24 @@ pub fn parse_citation_event(event: &NostrEvent) -> Option<CachedCitation> {
         return None;
     }
     let citation = parse_citation(event).ok()?;
-    let kind = citation.kind();
-    let (naddr, a_tag) = if let Some(d_tag) = event.tags.identifier() {
-        let naddr = Coordinate::new(Kind::Custom(kind), event.pubkey)
-            .identifier(d_tag.clone())
-            .to_bech32()
-            .ok();
-        let a_tag = Some(format!("{}:{}:{}", kind, event.pubkey.to_hex(), d_tag));
-        (naddr, a_tag)
-    } else {
-        (None, None)
-    };
+    let seen_on = relay::hint_index::hints_for_event(&event.id);
+    let nevent = encode_citation_nevent(event, &seen_on);
     Some(CachedCitation {
         event: event.clone(),
         citation,
-        naddr,
-        a_tag,
+        nevent,
+        seen_on,
     })
 }
-/// Group citations by type
-pub fn group_citations(citations: Vec<CachedCitation>) -> CitationGroup {
+
+pub fn group_citations(mut citations: Vec<CachedCitation>) -> CitationGroup {
+    citations.sort_by_key(|c| std::cmp::Reverse(c.event.created_at));
+    let mut seen = HashSet::new();
     let mut group = CitationGroup::default();
     for citation in citations {
+        if !seen.insert(citation.event.id) {
+            continue;
+        }
         match citation.citation {
             Citation::Internal(_) => group.internal.push(citation),
             Citation::ExternalWeb(_) => group.external.push(citation),
@@ -172,94 +263,64 @@ pub fn group_citations(citations: Vec<CachedCitation>) -> CitationGroup {
     }
     group
 }
-/// Build filter for all citation types by author
-pub fn citations_filter(pubkey: PublicKey, limit: usize) -> Vec<Filter> {
-    vec![
-        Filter::new()
-            .kind(Kind::Custom(KIND_INTERNAL_REF))
-            .author(pubkey)
-            .limit(limit),
-        Filter::new()
-            .kind(Kind::Custom(KIND_EXTERNAL_WEB))
-            .author(pubkey)
-            .limit(limit),
-        Filter::new()
-            .kind(Kind::Custom(KIND_HARDCOPY))
-            .author(pubkey)
-            .limit(limit),
-        Filter::new()
-            .kind(Kind::Custom(KIND_PROMPT))
-            .author(pubkey)
-            .limit(limit),
-    ]
-}
-/// Build filter for internal citations
-pub fn internal_citations_filter(pubkey: PublicKey, limit: usize) -> Filter {
+
+/// Single batched filter for all 4 NKBIP-03 citation kinds by an author.
+pub fn citations_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
     Filter::new()
-        .kind(Kind::Custom(KIND_INTERNAL_REF))
+        .kinds([
+            Kind::Custom(KIND_INTERNAL_REF),
+            Kind::Custom(KIND_EXTERNAL_WEB),
+            Kind::Custom(KIND_HARDCOPY),
+            Kind::Custom(KIND_PROMPT),
+        ])
         .author(pubkey)
         .limit(limit)
 }
-/// Build filter for external web citations
-pub fn external_citations_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_EXTERNAL_WEB))
-        .author(pubkey)
-        .limit(limit)
+
+/// Fetch citation events from DB + connected READ relays + `KNOWLEDGE_BASE` relays.
+async fn fetch_citation_events_with_kb(filter: Filter) -> StdResult<Vec<NostrEvent>, String> {
+    let mut combined = nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(10))
+        .await
+        .unwrap_or_default();
+
+    if let Some(client) = nostr_client::get_client() {
+        let kb_urls = relay::specialty::ensure_knowledge_relays_connected(
+            &client,
+            &[],
+            Duration::from_secs(4),
+        )
+        .await;
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = kb_urls
+            .into_iter()
+            .map(|url| (url, vec![filter.clone()]))
+            .collect();
+        if !targets.is_empty()
+            && let Ok(kb_evs) =
+                nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery).await
+        {
+            combined.extend(kb_evs);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    combined.retain(|e| seen.insert(e.id));
+    Ok(combined)
 }
-/// Build filter for hardcopy citations
-pub fn hardcopy_citations_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_HARDCOPY))
-        .author(pubkey)
-        .limit(limit)
-}
-/// Build filter for prompt/AI citations
-pub fn prompt_citations_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PROMPT))
-        .author(pubkey)
-        .limit(limit)
-}
-/// Build filter for a specific citation by coordinate
-pub fn citation_by_coord_filter(pubkey: PublicKey, kind: u16, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(kind))
-        .author(pubkey)
-        .identifier(identifier)
-}
-/// Build filter for citations referencing an event
-pub fn citations_referencing_filter(event_id: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_INTERNAL_REF))
-        .custom_tag(SingleLetterTag::from_char('c').unwrap(), event_id)
-        .limit(limit)
-}
-/// Fetch all citations by author
+
+/// Fetch all citations by an author in a single batched 4-kind request.
 pub async fn load_citations_by_author(
     pubkey_hex: &str,
     limit: usize,
 ) -> StdResult<CitationGroup, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
     *LOADING_CITATIONS.write() = true;
-    let filters = citations_filter(pubkey, limit);
-    let mut all_citations = Vec::new();
-    for filter in filters {
-        let result =
-            crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-                .await;
-        if let Ok(events) = result {
-            for event in events {
-                if let Some(citation) = parse_citation_event(&event) {
-                    all_citations.push(citation);
-                }
-            }
-        }
-    }
-    *LOADING_CITATIONS.write() = false;
-    cache_citations(&all_citations);
-    let group = group_citations(all_citations);
-    log::info!("Fetched {} total citations", group.total_count());
+    let _reset = ResetCitationsLoading;
+
+    let events = fetch_citation_events_with_kb(citations_by_author_filter(pubkey, limit)).await?;
+    let citations: Vec<CachedCitation> = events.iter().filter_map(parse_citation_event).collect();
+    cache_citations(&citations);
+    let group = group_citations(citations);
+    log::info!("Fetched {} total citations (single 4-kind batch)", group.total_count());
     Ok(group)
 }
 
@@ -272,57 +333,33 @@ pub async fn fetch_citations_by_author(
     *CITATION_STORE_INITIALIZED.write() = true;
     Ok(group)
 }
-/// Fetch citations of a specific type
+
 pub async fn fetch_citations_by_type(
     pubkey_hex: &str,
     citation_type: CitationType,
     limit: usize,
 ) -> StdResult<Vec<CachedCitation>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = match citation_type {
-        CitationType::Internal => internal_citations_filter(pubkey, limit),
-        CitationType::ExternalWeb => external_citations_filter(pubkey, limit),
-        CitationType::Hardcopy => hardcopy_citations_filter(pubkey, limit),
-        CitationType::Prompt => prompt_citations_filter(pubkey, limit),
+    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let kind = match citation_type {
+        CitationType::Internal => KIND_INTERNAL_REF,
+        CitationType::ExternalWeb => KIND_EXTERNAL_WEB,
+        CitationType::Hardcopy => KIND_HARDCOPY,
+        CitationType::Prompt => KIND_PROMPT,
     };
     *LOADING_CITATIONS.write() = true;
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    *LOADING_CITATIONS.write() = false;
-    match result {
-        Ok(events) => {
-            let citations: Vec<CachedCitation> =
-                events.iter().filter_map(parse_citation_event).collect();
-            cache_citations(&citations);
-            Ok(citations)
-        }
-        Err(e) => Err(e),
-    }
+    let _reset = ResetCitationsLoading;
+
+    let filter = Filter::new()
+        .kind(Kind::Custom(kind))
+        .author(pubkey)
+        .limit(limit);
+    let events = fetch_citation_events_with_kb(filter).await?;
+    let citations: Vec<CachedCitation> = events.iter().filter_map(parse_citation_event).collect();
+    cache_citations(&citations);
+    Ok(citations)
 }
-/// Fetch a specific citation by naddr
-pub async fn fetch_citation_by_naddr(naddr: &str) -> StdResult<Option<CachedCitation>, String> {
-    let coord = Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
-    let identifier = coord.identifier;
-    if identifier.is_empty() {
-        return Err("No identifier in naddr".to_string());
-    }
-    let filter = citation_by_coord_filter(coord.public_key, coord.kind.as_u16(), &identifier);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            if let Some(event) = events.first()
-                && let Some(citation) = parse_citation_event(event) {
-                    cache_citation(citation.clone());
-                    return Ok(Some(citation));
-                }
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-/// Fetch multiple citations by their NIP-19 identifiers (nevent, naddr, note)
-/// Returns a map of identifier -> CachedCitation for resolved citations
+
+/// Batch-fetch multiple citations by NIP-19 identifiers (`nevent1…`, `note1…`, hex, or legacy `naddr1…`).
 pub async fn fetch_citations_by_identifiers(
     identifiers: &[String],
 ) -> StdResult<HashMap<String, CachedCitation>, String> {
@@ -330,130 +367,153 @@ pub async fn fetch_citations_by_identifiers(
     if identifiers.is_empty() {
         return Ok(result_map);
     }
-    let mut to_fetch: Vec<(String, CitationLookup)> = Vec::new();
+
+    let mut id_to_orig_keys: HashMap<EventId, Vec<String>> = HashMap::new();
+    let mut relay_hints: Vec<String> = Vec::new();
+    let mut legacy_coords: Vec<(String, PublicKey, u16, String)> = Vec::new();
+
     for identifier in identifiers {
-        let cached = {
-            let cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache
-                .iter()
-                .find(|(_, c)| {
-                    c.naddr.as_ref() == Some(identifier)
-                        || c.event.id.to_hex() == *identifier
-                        || c.event.id.to_bech32().ok().as_ref() == Some(identifier)
-                })
-                .map(|(_, c)| c.clone())
-        };
-        if let Some(citation) = cached {
-            result_map.insert(identifier.clone(), citation);
-            continue;
-        }
-        if let Some(lookup) = parse_citation_identifier(identifier) {
-            to_fetch.push((identifier.clone(), lookup));
-        } else {
-            log::warn!("Could not parse citation identifier: {}", identifier);
-        }
-    }
-    for (identifier, lookup) in to_fetch {
-        let result = match lookup {
-            CitationLookup::EventId(event_id) => fetch_citation_by_event_id(&event_id).await,
-            CitationLookup::Coordinate {
-                pubkey,
-                kind,
-                d_tag,
-            } => {
-                let filter = citation_by_coord_filter(pubkey, kind, &d_tag);
-                let events = crate::stores::nostr_client::fetch_events_aggregated(
-                    filter,
-                    Duration::from_secs(10),
-                )
-                .await;
-                match events {
-                    Ok(evts) => {
-                        if let Some(event) = evts.first() {
-                            Ok(parse_citation_event(event))
-                        } else {
-                            Ok(None)
+        if let Some(parsed) = parse_citation_identifier(identifier) {
+            match parsed {
+                CitationLookup::EventId(ev_id, hints) => {
+                    if let Some(cached) = get_cached_citation(&ev_id.to_hex()) {
+                        result_map.insert(identifier.clone(), cached);
+                        continue;
+                    }
+                    id_to_orig_keys
+                        .entry(ev_id)
+                        .or_default()
+                        .push(identifier.clone());
+                    for h in hints {
+                        if !relay_hints.contains(&h) {
+                            relay_hints.push(h);
                         }
                     }
-                    Err(e) => Err(e),
+                }
+                CitationLookup::LegacyCoordinate {
+                    pubkey,
+                    kind,
+                    d_tag,
+                } => {
+                    legacy_coords.push((identifier.clone(), pubkey, kind, d_tag));
                 }
             }
-        };
-        if let Ok(Some(citation)) = result {
-            cache_citation(citation.clone());
-            result_map.insert(identifier, citation);
         }
     }
-    log::info!(
-        "Resolved {}/{} citations",
-        result_map.len(),
-        identifiers.len()
-    );
+
+    // Batch fetch all missing event IDs in ONE `.ids(...)` request!
+    if !id_to_orig_keys.is_empty() {
+        let missing_ids: Vec<EventId> = id_to_orig_keys.keys().copied().collect();
+        let filter = Filter::new().ids(missing_ids);
+        let mut fetched = fetch_citation_events_with_kb(filter.clone())
+            .await
+            .unwrap_or_default();
+
+        // Also query any `nevent` relay hints directly if some IDs are still missing.
+        let found_ids: HashSet<EventId> = fetched.iter().map(|e| e.id).collect();
+        let still_missing: Vec<EventId> = id_to_orig_keys
+            .keys()
+            .copied()
+            .filter(|id| !found_ids.contains(id))
+            .collect();
+        if !still_missing.is_empty() && !relay_hints.is_empty() {
+            let hint_filter = Filter::new().ids(still_missing);
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = relay_hints
+                .iter()
+                .filter_map(|u| RelayUrl::parse(u).ok())
+                .map(|u| (u, vec![hint_filter.clone()]))
+                .collect();
+            if !targets.is_empty()
+                && let Ok(extra) =
+                    nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
+                        .await
+            {
+                fetched.extend(extra);
+            }
+        }
+
+        for ev in fetched {
+            if let Some(cit) = parse_citation_event(&ev) {
+                cache_citation(cit.clone());
+                if let Some(keys) = id_to_orig_keys.get(&ev.id) {
+                    for k in keys {
+                        result_map.insert(k.clone(), cit.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Best-effort read-only fallback for older documents that cited legacy `naddr1…` strings.
+    for (orig, pubkey, kind, d_tag) in legacy_coords {
+        let filter = Filter::new()
+            .kind(Kind::Custom(kind))
+            .author(pubkey)
+            .identifier(&d_tag);
+        if let Ok(events) = fetch_citation_events_with_kb(filter).await
+            && let Some(ev) = events.iter().max_by_key(|e| e.created_at)
+            && let Some(cit) = parse_citation_event(ev)
+        {
+            cache_citation(cit.clone());
+            result_map.insert(orig, cit);
+        }
+    }
+
     Ok(result_map)
 }
-/// Information needed to look up a citation
+
 enum CitationLookup {
-    EventId(EventId),
-    Coordinate {
+    EventId(EventId, Vec<String>),
+    LegacyCoordinate {
         pubkey: PublicKey,
         kind: u16,
         d_tag: String,
     },
 }
-/// Parse a NIP-19 identifier into lookup information
+
 fn parse_citation_identifier(identifier: &str) -> Option<CitationLookup> {
-    if identifier.starts_with("nevent")
-        && let Ok(nip19) = Nip19Event::from_bech32(identifier) {
-            return Some(CitationLookup::EventId(nip19.event_id));
-        }
-    if identifier.starts_with("note")
-        && let Ok(Nip19::EventId(event_id)) = Nip19::from_bech32(identifier) {
-            return Some(CitationLookup::EventId(event_id));
-        }
-    if identifier.starts_with("naddr")
-        && let Ok(coord) = Coordinate::from_bech32(identifier) {
-            return Some(CitationLookup::Coordinate {
-                pubkey: coord.public_key,
-                kind: coord.kind.as_u16(),
-                d_tag: coord.identifier,
-            });
-        }
-    if identifier.len() == 64 && identifier.chars().all(|c| c.is_ascii_hexdigit())
-        && let Ok(event_id) = EventId::from_hex(identifier) {
-            return Some(CitationLookup::EventId(event_id));
-        }
+    let clean = identifier.trim().strip_prefix("nostr:").unwrap_or(identifier.trim());
+    if clean.starts_with("nevent1")
+        && let Ok(nev) = Nip19Event::from_bech32(clean)
+    {
+        let hints = nev.relays.into_iter().map(|r| r.to_string()).collect();
+        return Some(CitationLookup::EventId(nev.event_id, hints));
+    }
+    if clean.starts_with("note1")
+        && let Ok(Nip19::EventId(event_id)) = Nip19::from_bech32(clean)
+    {
+        return Some(CitationLookup::EventId(event_id, Vec::new()));
+    }
+    if clean.starts_with("naddr1")
+        && let Ok(coord) = Coordinate::from_bech32(clean)
+    {
+        return Some(CitationLookup::LegacyCoordinate {
+            pubkey: coord.public_key,
+            kind: coord.kind.as_u16(),
+            d_tag: coord.identifier,
+        });
+    }
+    if clean.len() == 64
+        && clean.chars().all(|c| c.is_ascii_hexdigit())
+        && let Ok(event_id) = EventId::from_hex(clean)
+    {
+        return Some(CitationLookup::EventId(event_id, Vec::new()));
+    }
     None
 }
-/// Fetch a citation by event ID
-async fn fetch_citation_by_event_id(
-    event_id: &EventId,
-) -> StdResult<Option<CachedCitation>, String> {
-    if let Some(citation) = get_cached_citation(&event_id.to_hex()) {
-        return Ok(Some(citation));
-    }
-    let filter = Filter::new().id(*event_id);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            if let Some(event) = events.first()
-                && let Some(citation) = parse_citation_event(event) {
-                    cache_citation(citation.clone());
-                    return Ok(Some(citation));
-                }
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-/// Search citations by title or author name
+
+/// Filter already-loaded user citations (loading from relays if cache is empty).
 pub async fn search_citations(
     query: &str,
     pubkey_hex: &str,
     limit: usize,
 ) -> StdResult<Vec<CachedCitation>, String> {
-    let query_lower = query.to_lowercase();
-    let group = fetch_citations_by_author(pubkey_hex, 200).await?;
+    let query_lower = query.trim().to_lowercase();
+    let group = if *CITATION_STORE_INITIALIZED.peek() {
+        USER_CITATIONS.peek().clone()
+    } else {
+        fetch_citations_by_author(pubkey_hex, 200).await?
+    };
     let matching: Vec<CachedCitation> = group
         .all()
         .into_iter()
@@ -461,129 +521,127 @@ pub async fn search_citations(
             Citation::Internal(i) => {
                 i.base.title.to_lowercase().contains(&query_lower)
                     || i.base.author.to_lowercase().contains(&query_lower)
+                    || i.coordinate.to_lowercase().contains(&query_lower)
+                    || i.base.content.to_lowercase().contains(&query_lower)
             }
             Citation::ExternalWeb(e) => {
                 e.base.title.to_lowercase().contains(&query_lower)
                     || e.base.author.to_lowercase().contains(&query_lower)
                     || e.url.to_lowercase().contains(&query_lower)
+                    || e.base.content.to_lowercase().contains(&query_lower)
             }
             Citation::Hardcopy(h) => {
                 h.base.title.to_lowercase().contains(&query_lower)
                     || h.base.author.to_lowercase().contains(&query_lower)
+                    || h.doi
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&query_lower))
+                    || h.base.content.to_lowercase().contains(&query_lower)
             }
             Citation::Prompt(p) => {
                 p.llm.to_lowercase().contains(&query_lower)
+                    || p.base.title.to_lowercase().contains(&query_lower)
+                    || p.version
+                        .as_deref()
+                        .is_some_and(|v| v.to_lowercase().contains(&query_lower))
                     || p.base
                         .summary
-                        .as_ref()
-                        .map(|s| s.to_lowercase().contains(&query_lower))
-                        .unwrap_or(false)
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&query_lower))
+                    || p.base.content.to_lowercase().contains(&query_lower)
             }
         })
         .take(limit)
         .collect();
     Ok(matching)
 }
-/// Publish an internal Nostr citation (Kind 30)
-/// If existing_d_tag is provided (editing), it will be preserved to replace the existing event.
+
+async fn enqueue_and_warm_citation(builder: EventBuilder) -> StdResult<String, String> {
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {e}"))?;
+
+    let write_relays = relay::get_write_relays();
+    let nevent = encode_citation_nevent(&event, &write_relays);
+    if let Some(mut parsed) = parse_citation_event(&event) {
+        parsed.nevent = nevent.clone();
+        parsed.seen_on = write_relays;
+        cache_citation(parsed.clone());
+        let mut group = USER_CITATIONS.peek().clone();
+        match parsed.citation {
+            Citation::Internal(_) => group.internal.insert(0, parsed),
+            Citation::ExternalWeb(_) => group.external.insert(0, parsed),
+            Citation::Hardcopy(_) => group.hardcopy.insert(0, parsed),
+            Citation::Prompt(_) => group.prompt.insert(0, parsed),
+        }
+        *USER_CITATIONS.write() = group;
+    }
+    Ok(nevent)
+}
+
+fn today_iso_date() -> String {
+    format_iso_date_utc(crate::platform::timestamp::now_secs())
+}
+
+/// Publish an internal Nostr citation (`kind 30`, regular event → returns canonical `nevent1…`).
 pub async fn publish_internal_citation(
     cited_address: &str,
     cited_text: &str,
     title: Option<&str>,
     author: Option<&str>,
-    existing_d_tag: Option<&str>,
 ) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let d_tag = existing_d_tag.map(|s| s.to_string()).unwrap_or_else(|| {
-        title
-            .map(crate::utils::nip54::normalize_wiki_dtag)
-            .unwrap_or_else(|| format!("citation-{}", safe_slice(cited_address, 8)))
-    });
+    let c_values = normalize_internal_c_tag(cited_address);
     let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("c", vec![cited_address.to_string()]),
-        Tag::custom("accessed_on",
-            vec![Timestamp::now().as_secs().to_string()],
-        ),
+        Tag::custom("c", c_values),
+        Tag::custom("accessed_on", vec![today_iso_date()]),
+        Tag::custom("alt", vec!["Internal Nostr citation (NKBIP-03)".to_string()]),
     ];
-    if let Some(t) = title {
-        tags.push(Tag::custom("title",
-            vec![t.to_string()],
-        ));
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("title", vec![t.to_string()]));
     }
-    if let Some(a) = author {
-        tags.push(Tag::custom("author",
-            vec![a.to_string()],
-        ));
+    if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("author", vec![a.to_string()]));
     }
-    for mime_tag in generate_mime_tags(KIND_INTERNAL_REF) {
-        tags.push(mime_tag);
-    }
+    tags.extend(generate_mime_tags(KIND_INTERNAL_REF));
     let builder = EventBuilder::new(Kind::Custom(KIND_INTERNAL_REF), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
+    enqueue_and_warm_citation(builder).await
 }
-/// Publish an external web citation (Kind 31)
-/// If existing_d_tag is provided (editing), it will be preserved to replace the existing event.
+
+/// Publish an external web citation (`kind 31`, regular event → returns canonical `nevent1…`).
 pub async fn publish_external_citation(
     url: &str,
     cited_text: &str,
     title: Option<&str>,
     author: Option<&str>,
-    existing_d_tag: Option<&str>,
 ) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let d_tag = existing_d_tag.map(|s| s.to_string()).unwrap_or_else(|| {
-        title
-            .map(crate::utils::nip54::normalize_wiki_dtag)
-            .unwrap_or_else(|| {
-                format!("web-{}", safe_slice(url, 20).replace([':', '/'], "-"))
-            })
-    });
     let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("u", vec![url.to_string()]),
-        Tag::custom("accessed_on",
-            vec![Timestamp::now().as_secs().to_string()],
-        ),
+        Tag::custom("u", vec![url.trim().to_string()]),
+        Tag::custom("accessed_on", vec![today_iso_date()]),
+        Tag::custom("alt", vec!["External web citation (NKBIP-03)".to_string()]),
     ];
-    if let Some(t) = title {
-        tags.push(Tag::custom("title",
-            vec![t.to_string()],
-        ));
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("title", vec![t.to_string()]));
     }
-    if let Some(a) = author {
-        tags.push(Tag::custom("author",
-            vec![a.to_string()],
-        ));
+    if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("author", vec![a.to_string()]));
     }
-    for mime_tag in generate_mime_tags(KIND_EXTERNAL_WEB) {
-        tags.push(mime_tag);
-    }
+    tags.extend(generate_mime_tags(KIND_EXTERNAL_WEB));
     let builder = EventBuilder::new(Kind::Custom(KIND_EXTERNAL_WEB), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
+    enqueue_and_warm_citation(builder).await
 }
-/// Publish a hardcopy citation (Kind 32)
-/// If existing_d_tag is provided (editing), it will be preserved to replace the existing event.
+
+/// Publish a hardcopy citation (`kind 32`, regular event → returns canonical `nevent1…`).
 pub async fn publish_hardcopy_citation(
     title: &str,
     author: &str,
@@ -591,129 +649,85 @@ pub async fn publish_hardcopy_citation(
     page_range: Option<&str>,
     publisher: Option<&str>,
     doi: Option<&str>,
-    existing_d_tag: Option<&str>,
 ) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let d_tag = existing_d_tag
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| crate::utils::nip54::normalize_wiki_dtag(title));
     let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("title", vec![title.to_string()]),
-        Tag::custom("author", vec![author.to_string()]),
-        Tag::custom("accessed_on",
-            vec![Timestamp::now().as_secs().to_string()],
-        ),
+        Tag::custom("title", vec![title.trim().to_string()]),
+        Tag::custom("author", vec![author.trim().to_string()]),
+        Tag::custom("accessed_on", vec![today_iso_date()]),
+        Tag::custom("alt", vec!["Hardcopy citation (NKBIP-03)".to_string()]),
     ];
-    if let Some(p) = page_range {
-        tags.push(Tag::custom("page_range",
-            vec![p.to_string()],
-        ));
+    if let Some(p) = page_range.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("page_range", vec![p.to_string()]));
     }
-    if let Some(pub_) = publisher {
-        tags.push(Tag::custom("published_by",
-            vec![pub_.to_string()],
-        ));
+    if let Some(pub_) = publisher.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("published_by", vec![pub_.to_string()]));
     }
-    if let Some(d) = doi {
-        tags.push(Tag::custom("doi",
-            vec![d.to_string()],
-        ));
+    if let Some(d) = doi.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("doi", vec![d.to_string()]));
     }
-    for mime_tag in generate_mime_tags(KIND_HARDCOPY) {
-        tags.push(mime_tag);
-    }
+    tags.extend(generate_mime_tags(KIND_HARDCOPY));
     let builder = EventBuilder::new(Kind::Custom(KIND_HARDCOPY), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
+    enqueue_and_warm_citation(builder).await
 }
-/// Publish a prompt/AI citation (Kind 33)
-/// If existing_d_tag is provided (editing), it will be preserved to replace the existing event.
+
+/// Publish a prompt/AI citation (`kind 33`, regular event → returns canonical `nevent1…`).
+#[allow(clippy::too_many_arguments)]
 pub async fn publish_prompt_citation(
     llm: &str,
+    version: Option<&str>,
     cited_text: &str,
     conversation_summary: Option<&str>,
     url: Option<&str>,
     title: Option<&str>,
     author: Option<&str>,
-    existing_d_tag: Option<&str>,
 ) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let d_tag = existing_d_tag.map(|s| s.to_string()).unwrap_or_else(|| {
-        format!(
-            "prompt-{}-{}",
-            llm.to_lowercase().replace(' ', "-"),
-            Timestamp::now().as_secs(),
-        )
-    });
     let mut tags: Vec<Tag> = vec![
-        Tag::identifier(&d_tag),
-        Tag::custom("llm", vec![llm.to_string()]),
-        Tag::custom("accessed_on",
-            vec![Timestamp::now().as_secs().to_string()],
-        ),
+        Tag::custom("llm", vec![llm.trim().to_string()]),
+        Tag::custom("accessed_on", vec![today_iso_date()]),
+        Tag::custom("alt", vec!["AI prompt citation (NKBIP-03)".to_string()]),
     ];
-    if let Some(s) = conversation_summary {
-        tags.push(Tag::custom("summary",
-            vec![s.to_string()],
-        ));
+    if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("version", vec![v.to_string()]));
     }
-    if let Some(u) = url {
-        tags.push(Tag::custom("u",
-            vec![u.to_string()],
-        ));
+    if let Some(s) = conversation_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("summary", vec![s.to_string()]));
     }
-    if let Some(t) = title {
-        tags.push(Tag::custom("title",
-            vec![t.to_string()],
-        ));
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("u", vec![u.to_string()]));
     }
-    if let Some(a) = author {
-        tags.push(Tag::custom("author",
-            vec![a.to_string()],
-        ));
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("title", vec![t.to_string()]));
     }
-    for mime_tag in generate_mime_tags(KIND_PROMPT) {
-        tags.push(mime_tag);
+    if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("author", vec![a.to_string()]));
     }
+    tags.extend(generate_mime_tags(KIND_PROMPT));
     let builder = EventBuilder::new(Kind::Custom(KIND_PROMPT), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
+    enqueue_and_warm_citation(builder).await
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::nkbip03::{
         CitationBase, ExternalWebCitation, HardcopyCitation, InternalCitation, PromptCitation,
     };
-    use nostr_sdk::prelude::{EventBuilder, Keys};
-    fn test_keys() -> Keys {
-        Keys::generate()
-    }
+
     fn create_test_event(kind: u16) -> NostrEvent {
-        let keys = test_keys();
+        let keys = Keys::generate();
         EventBuilder::new(Kind::Custom(kind), "test content")
             .finalize(&keys)
             .unwrap()
     }
+
     fn create_citation_base() -> CitationBase {
         CitationBase {
             event_id: "abc123".to_string(),
@@ -721,29 +735,61 @@ mod tests {
             title: "Test Citation".to_string(),
             author: "Test Author".to_string(),
             content: "Test content".to_string(),
-            accessed_on: None,
+            accessed_on: Some("2026-10-30".to_string()),
             summary: None,
-            created_at: 1234567890,
+            created_at: 1_234_567_890,
         }
     }
-    fn create_internal_citation() -> CachedCitation {
+
+    fn wrap_cached(event: NostrEvent, citation: Citation) -> CachedCitation {
+        let nevent = encode_citation_nevent(&event, &[]);
         CachedCitation {
-            event: create_test_event(KIND_INTERNAL_REF),
-            citation: Citation::Internal(InternalCitation {
+            event,
+            citation,
+            nevent,
+            seen_on: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_format_iso_date_utc() {
+        assert_eq!(format_iso_date_utc(0), "1970-01-01");
+        assert_eq!(format_iso_date_utc(1_700_000_000), "2023-11-14");
+        assert_eq!(format_iso_date_utc(1_767_225_600), "2026-01-01");
+    }
+
+    #[test]
+    fn test_normalize_internal_c_tag_naddr() {
+        let keys = Keys::generate();
+        let coord = Coordinate::new(Kind::Custom(30041), keys.public_key()).identifier("ch-1");
+        let naddr = Nip19Coordinate::new(
+            coord,
+            vec![RelayUrl::parse("wss://thecitadel.nostr1.com").unwrap()],
+        )
+        .to_bech32()
+        .unwrap();
+        let c_vals = normalize_internal_c_tag(&naddr);
+        assert_eq!(c_vals.len(), 2);
+        assert_eq!(c_vals[0], format!("30041:{}:ch-1", keys.public_key().to_hex()));
+        assert_eq!(c_vals[1], "wss://thecitadel.nostr1.com");
+    }
+
+    #[test]
+    fn test_group_citations_by_type() {
+        let c1 = wrap_cached(
+            create_test_event(KIND_INTERNAL_REF),
+            Citation::Internal(InternalCitation {
                 base: create_citation_base(),
-                coordinate: "30:pubkey:id".to_string(),
+                coordinate: "30041:pubkey:ch-1".to_string(),
+                relay_hint: None,
                 published_on: None,
                 location: None,
                 geohash: None,
             }),
-            naddr: None,
-            a_tag: None,
-        }
-    }
-    fn create_external_citation() -> CachedCitation {
-        CachedCitation {
-            event: create_test_event(KIND_EXTERNAL_WEB),
-            citation: Citation::ExternalWeb(ExternalWebCitation {
+        );
+        let c2 = wrap_cached(
+            create_test_event(KIND_EXTERNAL_WEB),
+            Citation::ExternalWeb(ExternalWebCitation {
                 base: create_citation_base(),
                 url: "https://example.com".to_string(),
                 published_on: None,
@@ -753,14 +799,10 @@ mod tests {
                 location: None,
                 geohash: None,
             }),
-            naddr: None,
-            a_tag: None,
-        }
-    }
-    fn create_hardcopy_citation() -> CachedCitation {
-        CachedCitation {
-            event: create_test_event(KIND_HARDCOPY),
-            citation: Citation::Hardcopy(HardcopyCitation {
+        );
+        let c3 = wrap_cached(
+            create_test_event(KIND_HARDCOPY),
+            Citation::Hardcopy(HardcopyCitation {
                 base: create_citation_base(),
                 page_range: Some("1-10".to_string()),
                 chapter_title: None,
@@ -773,65 +815,22 @@ mod tests {
                 location: None,
                 geohash: None,
             }),
-            naddr: None,
-            a_tag: None,
-        }
-    }
-    fn create_prompt_citation() -> CachedCitation {
-        CachedCitation {
-            event: create_test_event(KIND_PROMPT),
-            citation: Citation::Prompt(PromptCitation {
+        );
+        let c4 = wrap_cached(
+            create_test_event(KIND_PROMPT),
+            Citation::Prompt(PromptCitation {
                 base: create_citation_base(),
-                llm: "GPT-4".to_string(),
-                version: Some("2024-01".to_string()),
+                llm: "Claude".to_string(),
+                version: Some("4".to_string()),
                 url: None,
             }),
-            naddr: None,
-            a_tag: None,
-        }
-    }
-    #[test]
-    fn test_citation_group_total_count_empty() {
-        let group = CitationGroup::default();
-        assert_eq!(group.total_count(), 0);
-    }
-    #[test]
-    fn test_citation_group_total_count_with_data() {
-        let mut group = CitationGroup::default();
-        group.internal.push(create_internal_citation());
-        group.external.push(create_external_citation());
-        group.external.push(create_external_citation());
-        group.hardcopy.push(create_hardcopy_citation());
-        assert_eq!(group.total_count(), 4);
-    }
-    #[test]
-    fn test_citation_group_all() {
-        let mut group = CitationGroup::default();
-        group.internal.push(create_internal_citation());
-        group.external.push(create_external_citation());
-        let all = group.all();
-        assert_eq!(all.len(), 2);
-    }
-    #[test]
-    fn test_group_citations_empty() {
-        let citations = vec![];
-        let group = group_citations(citations);
-        assert_eq!(group.total_count(), 0);
-    }
-    #[test]
-    fn test_group_citations_by_type() {
-        let citations = vec![
-            create_internal_citation(),
-            create_external_citation(),
-            create_external_citation(),
-            create_hardcopy_citation(),
-            create_prompt_citation(),
-        ];
-        let group = group_citations(citations);
+        );
+        assert!(c1.identifier().starts_with("nevent1"));
+        let group = group_citations(vec![c1, c2, c3, c4]);
         assert_eq!(group.internal.len(), 1);
-        assert_eq!(group.external.len(), 2);
+        assert_eq!(group.external.len(), 1);
         assert_eq!(group.hardcopy.len(), 1);
         assert_eq!(group.prompt.len(), 1);
-        assert_eq!(group.total_count(), 5);
+        assert_eq!(group.total_count(), 4);
     }
 }

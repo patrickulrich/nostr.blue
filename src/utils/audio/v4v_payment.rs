@@ -23,12 +23,22 @@ pub enum RecipientPaymentStatus {
     Pending,
     Paying,
     Success,
+    Uncertain(String),
     Failed(String),
     Skipped(String),
 }
 
+/// Strict 3-state outcome per recipient so ambiguous timeouts are NEVER
+/// blindly retried or double-charged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipientPaymentOutcome {
+    Paid,
+    Uncertain(String),
+    Failed(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
+#[allow(dead_code)]
 pub enum PaymentOutcome {
     FullSuccess,
     PartialSuccess {
@@ -39,6 +49,7 @@ pub enum PaymentOutcome {
     NoAttempts,
 }
 
+#[derive(Clone, Debug, Default)]
 pub struct BoostContext {
     pub podcast_name: Option<String>,
     pub episode_name: Option<String>,
@@ -47,6 +58,8 @@ pub struct BoostContext {
     pub feed_url: Option<String>,
     pub sender_name: Option<String>,
     pub message: Option<String>,
+    pub action: Option<String>,
+    pub timestamp_secs: Option<u64>,
 }
 
 fn distribute_proportional(
@@ -193,8 +206,12 @@ fn build_boost_metadata(
     total_sats: u64,
     ctx: &BoostContext,
 ) -> BoostMetadata {
+    let action: &'static str = match ctx.action.as_deref() {
+        Some("stream") => "stream",
+        _ => "boost",
+    };
     BoostMetadata {
-        action: "boost",
+        action,
         value_msat_total: total_sats * 1000,
         value_msat: split.amount_sats * 1000,
         app_name: Some("nostr.blue".to_string()),
@@ -207,8 +224,13 @@ fn build_boost_metadata(
         episode_guid: ctx.episode_guid.clone(),
         url: ctx.feed_url.clone(),
         feed_id: None,
-        ts: None,
-        time: None,
+        ts: ctx.timestamp_secs,
+        time: ctx.timestamp_secs.map(|s| {
+            let h = s / 3600;
+            let m = (s % 3600) / 60;
+            let sec = s % 60;
+            format!("{h:02}:{m:02}:{sec:02}")
+        }),
         recipient_name: split.recipient.name.clone(),
     }
 }
@@ -271,34 +293,37 @@ async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String
     Ok(pr.to_string())
 }
 
-pub async fn pay_recipient_via_nwc(
+/// Pay one V4V split recipient with strict 3-state verification (`Paid`,
+/// `Uncertain`, `Failed`) using `pay_invoice_verified` or `pay_keysend_verified`.
+pub async fn pay_recipient_via_nwc_verified(
     split: &RecipientSplit,
     total_sats: u64,
     ctx: &BoostContext,
-) -> Result<(), String> {
+) -> RecipientPaymentOutcome {
     let meta = build_boost_metadata(split, total_sats, ctx);
     match split.recipient.recipient_type.as_str() {
         "lnaddress" => {
-            let invoice =
-                resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await?;
+            let invoice = match resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await {
+                Ok(inv) => inv,
+                Err(e) => return RecipientPaymentOutcome::Failed(e),
+            };
             match nwc_store::pay_invoice_verified(invoice).await {
-                nwc_store::NwcPayOutcome::Paid { .. } => {}
+                nwc_store::NwcPayOutcome::Paid { .. } => {
+                    log::info!(
+                        "V4V payment sent: {} sats to {} (lnaddress)",
+                        split.amount_sats,
+                        split.recipient.address
+                    );
+                    RecipientPaymentOutcome::Paid
+                }
                 nwc_store::NwcPayOutcome::Ambiguous(msg) => {
-                    return Err(format!(
-                        "V4V payment to {} status unconfirmed: {}",
+                    RecipientPaymentOutcome::Uncertain(format!(
+                        "Payment to {} unconfirmed: {}",
                         split.recipient.address, msg
-                    ));
+                    ))
                 }
-                nwc_store::NwcPayOutcome::Failed(e) => {
-                    return Err(e);
-                }
+                nwc_store::NwcPayOutcome::Failed(e) => RecipientPaymentOutcome::Failed(e),
             }
-            log::info!(
-                "V4V payment sent: {} sats to {} (lnaddress)",
-                split.amount_sats,
-                split.recipient.address
-            );
-            Ok(())
         }
         "node" => {
             let node_pubkey = split.recipient.address.trim();
@@ -306,7 +331,7 @@ pub async fn pay_recipient_via_nwc(
                 || (!node_pubkey.starts_with("02") && !node_pubkey.starts_with("03"))
                 || !node_pubkey.bytes().all(|b| b.is_ascii_hexdigit())
             {
-                return Err(format!(
+                return RecipientPaymentOutcome::Failed(format!(
                     "Invalid Lightning node public key for keysend: expected 66-char compressed hex pubkey, got '{}'",
                     node_pubkey
                 ));
@@ -325,34 +350,122 @@ pub async fn pay_recipient_via_nwc(
                     value: hex::encode(r.value.as_bytes()),
                 })
                 .collect();
-            let amount_msats = split.amount_sats.checked_mul(1000).ok_or_else(|| {
-                format!(
+            let Some(amount_msats) = split.amount_sats.checked_mul(1000) else {
+                return RecipientPaymentOutcome::Failed(format!(
                     "V4V keysend amount {} sats overflows msats for {}",
                     split.amount_sats, node_pubkey
-                )
-            })?;
-            nwc_store::pay_keysend(
+                ));
+            };
+            match nwc_store::pay_keysend_verified(
                 node_pubkey.to_string(),
                 amount_msats,
                 tlv_records,
             )
-            .await?;
-            log::info!(
-                "V4V keysend sent: {} sats to {} (node)",
-                split.amount_sats,
-                node_pubkey
-            );
-            Ok(())
+            .await
+            {
+                nwc_store::NwcPayOutcome::Paid { .. } => {
+                    log::info!(
+                        "V4V keysend sent: {} sats to {} (node)",
+                        split.amount_sats,
+                        node_pubkey
+                    );
+                    RecipientPaymentOutcome::Paid
+                }
+                nwc_store::NwcPayOutcome::Ambiguous(msg) => {
+                    RecipientPaymentOutcome::Uncertain(msg)
+                }
+                nwc_store::NwcPayOutcome::Failed(e) => RecipientPaymentOutcome::Failed(e),
+            }
         }
-        _ => Err(format!(
+        _ => RecipientPaymentOutcome::Failed(format!(
             "Unknown recipient type: {}",
             split.recipient.recipient_type
         )),
     }
 }
 
+#[allow(dead_code)]
+pub async fn pay_recipient_via_nwc(
+    split: &RecipientSplit,
+    total_sats: u64,
+    ctx: &BoostContext,
+) -> Result<(), String> {
+    match pay_recipient_via_nwc_verified(split, total_sats, ctx).await {
+        RecipientPaymentOutcome::Paid => Ok(()),
+        RecipientPaymentOutcome::Uncertain(msg) | RecipientPaymentOutcome::Failed(msg) => Err(msg),
+    }
+}
 
-#[cfg_attr(not(feature = "podcasts"), allow(dead_code))]
+/// Publish a public NIP-73 Kind-1 boostagram note when the user opts in after
+/// a confirmed V4V boost.
+pub async fn publish_nip73_boostagram(
+    track: &crate::stores::music_player::MusicTrack,
+    amount_sats: u64,
+    comment: &str,
+) -> Result<String, String> {
+    use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+
+    if !crate::stores::nostr_client::has_signer() {
+        return Err("Sign in to publish a boostagram note".to_string());
+    }
+    let mut tags: Vec<Tag> = vec![
+        Tag::hashtag("boostagram"),
+        Tag::custom("amount", [format!("{}", amount_sats.saturating_mul(1000))]),
+    ];
+    match &track.source {
+        crate::stores::nostr_music::TrackSource::RssPodcast {
+            episode_guid,
+            feed_url,
+            ..
+        } => {
+            if !episode_guid.is_empty() {
+                tags.push(Tag::custom("i", [format!("podcast:item:guid:{episode_guid}")]));
+                tags.push(Tag::custom("k", ["podcast:item:guid"]));
+            }
+            if !feed_url.is_empty() {
+                tags.push(Tag::custom("r", [feed_url.clone()]));
+            }
+        }
+        crate::stores::nostr_music::TrackSource::RssMusic {
+            episode_id,
+            feed_url,
+            ..
+        } => {
+            tags.push(Tag::custom("i", [format!("podcast:item:{episode_id}")]));
+            tags.push(Tag::custom("k", ["podcast:item"]));
+            if !feed_url.is_empty() {
+                tags.push(Tag::custom("r", [feed_url.clone()]));
+            }
+        }
+        _ => {}
+    }
+
+    let body = if comment.trim().is_empty() {
+        format!(
+            "Boosted {} sats to \"{}\" by {} #boostagram",
+            amount_sats, track.title, track.artist
+        )
+    } else {
+        format!(
+            "{}\n\n— Boosted {} sats to \"{}\" by {} #boostagram",
+            comment.trim(),
+            amount_sats,
+            track.title,
+            track.artist
+        )
+    };
+    let builder = EventBuilder::new(Kind::TextNote, body).tags(tags);
+    let ev = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other("boostagram".to_string()),
+    )
+    .await
+    .map_err(|e| format!("Failed to publish boostagram: {e}"))?;
+    Ok(ev.id.to_hex())
+}
+
+
+#[allow(dead_code)]
 pub async fn execute_v4v_boost(
     value_block: &ValueBlock,
     total_sats: u64,

@@ -25,8 +25,8 @@ pub struct MostroCommunity {
     pub relays: &'static [&'static str],
 }
 
-/// All trusted communities. The first entry is used as the default when
-/// the user has not explicitly configured a node.
+/// All trusted communities (synced with the official Mostro community directory).
+/// The first entry is used as the default when the user has not explicitly configured a node.
 pub const COMMUNITIES: &[MostroCommunity] = &[
     MostroCommunity {
         pubkey: "82fa8cb978b43c79b2156585bac2c011176a21d2aead6d9f7c575c005be88390",
@@ -47,7 +47,7 @@ pub const COMMUNITIES: &[MostroCommunity] = &[
     },
     MostroCommunity {
         pubkey: "0000cc02101ec29eea9ce623258752b9d7da66c27845ed26846dd0b0fc736b40",
-        region: "Spain",
+        region: "España",
         relays: &[
             "wss://relay.mostro.network",
             "wss://nos.lol",
@@ -72,6 +72,54 @@ pub const COMMUNITIES: &[MostroCommunity] = &[
     MostroCommunity {
         pubkey: "000009ee1e4b1dc7add19ab30e4ef854d7b562e208b62686fd9002b50b24dabb",
         region: "Venezuela",
+        relays: &[
+            "wss://relay.mostro.network",
+            "wss://nos.lol",
+        ],
+    },
+    MostroCommunity {
+        pubkey: "b3626fe91b602bdbca3673bec0855221f41dc8f6d0e4027e51eaa525d68d87f2",
+        region: "Argentina",
+        relays: &[
+            "wss://relay.mostro.network",
+            "wss://nos.lol",
+        ],
+    },
+    MostroCommunity {
+        pubkey: "00037abd44e7a846689e230d5446abcd0d56a344fa81fff85c09d1929feda486",
+        region: "Brasil",
+        relays: &[
+            "wss://relay.mostro.network",
+            "wss://nos.lol",
+        ],
+    },
+    MostroCommunity {
+        pubkey: "da23a31d75572138ab8149911a04224812a34bda679caba7cb1824fdf7c592ec",
+        region: "MostroEuropa",
+        relays: &[
+            "wss://relay.mostro.network",
+            "wss://nos.lol",
+        ],
+    },
+    MostroCommunity {
+        pubkey: "001bd4747d7d265edfe3bd3b7299886146ad850d51095fe77b763c32015685b9",
+        region: "Ecuador",
+        relays: &[
+            "wss://relay.mostro.network",
+            "wss://nos.lol",
+        ],
+    },
+    MostroCommunity {
+        pubkey: "00003f6be51b51a1a0cf9c94232ab1bba1f5c1bfd5a0e8687e9647558536b791",
+        region: "México",
+        relays: &[
+            "wss://relay.mostro.network",
+            "wss://nos.lol",
+        ],
+    },
+    MostroCommunity {
+        pubkey: "5ec475cf67a53e2f4fb67731777ef99e69ee891b3a970dab2171d7a0903420b2",
+        region: "Paraguay",
         relays: &[
             "wss://relay.mostro.network",
             "wss://nos.lol",

@@ -192,12 +192,16 @@ pub async fn fetch_with_client(
                 .iter()
                 .flat_map(|(_, fs)| fs.iter().cloned())
                 .collect();
-            let events = client
-                .fetch_events(targets)
-                .timeout(profile.timeout())
-                .max_events(profile.max_events())
-                .await?;
-            Ok(validate_against_filters(&filters, events.into_iter().collect()))
+            let events = super::fetching::fetch_events_quorum_targeted(
+                client,
+                targets,
+                profile.timeout(),
+                profile.max_events(),
+                profile.min_collect(),
+            )
+            .await
+            .map_err(Error::Relay)?;
+            Ok(validate_against_filters(&filters, events))
         }
     }
 }

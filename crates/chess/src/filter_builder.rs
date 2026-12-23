@@ -7,8 +7,8 @@ use nostrblue_protocol::chess::{
     KIND_JESTER, JESTER_START_POSITION_HASH, CHALLENGE_WINDOW_SECS,
 };
 
-pub fn start_event_filter() -> Filter {
-    let since = Timestamp::now() - CHALLENGE_WINDOW_SECS;
+pub fn start_event_filter_at(now_secs: u64) -> Filter {
+    let since = Timestamp::from(now_secs.saturating_sub(CHALLENGE_WINDOW_SECS));
     Filter::new()
         .kind(Kind::Custom(KIND_JESTER))
         .custom_tag(SingleLetterTag::from_char('e').unwrap(), JESTER_START_POSITION_HASH)
@@ -16,8 +16,8 @@ pub fn start_event_filter() -> Filter {
         .limit(100)
 }
 
-pub fn personal_filters(pubkey: &PublicKey) -> Vec<Filter> {
-    let since = Timestamp::now() - CHALLENGE_WINDOW_SECS;
+pub fn personal_filters_at(pubkey: &PublicKey, now_secs: u64) -> Vec<Filter> {
+    let since = Timestamp::from(now_secs.saturating_sub(CHALLENGE_WINDOW_SECS));
     let p_tag_filter = Filter::new()
         .kind(Kind::Custom(KIND_JESTER))
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), pubkey.to_hex())

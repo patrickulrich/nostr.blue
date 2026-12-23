@@ -7,7 +7,8 @@ use crate::stores::signer::SIGNER_INFO;
 use crate::utils::format::safe_slice;
 use dioxus::prelude::{ReadableExt, Signal, WritableExt};
 use futures::StreamExt;
-use instant::{Duration, Instant};
+use std::time::Duration;
+use universal_time::Instant;
 use nostr::prelude::SingleLetterTag;
 use nostr::prelude::{
     Event, EventId, Filter, Kind, SubscriptionId, Timestamp,
@@ -48,6 +49,10 @@ pub struct InteractionStreamHandle {
     pub subscription_id: SubscriptionId,
     /// Task handle for cancellation (Dioxus pattern), shared with all clones.
     task: Option<std::rc::Rc<TaskSlot>>,
+    /// Flipped to `false` once the stream task reaches its lifetime cap or exits.
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Number of anchor event IDs covered by this stream.
+    tracked_count: usize,
 }
 
 /// Post-partition stream-delta recorder (R4 review). Receives
@@ -90,9 +95,22 @@ impl Drop for InteractionStreamHandle {
 }
 
 impl InteractionStreamHandle {
+    /// Returns `true` while the background stream task is still open and has
+    /// not hit its lifetime cap or been shut down.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Number of anchor event IDs covered by this stream handle.
+    pub fn tracked_count(&self) -> usize {
+        self.tracked_count
+    }
+
     /// Cancel the background notification handler and unsubscribe
     /// nostr-sdk pattern: graceful shutdown via signal, then cleanup
     pub async fn unsubscribe(mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Some(slot) = self.task.take() {
             slot.cancel();
             log::debug!(
@@ -448,8 +466,18 @@ async fn stream_interaction_counts_since_inner(
         .read()
         .as_ref()
         .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
+    let tracked_count = tracked_ids.len();
     let tracked_ids = std::sync::Arc::new(tracked_ids);
+    let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let alive_for_task = std::sync::Arc::clone(&alive);
     let task = crate::platform::spawn::spawn_catch_unwind("interaction_stream", async move {
+        struct AliveReset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for AliveReset {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _alive_guard = AliveReset(alive_for_task);
         let client = match get_client() {
             Some(c) => c,
             None => {
@@ -632,6 +660,8 @@ async fn stream_interaction_counts_since_inner(
     Ok(InteractionStreamHandle {
         subscription_id,
         task: Some(std::rc::Rc::new(TaskSlot::new(task))),
+        alive,
+        tracked_count,
     })
 }
 

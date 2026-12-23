@@ -322,33 +322,212 @@ pub async fn fetch_badge_definition(naddr: &str) -> Result<BadgeDefinition, Stri
         .and_then(|e| parse_badge_definition(&e).ok())
         .ok_or_else(|| "Badge not found".to_string())
 }
-/// Fetch a badge definition by coordinate string ("30009:pubkey:badge_id")
-pub async fn fetch_badge_by_coordinate(coordinate: &str) -> Result<BadgeDefinition, String> {
-    let parts: Vec<&str> = coordinate.splitn(3, ':').collect();
-    if parts.len() != 3 {
-        return Err(format!("Invalid coordinate format: {}", coordinate));
+/// Parse a `30009:<pubkey_hex>:<d_tag>` coordinate into `(PublicKey, d_tag)`.
+fn parse_badge_coordinate(coordinate: &str) -> Option<(PublicKey, String)> {
+    let mut parts = coordinate.splitn(3, ':');
+    let kind = parts.next()?.parse::<u16>().ok()?;
+    let pubkey_hex = parts.next()?;
+    let d_tag = parts.next()?;
+    if kind != KIND_BADGE_DEFINITION || d_tag.is_empty() {
+        return None;
     }
-    let kind_str = parts[0];
-    let pubkey = parts[1];
-    let badge_id = parts[2];
-    if kind_str != KIND_BADGE_DEFINITION.to_string() {
-        return Err(format!(
-            "Expected kind {}, got {}",
-            KIND_BADGE_DEFINITION, kind_str
-        ));
+    let pk = PublicKey::from_hex(&pubkey_hex.to_ascii_lowercase()).ok()?;
+    Some((pk, d_tag.to_string()))
+}
+
+/// DB-first batched fetch of badge definitions for a list of `30009:pk:d` coordinates.
+///
+/// Queries the local SDK database first, then sends ONE batched multi-filter
+/// relay REQ for any missing definitions (eliminating N+1 sequential fetches).
+pub async fn fetch_badges_by_coordinates_batch(
+    coordinates: &[String],
+) -> HashMap<String, BadgeDefinition> {
+    let mut found: HashMap<String, BadgeDefinition> = HashMap::new();
+    let mut parsed: Vec<(String, PublicKey, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for coord in coordinates {
+        if !seen.insert(coord.clone()) {
+            continue;
+        }
+        if let Some((pk, d_tag)) = parse_badge_coordinate(coord) {
+            parsed.push((coord.clone(), pk, d_tag));
+        }
     }
-    let pk = PublicKey::from_hex(pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_BADGE_DEFINITION))
-        .author(pk)
-        .identifier(badge_id)
-        .limit(1);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
-    events
+    if parsed.is_empty() {
+        return found;
+    }
+
+    // 1. Local DB pass first
+    if let Some(client) = nostr_client::get_client() {
+        let authors: Vec<PublicKey> = parsed
+            .iter()
+            .map(|(_, pk, _)| *pk)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let ids: Vec<String> = parsed
+            .iter()
+            .map(|(_, _, d)| d.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let db_filter = Filter::new()
+            .kind(Kind::BadgeDefinition)
+            .authors(authors)
+            .identifiers(ids);
+        if let Ok(db_events) = client.database().query(db_filter).await {
+            for ev in db_events {
+                if let Ok(def) = parse_badge_definition(&ev) {
+                    let replace = found
+                        .get(&def.coordinate)
+                        .map(|existing| def.created_at > existing.created_at)
+                        .unwrap_or(true);
+                    if replace {
+                        found.insert(def.coordinate.clone(), def);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Single batched relay fetch for any coordinates still missing
+    let missing_filters: Vec<Filter> = parsed
         .into_iter()
-        .filter_map(|e| parse_badge_definition(&e).ok())
-        .max_by_key(|b| b.created_at)
-        .ok_or_else(|| "Badge not found".to_string())
+        .filter(|(coord, _, _)| !found.contains_key(coord))
+        .map(|(_, pk, d_tag)| {
+            Filter::new()
+                .kind(Kind::BadgeDefinition)
+                .author(pk)
+                .identifier(d_tag)
+                .limit(1)
+        })
+        .collect();
+    if !missing_filters.is_empty()
+        && let Ok(events) = nostr_client::fetch(missing_filters, FetchProfile::Fast).await
+    {
+        for ev in events {
+            if let Ok(def) = parse_badge_definition(&ev) {
+                let replace = found
+                    .get(&def.coordinate)
+                    .map(|existing| def.created_at > existing.created_at)
+                    .unwrap_or(true);
+                if replace {
+                    found.insert(def.coordinate.clone(), def);
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// Extract deduplicated authentic awardees (`(pubkey_hex, awarded_at)`) from
+/// a slice of raw kind-8 events for `definition_coordinate`.
+pub(crate) fn extract_authentic_awardees(
+    events: &[Event],
+    definition_coordinate: &str,
+) -> Vec<(String, u64)> {
+    let mut by_pk: HashMap<String, u64> = HashMap::new();
+    for ev in events {
+        if !badge_award_is_authentic(ev) {
+            continue;
+        }
+        if tag_value(ev, "a").as_deref() != Some(definition_coordinate) {
+            continue;
+        }
+        let ts = ev.created_at.as_secs();
+        for raw_pk in tag_values(ev, "p") {
+            if let Ok(pk) = PublicKey::from_hex(&raw_pk.to_ascii_lowercase()) {
+                let hex = pk.to_hex();
+                let entry = by_pk.entry(hex).or_insert(ts);
+                if ts > *entry {
+                    *entry = ts;
+                }
+            }
+        }
+    }
+    let mut out: Vec<(String, u64)> = by_pk.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// Fetch authentic badge holders (`(pubkey_hex, awarded_at)`) for a badge
+/// definition coordinate (`30009:<issuer>:<d>`).
+pub async fn fetch_badge_awardees(
+    definition_coordinate: &str,
+    limit: usize,
+) -> Result<Vec<(String, u64)>, String> {
+    let issuer = badge_definition_issuer(definition_coordinate)
+        .ok_or_else(|| format!("Invalid badge coordinate: {definition_coordinate}"))?;
+    let filter = Filter::new()
+        .kind(Kind::BadgeAward)
+        .author(issuer)
+        .custom_tag(SingleLetterTag::LOWERCASE_A, definition_coordinate)
+        .limit(limit);
+    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
+    Ok(extract_authentic_awardees(&events, definition_coordinate))
+}
+
+/// Award a badge (publish NIP-58 `kind 8` `Kind::BadgeAward`) to one or more
+/// recipients. Only the badge's issuer may award it.
+pub async fn award_badge(
+    definition_coordinate: &str,
+    recipients: Vec<PublicKey>,
+) -> Result<String, String> {
+    if !nostr_client::has_signer() {
+        return Err("Sign in required to award badges".to_string());
+    }
+    let unique_recipients: Vec<PublicKey> = {
+        let mut seen = HashSet::new();
+        recipients
+            .into_iter()
+            .filter(|pk| seen.insert(*pk))
+            .collect()
+    };
+    if unique_recipients.is_empty() {
+        return Err("Select at least one recipient".to_string());
+    }
+    let (issuer, d_tag) = parse_badge_coordinate(definition_coordinate)
+        .ok_or_else(|| format!("Invalid badge coordinate: {definition_coordinate}"))?;
+    let our_pubkey = nostr_client::get_cached_pubkey()?;
+    if our_pubkey != issuer {
+        return Err("Only the badge creator can award this badge".to_string());
+    }
+
+    // Prefer SDK 0.45 typed `nostr::nips::nip58::BadgeAward::new` when the
+    // definition event is available in the local DB; otherwise emit the exact
+    // same canonical NIP-58 `Kind::BadgeAward` tags (`a` coordinate + `p` tags).
+    use nostr::event::IntoEventBuilder;
+    let mut builder_opt: Option<EventBuilder> = None;
+    if let Some(client) = nostr_client::get_client() {
+        let def_filter = Filter::new()
+            .kind(Kind::BadgeDefinition)
+            .author(issuer)
+            .identifier(&d_tag)
+            .limit(1);
+        if let Ok(events) = client.database().query(def_filter).await
+            && let Some(def_ev) = events.into_iter().max_by_key(|e| e.created_at)
+            && let Ok(typed) =
+                nostr::nips::nip58::BadgeAward::new(&def_ev, unique_recipients.clone())
+        {
+            builder_opt = Some(typed.into_event_builder());
+        }
+    }
+    let builder = builder_opt.unwrap_or_else(|| {
+        let coord = Coordinate::new(Kind::BadgeDefinition, issuer).identifier(d_tag);
+        let tags: Vec<Tag> = std::iter::once(Tag::coordinate(coord, None))
+            .chain(unique_recipients.into_iter().map(Tag::public_key))
+            .collect();
+        EventBuilder::new(Kind::BadgeAward, "").tags(tags)
+    });
+
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        QueueEventType::Other("badge".to_string()),
+    )
+    .await
+    .map_err(|e| format!("Failed to publish badge award: {e}"))?;
+    Ok(event.id.to_hex())
 }
 /// Fetch profile badges for a user (accepted badges)
 ///
@@ -516,7 +695,7 @@ pub async fn fetch_pending_badge_awards(pubkey: &str) -> Result<Vec<BadgeAward>,
     let pk = crate::utils::nips::nip19::parse_pubkey(pubkey)
         .ok_or_else(|| format!("Invalid pubkey: {pubkey}"))?;
     let filter = Filter::new()
-        .kind(Kind::from(KIND_BADGE_AWARD))
+        .kind(Kind::BadgeAward)
         .pubkey(pk)
         .limit(100);
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
@@ -526,31 +705,65 @@ pub async fn fetch_pending_badge_awards(pubkey: &str) -> Result<Vec<BadgeAward>,
         .filter_map(|event| parse_badge_award(&event).ok())
         .collect())
 }
-/// Fetch all badge definitions (for discovery)
-pub async fn fetch_recent_badges(limit: usize) -> Result<Vec<BadgeDefinition>, String> {
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_BADGE_DEFINITION))
-        .limit(limit);
+/// Fetch badge definitions (for discovery) with optional author filter & `until` cursor.
+pub async fn fetch_recent_badges_paginated(
+    until: Option<u64>,
+    authors: Option<Vec<PublicKey>>,
+    limit: usize,
+) -> Result<Vec<BadgeDefinition>, String> {
+    let mut filter = Filter::new().kind(Kind::BadgeDefinition).limit(limit);
+    if let Some(auth) = authors {
+        if auth.is_empty() {
+            return Ok(Vec::new());
+        }
+        filter = filter.authors(auth);
+    }
+    if let Some(until_ts) = until {
+        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
+    }
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
-    Ok(events
-        .into_iter()
-        .filter_map(|e| parse_badge_definition(&e).ok())
-        .collect())
+    let mut by_coord: HashMap<String, BadgeDefinition> = HashMap::new();
+    for ev in events {
+        if let Ok(def) = parse_badge_definition(&ev) {
+            let replace = by_coord
+                .get(&def.coordinate)
+                .map(|existing| def.created_at > existing.created_at)
+                .unwrap_or(true);
+            if replace {
+                by_coord.insert(def.coordinate.clone(), def);
+            }
+        }
+    }
+    let mut list: Vec<BadgeDefinition> = by_coord.into_values().collect();
+    list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Ok(list)
 }
+
 /// Fetch badge definitions created by a specific user
 pub async fn fetch_badges_by_issuer(pubkey: &str) -> Result<Vec<BadgeDefinition>, String> {
     let pk = PublicKey::from_hex(pubkey)
         .or_else(|_| PublicKey::from_bech32(pubkey))
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = Filter::new()
-        .kind(Kind::Custom(KIND_BADGE_DEFINITION))
+        .kind(Kind::BadgeDefinition)
         .author(pk)
         .limit(100);
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
-    Ok(events
-        .into_iter()
-        .filter_map(|e| parse_badge_definition(&e).ok())
-        .collect())
+    let mut by_coord: HashMap<String, BadgeDefinition> = HashMap::new();
+    for ev in events {
+        if let Ok(def) = parse_badge_definition(&ev) {
+            let replace = by_coord
+                .get(&def.coordinate)
+                .map(|existing| def.created_at > existing.created_at)
+                .unwrap_or(true);
+            if replace {
+                by_coord.insert(def.coordinate.clone(), def);
+            }
+        }
+    }
+    let mut list: Vec<BadgeDefinition> = by_coord.into_values().collect();
+    list.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Ok(list)
 }
 /// Create and publish a badge definition (kind 30009)
 /// Parse a "WxH" dimension string into the SDK's ImageDimensions.
@@ -756,6 +969,55 @@ pub async fn reject_badge(definition_coordinate: &str) -> Result<String, String>
     let pubkey = nostr_client::get_cached_pubkey()?;
     let base = ProfileBadgesBase::from_events(&fetch_profile_badges_events(&pubkey).await);
     publish_profile_badges_delta(ProfileBadgesDelta::reject(&base, definition_coordinate)).await
+}
+
+/// Build the `ListMutation` that reorders a user's `kind 10008` Profile Badges
+/// `(a, e)` pairs into `ordered_entries` while preserving all non-badge tags.
+pub(crate) fn reorder_profile_badges_mutation(
+    ordered_entries: &[ProfileBadgeEntry],
+) -> ListMutation {
+    let pairs = badge_pairs(ordered_entries);
+    ListMutation::add_all(pairs).and_remove_where(|tag| matches!(tag.kind(), "a" | "e"))
+}
+
+/// Publish a new display priority order for the signed-in user's accepted
+/// `kind 10008` Profile Badges via `publish_verified_replaceable`.
+pub async fn reorder_profile_badges(
+    ordered_entries: Vec<ProfileBadgeEntry>,
+) -> Result<String, String> {
+    if !nostr_client::has_signer() {
+        return Err("No signer available".to_string());
+    }
+    let published = publish_verified_replaceable(
+        Kind::from(KIND_PROFILE_BADGES),
+        None,
+        reorder_profile_badges_mutation(&ordered_entries),
+        QueueEventType::Other("badge".to_string()),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(published.event_id.to_hex())
+}
+
+const HIDDEN_BADGE_AWARDS_PREFIX: &str = "nostr_blue_hidden_badge_awards_";
+
+/// Load the set of pending badge award event IDs the user chose to dismiss/hide.
+pub fn get_hidden_pending_awards(pubkey_hex: &str) -> HashSet<String> {
+    let key = format!("{HIDDEN_BADGE_AWARDS_PREFIX}{pubkey_hex}");
+    crate::platform::storage::get::<Vec<String>>(&key)
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+/// Persist dismissal of a pending badge award event ID so it does not reappear.
+pub fn hide_pending_award(pubkey_hex: &str, award_event_id: &str) {
+    let key = format!("{HIDDEN_BADGE_AWARDS_PREFIX}{pubkey_hex}");
+    let mut list: Vec<String> = crate::platform::storage::get::<Vec<String>>(&key).unwrap_or_default();
+    if !list.iter().any(|id| id == award_event_id) {
+        list.push(award_event_id.to_string());
+        let _ = crate::platform::storage::set(&key, &list);
+    }
 }
 /// Get tag value and optional dimensions (for image/thumb tags)
 fn get_tag_with_dimensions(event: &Event, tag_name: &str) -> (Option<String>, Option<String>) {
@@ -1021,5 +1283,69 @@ mod tests {
         let delta = ProfileBadgesDelta::reject(&base, bravery);
         assert_eq!(delta.add, badge_pairs(&entries(&[(honor, "33")])));
         assert_eq!(delta.remove_awards, vec![first, second]);
+    }
+
+    #[test]
+    fn reorder_profile_badges_preserves_order_and_replaces_all_pairs() {
+        let keys = Keys::generate();
+        let a = ("30009:a:alpha", "11");
+        let b = ("30009:a:beta", "22");
+        let c = ("30009:a:gamma", "33");
+        let mut tags = badge_pairs(&entries(&[a, b, c]));
+        tags.push(Tag::hashtag("keep-me"));
+        let existing = signed(&keys, KIND_PROFILE_BADGES, tags, 20);
+
+        let reordered = entries(&[c, a, b]);
+        let mutation = reorder_profile_badges_mutation(&reordered);
+        let (next_tags, _, changed) = crate::stores::replaceable_publish::apply_mutation(
+            Some(&existing),
+            &mutation,
+            None,
+        );
+        assert!(changed);
+        assert!(next_tags.contains(&Tag::hashtag("keep-me")));
+        let next_event = signed(&keys, KIND_PROFILE_BADGES, next_tags, 21);
+        let parsed = parse_profile_badges(&next_event).unwrap();
+        assert_eq!(parsed, reordered);
+    }
+
+    #[test]
+    fn extract_authentic_awardees_rejects_forged_non_issuer_awards() {
+        let issuer = Keys::generate();
+        let forger = Keys::generate();
+        let recipient_a = Keys::generate();
+        let recipient_b = Keys::generate();
+        let recipient_forged = Keys::generate();
+        let coord = coordinate(&issuer.public_key(), "founder");
+
+        let authentic_award = award(
+            &issuer,
+            &coord,
+            &[recipient_a.public_key(), recipient_b.public_key()],
+        );
+        let forged_award = award(&forger, &coord, &[recipient_forged.public_key()]);
+
+        let holders: Vec<String> =
+            extract_authentic_awardees(&[authentic_award, forged_award], &coord)
+                .into_iter()
+                .map(|(pk, _)| pk)
+                .collect();
+        assert_eq!(holders.len(), 2);
+        assert!(holders.contains(&recipient_a.public_key().to_hex()));
+        assert!(holders.contains(&recipient_b.public_key().to_hex()));
+        assert!(!holders.contains(&recipient_forged.public_key().to_hex()));
+    }
+
+    #[test]
+    fn parse_badge_coordinate_validates_kind_and_identifier() {
+        let pk = Keys::generate().public_key().to_hex();
+        let valid = format!("30009:{pk}:builder-2026");
+        let parsed = parse_badge_coordinate(&valid).expect("valid coordinate");
+        assert_eq!(parsed.0.to_hex(), pk);
+        assert_eq!(parsed.1, "builder-2026");
+
+        assert!(parse_badge_coordinate(&format!("30023:{pk}:wrong-kind")).is_none());
+        assert!(parse_badge_coordinate(&format!("30009:{pk}:")).is_none());
+        assert!(parse_badge_coordinate("30009:nothex:id").is_none());
     }
 }

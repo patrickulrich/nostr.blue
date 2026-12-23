@@ -206,6 +206,7 @@ async fn deep_resolve(uri: &BlossomUri, sha_hex: &str) -> DeepOutcome {
                 let prompt = blossom_payment::PaymentPrompt {
                     server,
                     sha256: sha_hex.to_string(),
+                    operation: blossom_payment::PaymentOperation::Download,
                     requests,
                     reason,
                 };
@@ -335,6 +336,7 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
                 let prompt = blossom_payment::PaymentPrompt {
                     server: server.clone(),
                     sha256: sha_hex.to_string(),
+                    operation: blossom_payment::PaymentOperation::Download,
                     requests,
                     reason,
                 };
@@ -430,6 +432,7 @@ async fn resolve_and_download(uri: &BlossomUri) -> Result<(), String> {
             let prompt = blossom_payment::PaymentPrompt {
                 server: server.clone(),
                 sha256: sha_hex.clone(),
+                operation: blossom_payment::PaymentOperation::Download,
                 requests,
                 reason,
             };
@@ -503,7 +506,7 @@ async fn fetch_with_proof(
         .try_into()
         .map_err(|_| "hash must be 32 bytes".to_string())?;
     // Same bitcoin_hashes 1.x instance the vendored crate and nostr use.
-    let sha = bitcoin_hashes_1::sha256::Hash::from_byte_array(sha_arr);
+    let sha = bitcoin_hashes::sha256::Hash::from_byte_array(sha_arr);
     // Anonymous GET (no signer) + BUD-07 proof; verifies the sha256 of the
     // returned bytes before handing them back.
     let http = crate::platform::http::http_client_cloned()?;

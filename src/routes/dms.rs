@@ -99,7 +99,7 @@ pub fn DMs() -> Element {
     let mut refreshing = use_signal(|| false);
     let mut loading_older = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut selected_conversation = use_signal(|| None::<String>);
+    let mut selected_conversation = use_signal(|| dms::ACTIVE_DM_CONVERSATION.peek().clone());
     let mut selected_mls_group = use_signal(|| None::<String>);
     let mut new_dm_mode = use_signal(|| false);
     let mut active_tab = use_signal(|| "known");

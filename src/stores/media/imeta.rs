@@ -32,6 +32,10 @@ pub struct ImetaAttachment {
     pub size: Option<u64>,
     /// Pixel (width, height) (`dim` field, `"WxH"`).
     pub dim: Option<(u32, u32)>,
+    /// Media duration in seconds (`duration` field, NIP-71).
+    pub duration: Option<f64>,
+    /// Cover / poster thumbnail URL (`image` field, NIP-71).
+    pub image: Option<String>,
     pub blurhash: Option<String>,
     /// Compact base64 ThumbHash placeholder (`thumbhash` field).
     pub thumbhash: Option<String>,
@@ -59,6 +63,122 @@ pub fn register_attachment(attachment: ImetaAttachment) {
         }
     }
     map.insert(attachment.url.clone(), attachment);
+}
+
+/// Update (or record) the NIP-92 `alt` description for an attached media URL.
+pub fn set_alt_text(url: &str, alt: Option<String>) {
+    let url = url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let cleaned = alt
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(url) {
+        entry.alt = cleaned;
+    } else if cleaned.is_some() {
+        if map.len() >= MAX_ENTRIES
+            && let Some(oldest) = map.keys().next().cloned()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            url.to_string(),
+            ImetaAttachment {
+                url: url.to_string(),
+                alt: cleaned,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// Read the currently registered `alt` description for `url`, if any.
+pub fn get_alt_text(url: &str) -> Option<String> {
+    IMETA_ATTACHMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(url.trim())
+        .and_then(|entry| entry.alt.clone())
+}
+
+/// Peek a cloned copy of the registered [`ImetaAttachment`] for `url`, if any.
+pub fn peek_attachment(url: &str) -> Option<ImetaAttachment> {
+    IMETA_ATTACHMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(url.trim())
+        .cloned()
+}
+
+/// Merge client-extracted video metadata (`dim`, `duration`, `image`, `blurhash`,
+/// `thumbhash`) into the pending `imeta` attachment for `url`, creating an entry
+/// if none exists yet. Preserves existing upload fields (`sha256`, `size`, `m`,
+/// `nip94`) and only updates fields passed as `Some(...)`.
+pub fn update_video_metadata(
+    url: &str,
+    dim: Option<(u32, u32)>,
+    duration: Option<f64>,
+    image: Option<String>,
+    blurhash: Option<String>,
+    thumbhash: Option<String>,
+) {
+    let url = url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let clean_image = image
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_duration = duration.filter(|d| d.is_finite() && *d > 0.0);
+    let clean_bh = blurhash
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_th = thumbhash
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut map = IMETA_ATTACHMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !map.contains_key(url) && map.len() >= MAX_ENTRIES
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
+    }
+    let entry = map
+        .entry(url.to_string())
+        .or_insert_with(|| ImetaAttachment {
+            url: url.to_string(),
+            ..Default::default()
+        });
+    if let Some(d) = dim {
+        entry.dim = Some(d);
+    }
+    if let Some(dur) = clean_duration {
+        entry.duration = Some(dur);
+    }
+    if let Some(img) = clean_image {
+        entry.image = Some(img);
+    }
+    if let Some(bh) = clean_bh {
+        entry.blurhash = Some(bh);
+    }
+    if let Some(th) = clean_th {
+        entry.thumbhash = Some(th);
+    }
+}
+
+fn format_imeta_duration(secs: f64) -> Option<String> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let rounded = (secs * 100.0).round() / 100.0;
+    if (rounded.fract()).abs() < 1e-6 {
+        Some(format!("{}", rounded as u64))
+    } else {
+        let s = format!("{rounded:.2}");
+        Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
+    }
 }
 
 
@@ -112,6 +232,11 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
             .dim
             .map(|(w, h)| format!("{w}x{h}")),
     );
+    push(
+        "duration",
+        attachment.duration.and_then(format_imeta_duration),
+    );
+    push("image", attachment.image.clone());
     push("blurhash", attachment.blurhash.clone());
     push("thumbhash", attachment.thumbhash.clone());
     push("alt", attachment.alt.clone());
@@ -192,6 +317,8 @@ mod tests {
             original_sha256: None,
             size: Some(1234),
             dim: Some((800, 600)),
+            duration: None,
+            image: None,
             blurhash: None,
             thumbhash: None,
             alt: Some("A scenic photo overlooking the coast".to_string()),
@@ -317,5 +444,62 @@ mod tests {
             map.contains_key(other),
             "entry belonging to another composer's content must survive"
         );
+    }
+
+    #[test]
+    fn set_and_get_alt_text_updates_existing_or_creates_entry() {
+        let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let existing = "https://imeta-alt.example/existing.png";
+        register_attachment(test_attachment(existing));
+        set_alt_text(existing, Some("  Sunset over mountain ridge  ".to_string()));
+        assert_eq!(
+            get_alt_text(existing).as_deref(),
+            Some("Sunset over mountain ridge")
+        );
+
+        // Clearing alt sets it to None without dropping the rest of the entry.
+        set_alt_text(existing, Some("   ".to_string()));
+        assert_eq!(get_alt_text(existing), None);
+        let tags = take_imeta_tags_for(existing);
+        assert_eq!(tags.len(), 1);
+        assert!(!tags[0].iter().any(|f| f.starts_with("alt ")));
+
+        // Setting alt on an unregistered URL creates an imeta entry with alt.
+        let pasted = "https://imeta-alt.example/pasted.jpg";
+        set_alt_text(pasted, Some("Pasted chart".to_string()));
+        assert_eq!(get_alt_text(pasted).as_deref(), Some("Pasted chart"));
+        let pasted_tags = take_imeta_tags_for(pasted);
+        assert_eq!(pasted_tags.len(), 1);
+        assert!(pasted_tags[0].contains(&"alt Pasted chart".to_string()));
+    }
+
+    #[test]
+    fn update_video_metadata_merges_fields_into_imeta() {
+        let _lock = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let url = "https://imeta-video.example/clip.mp4";
+        register_attachment(ImetaAttachment {
+            url: url.to_string(),
+            mime_type: Some("video/mp4".to_string()),
+            sha256: Some("cd".repeat(32)),
+            size: Some(987654),
+            ..Default::default()
+        });
+        update_video_metadata(
+            url,
+            Some((1080, 1920)),
+            Some(14.5),
+            Some("https://imeta-video.example/poster.jpg".to_string()),
+            Some("LEHV6nWB2yk8".to_string()),
+            Some("1QcSHQRnh493".to_string()),
+        );
+        let fields = peek_imeta_fields_for(url).expect("imeta fields");
+        assert!(fields.contains(&"m video/mp4".to_string()));
+        assert!(fields.contains(&"dim 1080x1920".to_string()));
+        assert!(fields.contains(&"duration 14.5".to_string()));
+        assert!(fields.contains(&"image https://imeta-video.example/poster.jpg".to_string()));
+        assert!(fields.contains(&"blurhash LEHV6nWB2yk8".to_string()));
+        assert!(fields.contains(&"thumbhash 1QcSHQRnh493".to_string()));
+        clear_attachments_except(url);
     }
 }

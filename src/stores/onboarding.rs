@@ -114,6 +114,12 @@ pub const CURATED_PACK_CATEGORIES: &[CuratedPackCategory] = &[
         keywords: &["privacy", "security", "tor", "crypto", "linux", "selfhost"],
     },
     CuratedPackCategory {
+        id: "gaming",
+        label: "Gaming & Builders",
+        description: "Nostr game developers, arcade players, chess clubs, and napplet makers.",
+        keywords: &["game", "games", "gaming", "gamestr", "chess", "arcade", "nsite", "napplet"],
+    },
+    CuratedPackCategory {
         id: "faith",
         label: "Faith & Scripture",
         description: "Scripture readers, theologians, Christian & Quranic study communities.",
@@ -189,13 +195,9 @@ pub fn has_accepted_app_terms() -> bool {
         return true;
     }
     let pk = active_pubkey_scope();
-    let per_account = storage::get::<u32>(&app_terms_storage_key(pk.as_deref()))
+    storage::get::<u32>(&app_terms_storage_key(pk.as_deref()))
         .ok()
-        .is_some_and(|v| v >= CURRENT_APP_TERMS_VERSION);
-    if per_account {
-        return true;
-    }
-    false
+        .is_some_and(|v| v >= CURRENT_APP_TERMS_VERSION)
 }
 
 /// Record app-wide terms acceptance locally (and propagate to Cashu + P2P
@@ -530,6 +532,7 @@ pub fn prune_unswept_legacy_secrets(live_secrets: &HashSet<String>) {
 /// Summary of what already exists on relays for the signed-in account.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OnboardingDiscovery {
+    pub has_profile: bool,
     pub has_funds_key: bool,
     pub has_legacy_mostro_mnemonic: bool,
     pub has_cashu_wallet_event: bool,
@@ -540,11 +543,30 @@ pub struct OnboardingDiscovery {
 }
 
 impl OnboardingDiscovery {
-    /// True when the returning user already has follows AND either a unified
-    /// Funds Key or an existing Cashu/Mostro wallet (so Steps 3 & 4 can skip).
+    /// True when the returning user already has follows AND (when built-in
+    /// wallet features are enabled) either a unified Funds Key or an existing
+    /// Cashu/Mostro wallet (so Steps 3 & 4 can skip).
     pub fn is_fully_set_up(&self) -> bool {
-        self.follow_count > 0
-            && (self.has_funds_key || self.has_cashu_wallet_event || self.has_legacy_mostro_mnemonic)
+        #[cfg(any(feature = "cashu", feature = "mostro"))]
+        {
+            self.follow_count > 0
+                && (self.has_funds_key
+                    || self.has_cashu_wallet_event
+                    || self.has_legacy_mostro_mnemonic)
+        }
+        #[cfg(not(any(feature = "cashu", feature = "mostro")))]
+        {
+            self.follow_count > 0
+        }
+    }
+
+    /// True if any core Nostr network list or profile is missing for this account.
+    pub fn has_missing_network_health(&self) -> bool {
+        !self.has_profile
+            || !self.has_nip65_relays
+            || !self.has_dm_relays
+            || !self.has_blossom_servers
+            || self.follow_count == 0
     }
 }
 
@@ -584,31 +606,33 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
             crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
     }
 
-    // Check kind 10002 / 10050 / 10063 already hydrated by bootstrap.
+    // Check kind 0 / 10002 / 10050 / 10063 already hydrated by bootstrap.
+    // Note: `BLOSSOM_SERVERS` always defaults to `[DEFAULT_SERVER]` locally, so
+    // check `BLOSSOM_SERVERS_REMOTE_FOUND` rather than `!BLOSSOM_SERVERS.is_empty()`.
+    result.has_profile = crate::stores::profiles::get_cached_profile(&pk.to_hex()).is_some();
     result.has_nip65_relays = crate::stores::relay::nip65::USER_RELAY_METADATA
         .peek()
         .as_ref()
         .is_some_and(|m| !m.relays.is_empty());
     result.has_dm_relays = !crate::stores::relay::nip65::get_dm_relays_10050_only().is_empty();
-    {
-        use crate::stores::blossom_store::BlossomServersStoreStoreExt;
-        result.has_blossom_servers = !crate::stores::blossom_store::BLOSSOM_SERVERS
-            .resolve()
-            .data()
-            .peek()
-            .is_empty();
-    }
+    result.has_blossom_servers = *crate::stores::blossom_store::BLOSSOM_SERVERS_REMOTE_FOUND.peek();
 
-    // Single fast batched query for kind 3 (follows) + kind 17375 (Cashu wallet)
-    // without overwriting any remote state.
+    // Single fast batched query for kind 0 (profile), kind 3 (follows),
+    // kind 10063 (Blossom servers), and kind 17375 (Cashu wallet) without
+    // overwriting any remote state.
     if let Some(client) = nostr_client::get_client() {
+        let blossom_kind = nostr::event::Kind::Custom(
+            crate::stores::blossom_store::KIND_USER_BLOSSOM_SERVERS,
+        );
         let combined_filter = nostr_sdk::prelude::Filter::new()
             .author(pk)
             .kinds([
+                nostr::event::Kind::Metadata,
                 nostr::event::Kind::ContactList,
+                blossom_kind,
                 nostr::event::Kind::from(17375),
             ])
-            .limit(4);
+            .limit(12);
         if let Ok(events) = nostr_client::fetch_with_client(
             &client,
             nostr_client::FetchTarget::Auto(vec![combined_filter]),
@@ -616,12 +640,25 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         )
         .await
         {
+            if events.iter().any(|e| e.kind == nostr::event::Kind::Metadata) {
+                result.has_profile = true;
+            }
             if let Some(latest_contacts) = events
                 .iter()
                 .filter(|e| e.kind == nostr::event::Kind::ContactList)
                 .max_by_key(|e| e.created_at)
             {
                 result.follow_count = latest_contacts.tags.public_keys().count();
+            }
+            if let Some(latest_blossom) = events
+                .iter()
+                .filter(|e| e.kind == blossom_kind)
+                .max_by_key(|e| e.created_at)
+            {
+                let parsed = crate::stores::blossom_store::parse_server_tags(&latest_blossom.tags);
+                if !parsed.is_empty() {
+                    result.has_blossom_servers = true;
+                }
             }
             result.has_cashu_wallet_event = events
                 .iter()

@@ -1,10 +1,21 @@
-//! Workout composer (kind 1301, activity-form canonical wire format).
-use crate::components::ExerciseTypeIcon;
+//! Workout composer (NIP-101e · Kind 1301).
+//!
+//! Modernized on `ComposerShell` while preserving the AOSP Health Connect
+//! workout-prefill carousel on Android.
+
+use crate::components::toast::show_queued_toast;
 use crate::components::workout::units;
+use crate::components::{
+    ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerWidth,
+    ExerciseTypeIcon, SegmentedOption,
+};
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::stores::{auth_store, nostr_client};
+use crate::routes::Route;
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::utils::nips::nip101e::ExerciseType;
 use dioxus::prelude::*;
+use dioxus_primitives::toast::consume_toast;
 
 fn duration_seconds(h: &str, m: &str, s: &str) -> u64 {
     h.parse::<u64>().unwrap_or(0) * 3600
@@ -15,25 +26,20 @@ fn duration_seconds(h: &str, m: &str, s: &str) -> u64 {
 #[component]
 pub fn WorkoutNew() -> Element {
     let navigator = navigator();
-    let nav_close = navigator;
-    let nav_publish = navigator;
-    let nav_effect = navigator;
+    let toast = consume_toast();
     let mut exercise = use_signal(|| ExerciseType::Running);
     let mut title = use_signal(String::new);
     let mut hours = use_signal(String::new);
     let mut minutes = use_signal(String::new);
     let mut seconds = use_signal(String::new);
     let mut distance = use_signal(String::new);
-    let mut distance_unit = use_signal(|| {
-        match units::effective_units() {
-            units::WorkoutUnits::Imperial => "mi".to_string(),
-            units::WorkoutUnits::Metric => "km".to_string(),
-        }
+    let mut distance_unit = use_signal(|| match units::effective_units() {
+        units::WorkoutUnits::Imperial => "mi".to_string(),
+        units::WorkoutUnits::Metric => "km".to_string(),
     });
     let mut calories = use_signal(String::new);
     let mut notes = use_signal(String::new);
-    // Hidden carry-through fields: set by the Health Connect carousel on
-    // mobile, published when present.
+    // Hidden carry-through fields set by the Health Connect carousel on Android.
     let mut hc_source = use_signal(|| Option::<String>::None);
     let mut hc_avg_heart_rate = use_signal(|| 0u32);
     let mut hc_max_heart_rate = use_signal(|| 0u32);
@@ -42,6 +48,7 @@ pub fn WorkoutNew() -> Element {
     let mut hc_start_time = use_signal(|| 0u64);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
+
     let content_hash = use_memo(move || {
         calculate_multi_hash(&[
             exercise.read().code(),
@@ -56,14 +63,13 @@ pub fn WorkoutNew() -> Element {
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
-    let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
+
     let can_publish = use_memo(move || {
         duration_seconds(&hours.read(), &minutes.read(), &seconds.read()) > 0
             && !*is_publishing.read()
+            && *HAS_SIGNER.read()
     });
-    let handle_close = move |_| {
-        nav_close.go_back();
-    };
+
     let handle_publish = move |_| {
         if !*can_publish.read() {
             return;
@@ -83,7 +89,7 @@ pub fn WorkoutNew() -> Element {
         let start_time = *hc_start_time.read();
         is_publishing.set(true);
         error_message.set(None);
-        let nav_spawn = nav_publish;
+        let toast_api = toast;
         spawn(async move {
             let draft = crate::utils::nips::nip101e::WorkoutDraft {
                 exercise: exercise_val,
@@ -100,227 +106,222 @@ pub fn WorkoutNew() -> Element {
                 avg_heart_rate: if avg_hr > 0 { Some(avg_hr) } else { None },
                 max_heart_rate: if max_hr > 0 { Some(max_hr) } else { None },
                 steps: if steps > 0 { Some(steps) } else { None },
-                elevation_gain_meters: if elevation > 0.0 { Some(elevation) } else { None },
-                workout_start_time: if start_time > 0 { Some(start_time) } else { None },
+                elevation_gain_meters: if elevation > 0.0 {
+                    Some(elevation)
+                } else {
+                    None
+                },
+                workout_start_time: if start_time > 0 {
+                    Some(start_time)
+                } else {
+                    None
+                },
             };
             match nostr_client::publish_workout(draft).await {
                 Ok(event_id) => {
                     log::info!("Workout published successfully: {}", event_id);
+                    show_queued_toast(toast_api, "Workout");
                     unsaved.mark_saved(*content_hash.peek());
                     is_publishing.set(false);
-                    nav_spawn.push(crate::routes::Route::Workouts {});
+                    navigator.push(Route::Workouts {});
                 }
                 Err(e) => {
                     log::error!("Failed to publish workout: {}", e);
-                    error_message.set(Some(format!("Failed to publish: {}", e)));
+                    error_message.set(Some(format!("Failed to publish: {e}")));
                     is_publishing.set(false);
                 }
             }
         });
     };
-    use_effect(move || {
-        if !*is_authenticated.read() {
-            nav_effect.push(crate::routes::Route::Home {
-                list: String::new(),
+
+    let on_workout_detected =
+        move |detected: crate::components::workout::health_connect::DetectedWorkoutPrefill| {
+            exercise.set(detected.exercise);
+            if let Some(t) = &detected.title {
+                title.set(t.clone());
+            }
+            let d = detected.duration_seconds;
+            hours.set(if d >= 3600 {
+                (d / 3600).to_string()
+            } else {
+                String::new()
             });
-        }
-    });
-    if !*is_authenticated.read() {
-        return rsx! {
-            div { class: "flex items-center justify-center h-screen", "Redirecting..." }
+            minutes.set(if d % 3600 >= 60 || d >= 60 {
+                ((d % 3600) / 60).to_string()
+            } else {
+                String::new()
+            });
+            seconds.set(if !d.is_multiple_of(60) {
+                (d % 60).to_string()
+            } else {
+                String::new()
+            });
+            if let Some(meters) = detected.distance_meters.filter(|m| *m > 0.0) {
+                match units::effective_units() {
+                    units::WorkoutUnits::Imperial => {
+                        distance_unit.set("mi".to_string());
+                        let miles = meters / crate::utils::nips::nip101e::METERS_PER_MILE;
+                        distance.set(format!("{miles:.2}"));
+                    }
+                    units::WorkoutUnits::Metric => {
+                        distance_unit.set("km".to_string());
+                        distance.set(format!("{:.2}", meters / 1000.0));
+                    }
+                }
+            }
+            if let Some(kcal) = detected.calories {
+                calories.set(kcal.to_string());
+            }
+            hc_source.set(detected.source);
+            hc_avg_heart_rate.set(detected.avg_heart_rate.unwrap_or(0));
+            hc_max_heart_rate.set(detected.max_heart_rate.unwrap_or(0));
+            hc_steps.set(detected.steps.unwrap_or(0));
+            hc_elevation_gain.set(detected.elevation_gain_meters.unwrap_or(0.0));
+            hc_start_time.set(detected.start_time);
         };
-    }
-    let on_workout_detected = move |detected: crate::components::workout::health_connect::DetectedWorkoutPrefill| {
-        if let Some(t) = &detected.title {
-            title.set(t.clone());
-        }
-        let d = detected.duration_seconds;
-        hours.set(if d >= 3600 { (d / 3600).to_string() } else { String::new() });
-        minutes.set(if d % 3600 >= 60 || d >= 60 { ((d % 3600) / 60).to_string() } else { String::new() });
-        seconds.set(if !d.is_multiple_of(60) { (d % 60).to_string() } else { String::new() });
-        if let Some(meters) = detected.distance_meters.filter(|m| *m > 0.0) {
-            match units::effective_units() {
-                units::WorkoutUnits::Imperial => {
-                    distance_unit.set("mi".to_string());
-                    let miles = meters / crate::utils::nips::nip101e::METERS_PER_MILE;
-                    distance.set(format!("{:.2}", miles));
-                }
-                units::WorkoutUnits::Metric => {
-                    distance_unit.set("km".to_string());
-                    distance.set(format!("{:.2}", meters / 1000.0));
-                }
-            }
-        }
-        if let Some(kcal) = detected.calories {
-            calories.set(kcal.to_string());
-        }
-        hc_source.set(detected.source);
-        hc_avg_heart_rate.set(detected.avg_heart_rate.unwrap_or(0));
-        hc_max_heart_rate.set(detected.max_heart_rate.unwrap_or(0));
-        hc_steps.set(detected.steps.unwrap_or(0));
-        hc_elevation_gain.set(detected.elevation_gain_meters.unwrap_or(0.0));
-        hc_start_time.set(detected.start_time);
-    };
+
     rsx! {
-        div { class: "min-h-screen bg-background",
-            div { class: "border-b border-border bg-background sticky top-0 z-10",
-                div { class: "max-w-4xl mx-auto px-4 py-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-4",
-                        button {
-                            class: "text-muted-foreground hover:text-foreground transition",
-                            onclick: handle_close,
-                            crate::components::icons::ChevronLeftAlt3Icon { class: "w-6 h-6".to_string() }
+        ComposerShell {
+            action: Some(CreateAction::Workout),
+            title: "Log Workout".to_string(),
+            subtitle: Some("NIP-101e · Kind 1301 · Activity record".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::Workouts {}),
+            submit_label: "Post Workout".to_string(),
+            submitting_label: "Publishing…".to_string(),
+            can_submit: *can_publish.read(),
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_publish,
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+
+            crate::components::workout::health_connect::HealthConnectCarousel {
+                on_pick: on_workout_detected,
+            }
+
+            ComposerCard {
+                title: Some("Activity".to_string()),
+                div { class: "flex flex-wrap gap-2",
+                    for t in ExerciseType::ALL {
+                        {
+                            let selected = *exercise.read() == t;
+                            rsx! {
+                                button {
+                                    key: "{t.code()}",
+                                    r#type: "button",
+                                    class: if selected {
+                                        "px-3 py-1.5 rounded-full border-2 border-teal-500 bg-teal-500/12 text-teal-600 dark:text-teal-400 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer"
+                                    } else {
+                                        "px-3 py-1.5 rounded-full border border-border bg-background hover:bg-accent text-foreground text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+                                    },
+                                    onclick: move |_| exercise.set(t),
+                                    ExerciseTypeIcon { exercise_type: Some(t), class: "w-4 h-4".to_string() }
+                                    "{t.hashtag()}"
+                                }
+                            }
                         }
-                        h1 { class: "text-2xl font-bold", "\u{1F3C3} Log Workout" }
                     }
-                    button {
-                        class: if *can_publish.read() { "px-6 py-2 bg-primary text-primary-foreground font-semibold rounded-lg hover:bg-primary/90 transition" } else { "px-6 py-2 bg-muted text-muted-foreground font-semibold rounded-lg cursor-not-allowed" },
-                        disabled: !*can_publish.read(),
-                        onclick: handle_publish,
-                        if *is_publishing.read() {
-                            "Publishing..."
-                        } else {
-                            "Post Workout"
-                        }
+                }
+                ComposerField {
+                    label: "Title".to_string(),
+                    input {
+                        r#type: "text",
+                        class: "w-full px-3.5 py-2 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition",
+                        placeholder: "Morning Run (optional)",
+                        value: "{title}",
+                        oninput: move |evt| title.set(evt.value()),
                     }
                 }
             }
-            div { class: "max-w-4xl mx-auto px-4 py-8",
-                if let Some(err) = error_message.read().as_ref() {
-                    div { class: "mb-4 p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive",
-                        "{err}"
+
+            ComposerCard {
+                title: Some("Metrics".to_string()),
+                ComposerField {
+                    label: "Duration".to_string(),
+                    required: true,
+                    div { class: "grid grid-cols-3 gap-2.5",
+                        div {
+                            input {
+                                r#type: "number",
+                                class: "w-full px-3 py-2 text-sm text-center rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "0",
+                                min: "0",
+                                value: "{hours}",
+                                oninput: move |evt| hours.set(evt.value()),
+                            }
+                            p { class: "mt-1 text-[11px] text-muted-foreground text-center", "Hours" }
+                        }
+                        div {
+                            input {
+                                r#type: "number",
+                                class: "w-full px-3 py-2 text-sm text-center rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "0",
+                                min: "0",
+                                value: "{minutes}",
+                                oninput: move |evt| minutes.set(evt.value()),
+                            }
+                            p { class: "mt-1 text-[11px] text-muted-foreground text-center", "Minutes" }
+                        }
+                        div {
+                            input {
+                                r#type: "number",
+                                class: "w-full px-3 py-2 text-sm text-center rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "0",
+                                min: "0",
+                                value: "{seconds}",
+                                oninput: move |evt| seconds.set(evt.value()),
+                            }
+                            p { class: "mt-1 text-[11px] text-muted-foreground text-center", "Seconds" }
+                        }
                     }
                 }
-                div { class: "space-y-6",
-                    crate::components::workout::health_connect::HealthConnectCarousel {
-                        on_pick: on_workout_detected,
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Activity" }
-                        div { class: "flex flex-wrap gap-2",
-                            for t in ExerciseType::ALL {
-                                {
-                                    let selected = *exercise.read() == t;
-                                    rsx! {
-                                        button {
-                                            key: "{t.code()}",
-                                            class: if selected {
-                                                "px-3 py-1.5 rounded-full border-2 border-primary bg-primary/10 text-primary font-medium text-sm flex items-center gap-1.5 transition"
-                                            } else {
-                                                "px-3 py-1.5 rounded-full border border-border hover:border-primary/50 text-sm flex items-center gap-1.5 transition"
-                                            },
-                                            onclick: move |_| exercise.set(t),
-                                            ExerciseTypeIcon { exercise_type: Some(t), class: "w-4 h-4".to_string() }
-                                            "{t.hashtag()}"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Title (optional)" }
-                        input {
-                            r#type: "text",
-                            class: "w-full px-4 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            placeholder: "Morning Run",
-                            value: "{title}",
-                            oninput: move |evt| title.set(evt.value()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Duration" }
-                        div { class: "flex gap-2",
-                            div { class: "flex-1",
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-4 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    placeholder: "0",
-                                    min: "0",
-                                    value: "{hours}",
-                                    oninput: move |evt| hours.set(evt.value()),
-                                }
-                                p { class: "mt-1 text-xs text-muted-foreground text-center", "Hours" }
-                            }
-                            div { class: "flex-1",
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-4 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    placeholder: "0",
-                                    min: "0",
-                                    value: "{minutes}",
-                                    oninput: move |evt| minutes.set(evt.value()),
-                                }
-                                p { class: "mt-1 text-xs text-muted-foreground text-center", "Minutes" }
-                            }
-                            div { class: "flex-1",
-                                input {
-                                    r#type: "number",
-                                    class: "w-full px-4 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    placeholder: "0",
-                                    min: "0",
-                                    value: "{seconds}",
-                                    oninput: move |evt| seconds.set(evt.value()),
-                                }
-                                p { class: "mt-1 text-xs text-muted-foreground text-center", "Seconds" }
-                            }
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Distance (optional)" }
-                        div { class: "flex gap-2",
+                div { class: "grid grid-cols-1 sm:grid-cols-2 gap-4",
+                    ComposerField {
+                        label: "Distance".to_string(),
+                        div { class: "flex items-center gap-2",
                             input {
                                 r#type: "number",
                                 step: "0.01",
-                                class: "flex-1 px-4 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                class: "flex-1 px-3 py-2 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
                                 placeholder: "5.20",
                                 min: "0",
                                 value: "{distance}",
                                 oninput: move |evt| distance.set(evt.value()),
                             }
-                            div { class: "flex rounded-lg border border-border overflow-hidden",
-                                button {
-                                    class: if *distance_unit.read() == "km" { "px-4 py-2 bg-primary text-primary-foreground text-sm font-medium transition" } else { "px-4 py-2 text-sm text-muted-foreground hover:bg-accent transition" },
-                                    onclick: move |_| distance_unit.set("km".to_string()),
-                                    "km"
-                                }
-                                button {
-                                    class: if *distance_unit.read() == "mi" { "px-4 py-2 bg-primary text-primary-foreground text-sm font-medium transition" } else { "px-4 py-2 text-sm text-muted-foreground hover:bg-accent transition" },
-                                    onclick: move |_| distance_unit.set("mi".to_string()),
-                                    "mi"
-                                }
+                            ComposerSegmentedControl {
+                                compact: true,
+                                options: vec![
+                                    SegmentedOption::new("km", "km"),
+                                    SegmentedOption::new("mi", "mi"),
+                                ],
+                                value: distance_unit.read().clone(),
+                                on_change: move |v: String| distance_unit.set(v),
                             }
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Calories (optional)" }
+                    ComposerField {
+                        label: "Calories".to_string(),
                         input {
                             r#type: "number",
-                            class: "w-full px-4 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            placeholder: "312",
+                            class: "w-full px-3 py-2 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            placeholder: "312 (optional)",
                             min: "0",
                             value: "{calories}",
                             oninput: move |evt| calories.set(evt.value()),
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Notes" }
-                        textarea {
-                            class: "w-full px-4 py-3 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                            placeholder: "How did it go?",
-                            rows: "3",
-                            value: "{notes}",
-                            oninput: move |evt| notes.set(evt.value()),
-                        }
-                    }
-                    div { class: "p-4 bg-muted/30 rounded-lg",
-                        h3 { class: "font-semibold mb-2", "\u{1F4A1} About workouts" }
-                        ul { class: "space-y-1 text-sm text-muted-foreground list-disc list-inside",
-                            li { "Workouts are published as NIP-101e kind 1301 events, interoperable with both wire forms" }
-                            li { "Duration is required; everything else is optional" }
-                            li { "On Android, workouts recorded in Health Connect can pre-fill this form" }
-                        }
-                    }
+                }
+            }
+
+            ComposerCard {
+                title: Some("Notes".to_string()),
+                textarea {
+                    class: "w-full px-3.5 py-2.5 text-sm rounded-xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-none transition",
+                    placeholder: "How did it go? Route, splits, PRs…",
+                    rows: "3",
+                    value: "{notes}",
+                    oninput: move |evt| notes.set(evt.value()),
                 }
             }
         }

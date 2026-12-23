@@ -79,3 +79,49 @@ pub async fn fetch_and_stream_interactions(
         }
     }
 }
+
+/// Re-arm Home's live interaction stream if the previous 10-minute stream
+/// expired while the user stayed on Home, or when pagination has grown the
+/// feed by at least 15 events beyond what the active stream tracks.
+pub async fn rearm_interaction_stream_if_needed(
+    feed_items: &[FeedItem],
+    stale: StaleGuard,
+    token: u64,
+    mut interaction_stream_handle: Signal<Option<InteractionStreamHandle>>,
+) {
+    if feed_items.is_empty() || stale.is_stale(token) {
+        return;
+    }
+    let desired_ids: Vec<_> = feed_items
+        .iter()
+        .take(150)
+        .map(|item| item.event().id)
+        .collect();
+    let needs_rearm = {
+        let guard = interaction_stream_handle.peek();
+        match guard.as_ref() {
+            None => true,
+            Some(handle) => {
+                !handle.is_alive() || desired_ids.len() >= handle.tracked_count().saturating_add(15)
+            }
+        }
+    };
+    if !needs_rearm {
+        return;
+    }
+    match stream_interaction_counts_global(desired_ids, Some(600)).await {
+        Ok(handle) => {
+            if stale.is_stale(token) {
+                handle.unsubscribe().await;
+                return;
+            }
+            let old = interaction_stream_handle.write().replace(handle);
+            if let Some(prev) = old {
+                prev.unsubscribe().await;
+            }
+        }
+        Err(e) => {
+            log::debug!("Interaction stream re-arm skipped/failed: {e}");
+        }
+    }
+}

@@ -5,11 +5,14 @@
 //! The daemon assigns an order ID, publishes the kind-38383 event to relays,
 //! and ACKs back with `Action::NewOrder` containing the assigned ID.
 
-use crate::components::ClientInitializing;
+use crate::components::composer::{ComposerCard, ComposerShell, ComposerWidth};
+use crate::components::icons::{ChevronDownIcon, ShieldIcon};
+use crate::components::mostro::ReceiveInvoicePicker;
+use crate::components::{DaemonDiscoveryModal, PopoverBackdrop};
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::{btc_price, payments::yadio};
-use crate::stores::auth_store;
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use crate::stores::mostro::nip78 as mostro_terms;
 use crate::stores::mostro::trade_store::{Trade, TradeRole};
@@ -36,9 +39,78 @@ enum ExpirationPreset {
     SevenDays,
 }
 
+impl ExpirationPreset {
+    fn hours(self) -> u64 {
+        match self {
+            Self::OneDay => 24,
+            Self::ThreeDays => 72,
+            Self::SevenDays => 168,
+        }
+    }
+
+    fn secs(self) -> i64 {
+        (self.hours() * 3600) as i64
+    }
+}
+
+/// Currency-aware payment method quick-pick chips (synced with community directory).
+fn payment_methods_for_currency(currency: &str) -> &'static [&'static str] {
+    match currency {
+        "ARS" => &["Mercado Pago", "MODO", "CVU", "CBU", "Lemon", "Efectivo"],
+        "AUD" => &["PayID", "Revolut", "Alipay", "Cash deposit", "Cash"],
+        "BOB" => &["QR", "Transferencia Bancaria", "Efectivo"],
+        "BRL" => &["PIX", "TED", "PicPay", "Depósito", "Cash"],
+        "CAD" => &["Interac e-Transfer", "Wise", "Revolut", "Bank Transfer", "Cash"],
+        "CHF" => &["TWINT", "Bank Transfer", "Cash"],
+        "CLP" => &["MACH", "Cuenta RUT", "Mercado Pago", "Transferencia bancaria", "Efectivo"],
+        "COP" => &["Nequi", "Daviplata", "PSE", "Llaves BRE-B", "Transferencia bancaria", "Efectivo"],
+        "CUP" => &["Transfermovil", "EnZona", "Tarjeta Clásica", "MiTransfer", "Efectivo"],
+        "EUR" => &["SEPA instant", "Revolut", "Wise", "Bizum", "Satispay", "Bank Transfer", "Cash"],
+        "GBP" => &["Bank Transfer", "Revolut", "Monzo", "Wise", "Cash"],
+        "JPY" => &["PayPay", "Bank Transfer", "Cash"],
+        "KES" => &["M-PESA", "Equity Bank", "Airtel Money", "Cash"],
+        "MXN" => &["SPEI", "CoDi", "Retiro Cajero BBVA", "Efectivo"],
+        "NGN" => &["OPay", "PalmPay", "Moniepoint", "Bank Transfer", "Cash"],
+        "PEN" => &["Yape", "Plin", "Transferencia bancaria", "Cash"],
+        "PYG" => &["SIPAP", "Transferencia bancaria", "Efectivo"],
+        "USD" => &["Zelle", "Strike", "Wise", "Revolut", "Cash App", "Venmo", "PayPal", "Cash"],
+        "VES" => &["Pago Móvil", "Binance P2P", "Transferencia bancaria", "Efectivo"],
+        "XSL" => nostrblue_mostro::scruple::SCRUPLE_PAYMENT_METHODS,
+        "ZAR" => &["Capitec", "FNB", "Standard Bank", "FNB eWallet", "Cash"],
+        _ => &["Bank Transfer", "Revolut", "Wise", "Cash in person"],
+    }
+}
+
+fn toggle_payment_method_csv(current: &str, method: &str) -> String {
+    let mut list: Vec<String> = current
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(pos) = list.iter().position(|m| m.eq_ignore_ascii_case(method)) {
+        list.remove(pos);
+    } else {
+        list.push(method.to_string());
+    }
+    list.join(", ")
+}
+
+#[derive(Clone, PartialEq)]
+enum CreateOrderKeyUiState {
+    NotInitialized,
+    Loading,
+    Error(String),
+    Ready,
+}
+
 #[component]
 pub fn MostroCreateOrder() -> Element {
-    let keys = MOSTRO_KEYS.read();
+    let key_ui_state = match &*MOSTRO_KEYS.read() {
+        MostroKeyState::NotInitialized => CreateOrderKeyUiState::NotInitialized,
+        MostroKeyState::Loading => CreateOrderKeyUiState::Loading,
+        MostroKeyState::Error(e) => CreateOrderKeyUiState::Error(e.clone()),
+        MostroKeyState::Ready(_) => CreateOrderKeyUiState::Ready,
+    };
     let terms_accepted = *mostro_terms::P2P_TERMS_ACCEPTED.read();
 
     let mut order_kind = use_signal(|| OrderKind::Sell);
@@ -54,9 +126,16 @@ pub fn MostroCreateOrder() -> Element {
     let mut premium = use_signal(|| "0".to_string());
     let mut payment_method = use_signal(String::new);
     let mut buyer_invoice = use_signal(String::new);
+    let mut cashu_mint_url = use_signal(|| {
+        mostro::try_get_node_config()
+            .and_then(|c| c.all_cashu_mint_urls().into_iter().next())
+            .unwrap_or_default()
+    });
     let mut expiration = use_signal(|| ExpirationPreset::ThreeDays);
     let mut submitting = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
+    let mut xsl_rate_input = use_signal(String::new);
+    let mut show_discover_modal = use_signal(|| false);
     let nav = navigator();
     let content_hash = use_memo(move || {
         let kind_str = match *order_kind.read() {
@@ -96,24 +175,73 @@ pub fn MostroCreateOrder() -> Element {
         let prices = btc_price::BTC_PRICES.read();
         let yadio = yadio::YADIO_RATES.read();
         let mut set = std::collections::BTreeSet::new();
+        set.insert("XSL".to_string());
         for k in prices.keys() {
             set.insert(k.clone());
         }
         for k in yadio.keys() {
             set.insert(k.clone());
         }
-        if query.is_empty() {
+        let mut list: Vec<String> = if query.is_empty() {
             set.into_iter().collect()
         } else {
             set.into_iter().filter(|k| k.starts_with(&query)).collect()
+        };
+        // Pin XSL near the top when matching so Scruple traders find it effortlessly.
+        if let Some(pos) = list.iter().position(|c| c == "XSL") {
+            let xsl = list.remove(pos);
+            list.insert(0, xsl);
         }
+        list
     };
 
+    let fc_upper_live = fiat_code.read().trim().to_uppercase();
+    let is_xsl_order = nostrblue_mostro::scruple::is_scruple_currency(&fc_upper_live);
+    let xsl_requires_fixed_sats = is_xsl_order && btc_price::get_btc_price("XSL").is_none();
     let sats_val: i64 = sats_amount.read().parse().unwrap_or(0);
     let prem_val: i64 = premium.read().parse().unwrap_or(0);
-    let sats_locked = prem_val != 0;
-    let prem_locked = sats_val != 0;
+    let sats_locked = (prem_val != 0 || *is_range.read()) && !xsl_requires_fixed_sats;
+    let prem_locked = sats_val != 0 || xsl_requires_fixed_sats;
     let is_buy = *order_kind.read() == OrderKind::Buy;
+
+    // When switching to `XSL` on a daemon without an `XSL` market feed, enforce
+    // Fixed Sats mode (`premium = 0`, non-range) and prefill Scruple L1 payment method.
+    use_effect(use_reactive!(|xsl_requires_fixed_sats| {
+        if xsl_requires_fixed_sats {
+            if *is_range.peek() {
+                is_range.set(false);
+            }
+            if prem_val != 0 {
+                premium.set("0".to_string());
+            }
+            if payment_method.peek().trim().is_empty() {
+                payment_method.set("Scruple L1 (On-Chain)".to_string());
+            }
+        }
+    }));
+
+    // Auto-clamp the default expiration preset if the active daemon advertises
+    // a tighter `expiration_hours` window (e.g. 24h vs default 72h).
+    use_effect(move || {
+        let max_h = mostro::MOSTRO_NODE_CONFIG
+            .read()
+            .as_ref()
+            .and_then(|n| n.expiration_hours)
+            .filter(|&h| h > 0);
+        if let Some(max_h) = max_h {
+            let cur = *expiration.peek();
+            if cur.hours() > max_h {
+                let clamped = if max_h >= ExpirationPreset::ThreeDays.hours() {
+                    ExpirationPreset::ThreeDays
+                } else {
+                    ExpirationPreset::OneDay
+                };
+                if cur != clamped {
+                    expiration.set(clamped);
+                }
+            }
+        }
+    });
 
     let on_submit = move |_| {
         error.set(None);
@@ -123,43 +251,41 @@ pub fn MostroCreateOrder() -> Element {
             error.set(Some("Fiat currency is required.".to_string()));
             return;
         }
-        if !yadio::is_currency_supported(&fc) && !yadio::YADIO_RATES.read().is_empty() {
-            error.set(Some(format!(
-                "Unsupported currency: {fc}. Pick from the suggestions list."
-            )));
-            return;
-        }
-        if pm.is_empty() {
-            error.set(Some("Payment method is required.".to_string()));
-            return;
-        }
-
-        // D2: client-side pending-order collision check. The daemon
-        // refuses with `CantDo(PendingOrderExists)` if the user already
-        // has a pending maker order; this preempts the round-trip with a
-        // local warning so the user knows to cancel or wait first.
-        // Best-effort — if the cache is stale, the daemon's check still
-        // catches it authoritatively.
-        let current_daemon_pk = mostro::try_get_node_config().map(|c| c.pubkey).unwrap_or_default();
-        let has_pending = mostro::TRADES.read().iter().any(|t| {
-            t.status == crate::stores::mostro::trade_store::TradeStatus::Pending
-                && (t.daemon_pubkey.is_empty() || t.daemon_pubkey == current_daemon_pk)
-                && t.role == crate::stores::mostro::trade_store::TradeRole::Maker
-        });
-        if has_pending {
-            error.set(Some(
-                "You already have a pending maker order on this daemon. The daemon will \
-                 reject this creation with PendingOrderExists. Cancel or wait for the \
-                 existing order to be taken first."
-                    .to_string(),
-            ));
-            return;
-        }
-
-        let sats: i64 = sats_amount.read().parse().unwrap_or(0);
-        let prem: i64 = premium.read().parse().unwrap_or(0);
+        let sats_raw = sats_amount.read().trim().to_string();
+        let sats: i64 = if sats_raw.is_empty() {
+            0
+        } else {
+            match sats_raw.parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    error.set(Some(
+                        "Sats amount must be a whole integer without commas or decimals (0 for market rate)."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
+        let prem_raw = premium.read().trim().to_string();
+        let prem: i64 = if prem_raw.is_empty() {
+            0
+        } else {
+            match prem_raw.parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    error.set(Some(
+                        "Premium must be a whole integer percentage (e.g. -2, 0, 3).".to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
         if sats < 0 {
             error.set(Some("Sats amount cannot be negative.".to_string()));
+            return;
+        }
+        if !(-99..=99).contains(&prem) {
+            error.set(Some("Premium must be between -99% and +99%.".to_string()));
             return;
         }
         if sats > 0 && prem != 0 {
@@ -169,9 +295,52 @@ pub fn MostroCreateOrder() -> Element {
             return;
         }
 
+        // Fixed-price orders (`sats > 0`) bypass Mostro's price API completely, so
+        // any daemon-accepted currency (including `XSL` / Scruple) is valid without Yadio!
+        let node_cfg_pre = mostro::try_get_node_config();
+        let daemon_accepted_list = node_cfg_pre
+            .as_ref()
+            .map(|c| c.fiat_currencies_accepted.clone())
+            .unwrap_or_default();
+        if !daemon_accepted_list.is_empty()
+            && !daemon_accepted_list
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&fc))
+        {
+            error.set(Some(format!(
+                "Currency {fc} is not in this daemon's accepted list ({}). Switch daemons or pick a supported currency.",
+                daemon_accepted_list.join(", ")
+            )));
+            return;
+        }
+        let has_market_quote = btc_price::get_btc_price(&fc).is_some()
+            || yadio::is_currency_supported(&fc);
+        if sats == 0 && !has_market_quote && !yadio::YADIO_RATES.read().is_empty() {
+            error.set(Some(format!(
+                "No market price feed available for {fc}. Enter a fixed sats amount (> 0) instead."
+            )));
+            return;
+        }
+        if pm.is_empty() {
+            error.set(Some("Payment method is required.".to_string()));
+            return;
+        }
+
         let (fiat_amt, min_amt, max_amt) = if *is_range.read() {
-            let min: i64 = range_min.read().parse().unwrap_or(0);
-            let max: i64 = range_max.read().parse().unwrap_or(0);
+            let min: i64 = match range_min.read().trim().parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    error.set(Some("Range minimum must be a whole integer.".to_string()));
+                    return;
+                }
+            };
+            let max: i64 = match range_max.read().trim().parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    error.set(Some("Range maximum must be a whole integer.".to_string()));
+                    return;
+                }
+            };
             if min <= 0 || max <= 0 {
                 error.set(Some("Range min and max must be positive.".to_string()));
                 return;
@@ -188,43 +357,77 @@ pub fn MostroCreateOrder() -> Element {
             }
             (0, Some(min), Some(max))
         } else {
-            let fa: i64 = fiat_amount.read().parse().unwrap_or(0);
+            let fa: i64 = match fiat_amount.read().trim().parse::<i64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    error.set(Some(
+                        if fc == "XSL" {
+                            "XSL amount must be a whole integer (Mostro requires whole-unit amounts; 1 XSL = 100,000,000 grains)."
+                        } else {
+                            "Fiat amount must be a whole integer without decimals or commas."
+                        }
+                        .to_string(),
+                    ));
+                    return;
+                }
+            };
             if fa <= 0 {
-                error.set(Some("Fiat amount must be positive.".to_string()));
+                error.set(Some("Amount must be positive.".to_string()));
                 return;
             }
             (fa, None, None)
         };
 
         let inv = buyer_invoice.read().trim().to_string();
-        let buyer_inv = if is_buy && !inv.is_empty() {
+        let node_cfg_snapshot = mostro::try_get_node_config();
+        let is_cashu_daemon = node_cfg_snapshot.as_ref().is_some_and(|n| n.is_cashu_escrow());
+        let buyer_inv = if is_buy && !is_cashu_daemon && !inv.is_empty() {
+            if let Err(e) = mostro::validate_invoice(&inv) {
+                error.set(Some(format!("Invalid payout invoice: {e}")));
+                return;
+            }
             Some(inv)
         } else {
             None
         };
-
-        let expires_at = match *expiration.read() {
-            ExpirationPreset::OneDay => {
-                Some(crate::platform::timestamp::now_secs() as i64 + 86400)
+        let chosen_cashu_mint = if is_cashu_daemon {
+            let trimmed = cashu_mint_url.read().trim().to_string();
+            if trimmed.is_empty() {
+                error.set(Some(
+                    "Select or enter a Cashu mint URL for this Cashu-escrow daemon.".to_string(),
+                ));
+                return;
             }
-            ExpirationPreset::ThreeDays => {
-                Some(crate::platform::timestamp::now_secs() as i64 + 259200)
+            if !trimmed.starts_with("https://")
+                && !trimmed.starts_with("http://localhost")
+                && !trimmed.starts_with("http://127.0.0.1")
+            {
+                error.set(Some("Cashu mint URL must use https://.".to_string()));
+                return;
             }
-            ExpirationPreset::SevenDays => {
-                Some(crate::platform::timestamp::now_secs() as i64 + 604800)
-            }
+            Some(trimmed)
+        } else {
+            None
         };
+
+        if node_cfg_snapshot.as_ref().is_some_and(|n| n.maintenance_mode) {
+            error.set(Some(
+                "This daemon is currently in maintenance mode and not accepting new orders."
+                    .to_string(),
+            ));
+            return;
+        }
+        let max_exp_secs = node_cfg_snapshot
+            .as_ref()
+            .and_then(|n| n.expiration_hours)
+            .filter(|&h| h > 0)
+            .map(|h| (h * 3600) as i64);
+        let chosen_secs = expiration.read().secs();
+        let capped_secs = max_exp_secs.map(|m| chosen_secs.min(m)).unwrap_or(chosen_secs);
+        let expires_at = Some(crate::platform::timestamp::now_secs() as i64 + capped_secs);
 
         submitting.set(true);
         spawn(async move {
-            let mut k = match mostro::try_get() {
-                Some(k) => k,
-                None => {
-                    error.set(Some("Mostro keys not initialized.".to_string()));
-                    submitting.set(false);
-                    return;
-                }
-            };
             let node = match mostro::try_get_node_config() {
                 Some(n) => n,
                 None => {
@@ -235,29 +438,48 @@ pub fn MostroCreateOrder() -> Element {
                     return;
                 }
             };
-            let trade_keys = match k.next_protocol_trade_keys() {
-                Ok(tk) => tk,
-                Err(e) => {
-                    error.set(Some(format!("Key derivation failed: {e}")));
+            if node.is_legacy_v1() {
+                error.set(Some(
+                    "This daemon only supports legacy protocol v1 (NIP-59). Switch to a protocol v2 daemon."
+                        .to_string(),
+                ));
+                submitting.set(false);
+                return;
+            }
+            if node.maintenance_mode {
+                error.set(Some(
+                    "This daemon is currently in maintenance mode and is not accepting new orders."
+                        .to_string(),
+                ));
+                submitting.set(false);
+                return;
+            }
+            let (trade_keys, trade_index_used, is_privacy_trade) =
+                match mostro::keys::allocate_next_protocol_trade_keys_with_mode() {
+                    Ok(triple) => triple,
+                    Err(e) => {
+                        error.set(Some(format!("Key derivation failed: {e}")));
+                        submitting.set(false);
+                        return;
+                    }
+                };
+            let trade_index_opt = Some(trade_index_used);
+            let k = match mostro::try_get() {
+                Some(k) => k,
+                None => {
+                    error.set(Some("Mostro keys not initialized.".to_string()));
                     submitting.set(false);
                     return;
                 }
             };
-            mostro::write_back_trade_index(k.trade_index);
             let trade_pubkey_hex = trade_keys.public_key().to_hex();
-            let trade_index_used = k.trade_index.saturating_sub(1);
-            let trade_index_opt = if k.privacy_mode {
-                None
-            } else {
-                Some(trade_index_used)
-            };
 
             let kind = match *order_kind.read() {
                 OrderKind::Buy => MostroKind::Buy,
                 OrderKind::Sell => MostroKind::Sell,
             };
 
-            let order = SmallOrder::new(
+            let mut order = SmallOrder::new(
                 None,
                 Some(kind),
                 Some(MostroStatus::Pending),
@@ -274,9 +496,13 @@ pub fn MostroCreateOrder() -> Element {
                 Some(0),
                 expires_at,
             );
+            order.cashu_mint_url = chosen_cashu_mint.clone();
 
-            let message = mostro::new_order(&k, order.clone(), trade_index_used);
-            let identity_keys = k.identity_keys.clone();
+            let message = mostro::new_order(is_privacy_trade, order.clone(), trade_index_used);
+            let sent_request_id = message.get_inner_message_kind().request_id;
+            let identity_keys = k
+                .signing_identity_keys(&trade_keys, is_privacy_trade)
+                .clone();
             drop(k);
 
             let node_pk = match parse_node_pubkey(&node.pubkey) {
@@ -305,7 +531,11 @@ pub fn MostroCreateOrder() -> Element {
             } else {
                 fiat_amount.read().clone()
             };
-            let placeholder_order_id = format!("maker-{trade_index_used}");
+            let placeholder_order_id = if is_privacy_trade {
+                format!("maker-priv-{}", sent_request_id.unwrap_or(0))
+            } else {
+                format!("maker-{trade_index_used}")
+            };
             let payment_methods_vec: Vec<String> = pm
                 .split(',')
                 .map(|s| s.trim().to_string())
@@ -325,8 +555,13 @@ pub fn MostroCreateOrder() -> Element {
                 trade_index_opt,
             );
             placeholder_trade.my_trade_pubkey = Some(trade_pubkey_hex.clone());
+            placeholder_trade.last_request_id = sent_request_id;
+            placeholder_trade.privacy_mode = is_privacy_trade;
+            placeholder_trade.min_fiat = min_amt.map(|v| v as f64);
+            placeholder_trade.max_fiat = max_amt.map(|v| v as f64);
             placeholder_trade.expires_at = expires_at;
             placeholder_trade.daemon_pubkey = node.pubkey.clone();
+            placeholder_trade.cashu_mint_url = chosen_cashu_mint.clone();
             mostro::upsert_trade(placeholder_trade);
             let _ = mostro::publish_trades().await;
 
@@ -368,6 +603,8 @@ pub fn MostroCreateOrder() -> Element {
             {
                 Ok(watcher) => watcher,
                 Err(e) => {
+                    mostro::remove_trade(&placeholder_order_id);
+                    let _ = mostro::publish_trades().await;
                     error.set(Some(format!("Subscription failed: {e}")));
                     submitting.set(false);
                     return;
@@ -437,28 +674,72 @@ pub fn MostroCreateOrder() -> Element {
             reply_watch.close().await;
 
             let mut real_order_id: Option<String> = None;
+            let mut maker_bond_invoice: Option<String> = None;
 
             match ack {
                 Some((action, unwrapped)) => match action {
                     mostro_core::prelude::Action::NewOrder => {
                         if let Some(mostro_core::prelude::Payload::Order(ord)) =
                             &unwrapped.message.get_inner_message_kind().payload
-                            && let Some(id) = ord.id {
+                            && let Some(id) = ord.id
+                        {
+                            real_order_id = Some(id.to_string());
+                        } else if let Some(id) = unwrapped.message.get_inner_message_kind().id {
+                            real_order_id = Some(id.to_string());
+                        }
+                    }
+                    mostro_core::prelude::Action::PayBondInvoice => {
+                        let inner = unwrapped.message.get_inner_message_kind();
+                        if let Some(id) = inner.id {
+                            real_order_id = Some(id.to_string());
+                        }
+                        if let Some(mostro_core::prelude::Payload::PaymentRequest(
+                            maybe_ord,
+                            bolt11,
+                            _,
+                        )) = &inner.payload
+                        {
+                            if real_order_id.is_none()
+                                && let Some(ord) = maybe_ord
+                                && let Some(id) = ord.id
+                            {
                                 real_order_id = Some(id.to_string());
                             }
+                            maker_bond_invoice = Some(bolt11.clone());
+                        }
                     }
                     mostro_core::prelude::Action::CantDo => {
-                        let msg =
-                            if let Some(mostro_core::prelude::Payload::CantDo(reason)) =
-                                &unwrapped.message.get_inner_message_kind().payload
-                            {
-                                reason
-                                    .as_ref()
-                                    .map(crate::stores::mostro::cant_do_message)
-                                    .unwrap_or_else(|| "Unknown reason".to_string())
-                            } else {
-                                "Order rejected".to_string()
-                            };
+                        let cant_do_reason = match &unwrapped.message.get_inner_message_kind().payload {
+                            Some(mostro_core::prelude::Payload::CantDo(r)) => r.clone(),
+                            _ => None,
+                        };
+                        let msg = cant_do_reason
+                            .as_ref()
+                            .map(crate::stores::mostro::cant_do_message)
+                            .unwrap_or_else(|| "Order rejected".to_string());
+                        if matches!(
+                            cant_do_reason,
+                            Some(mostro_core::prelude::CantDoReason::InvalidTradeIndex)
+                        ) {
+                            mostro::pending_retry::stash(
+                                mostro::pending_retry::PendingRetryIntent::NewOrder {
+                                    kind: format!("{kind}"),
+                                    fiat_code: fc.clone(),
+                                    fiat_amount: fiat_amt,
+                                    min_amount: min_amt,
+                                    max_amount: max_amt,
+                                    sats_amount: sats,
+                                    premium: prem,
+                                    payment_method: pm.clone(),
+                                    buyer_invoice: order.buyer_invoice.clone(),
+                                    expires_at,
+                                },
+                                node.pubkey.clone(),
+                            );
+                            spawn(async move {
+                                let _ = mostro::request_last_trade_index().await;
+                            });
+                        }
                         // Remove the pre-send placeholder trade since the
                         // daemon rejected the order.
                         mostro::remove_trade(&placeholder_order_id);
@@ -483,53 +764,40 @@ pub fn MostroCreateOrder() -> Element {
                         "Mostro NewOrder ACK timed out after 15s, navigating with placeholder ID"
                     );
 
-                log::info!(
-                    "Mostro NewOrder ACK timed out after 15s, navigating with placeholder ID"
-                );
-
                 // PoW mismatch detection: the daemon silently discards
-                // messages with insufficient proof-of-work. Re-fetch the
-                // daemon's actual requirement and compare.  When the
-                // proactive fetch in Step 3 already set the correct PoW
-                // this is a no-op (actual_pow == sent_pow).
+                // messages with insufficient proof-of-work (including
+                // `pow_first_contact` for NewOrder). Re-fetch full kind-38385
+                // capabilities and compare against the effective NewOrder lane.
                 let sent_pow = pow;
-                let actual_pow = mostro::client::fetch_daemon_pow(
-                    node_pk,
-                    &node.relays,
-                )
-                .await
-                .unwrap_or(sent_pow);
+                let _ = mostro::client::fetch_and_apply_daemon_info(node_pk, &node.relays).await;
+                let actual_pow = mostro::try_get_node_config()
+                    .map(|cfg| cfg.effective_pow_for_action(&mostro_core::prelude::Action::NewOrder))
+                    .unwrap_or(sent_pow);
                 if actual_pow > sent_pow {
                     log::warn!(
-                        "PoW mismatch: daemon requires {actual_pow}, we sent {sent_pow}"
+                        "PoW mismatch: daemon requires {actual_pow} (first-contact/base), we sent {sent_pow}"
                     );
                     let toast = consume_toast();
                     toast.warning(
                         "Order may have been rejected".to_string(),
                         ToastOptions::new()
                             .description(format!(
-                                "Daemon requires PoW {actual_pow} but we used {sent_pow}. \
-                                 The order was sent but the daemon may have silently discarded it. \
-                                 Try again after the node config refreshes."
+                                "Daemon requires PoW {actual_pow} for new orders but we sent {sent_pow}. \
+                                 Node capabilities have been refreshed — please retry."
                             ))
                             .duration(Duration::from_secs(10)),
                     );
-                    if let Some(mut cfg) = mostro::try_get_node_config() {
-                        cfg.pow = actual_pow;
-                        let _ = mostro::save_node_config(cfg).await;
-                    }
                 }
                 }
             }
 
             let order_id_for_nav = real_order_id
                 .clone()
-                .unwrap_or_else(|| format!("maker-{trade_index_used}"));
+                .unwrap_or_else(|| placeholder_order_id.clone());
 
             // Upsert the trade with the real order_id (if ACK'd) or keep the
-            // placeholder. The upsert's placeholder→UUID migration via
-            // trade_index / my_trade_pubkey ensures the pre-send placeholder
-            // is replaced in-place rather than creating a duplicate record.
+            // placeholder, preserving WaitingMakerBond + bond invoice when the
+            // daemon requires an upfront maker bond.
             let mut trade = Trade::new_pending(
                 order_id_for_nav.clone(),
                 String::new(),
@@ -544,8 +812,18 @@ pub fn MostroCreateOrder() -> Element {
                 trade_index_opt,
             );
             trade.my_trade_pubkey = Some(trade_pubkey_hex.clone());
+            trade.last_request_id = sent_request_id;
+            trade.privacy_mode = is_privacy_trade;
+            trade.min_fiat = min_amt.map(|v| v as f64);
+            trade.max_fiat = max_amt.map(|v| v as f64);
             trade.expires_at = expires_at;
             trade.daemon_pubkey = node.pubkey.clone();
+            trade.cashu_mint_url = chosen_cashu_mint.clone();
+            if let Some(bolt11) = maker_bond_invoice {
+                trade.status = crate::stores::mostro::TradeStatus::WaitingMakerBond;
+                trade.pending_hold_invoice = Some(bolt11);
+                trade.is_bond_invoice = Some(true);
+            }
             mostro::upsert_trade(trade);
             // Record in the durable creation ledger so this order is
             // recoverable even if the rich TRADES cache is later wiped.
@@ -554,6 +832,7 @@ pub fn MostroCreateOrder() -> Element {
                 role: crate::stores::mostro::TradeRole::Maker,
                 kind: format!("{kind}"),
                 trade_index: trade_index_opt,
+                privacy_mode: is_privacy_trade,
                 my_trade_pubkey: Some(trade_pubkey_hex),
                 daemon_pubkey: mostro::try_get_node_config()
                     .map(|c| c.pubkey)
@@ -588,305 +867,756 @@ pub fn MostroCreateOrder() -> Element {
         });
     };
 
+    let node_cfg = mostro::MOSTRO_NODE_CONFIG.read().clone();
+    let is_cashu_daemon = node_cfg.as_ref().is_some_and(|n| n.is_cashu_escrow());
+    let daemon_cashu_mints: Vec<String> = node_cfg
+        .as_ref()
+        .map(|n| n.all_cashu_mint_urls())
+        .unwrap_or_default();
+    let in_maintenance = node_cfg.as_ref().is_some_and(|n| n.maintenance_mode);
+    let accepted_currencies: Vec<String> = node_cfg
+        .as_ref()
+        .map(|n| n.fiat_currencies_accepted.clone())
+        .unwrap_or_default();
+    let max_exp_hours = node_cfg.as_ref().and_then(|n| n.expiration_hours);
+
+    // Live quote, fee & bond calculator using Mostro's canonical formula:
+    // `sats = (fiat / spot_price) * 1e8 * (1 - premium / 100)` (`mostro/src/util.rs:83-90`).
+    let fc_upper = fiat_code.read().trim().to_uppercase();
+    let spot_btc_price = btc_price::get_btc_price(&fc_upper);
+    let prem_factor = 1.0 - prem_val as f64 / 100.0;
+    let eff_btc_price = spot_btc_price
+        .filter(|&p| p > 0.0 && prem_factor > 0.0)
+        .map(|p| p / prem_factor);
+    let est_sats_pair: Option<(u64, Option<u64>)> = if sats_val > 0 {
+        Some((sats_val as u64, None))
+    } else if let Some(spot) = spot_btc_price.filter(|&p| p > 0.0) {
+        if *is_range.read() {
+            let min_f: f64 = range_min.read().parse().unwrap_or(0.0);
+            let max_f: f64 = range_max.read().parse().unwrap_or(0.0);
+            if let (Some(min_sats), Some(max_sats)) = (
+                nostrblue_mostro::sats_from_fiat_with_premium(min_f, spot, prem_val as f64),
+                nostrblue_mostro::sats_from_fiat_with_premium(max_f, spot, prem_val as f64),
+            ) {
+                Some((min_sats, Some(max_sats)))
+            } else {
+                None
+            }
+        } else {
+            let fa: f64 = fiat_amount.read().parse().unwrap_or(0.0);
+            nostrblue_mostro::sats_from_fiat_with_premium(fa, spot, prem_val as f64)
+                .map(|s| (s, None))
+        }
+    } else {
+        None
+    };
+
+    let ref_sats_for_limits = est_sats_pair.map(|(a, b)| b.unwrap_or(a)).unwrap_or(0);
+    let est_split_fee_sats = node_cfg.as_ref().and_then(|n| n.fee).and_then(|fee| {
+        if ref_sats_for_limits > 0 {
+            Some(((ref_sats_for_limits as f64) * fee / 2.0).round() as u64)
+        } else {
+            None
+        }
+    });
+    let est_bond_sats = node_cfg.as_ref().and_then(|n| {
+        if !n.bond_enabled {
+            return None;
+        }
+        // Honor `bond_apply_to`: `"take"` means only takers pay a bond, not makers.
+        let applies_to_maker = n
+            .bond_apply_to
+            .as_deref()
+            .map(|a| {
+                let lower = a.trim().to_ascii_lowercase();
+                lower.is_empty() || lower == "make" || lower == "both" || lower == "all"
+            })
+            .unwrap_or(true);
+        if !applies_to_maker {
+            return None;
+        }
+        let pct_sats = n
+            .bond_amount_pct
+            .map(|p| ((ref_sats_for_limits as f64) * p).round() as u64)
+            .unwrap_or(0);
+        let base = n.bond_base_amount_sats.unwrap_or(0);
+        Some(pct_sats.max(base))
+    });
+    let sats_limit_warning: Option<String> = node_cfg.as_ref().and_then(|n| {
+        if ref_sats_for_limits == 0 {
+            return None;
+        }
+        if let Some(min_s) = n.min_order_amount
+            && ref_sats_for_limits < min_s
+        {
+            return Some(format!(
+                "Below daemon minimum ({} sats).",
+                crate::utils::format::format_sats_with_separator(min_s)
+            ));
+        }
+        if let Some(max_s) = n.max_order_amount
+            && ref_sats_for_limits > max_s
+        {
+            return Some(format!(
+                "Above daemon maximum ({} sats).",
+                crate::utils::format::format_sats_with_separator(max_s)
+            ));
+        }
+        None
+    });
+    let currency_warning: Option<String> = if !accepted_currencies.is_empty()
+        && !fc_upper.is_empty()
+        && !accepted_currencies
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&fc_upper))
+    {
+        Some(format!(
+            "This daemon accepts: {}",
+            accepted_currencies.join(", ")
+        ))
+    } else {
+        None
+    };
+
+    let suggested_methods = payment_methods_for_currency(&fc_upper);
+    let current_pm_text = payment_method.read().clone();
+    let active_daemon_name = node_cfg
+        .as_ref()
+        .map(|cfg| {
+            crate::stores::profiles::get_profile_tracked(&cfg.pubkey)
+                .and_then(|p| p.display_name.or(p.name))
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| mostro::find_by_pubkey(&cfg.pubkey).map(|c| c.region.to_string()))
+                .or_else(|| cfg.label.clone().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| crate::utils::format::truncate_pubkey(&cfg.pubkey))
+        })
+        .unwrap_or_else(|| "Select Daemon".to_string());
+
+    let daemon_header_btn = rsx! {
+        button {
+            r#type: "button",
+            class: "inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer max-w-[180px]",
+            onclick: move |_| show_discover_modal.set(true),
+            span { class: "truncate", "{active_daemon_name}" }
+            ChevronDownIcon { class: "w-3.5 h-3.5 text-muted-foreground shrink-0".to_string() }
+        }
+    };
+
     rsx! {
-        div { class: "min-h-screen p-4 max-w-2xl mx-auto",
-            if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
-                ClientInitializing {}
-            } else if !auth_store::is_authenticated() {
-                div { class: "p-8 text-center",
-                    h2 { class: "text-xl font-bold mb-2", "Sign in required" }
-                    p { class: "text-muted-foreground",
-                        "You need to be signed in to create a Mostro order."
-                    }
+        ComposerShell {
+            action: Some(CreateAction::P2pOrder),
+            title: "Create P2P Order".to_string(),
+            subtitle: Some("Mostro · Peer-to-peer Bitcoin escrow order".to_string()),
+            width: ComposerWidth::Studio,
+            back_route: Some(Route::MostroHome {}),
+            header_actions: Some(daemon_header_btn),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            if *show_discover_modal.read() {
+                DaemonDiscoveryModal {
+                    on_close: move |_| show_discover_modal.set(false),
+                    on_daemon_selected: move |_| show_discover_modal.set(false),
                 }
-            } else if terms_accepted == Some(false) {
+            }
+            if terms_accepted == Some(false) {
                 crate::components::TermsAcceptanceModal {
                     terms: crate::components::Terms::MostroTrading,
                     on_accept: move |_| {},
                 }
             } else {
                 div { class: "space-y-4",
-                    div { class: "flex items-center gap-3",
-                        button {
-                            class: "p-2 hover:bg-accent rounded-lg",
-                            onclick: move |_| {
-                                let _ = nav.push(Route::MostroHome {});
-                            },
-                            crate::components::icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
+                    if in_maintenance {
+                        div { class: "p-3.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-sm",
+                            "This daemon is in maintenance mode — creating new orders is temporarily paused."
                         }
-                        h1 { class: "text-xl font-bold", "Create Order" }
                     }
 
-                    match &*keys {
-                        MostroKeyState::NotInitialized => rsx! {
-                            div { class: "p-4 bg-card border border-border rounded-lg text-sm text-amber-600 dark:text-amber-400",
+                    match key_ui_state {
+                        CreateOrderKeyUiState::NotInitialized => rsx! {
+                            div { class: "p-5 bg-card border border-border rounded-2xl text-sm text-amber-600 dark:text-amber-400",
                                 "Mostro keys are initializing. Please wait a moment and refresh."
                             }
                         },
-                        MostroKeyState::Loading => rsx! {
-                            div { class: "p-4 bg-card border border-border rounded-lg text-sm text-muted-foreground",
+                        CreateOrderKeyUiState::Loading => rsx! {
+                            div { class: "p-5 bg-card border border-border rounded-2xl text-sm text-muted-foreground",
                                 "Loading Mostro keys..."
                             }
                         },
-                        MostroKeyState::Error(e) => rsx! {
-                            div { class: "p-4 bg-card border border-border rounded-lg text-sm text-red-500",
+                        CreateOrderKeyUiState::Error(ref e) => rsx! {
+                            div { class: "p-5 bg-card border border-border rounded-2xl text-sm text-red-500",
                                 "Error: {e}"
                             }
                         },
-                        MostroKeyState::Ready(_) => rsx! {
-                            div { class: "space-y-4",
-
-                                // Order type toggle
-                                div { class: "flex gap-2",
-                                    button {
-                                        class: if *order_kind.read() == OrderKind::Sell {
-                                            "flex-1 py-2 text-sm font-medium rounded-lg bg-red-500/20 text-red-600 dark:text-red-400 border-2 border-red-500/40"
-                                        } else {
-                                            "flex-1 py-2 text-sm font-medium rounded-lg border border-border text-muted-foreground hover:text-foreground transition"
-                                        },
-                                        onclick: move |_| order_kind.set(OrderKind::Sell),
-                                        "Sell Sats"
-                                    }
-                                    button {
-                                        class: if *order_kind.read() == OrderKind::Buy {
-                                            "flex-1 py-2 text-sm font-medium rounded-lg bg-green-500/20 text-green-600 dark:text-green-400 border-2 border-green-500/40"
-                                        } else {
-                                            "flex-1 py-2 text-sm font-medium rounded-lg border border-border text-muted-foreground hover:text-foreground transition"
-                                        },
-                                        onclick: move |_| order_kind.set(OrderKind::Buy),
-                                        "Buy Sats"
-                                    }
-                                }
-
-                                // Fiat currency with autocomplete
-                                div { class: "relative",
-                                    label { class: "text-xs text-muted-foreground", "Fiat Currency" }
-                                    input {
-                                        class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm font-mono uppercase",
-                                        r#type: "text",
-                                        placeholder: "USD",
-                                        value: "{fiat_code}",
-                                        maxlength: "3",
-                                        oninput: move |e| {
-                                            fiat_code.set(e.value().to_uppercase());
-                                            show_suggestions.set(true);
-                                        },
-                                        onfocus: move |_| show_suggestions.set(true),
-                                        onblur: move |_| {
-                                            spawn(async move {
-                                                crate::platform::timer::sleep(Duration::from_millis(200)).await;
-                                                show_suggestions.set(false);
-                                            });
-                                        },
-                                    }
-                                    if *show_suggestions.read() && !suggestions.is_empty() {
-                                        div { class: "absolute z-30 w-full mt-1 bg-card border border-border rounded-lg shadow-lg max-h-40 overflow-y-auto",
-                                            for sug in &suggestions {
-                                                button {
-                                                    class: "w-full text-left px-3 py-1.5 text-sm hover:bg-accent font-mono",
-                                                    onmousedown: {
-                                                        let s = sug.clone();
-                                                        move |_| {
-                                                            fiat_code.set(s.clone());
-                                                            show_suggestions.set(false);
-                                                        }
-                                                    },
-                                                    "{sug}"
-                                                }
+                        CreateOrderKeyUiState::Ready => rsx! {
+                            div { class: "grid grid-cols-1 lg:grid-cols-12 gap-5 items-start",
+                                // Left: Form
+                                div { class: "lg:col-span-8",
+                                    ComposerCard {
+                                        title: Some("Order Parameters".to_string()),
+                                        description: Some(
+                                            if is_buy {
+                                                "As Maker, you pay fiat (or XSL) and receive BTC from escrow once the taker locks funds.".to_string()
+                                            } else {
+                                                "As Maker, you lock BTC in escrow and receive fiat (or XSL) from the taker.".to_string()
                                             }
+                                        ),
+                                    // Order type toggle
+                                    div { class: "grid grid-cols-2 gap-2 p-1 rounded-xl bg-muted/60 border border-border/70",
+                                        button {
+                                            r#type: "button",
+                                            class: if *order_kind.read() == OrderKind::Sell {
+                                                "py-2.5 text-sm font-semibold rounded-lg bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/40 cursor-pointer"
+                                            } else {
+                                                "py-2.5 text-sm font-medium rounded-lg text-muted-foreground hover:text-foreground transition cursor-pointer"
+                                            },
+                                            onclick: move |_| order_kind.set(OrderKind::Sell),
+                                            "Sell Bitcoin"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: if *order_kind.read() == OrderKind::Buy {
+                                                "py-2.5 text-sm font-semibold rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/40 cursor-pointer"
+                                            } else {
+                                                "py-2.5 text-sm font-medium rounded-lg text-muted-foreground hover:text-foreground transition cursor-pointer"
+                                            },
+                                            onclick: move |_| order_kind.set(OrderKind::Buy),
+                                            "Buy Bitcoin"
                                         }
                                     }
-                                }
 
-                                // Range toggle
-                                // E1: range orders are incompatible with privacy mode —
-                                // the daemon's child-order handler requires unique per-slice
-                                // trade keys (see /home/patrick/mostro/src/app/release.rs:394-444),
-                                // which privacy mode can't provide without leaking the
-                                // maker's identity across slices.
-                                div { class: "flex items-center gap-2",
-                                    input {
-                                        r#type: "checkbox",
-                                        checked: *is_range.read(),
-                                        disabled: *crate::stores::mostro::MOSTRO_PRIVACY_MODE.read(),
-                                        onchange: move |e| {
-                                            if !*crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() {
-                                                is_range.set(e.checked());
-                                            }
-                                        },
-                                        class: "rounded border-border disabled:opacity-50",
-                                        title: "Range orders require rotating trade keys; disable privacy mode to use them.",
-                                    }
-                                    label {
-                                        class: if *crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() {
-                                            "text-sm text-muted-foreground/60"
-                                        } else {
-                                            "text-sm"
-                                        },
-                                        title: "Range orders require rotating trade keys; disable privacy mode to use them.",
-                                        "Range order (min-max fiat amount)"
-                                    }
-                                }
-                                if *crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() {
-                                    p { class: "text-xs text-muted-foreground/70 mt-1",
-                                        "Range orders require rotating trade keys; disable privacy mode to use them."
-                                    }
-                                }
-
-                                // Fiat amount (or range inputs)
-                                if *is_range.read() {
-                                    div { class: "grid grid-cols-2 gap-3",
-                                        div {
-                                            label { class: "text-xs text-muted-foreground", "Min Fiat" }
-                                            input {
-                                                class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm",
-                                                r#type: "number",
-                                                placeholder: "50",
-                                                value: "{range_min}",
-                                                oninput: move |e| range_min.set(e.value()),
-                                            }
-                                        }
-                                        div {
-                                            label { class: "text-xs text-muted-foreground", "Max Fiat" }
-                                            input {
-                                                class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm",
-                                                r#type: "number",
-                                                placeholder: "500",
-                                                value: "{range_max}",
-                                                oninput: move |e| range_max.set(e.value()),
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    div {
-                                        label { class: "text-xs text-muted-foreground", "Fiat Amount" }
-                                        input {
-                                            class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm",
-                                            r#type: "number",
-                                            placeholder: "100",
-                                            value: "{fiat_amount}",
-                                            oninput: move |e| fiat_amount.set(e.value()),
-                                        }
-                                    }
-                                }
-
-                                // Sats amount
-                                div {
-                                    label { class: "text-xs text-muted-foreground",
-                                        if sats_locked {
-                                            "Sats Amount (locked — premium is set)"
-                                        } else {
-                                            "Sats Amount (0 = market rate)"
-                                        }
-                                    }
-                                    input {
-                                        class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm disabled:opacity-50",
-                                        r#type: "number",
-                                        placeholder: "0 = market rate",
-                                        value: "{sats_amount}",
-                                        disabled: sats_locked,
-                                        oninput: move |e| sats_amount.set(e.value()),
-                                    }
-                                }
-
-                                // Premium
-                                div {
-                                    label { class: "text-xs text-muted-foreground",
-                                        if prem_locked {
-                                            "Premium % (locked — sats amount is set)"
-                                        } else {
-                                            "Premium %"
-                                        }
-                                    }
-                                    input {
-                                        class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm disabled:opacity-50",
-                                        r#type: "number",
-                                        placeholder: "0",
-                                        value: "{premium}",
-                                        disabled: prem_locked,
-                                        oninput: move |e| premium.set(e.value()),
-                                    }
-                                }
-
-                                // Payment method
-                                div {
-                                    label { class: "text-xs text-muted-foreground", "Payment Method(s)" }
-                                    input {
-                                        class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm",
-                                        r#type: "text",
-                                        placeholder: "SEPA, Bank transfer",
-                                        value: "{payment_method}",
-                                        oninput: move |e| payment_method.set(e.value()),
-                                    }
-                                }
-
-                                // Buyer invoice (buy only)
-                                if is_buy {
-                                    div {
-                                        label { class: "text-xs text-muted-foreground", "Payout Invoice (optional)" }
-                                        input {
-                                            class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm font-mono",
-                                            r#type: "text",
-                                            placeholder: "lnbc...",
-                                            value: "{buyer_invoice}",
-                                            oninput: move |e| buyer_invoice.set(e.value()),
-                                        }
-                                    }
-                                }
-
-                                // Expiration
-                                div {
-                                    label { class: "text-xs text-muted-foreground", "Expiration" }
-                                    div { class: "flex gap-2 mt-1",
-                                        {
-                                            let opts = [
-                                                (ExpirationPreset::OneDay, "1 day", 1),
-                                                (ExpirationPreset::ThreeDays, "3 days", 3),
-                                                (ExpirationPreset::SevenDays, "7 days", 7),
-                                            ];
-                                            opts.into_iter().map(|(preset, label, _val)| {
-                                                let active = *expiration.read() == preset;
-                                                let cls = if active {
-                                                    "flex-1 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground".to_string()
+                                    // Fiat currency with daemon-accepted quick chips, XSL preset & autocomplete
+                                    div { class: "relative space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                            label { class: "text-xs font-medium text-muted-foreground", "Currency" }
+                                            button {
+                                                r#type: "button",
+                                                class: if is_xsl_order {
+                                                    "px-2.5 py-0.5 text-xs font-semibold rounded-full bg-teal-600 text-white"
                                                 } else {
-                                                    "flex-1 py-2 text-sm font-medium rounded-lg border border-border text-muted-foreground hover:text-foreground transition".to_string()
-                                                };
-                                                rsx! {
-                                                    button {
-                                                        key: "{label}",
-                                                        class: "{cls}",
-                                                        onclick: move |_| expiration.set(preset),
-                                                        "{label}"
+                                                    "px-2.5 py-0.5 text-xs font-semibold rounded-full border border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 transition"
+                                                },
+                                                onclick: move |_| {
+                                                    fiat_code.set("XSL".to_string());
+                                                    is_range.set(false);
+                                                    premium.set("0".to_string());
+                                                    if payment_method.peek().trim().is_empty() {
+                                                        payment_method.set("Scruple L1 (On-Chain)".to_string());
+                                                    }
+                                                    show_suggestions.set(false);
+                                                },
+                                                "℈ Trade XSL / BTC"
+                                            }
+                                        }
+                                        if !accepted_currencies.is_empty() {
+                                            div { class: "flex flex-wrap gap-1.5",
+                                                for curr in accepted_currencies.iter().take(10) {
+                                                    {
+                                                        let c = curr.clone();
+                                                        let active = fc_upper.eq_ignore_ascii_case(&c);
+                                                        rsx! {
+                                                            button {
+                                                                key: "{c}",
+                                                                r#type: "button",
+                                                                class: if active {
+                                                                    "px-2.5 py-0.5 text-xs font-mono font-medium rounded bg-primary text-primary-foreground"
+                                                                } else {
+                                                                    "px-2.5 py-0.5 text-xs font-mono rounded bg-muted hover:bg-accent text-foreground transition"
+                                                                },
+                                                                onclick: move |_| {
+                                                                    fiat_code.set(c.clone());
+                                                                    show_suggestions.set(false);
+                                                                },
+                                                                "{curr}"
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                            })
+                                            }
+                                        }
+                                        input {
+                                            class: "w-full p-2.5 border border-border rounded-xl bg-background text-sm font-mono uppercase focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                            r#type: "text",
+                                            placeholder: "USD",
+                                            value: "{fiat_code}",
+                                            maxlength: "3",
+                                            oninput: move |e| {
+                                                fiat_code.set(e.value().to_uppercase());
+                                                show_suggestions.set(true);
+                                            },
+                                            onfocus: move |_| show_suggestions.set(true),
+                                        }
+                                        if let Some(ref warn) = currency_warning {
+                                            div { class: "p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2 flex-wrap",
+                                                span { "{warn}" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "underline font-semibold shrink-0 cursor-pointer",
+                                                    onclick: move |_| show_discover_modal.set(true),
+                                                    "Switch Daemon"
+                                                }
+                                            }
+                                        }
+                                        if *show_suggestions.read() && !suggestions.is_empty() {
+                                            PopoverBackdrop {
+                                                on_close: move |_| show_suggestions.set(false),
+                                            }
+                                            div { class: "absolute z-30 w-full mt-1 bg-card border border-border rounded-xl shadow-lg max-h-44 overflow-y-auto",
+                                                for sug in &suggestions {
+                                                    {
+                                                        let s_click = sug.clone();
+                                                        rsx! {
+                                                            button {
+                                                                key: "{sug}",
+                                                                r#type: "button",
+                                                                class: "w-full text-left px-3 py-2 text-sm hover:bg-accent focus:bg-accent font-mono cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    fiat_code.set(s_click.clone());
+                                                                    show_suggestions.set(false);
+                                                                },
+                                                                "{sug}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                }
 
-                                // Error display
-                                if let Some(err) = error.read().as_ref() {
-                                    div { class: "p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-600 dark:text-red-400",
-                                        "{err}"
+                                    // Range toggle
+                                    div { class: "flex items-center gap-2",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked: *is_range.read(),
+                                            disabled: *crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() || xsl_requires_fixed_sats,
+                                            onchange: move |e| {
+                                                if !*crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() && !xsl_requires_fixed_sats {
+                                                    let checked = e.checked();
+                                                    is_range.set(checked);
+                                                    if checked {
+                                                        sats_amount.set("0".to_string());
+                                                        buyer_invoice.set(String::new());
+                                                    }
+                                                }
+                                            },
+                                            class: "rounded border-border disabled:opacity-50",
+                                            title: "Range orders require rotating trade keys and market pricing.",
+                                        }
+                                        label {
+                                            class: if *crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() || xsl_requires_fixed_sats {
+                                                "text-sm text-muted-foreground/60"
+                                            } else {
+                                                "text-sm"
+                                            },
+                                            "Range order (min-max fiat amount)"
+                                        }
+                                    }
+                                    if xsl_requires_fixed_sats {
+                                        p { class: "text-xs text-teal-700 dark:text-teal-300 -mt-2",
+                                            "℈ XSL uses fixed-sats pricing (premium = 0, whole-unit XSL >= 1; 1 XSL = 100,000,000 grains) so it works on any unmodified Mostro daemon."
+                                        }
+                                    } else if *crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() {
+                                        p { class: "text-xs text-muted-foreground/70 -mt-2",
+                                            "Range orders require rotating trade keys; disable privacy mode to use them."
+                                        }
+                                    }
+
+                                    // Fiat amount (or range inputs)
+                                    if *is_range.read() {
+                                        div { class: "grid grid-cols-2 gap-3",
+                                            div {
+                                                label { class: "text-xs text-muted-foreground", "Min Fiat ({fc_upper})" }
+                                                input {
+                                                    class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm tabular-nums",
+                                                    r#type: "number",
+                                                    placeholder: "50",
+                                                    value: "{range_min}",
+                                                    oninput: move |e| range_min.set(e.value()),
+                                                }
+                                            }
+                                            div {
+                                                label { class: "text-xs text-muted-foreground", "Max Fiat ({fc_upper})" }
+                                                input {
+                                                    class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm tabular-nums",
+                                                    r#type: "number",
+                                                    placeholder: "500",
+                                                    value: "{range_max}",
+                                                    oninput: move |e| range_max.set(e.value()),
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        div {
+                                            label { class: "text-xs text-muted-foreground", "Fiat Amount ({fc_upper})" }
+                                            input {
+                                                class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm tabular-nums",
+                                                r#type: "number",
+                                                placeholder: "100",
+                                                value: "{fiat_amount}",
+                                                oninput: move |e| fiat_amount.set(e.value()),
+                                            }
+                                        }
+                                    }
+
+                                    // Two-way XSL / BTC rate calculator (Total sats <-> sats/XSL)
+                                    if is_xsl_order {
+                                        {
+                                            let xsl_qty: u64 = fiat_amount.read().trim().parse::<u64>().unwrap_or(0);
+                                            let total_sats_u64: u64 = sats_val.max(0) as u64;
+                                            let implied_xsl_btc = nostrblue_mostro::scruple::xsl_per_btc(total_sats_u64, xsl_qty);
+                                            let implied_usd_xsl = btc_price::get_btc_price("USD").and_then(|btc_usd| {
+                                                nostrblue_mostro::scruple::usd_per_xsl(total_sats_u64, xsl_qty, btc_usd)
+                                            });
+                                            rsx! {
+                                                div { class: "p-3 rounded-lg border border-teal-500/35 bg-teal-500/5 space-y-2 text-xs",
+                                                    div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                                        span { class: "font-semibold text-teal-700 dark:text-teal-300",
+                                                            "℈ XSL / BTC Rate Calculator"
+                                                        }
+                                                        if let Some(usd) = implied_usd_xsl {
+                                                            span { class: "text-muted-foreground tabular-nums",
+                                                                "Implied: ~${usd:.4} / XSL"
+                                                            }
+                                                        }
+                                                    }
+                                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                                        div {
+                                                            label { class: "text-[11px] text-muted-foreground", "Rate (sats per 1 XSL)" }
+                                                            input {
+                                                                class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm tabular-nums",
+                                                                r#type: "number",
+                                                                placeholder: "e.g. 50000",
+                                                                value: "{xsl_rate_input}",
+                                                                oninput: move |e| {
+                                                                    let raw = e.value();
+                                                                    xsl_rate_input.set(raw.clone());
+                                                                    if let (Ok(rate), Ok(qty)) = (
+                                                                        raw.trim().parse::<f64>(),
+                                                                        fiat_amount.read().trim().parse::<u64>(),
+                                                                    ) && let Some(total) = nostrblue_mostro::scruple::total_sats_from_rate(qty, rate)
+                                                                    {
+                                                                        sats_amount.set(total.to_string());
+                                                                    }
+                                                                },
+                                                            }
+                                                        }
+                                                        div { class: "flex flex-col justify-end pb-1 text-[11px] text-muted-foreground tabular-nums space-y-0.5",
+                                                            if let Some(xpb) = implied_xsl_btc {
+                                                                span { "Implied: {xpb:.2} XSL / BTC" }
+                                                            }
+                                                            if xsl_qty > 0 {
+                                                                span { "Exact: {xsl_qty.saturating_mul(nostrblue_mostro::scruple::GRAINS_PER_XSL)} grains" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Pricing row: Sats + Premium
+                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                                        div {
+                                            label { class: "text-xs text-muted-foreground",
+                                                if *is_range.read() {
+                                                    "Sats (locked — range orders use market rate)"
+                                                } else if prem_val != 0 {
+                                                    "Sats (locked — premium set)"
+                                                } else {
+                                                    "Fixed Sats (0 = market rate)"
+                                                }
+                                            }
+                                            input {
+                                                class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm tabular-nums disabled:opacity-50",
+                                                r#type: "number",
+                                                placeholder: if xsl_requires_fixed_sats { "Total sats (required)" } else { "0 = market rate" },
+                                                value: "{sats_amount}",
+                                                disabled: sats_locked,
+                                                oninput: move |e| {
+                                                    let raw = e.value();
+                                                    sats_amount.set(raw.clone());
+                                                    if is_xsl_order
+                                                        && let (Ok(total), Ok(qty)) = (
+                                                            raw.trim().parse::<u64>(),
+                                                            fiat_amount.read().trim().parse::<u64>(),
+                                                        )
+                                                        && let Some(rate) = nostrblue_mostro::scruple::sats_per_xsl(total, qty)
+                                                    {
+                                                        xsl_rate_input.set(format!("{}", rate.round() as u64));
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        div {
+                                            label { class: "text-xs text-muted-foreground",
+                                                if prem_locked {
+                                                    "Premium % (locked — fixed sats)"
+                                                } else {
+                                                    "Premium % (over market)"
+                                                }
+                                            }
+                                            input {
+                                                class: "w-full mt-1 p-2 border border-border rounded-lg bg-background text-sm tabular-nums disabled:opacity-50",
+                                                r#type: "number",
+                                                placeholder: "0",
+                                                value: "{premium}",
+                                                disabled: prem_locked,
+                                                oninput: move |e| premium.set(e.value()),
+                                            }
+                                        }
+                                    }
+
+                                    // Currency-aware payment method chips + free-form input
+                                    div { class: "space-y-2",
+                                        label { class: "text-xs font-medium text-muted-foreground", "Payment Method(s)" }
+                                        div { class: "flex flex-wrap gap-1.5",
+                                            for method in suggested_methods.iter() {
+                                                {
+                                                    let m = method.to_string();
+                                                    let selected = current_pm_text
+                                                        .split(',')
+                                                        .any(|part| part.trim().eq_ignore_ascii_case(&m));
+                                                    rsx! {
+                                                        button {
+                                                            key: "{m}",
+                                                            r#type: "button",
+                                                            class: if selected {
+                                                                "px-2.5 py-1 text-xs font-medium rounded-md bg-primary text-primary-foreground"
+                                                            } else {
+                                                                "px-2.5 py-1 text-xs rounded-md bg-muted hover:bg-accent text-foreground transition"
+                                                            },
+                                                            onclick: move |_| {
+                                                                let next = toggle_payment_method_csv(
+                                                                    &payment_method.read(),
+                                                                    &m,
+                                                                );
+                                                                payment_method.set(next);
+                                                            },
+                                                            "{method}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        input {
+                                            class: "w-full p-2 border border-border rounded-lg bg-background text-sm",
+                                            r#type: "text",
+                                            placeholder: "Select chips above or type custom method(s)",
+                                            value: "{payment_method}",
+                                            oninput: move |e| payment_method.set(e.value()),
+                                        }
+                                    }
+
+                                    // Cashu Escrow Mint selector (Cashu-mode daemons only)
+                                    if is_cashu_daemon {
+                                        div { class: "p-3.5 rounded-xl border border-purple-500/30 bg-purple-500/5 space-y-2",
+                                            label { class: "inline-flex items-center gap-1.5 text-xs font-semibold text-purple-700 dark:text-purple-300",
+                                                ShieldIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                                "Cashu 2-of-3 Escrow Mint"
+                                            }
+                                            if !daemon_cashu_mints.is_empty() {
+                                                div { class: "flex flex-wrap gap-1.5",
+                                                    for mint in daemon_cashu_mints.iter() {
+                                                        {
+                                                            let m = mint.clone();
+                                                            let active = cashu_mint_url.read().trim().eq_ignore_ascii_case(&m);
+                                                            rsx! {
+                                                                button {
+                                                                    key: "{m}",
+                                                                    r#type: "button",
+                                                                    class: if active {
+                                                                        "px-2.5 py-1 text-xs font-mono rounded-md bg-purple-600 text-white"
+                                                                    } else {
+                                                                        "px-2.5 py-1 text-xs font-mono rounded-md bg-muted hover:bg-accent text-foreground transition"
+                                                                    },
+                                                                    onclick: move |_| cashu_mint_url.set(m.clone()),
+                                                                    "{mint}"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                input {
+                                                    class: "w-full p-2 border border-border rounded-lg bg-background text-xs font-mono",
+                                                    r#type: "url",
+                                                    placeholder: "https://mint.minibits.cash/Bitcoin",
+                                                    value: "{cashu_mint_url}",
+                                                    oninput: move |e| cashu_mint_url.set(e.value()),
+                                                }
+                                                p { class: "text-[11px] text-muted-foreground",
+                                                    "This daemon allows any NUT-07/11/12 Cashu mint with an active sat keyset."
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Buyer invoice (Lightning buy only, non-range)
+                                    if is_buy && !is_cashu_daemon && !*is_range.read() {
+                                        ReceiveInvoicePicker {
+                                            value: buyer_invoice,
+                                            expected_sats: est_sats_pair.map(|(a, _)| a),
+                                            is_fixed_sats: sats_val > 0,
+                                            label: "Payout Invoice or Lightning Address (optional)".to_string(),
+                                            helper_text: Some(
+                                                if sats_val > 0 {
+                                                    "Optional: supply a Lightning Address or fixed-amount invoice now, or add one after a seller takes your order.".to_string()
+                                                } else {
+                                                    "For market-priced orders, use a Lightning Address here or wait until take-time to generate an exact BOLT-11 invoice.".to_string()
+                                                }
+                                            ),
+                                            disabled: *submitting.read(),
+                                        }
+                                    }
+
+                                    // Expiration (capped to daemon expiration_hours when advertised)
+                                    div {
+                                        div { class: "flex items-center justify-between",
+                                            label { class: "text-xs text-muted-foreground", "Expiration" }
+                                            if let Some(max_h) = max_exp_hours {
+                                                span { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                    "Daemon max: {max_h}h"
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex gap-2 mt-1",
+                                            {
+                                                let opts = [
+                                                    (ExpirationPreset::OneDay, "1 day"),
+                                                    (ExpirationPreset::ThreeDays, "3 days"),
+                                                    (ExpirationPreset::SevenDays, "7 days"),
+                                                ];
+                                                opts.into_iter().map(|(preset, label)| {
+                                                    let active = *expiration.read() == preset;
+                                                    let exceeds = max_exp_hours.is_some_and(|h| preset.hours() > h);
+                                                    let cls = if active {
+                                                        "flex-1 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground disabled:opacity-40".to_string()
+                                                    } else {
+                                                        "flex-1 py-2 text-sm font-medium rounded-lg border border-border text-muted-foreground hover:text-foreground transition disabled:opacity-40".to_string()
+                                                    };
+                                                    rsx! {
+                                                        button {
+                                                            key: "{label}",
+                                                            r#type: "button",
+                                                            class: "{cls}",
+                                                            disabled: exceeds,
+                                                            onclick: move |_| expiration.set(preset),
+                                                            "{label}"
+                                                        }
+                                                    }
+                                                })
+                                            }
+                                        }
+                                    }
+
+                                    if let Some(err) = error.read().as_ref() {
+                                        div { class: "p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-600 dark:text-red-400",
+                                            "{err}"
+                                        }
+                                    }
+
+                                    button {
+                                        class: "w-full px-4 py-3 bg-primary text-primary-foreground rounded-xl text-sm font-semibold hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
+                                        disabled: *submitting.read()
+                                            || in_maintenance
+                                            || crate::stores::mostro::is_restore_in_progress(),
+                                        onclick: on_submit,
+                                        if *submitting.read() {
+                                            span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin mr-2" }
+                                            "Creating..."
+                                        } else if in_maintenance {
+                                            "Daemon in Maintenance"
+                                        } else if crate::stores::mostro::is_restore_in_progress() {
+                                            "Restore in progress…"
+                                        } else {
+                                            "Publish Order"
+                                        }
+                                    }
                                     }
                                 }
 
-                                // Submit
-                                // E5: disabled while a session restore is in flight —
-                                // taking/creating during a restore can race the
-                                // trade-index counter (see take.rs::take_order).
-                                button {
-                                    class: "w-full px-4 py-3 bg-primary text-primary-foreground rounded-lg text-sm font-medium disabled:opacity-50",
-                                    disabled: *submitting.read()
-                                        || crate::stores::mostro::is_restore_in_progress(),
-                                    onclick: on_submit,
-                                    if *submitting.read() {
-                                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin mr-2" }
-                                        "Creating..."
-                                    } else if crate::stores::mostro::is_restore_in_progress() {
-                                        "Restore in progress…"
-                                    } else {
-                                        "Create Order"
+                                // Right: Live Quote, Fee & Bond Calculator
+                                div { class: "lg:col-span-4 lg:sticky lg:top-20",
+                                    ComposerCard {
+                                        title: Some("Live Order Preview".to_string()),
+                                        description: Some(format!("Daemon: {active_daemon_name}")),
+                                    div { class: "space-y-2 text-xs tabular-nums",
+                                        div { class: "flex justify-between",
+                                            span { class: "text-muted-foreground", "Maker Side" }
+                                            span { class: "font-semibold",
+                                                if is_buy { "Buy BTC" } else { "Sell BTC" }
+                                            }
+                                        }
+                                        div { class: "flex justify-between",
+                                            span { class: "text-muted-foreground", "Taker sees" }
+                                            span { class: "font-medium text-foreground",
+                                                if is_buy { "Sell BTC to you" } else { "Buy BTC from you" }
+                                            }
+                                        }
+                                        if let Some(spot) = spot_btc_price {
+                                            div { class: "flex justify-between",
+                                                span { class: "text-muted-foreground", "Spot BTC/{fc_upper}" }
+                                                span { class: "font-medium",
+                                                    "{spot.round() as u64} {fc_upper}"
+                                                }
+                                            }
+                                        }
+                                        if let Some(eff) = eff_btc_price {
+                                            if prem_val != 0 {
+                                                div { class: "flex justify-between",
+                                                    span { class: "text-muted-foreground", "Effective ({prem_val:+}%)" }
+                                                    span { class: "font-medium",
+                                                        "{eff.round() as u64} {fc_upper}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex justify-between pt-2 border-t border-border/60",
+                                            span { class: "text-muted-foreground", "Estimated Sats" }
+                                            span { class: "font-semibold text-foreground",
+                                                match est_sats_pair {
+                                                    Some((min_s, Some(max_s))) => format!(
+                                                        "{} – {}",
+                                                        crate::utils::format::format_sats_with_separator(min_s),
+                                                        crate::utils::format::format_sats_with_separator(max_s),
+                                                    ),
+                                                    Some((s, None)) => format!(
+                                                        "{} sats",
+                                                        crate::utils::format::format_sats_with_separator(s),
+                                                    ),
+                                                    None => "Enter fiat amount".to_string(),
+                                                }
+                                            }
+                                        }
+                                        if let Some(fee_sats) = est_split_fee_sats {
+                                            div { class: "flex justify-between",
+                                                span { class: "text-muted-foreground", "Your half of fee" }
+                                                span { "~{crate::utils::format::format_sats_with_separator(fee_sats)} sats" }
+                                            }
+                                        }
+                                        if let Some(bond_sats) = est_bond_sats {
+                                            div { class: "flex justify-between",
+                                                span { class: "text-muted-foreground", "Est. anti-abuse bond" }
+                                                span { class: "text-amber-600 dark:text-amber-400 font-medium",
+                                                    "~{crate::utils::format::format_sats_with_separator(bond_sats)} sats"
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref cfg) = node_cfg {
+                                            if let (Some(min_s), Some(max_s)) = (cfg.min_order_amount, cfg.max_order_amount) {
+                                                div { class: "flex justify-between pt-2 border-t border-border/60 text-muted-foreground",
+                                                    span { "Daemon limits" }
+                                                    span {
+                                                        "{crate::utils::format::format_sats_with_separator(min_s)} – {crate::utils::format::format_sats_with_separator(max_s)} sats"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref warn) = sats_limit_warning {
+                                        div { class: "p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300",
+                                            "{warn}"
+                                        }
+                                    }
                                     }
                                 }
                             }

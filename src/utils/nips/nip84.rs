@@ -320,7 +320,11 @@ impl HighlightSource {
     }
 }
 
-/// Parse a Kind 9802 event into a Highlight struct
+/// Parse a Kind 9802 event into a Highlight struct, verifying its Schnorr signature.
+///
+/// For events already verified at relay/SDK ingress (such as inside UI cards),
+/// prefer [`parse_highlight_trusted`] to avoid re-running cryptographic verification
+/// on every component render.
 pub fn parse_highlight(event: &NostrEvent) -> Option<Highlight> {
     if event.kind.as_u16() != KIND_HIGHLIGHT {
         return None;
@@ -329,6 +333,18 @@ pub fn parse_highlight(event: &NostrEvent) -> Option<Highlight> {
         log::warn!("Invalid highlight event signature: {}", event.id);
         return None;
     }
+    parse_highlight_inner(event)
+}
+
+/// Parse a Kind 9802 event whose signature was already verified by `nostr-sdk` at ingress.
+pub fn parse_highlight_trusted(event: &NostrEvent) -> Option<Highlight> {
+    if event.kind.as_u16() != KIND_HIGHLIGHT {
+        return None;
+    }
+    parse_highlight_inner(event)
+}
+
+fn parse_highlight_inner(event: &NostrEvent) -> Option<Highlight> {
     let content = event.content.clone();
     let context = tag_value(event, "context");
     let comment = tag_value(event, "comment");
@@ -365,6 +381,62 @@ pub fn parse_highlight(event: &NostrEvent) -> Option<Highlight> {
         pubkey: event.pubkey.to_hex(),
         created_at: event.created_at.as_secs(),
     })
+}
+
+/// Classify a highlight into its discovery source bucket for `/highlights` filter pills.
+pub fn source_bucket(h: &Highlight) -> nostrblue_protocol::nip84_display::HighlightSourceBucket {
+    use nostrblue_protocol::nip84_display::{HighlightSourceBucket, Nip73ExternalWork};
+    if is_bible_highlight(h) || is_quran_highlight(h) {
+        return HighlightSourceBucket::Scripture;
+    }
+    match &h.source {
+        HighlightSource::Article { coordinate, .. } => {
+            let kind = coordinate
+                .split(':')
+                .next()
+                .and_then(|k| k.parse::<u16>().ok());
+            match kind {
+                Some(30818 | 30040 | 30041) => HighlightSourceBucket::WikiAndBooks,
+                _ => HighlightSourceBucket::Articles,
+            }
+        }
+        HighlightSource::Event { .. } => HighlightSourceBucket::Notes,
+        HighlightSource::Url(_) => HighlightSourceBucket::Web,
+        HighlightSource::Unknown => {
+            for ext in &h.external_ids {
+                match Nip73ExternalWork::parse(ext) {
+                    Some(Nip73ExternalWork::Book { .. } | Nip73ExternalWork::Paper { .. }) => {
+                        return HighlightSourceBucket::WikiAndBooks;
+                    }
+                    Some(Nip73ExternalWork::Url { .. }) => {
+                        return HighlightSourceBucket::Web;
+                    }
+                    _ => {}
+                }
+            }
+            HighlightSourceBucket::Notes
+        }
+    }
+}
+
+/// Stable canonical source key for grouping multiple highlights from the same source.
+pub fn canonical_source_key(h: &Highlight) -> Option<String> {
+    if let Some(ref sref) = h.scripture_ref {
+        return Some(format!("scripture:{}", sref.chapter_external_id()));
+    }
+    match &h.source {
+        HighlightSource::Article { coordinate, .. } => Some(format!("a:{coordinate}")),
+        HighlightSource::Event { event_id, .. } => Some(format!("e:{event_id}")),
+        HighlightSource::Url(url) => {
+            let clean = nostrblue_protocol::nip84_display::clean_tracking_params(url);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!("url:{clean}"))
+            }
+        }
+        HighlightSource::Unknown => h.external_id.as_ref().map(|i| format!("i:{i}")),
+    }
 }
 
 fn collect_tag_values(event: &NostrEvent, name: &str) -> Vec<String> {
@@ -752,6 +824,123 @@ pub fn has_hashtag(event: &NostrEvent, hashtag: &str) -> bool {
     })
 }
 
+/// Fetch NIP-84 highlights referencing an addressable article (`a` tag) and optional event ID (`e` tag).
+pub async fn fetch_highlights_for_article(
+    coordinate: &str,
+    event_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Highlight>, String> {
+    let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
+    nostr_client::ensure_relays_ready(&client).await;
+    let mut filters = Vec::new();
+    if let Ok(a_tag) = SingleLetterTag::from_char('a') {
+        filters.push(
+            Filter::new()
+                .kind(highlight_kind())
+                .custom_tag(a_tag, coordinate)
+                .limit(limit),
+        );
+    }
+    if let Some(eid_hex) = event_id
+        && let Ok(eid) = EventId::from_hex(eid_hex)
+    {
+        filters.push(Filter::new().kind(highlight_kind()).event(eid).limit(limit));
+    }
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let events = nostr_client::fetch_with_client(
+        &client,
+        nostr_client::FetchTarget::Auto(filters),
+        nostr_client::FetchProfile::Ui,
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch article highlights: {}", e))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut highlights: Vec<Highlight> = events
+        .iter()
+        .filter(|e| seen.insert(e.id))
+        .filter_map(parse_highlight)
+        .collect();
+    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Ok(highlights)
+}
+
+/// Build spec-compliant NIP-84 tags for a highlight on a NIP-23 article,
+/// including `a` coordinate, `p` author attribution (`"author"` role),
+/// optional `context`, `comment`, NIP-32 ribbon color, hashtags, and `alt`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_article_highlight_tags(
+    coordinate: &str,
+    author_pubkey: &str,
+    context: Option<&str>,
+    comment: Option<&str>,
+    color: Option<HighlightColor>,
+    hashtags: Vec<String>,
+    relay_hint: Option<String>,
+) -> Result<Vec<Tag>, String> {
+    let mut tags = build_rich_highlight_tags(&RichHighlightParams {
+        content: "",
+        source: HighlightSource::Article {
+            coordinate: coordinate.to_string(),
+            relay_hint,
+        },
+        context,
+        comment,
+        hashtags,
+        external_ids: Vec::new(),
+        external_kind: None,
+        color,
+        alt: Some("Highlight from long-form article"),
+    })?;
+    if !author_pubkey.trim().is_empty() {
+        tags.push(
+            Tag::parse(["p", author_pubkey.trim(), "", "author"]).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(tags)
+}
+
+/// Create and publish a public NIP-84 highlight (`Kind 9802`) referencing a NIP-23 article.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_article_highlight(
+    content: &str,
+    coordinate: &str,
+    author_pubkey: &str,
+    context: Option<&str>,
+    comment: Option<&str>,
+    color: Option<HighlightColor>,
+    hashtags: Vec<String>,
+    relay_hint: Option<String>,
+) -> Result<NostrEvent, String> {
+    let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
+    if !nostr_client::has_signer() {
+        return Err("No signer attached - please sign in".to_string());
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("Highlight text cannot be empty".to_string());
+    }
+    nostr_client::ensure_relays_ready(&client).await;
+    let tags = build_article_highlight_tags(
+        coordinate,
+        author_pubkey,
+        context,
+        comment,
+        color,
+        hashtags,
+        relay_hint,
+    )?;
+    let builder = EventBuilder::new(highlight_kind(), trimmed).tags(tags);
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other("highlight".to_string()),
+    )
+    .await
+    .map_err(|e| format!("Failed to sign highlight: {}", e))?;
+    Ok(event)
+}
+
 /// Fetch highlights by a specific user
 pub async fn fetch_user_highlights(pubkey: &PublicKey) -> Result<Vec<Highlight>, String> {
     let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
@@ -863,7 +1052,10 @@ pub async fn fetch_scripture_highlights_feed(
     }
 
     let events = if authors.is_some() {
-        let relays = client.relays().all().await;
+        let relays = client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+            .await;
         let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
             .iter()
             .filter(|(_, r)| r.status() == nostr_sdk::relay::RelayStatus::Connected)
@@ -924,8 +1116,9 @@ pub async fn fetch_highlights_by_authors(
     limit: usize,
     until: Option<u64>,
 ) -> Result<Vec<Highlight>, String> {
-    let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
-    nostr_client::ensure_relays_ready(&client).await;
+    if authors.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut filter = Filter::new()
         .authors(authors)
         .kind(highlight_kind())
@@ -933,40 +1126,126 @@ pub async fn fetch_highlights_by_authors(
     if let Some(ts) = until {
         filter = filter.until(Timestamp::from_secs(ts));
     }
-    let relays = client.relays().all().await;
-    let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
-        .iter()
-        .filter(|(_, r)| r.status() == nostr_sdk::relay::RelayStatus::Connected)
-        .filter_map(|(url, _)| nostr::types::url::RelayUrl::parse(url.as_str()).ok())
-        .collect();
-    let events = if connected_urls.is_empty() {
-        log::warn!("No connected relays for highlights, falling back to gossip");
-        nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Auto(vec![filter.clone()]),
-            nostr_client::FetchProfile::Std,
-        )
+    let events = nostr_client::fetch_events_db_merge(filter, std::time::Duration::from_secs(10))
         .await
-    } else {
-        log::info!(
-            "Fast fetching highlights from {} connected relays",
-            connected_urls.len()
-        );
-        let targets: Vec<_> = connected_urls
-            .into_iter()
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Targeted(targets),
-            nostr_client::FetchProfile::Std,
-        )
-        .await
-    }
-    .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
+        .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
     let mut highlights: Vec<Highlight> = events.iter().filter_map(parse_highlight).collect();
     highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
+}
+
+/// Fetch paginated highlights authored by a single user (`Mine` scope).
+pub async fn fetch_my_highlights(
+    pubkey: PublicKey,
+    limit: usize,
+    until: Option<u64>,
+) -> Result<Vec<Highlight>, String> {
+    fetch_highlights_by_authors(vec![pubkey], limit, until).await
+}
+
+/// Fetch sibling community highlights sharing the same source across all NIP-84 source types
+/// (`#a` articles/wikis/publications, `#e` events, cleaned `#r` URLs, or `#i` NIP-73 external IDs).
+pub async fn fetch_highlights_for_source(
+    source: &HighlightSource,
+    external_ids: &[String],
+    limit: usize,
+) -> Result<Vec<Highlight>, String> {
+    let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
+    nostr_client::ensure_relays_ready(&client).await;
+    let mut filters = Vec::new();
+    match source {
+        HighlightSource::Article { coordinate, .. } => {
+            if let Ok(a_tag) = SingleLetterTag::from_char('a') {
+                filters.push(
+                    Filter::new()
+                        .kind(highlight_kind())
+                        .custom_tag(a_tag, coordinate.clone())
+                        .limit(limit),
+                );
+            }
+        }
+        HighlightSource::Event { event_id, .. } => {
+            if let Ok(eid) = EventId::from_hex(event_id) {
+                filters.push(Filter::new().kind(highlight_kind()).event(eid).limit(limit));
+            }
+        }
+        HighlightSource::Url(url) => {
+            let mut urls = vec![url.clone()];
+            let cleaned = nostrblue_protocol::nip84_display::clean_tracking_params(url);
+            if !cleaned.is_empty() && !urls.contains(&cleaned) {
+                urls.push(cleaned);
+            }
+            filters.push(
+                Filter::new()
+                    .kind(highlight_kind())
+                    .references(urls)
+                    .limit(limit),
+            );
+        }
+        HighlightSource::Unknown => {}
+    }
+    if !external_ids.is_empty()
+        && let Ok(i_tag) = SingleLetterTag::from_char('i')
+    {
+        filters.push(
+            Filter::new()
+                .kind(highlight_kind())
+                .custom_tags(i_tag, external_ids.iter().cloned())
+                .limit(limit),
+        );
+    }
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let events = nostr_client::fetch_with_client(
+        &client,
+        nostr_client::FetchTarget::Auto(filters),
+        nostr_client::FetchProfile::Ui,
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch source highlights: {}", e))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut highlights: Vec<Highlight> = events
+        .iter()
+        .filter(|e| seen.insert(e.id))
+        .filter_map(parse_highlight_trusted)
+        .collect();
+    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Ok(highlights)
+}
+
+/// Create and publish a standalone NIP-84 highlight from `/highlights/new`, supporting
+/// optional attributed author pubkeys (`p` role `"author"`) and extra publish-option tags.
+pub async fn create_standalone_highlight(
+    params: RichHighlightParams<'_>,
+    attributed_authors: &[String],
+    extra_tags: Vec<Tag>,
+) -> Result<NostrEvent, String> {
+    let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
+    if !nostr_client::has_signer() {
+        return Err("No signer attached - please sign in".to_string());
+    }
+    let trimmed = params.content.trim();
+    if trimmed.is_empty() {
+        return Err("Highlight passage cannot be empty".to_string());
+    }
+    nostr_client::ensure_relays_ready(&client).await;
+    let mut tags = build_rich_highlight_tags(&params)?;
+    for pk in attributed_authors {
+        let clean = pk.trim();
+        if !clean.is_empty() {
+            tags.push(Tag::parse(["p", clean, "", "author"]).map_err(|e| e.to_string())?);
+        }
+    }
+    tags.extend(extra_tags);
+    let builder = EventBuilder::new(highlight_kind(), trimmed).tags(tags);
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other("highlight".to_string()),
+    )
+    .await
+    .map_err(|e| format!("Failed to sign highlight: {}", e))?;
+    Ok(event)
 }
 
 /// Fetch global highlights (discovery feed)
@@ -1387,5 +1666,37 @@ mod tests {
                 edition: Some("en.asad".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn article_highlight_tags_include_coordinate_author_role_and_color() {
+        let keys = Keys::generate();
+        let author_pk = keys.public_key().to_hex();
+        let coord = format!("30023:{author_pk}:sovereign-writing");
+        let tags = build_article_highlight_tags(
+            &coord,
+            &author_pk,
+            Some("Full surrounding paragraph context."),
+            Some("Great point"),
+            Some(HighlightColor::Sky),
+            vec!["nostr".into()],
+            None,
+        )
+        .unwrap();
+        let ev = EventBuilder::new(highlight_kind(), "sovereign writing")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_highlight(&ev).unwrap();
+        assert_eq!(
+            parsed.source,
+            HighlightSource::Article {
+                coordinate: coord,
+                relay_hint: None,
+            }
+        );
+        assert_eq!(parsed.authors, vec![author_pk]);
+        assert_eq!(parsed.color, Some(HighlightColor::Sky));
+        assert_eq!(parsed.comment.as_deref(), Some("Great point"));
     }
 }

@@ -7,6 +7,8 @@ use crate::components::code::{CodeIssueRow, CodePageHeader, RepoTabNav};
 use crate::hooks::use_code_item_list;
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_repo_issues;
+use crate::stores::auth_store;
+use crate::utils::nip34::decode_naddr;
 use dioxus::prelude::*;
 
 /// Repository issues page component
@@ -15,8 +17,11 @@ pub fn CodeRepoIssues(naddr: String) -> Element {
     let list = use_code_item_list(&naddr, |naddr| async move { fetch_repo_issues(&naddr).await });
     let loading = *list.loading.read();
     let count = list.items.read().len();
+    let is_owner = auth_store::get_pubkey()
+        .zip(decode_naddr(&naddr).ok())
+        .is_some_and(|(pk, coord)| pk.eq_ignore_ascii_case(&coord.public_key.to_hex()));
     rsx! {
-        div { class: "min-h-screen",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
             CodePageHeader {
                 back_to: Route::AddressViewer { address: naddr.clone() },
                 back_label: "Back to repository".to_string(),
@@ -32,8 +37,9 @@ pub fn CodeRepoIssues(naddr: String) -> Element {
                 naddr: naddr.clone(),
                 active_tab: "issues".to_string(),
                 issue_count: Some(count as u32),
+                is_owner,
             }
-            div { class: "p-4" },
+            div { class: "max-w-5xl mx-auto p-3 sm:p-4",
                 CodeItemListView {
                     kind: ItemKind::Issues,
                     filters: list.filters,
@@ -46,6 +52,7 @@ pub fn CodeRepoIssues(naddr: String) -> Element {
                         CodeIssueRow { key: "{issue.event_id}", issue: issue.clone() }
                     }
                 }
+            }
         }
     }
 }

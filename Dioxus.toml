@@ -17,17 +17,17 @@ icon = ["public/icons/icon-512.png", "public/icons/icon-192.png"]
 min_sdk = 26
 target_sdk = 36
 compile_sdk = 36
+# Default base (FOSS, zero-GMS) Gradle dependencies.
+# `scripts/android-build-common.sh` overlays flavor-specific dependencies from
+# `android/flavors/{mobile,playstore}/gradle-deps.txt`, flavor manifests, and
+# `identifier` (`com.nostr.blue.foss` vs `com.nostr.blue`) during builds.
 gradle_dependencies = [
-    "androidx.media3:media3-exoplayer:1.9.0",
-    "androidx.media3:media3-exoplayer-hls:1.9.0",
-    "androidx.media3:media3-datasource-okhttp:1.9.0",
-    "androidx.media3:media3-session:1.9.0",
-    "com.google.android.gms:play-services-auth:21.0.0",
-    "androidx.credentials:credentials:1.3.0",
-    "androidx.credentials:credentials-play-services-auth:1.3.0",
-    "com.google.android.libraries.identity.googleid:googleid:1.1.0",
+    "androidx.media3:media3-exoplayer:1.11.1",
+    "androidx.media3:media3-exoplayer-hls:1.11.1",
+    "androidx.media3:media3-datasource-okhttp:1.11.1",
+    "androidx.media3:media3-session:1.11.1",
     "com.squareup.okhttp3:okhttp:4.12.0",
-    "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0",
+    "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0",
     "androidx.health.connect:connect-client:1.1.0",
 ]
 lib_name = "dioxusmain"

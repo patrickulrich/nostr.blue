@@ -93,12 +93,25 @@ test('/welcome enforces unified terms, generates 12-word Funds Key, and complete
   await page.getByRole('button', { name: 'Select Pack', exact: true }).click();
   await page.getByTestId('welcome-follows-continue-btn').click();
 
-  // Step 5: Feature Hubs -> Finish
+  // Step 5: Feature Hubs + Inline Blossom Media Storage -> Controls Fold-Out Tour
   await expect(
     page.getByRole('heading', { name: /customize your feature hubs/i }),
+  ).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('welcome-blossom-setup')).toBeVisible({ timeout: 10_000 });
+  await page.getByTestId('welcome-hubs-continue-btn').click();
+
+  // Step 6: Interactive + Fold-Out Tour -> Finish
+  await expect(
+    page.getByRole('heading', { name: /one \+ button to create anything/i }),
   ).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('welcome-finish-btn').click();
 
   await expect(page.locator('#main')).toBeVisible({ timeout: 20_000 });
+
+  // Verify the background onboarding publisher actually emitted a kind 10063 Blossom server list
+  await expect
+    .poll(async () => (await relay.events(10063)).length, { timeout: 15_000 })
+    .toBeGreaterThan(0);
+
   expect(fatalErrors).toEqual([]);
 });

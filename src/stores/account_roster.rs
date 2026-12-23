@@ -3,8 +3,136 @@
 
 use crate::platform::{secure_storage, storage, timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 
 const ROSTER_STORAGE_KEY: &str = "nostr_blue_account_roster_v1";
+
+/// Cached lightweight identity preview `(display_name, picture, nip05)` for
+/// roster accounts, enabling frame-0 identity rendering without hitting
+/// `localStorage` JSON deserialization on every render and giving `profiles.rs`
+/// an O(1) skip check for non-roster pubkeys.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RosterProfilePreview {
+    pub display_name: Option<String>,
+    pub picture: Option<String>,
+    pub nip05: Option<String>,
+}
+
+#[derive(Default)]
+struct RosterPreviewIndex {
+    initialized: bool,
+    by_pubkey: HashMap<String, RosterProfilePreview>,
+}
+
+static ROSTER_PREVIEW_INDEX: LazyLock<RwLock<RosterPreviewIndex>> =
+    LazyLock::new(|| RwLock::new(RosterPreviewIndex::default()));
+
+fn populate_index_from_accounts(index: &mut RosterPreviewIndex, accounts: &[RosterAccount]) {
+    index.by_pubkey.clear();
+    for acct in accounts {
+        index.by_pubkey.insert(
+            acct.pubkey_hex.to_ascii_lowercase(),
+            RosterProfilePreview {
+                display_name: acct.display_name.clone(),
+                picture: acct.picture.clone(),
+                nip05: acct.nip05.clone(),
+            },
+        );
+    }
+    index.initialized = true;
+}
+
+fn ensure_index_initialized() {
+    if ROSTER_PREVIEW_INDEX
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .initialized
+    {
+        return;
+    }
+    let accounts = storage::get::<Vec<RosterAccount>>(ROSTER_STORAGE_KEY).unwrap_or_default();
+    let mut guard = ROSTER_PREVIEW_INDEX
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if !guard.initialized {
+        populate_index_from_accounts(&mut guard, &accounts);
+    }
+}
+
+/// Instant O(1) cached identity preview for a roster account (used on frame 0
+/// before `PROFILE_REGISTRY` finishes loading from DB/relays).
+pub fn cached_account_preview(pubkey_hex: &str) -> Option<RosterProfilePreview> {
+    ensure_index_initialized();
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    ROSTER_PREVIEW_INDEX
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_pubkey
+        .get(&pk)
+        .cloned()
+}
+
+/// Sync freshly loaded Kind-0 profile metadata back into `account_roster` so
+/// cold boots and Settings → Saved Accounts always display fresh identity data.
+///
+/// O(1) fast-path no-op for pubkeys not present in the saved account roster.
+pub fn sync_profile_metadata(
+    pubkey_hex: &str,
+    display_name: Option<String>,
+    picture: Option<String>,
+    nip05: Option<String>,
+) {
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    if pk.len() != 64 {
+        return;
+    }
+    ensure_index_initialized();
+    let changed_in_index = {
+        let guard = ROSTER_PREVIEW_INDEX
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = guard.by_pubkey.get(&pk) else {
+            return;
+        };
+        let next_name = display_name.clone().or_else(|| existing.display_name.clone());
+        let next_pic = picture.clone().or_else(|| existing.picture.clone());
+        let next_nip05 = nip05.clone().or_else(|| existing.nip05.clone());
+        existing.display_name != next_name
+            || existing.picture != next_pic
+            || existing.nip05 != next_nip05
+    };
+    if !changed_in_index {
+        return;
+    }
+    let mut roster = load_roster();
+    let mut updated = false;
+    for acct in &mut roster {
+        if acct.pubkey_hex.eq_ignore_ascii_case(&pk) {
+            if let Some(ref name) = display_name
+                && acct.display_name.as_deref() != Some(name.as_str())
+            {
+                acct.display_name = Some(name.clone());
+                updated = true;
+            }
+            if let Some(ref pic) = picture
+                && acct.picture.as_deref() != Some(pic.as_str())
+            {
+                acct.picture = Some(pic.clone());
+                updated = true;
+            }
+            if let Some(ref nip) = nip05
+                && acct.nip05.as_deref() != Some(nip.as_str())
+            {
+                acct.nip05 = Some(nip.clone());
+                updated = true;
+            }
+        }
+    }
+    if updated {
+        save_roster(&roster);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RosterLoginMethod {
@@ -36,6 +164,10 @@ pub struct RosterAccount {
     pub pubkey_hex: String,
     pub method: RosterLoginMethod,
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub picture: Option<String>,
+    #[serde(default)]
+    pub nip05: Option<String>,
     pub bunker_uri: Option<String>,
     pub signer_package: Option<String>,
     pub last_used_at: u64,
@@ -54,11 +186,23 @@ pub fn upsert_account_in(accounts: &mut Vec<RosterAccount>, incoming: RosterAcco
             if incoming.display_name.is_some() {
                 existing.display_name = incoming.display_name;
             }
+            if incoming.picture.is_some() {
+                existing.picture = incoming.picture;
+            }
+            if incoming.nip05.is_some() {
+                existing.nip05 = incoming.nip05;
+            }
             return;
         }
         existing.method = incoming.method;
         if incoming.display_name.is_some() {
             existing.display_name = incoming.display_name;
+        }
+        if incoming.picture.is_some() {
+            existing.picture = incoming.picture;
+        }
+        if incoming.nip05.is_some() {
+            existing.nip05 = incoming.nip05;
         }
         if incoming.bunker_uri.is_some() {
             existing.bunker_uri = incoming.bunker_uri;
@@ -76,11 +220,21 @@ pub fn upsert_account_in(accounts: &mut Vec<RosterAccount>, incoming: RosterAcco
 pub fn load_roster() -> Vec<RosterAccount> {
     let mut accounts = storage::get::<Vec<RosterAccount>>(ROSTER_STORAGE_KEY).unwrap_or_default();
     accounts.sort_by_key(|a| std::cmp::Reverse(a.last_used_at));
+    {
+        let mut guard = ROSTER_PREVIEW_INDEX
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        populate_index_from_accounts(&mut guard, &accounts);
+    }
     accounts
 }
 
 fn save_roster(accounts: &[RosterAccount]) {
     let _ = storage::set(ROSTER_STORAGE_KEY, accounts);
+    let mut guard = ROSTER_PREVIEW_INDEX
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    populate_index_from_accounts(&mut guard, accounts);
 }
 
 /// Per-account `secure_storage` key for encrypted NIP-49 `ncryptsec`.
@@ -100,6 +254,8 @@ pub fn record_active_account(
     pubkey_hex: &str,
     method: RosterLoginMethod,
     display_name: Option<String>,
+    picture: Option<String>,
+    nip05: Option<String>,
     bunker_uri: Option<String>,
     signer_package: Option<String>,
 ) {
@@ -128,6 +284,8 @@ pub fn record_active_account(
             pubkey_hex: pk,
             method,
             display_name,
+            picture,
+            nip05,
             bunker_uri,
             signer_package,
             last_used_at: timestamp::now_secs(),
@@ -180,6 +338,8 @@ mod tests {
                 pubkey_hex: pk.clone(),
                 method: RosterLoginMethod::PrivateKey,
                 display_name: Some("Alice".to_string()),
+                picture: Some("https://example.com/a.png".to_string()),
+                nip05: Some("alice@example.com".to_string()),
                 bunker_uri: None,
                 signer_package: None,
                 last_used_at: 100,
@@ -191,6 +351,8 @@ mod tests {
                 pubkey_hex: pk.clone(),
                 method: RosterLoginMethod::ReadOnly,
                 display_name: None,
+                picture: None,
+                nip05: None,
                 bunker_uri: None,
                 signer_package: None,
                 last_used_at: 200,
@@ -199,6 +361,8 @@ mod tests {
         assert_eq!(roster.len(), 1);
         assert_eq!(roster[0].method, RosterLoginMethod::PrivateKey);
         assert_eq!(roster[0].display_name.as_deref(), Some("Alice"));
+        assert_eq!(roster[0].picture.as_deref(), Some("https://example.com/a.png"));
+        assert_eq!(roster[0].nip05.as_deref(), Some("alice@example.com"));
         assert_eq!(roster[0].last_used_at, 200);
     }
 
@@ -211,6 +375,8 @@ mod tests {
                 pubkey_hex: "1".repeat(64),
                 method: RosterLoginMethod::ReadOnly,
                 display_name: None,
+                picture: None,
+                nip05: None,
                 bunker_uri: None,
                 signer_package: None,
                 last_used_at: 10,
@@ -222,6 +388,8 @@ mod tests {
                 pubkey_hex: "2".repeat(64),
                 method: RosterLoginMethod::RemoteSigner,
                 display_name: None,
+                picture: None,
+                nip05: None,
                 bunker_uri: Some("bunker://...".to_string()),
                 signer_package: None,
                 last_used_at: 50,
@@ -229,5 +397,22 @@ mod tests {
         );
         assert_eq!(roster[0].pubkey_hex, "2".repeat(64));
         assert_eq!(roster[1].pubkey_hex, "1".repeat(64));
+    }
+
+    #[test]
+    fn legacy_roster_json_without_picture_or_nip05_deserializes() {
+        let legacy_json = r#"[{
+            "pubkey_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "method": "PrivateKey",
+            "display_name": "Legacy",
+            "bunker_uri": null,
+            "signer_package": null,
+            "last_used_at": 1700000000
+        }]"#;
+        let parsed: Vec<RosterAccount> = serde_json::from_str(legacy_json).expect("legacy JSON");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].display_name.as_deref(), Some("Legacy"));
+        assert_eq!(parsed[0].picture, None);
+        assert_eq!(parsed[0].nip05, None);
     }
 }

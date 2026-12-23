@@ -1,5 +1,5 @@
 use crate::hooks::use_stale_guard::StaleGuard;
-use crate::stores::feed_cache;
+use crate::feeds::cache as feed_cache;
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::EventId;
@@ -72,6 +72,18 @@ pub(super) fn merge_onto_feed(live: Vec<FeedItem>, chunk: Vec<FeedItem>) -> Vec<
     feed_cache::merge_feed_items(live, chunk)
 }
 
+/// Engagement-ordered variant of [`merge_onto_feed`].
+pub(super) fn merge_onto_feed_engagement(
+    live: Vec<FeedItem>,
+    chunk: Vec<FeedItem>,
+) -> Vec<FeedItem> {
+    feed_cache::merge_feed_items_ordered(
+        live,
+        chunk,
+        crate::feeds::definition::FeedSortOrder::Engagement,
+    )
+}
+
 /// A chunk of accepted banner posts inserted, and the list capped: the
 /// oldest tail is dropped only here (the user is at the top by definition
 /// of accepting the pill), never during pagination.
@@ -80,6 +92,31 @@ pub(super) fn accept_into_feed(live: Vec<FeedItem>, chunk: Vec<FeedItem>) -> Vec
     list.insert_batch(chunk);
     list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
     list.into_items()
+}
+
+/// Engagement-ordered variant of [`accept_into_feed`].
+pub(super) fn accept_into_feed_engagement(
+    live: Vec<FeedItem>,
+    chunk: Vec<FeedItem>,
+) -> Vec<FeedItem> {
+    let mut list = crate::feeds::list::FeedList::from_sorted_items(live);
+    list.insert_batch_with_sort(chunk, crate::feeds::definition::FeedSortOrder::Engagement);
+    list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
+    list.into_items()
+}
+
+pub(super) fn merge_join_for(sort_order: crate::feeds::definition::FeedSortOrder) -> Join {
+    match sort_order {
+        crate::feeds::definition::FeedSortOrder::Chronological => merge_onto_feed,
+        crate::feeds::definition::FeedSortOrder::Engagement => merge_onto_feed_engagement,
+    }
+}
+
+pub(super) fn accept_join_for(sort_order: crate::feeds::definition::FeedSortOrder) -> Join {
+    match sort_order {
+        crate::feeds::definition::FeedSortOrder::Chronological => accept_into_feed,
+        crate::feeds::definition::FeedSortOrder::Engagement => accept_into_feed_engagement,
+    }
 }
 
 /// Land the rest of a batch across task turns, `chunk_size` at a time and
@@ -166,7 +203,7 @@ pub(super) fn paint_items_progressively(
 
 /// Measure the render turn triggered by the signal write that just ran.
 fn probe_render_turn(cards: usize) {
-    let started = instant::Instant::now();
+    let started = universal_time::Instant::now();
     spawn(async move {
         crate::platform::timer::sleep_ms(0).await;
         let lag = started.elapsed();

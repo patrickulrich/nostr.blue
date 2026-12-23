@@ -1,17 +1,30 @@
 //! Shop Orders — the buyer's order history.
+use crate::components::icons::{MailIcon, ShoppingCartIcon, WalletIcon};
 use crate::components::shop::ReviewForm;
-use crate::components::{OrderCard, OrderDetailsModal, OrdersPage};
-use crate::components::icons::ShoppingCartIcon;
+use crate::components::{
+    CopyButton, LightningInvoicePanel, OrderCard, OrderDetailsModal, OrderSide, OrdersPage,
+    WalletRailPicker, order_date, use_shop_orders,
+};
+use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
-use crate::components::{CopyButton, OrderSide, order_date, use_shop_orders};
+use crate::services::payments::coordinator::{
+    self, CoordinatorPayOutcome, PaymentTarget,
+};
+use crate::stores::shop_store;
 use crate::utils::nip99::{extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder};
 use dioxus::prelude::*;
+use nostrblue_protocol::wallet_keys::rail_ids;
 
 /// Buyer orders page
 #[component]
 pub fn ShopOrders() -> Element {
+    let navigator = use_navigator();
     let shop_orders = use_shop_orders(OrderSide::Buyer);
     let mut selected_order = use_signal(|| None::<ShopOrder>);
+    let mut selected_pay_rail = use_signal(|| None::<String>);
+    let mut paying_order = use_signal(|| false);
+    let mut pay_order_error = use_signal(|| None::<String>);
+    let mut show_manual_invoice = use_signal(|| None::<String>);
     // Signing out clears the list (`use_shop_orders`), and the open details
     // with it.
     let signed_in = crate::stores::auth_store::is_authenticated();
@@ -22,6 +35,8 @@ pub fn ShopOrders() -> Element {
     }));
 
     rsx! {
+        div { class: "min-h-screen bg-background pb-24",
+            ShopHeader { active_tab: ShopHubTab::Orders }
         OrdersPage {
             title: "My Orders".to_string(),
             header_extra: rsx! {
@@ -94,9 +109,149 @@ pub fn ShopOrders() -> Element {
         }
         if let Some(order) = selected_order.read().clone() {
             {
-                let on_close = move |_| selected_order.set(None);
+                let on_close = move |_| {
+                    selected_order.set(None);
+                    pay_order_error.set(None);
+                    show_manual_invoice.set(None);
+                };
+                let merchant_pk_for_dm = order.merchant_pubkey.clone();
+                let is_unpaid = order.paid_at.is_none()
+                    && matches!(order.status, OrderStatus::Pending);
+                let payment_req_str = order.payment_request.clone();
                 rsx! {
                     OrderDetailsModal { order: order.clone(), on_close,
+                        // Inline Order Chat with Merchant
+                        div { class: "flex items-center justify-between gap-2 pb-2",
+                            if let Some(ref mode) = order.fulfillment_mode {
+                                span { class: "text-xs font-medium px-2.5 py-1 rounded-full bg-muted text-foreground capitalize",
+                                    "Fulfillment: {mode}"
+                                }
+                            } else {
+                                span {}
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-border hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| {
+                                    selected_order.set(None);
+                                    crate::stores::dms::open_conversation_with(merchant_pk_for_dm.clone());
+                                    navigator.push(Route::DMs {});
+                                },
+                                MailIcon { class: "w-3.5 h-3.5" }
+                                "Chat with Seller"
+                            }
+                        }
+
+                        // Inline Pay-Later / Merchant Payment Request Settlement
+                        if is_unpaid {
+                            {
+                                let bolt11 = payment_req_str
+                                    .as_deref()
+                                    .filter(|s| {
+                                        let l = s.to_ascii_lowercase();
+                                        l.starts_with("lnbc") || l.starts_with("lntb")
+                                    })
+                                    .map(str::to_string);
+                                let target = PaymentTarget {
+                                    amount_sats: order.amount_sats,
+                                    bolt11: bolt11.clone(),
+                                    recipient_pubkey: Some(order.merchant_pubkey.clone()),
+                                    allow_pay_later: false,
+                                    ..Default::default()
+                                };
+                                let options = coordinator::evaluate_available_rails(&target);
+                                let active_rail = selected_pay_rail
+                                    .read()
+                                    .clone()
+                                    .or_else(|| coordinator::default_selected_rail(&options));
+                                let order_id_for_pay = order.order_id.clone();
+                                rsx! {
+                                    div { class: "border-t border-border pt-4 space-y-3",
+                                        div { class: "flex items-center gap-2 text-sm font-semibold text-foreground",
+                                            WalletIcon { class: "w-4 h-4 text-primary" }
+                                            span {
+                                                if bolt11.is_some() {
+                                                    "Seller Requested Payment"
+                                                } else {
+                                                    "Awaiting Seller Invoice"
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref err) = *pay_order_error.read() {
+                                            p { class: "text-xs text-destructive bg-destructive/10 p-2.5 rounded-lg", "{err}" }
+                                        }
+                                        if let Some(ref inv) = *show_manual_invoice.read() {
+                                            LightningInvoicePanel {
+                                                invoice: inv.clone(),
+                                                expected_sats: Some(order.amount_sats),
+                                                on_paid: move |_| {
+                                                    let oid = order_id_for_pay.clone();
+                                                    spawn(async move {
+                                                        let _ = shop_store::record_buyer_order_payment(
+                                                            &oid,
+                                                            "lightning",
+                                                            "manual_payment",
+                                                        ).await;
+                                                        show_manual_invoice.set(None);
+                                                        selected_order.set(None);
+                                                    });
+                                                },
+                                            }
+                                        } else if let Some(ref inv) = bolt11 {
+                                            WalletRailPicker {
+                                                options: options.clone(),
+                                                selected_rail: active_rail.clone(),
+                                                on_select: move |r| selected_pay_rail.set(Some(r)),
+                                                compact: true,
+                                            }
+                                            {
+                                                let rail_to_run = active_rail.clone();
+                                                let inv_for_btn = inv.clone();
+                                                let target_for_btn = target.clone();
+                                                let oid_for_btn = order.order_id.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *paying_order.read() || rail_to_run.is_none(),
+                                                        class: "w-full py-2.5 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let Some(rail) = rail_to_run.clone() else { return; };
+                                                            if rail == rail_ids::EXTERNAL_QR {
+                                                                show_manual_invoice.set(Some(inv_for_btn.clone()));
+                                                                return;
+                                                            }
+                                                            paying_order.set(true);
+                                                            pay_order_error.set(None);
+                                                            let t = target_for_btn.clone();
+                                                            let oid = oid_for_btn.clone();
+                                                            spawn(async move {
+                                                                match coordinator::pay_via_rail(&rail, &t, None).await {
+                                                                    CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
+                                                                        let _ = shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await;
+                                                                        selected_order.set(None);
+                                                                    }
+                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. }
+                                                                    | CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                                        pay_order_error.set(Some(reason));
+                                                                    }
+                                                                }
+                                                                paying_order.set(false);
+                                                            });
+                                                        },
+                                                        if *paying_order.read() { "Paying..." } else { "Pay Order Now" }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Your Pay-Later order was sent to the seller. Once they send a Lightning or Cashu payment request, you can pay directly here."
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if order.shipping_status.is_some() || order.tracking_number.is_some() || order.carrier.is_some() {
                             div { class: "border-t border-border pt-4",
                                 h3 { class: "font-medium mb-3", "Shipping" }
@@ -219,6 +374,7 @@ pub fn ShopOrders() -> Element {
                     }
                 }
             }
+        }
         }
     }
 }

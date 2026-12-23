@@ -1,11 +1,10 @@
 //! Mostro daemon discovery via kind 38385 info events.
 //!
-//! Searches connected relays for kind 38385 events tagged with
-//! `#y=mostro` + `#z=info` to discover all active Mostro daemons
-//! on the network. Also counts pending orders (kind 38383) per daemon
-//! to show activity levels.
+//! Queries connected P2P specialty relays + configured read relays for kind
+//! 38385 events tagged `#y=mostro` + `#z=info` and counts **active Pending**
+//! kind-38383 orders per daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nostr::prelude::*;
 use nostr_sdk::prelude::{Kind as NostrKind, SingleLetterTag};
@@ -17,9 +16,105 @@ use super::node_config::{MostroNodeConfig, MostroNodeInfo, MOSTRO_NODE_INFO};
 pub struct DiscoveredDaemon {
     pub pubkey: String,
     pub info: MostroNodeInfo,
+    /// True if `info` came from a real verified kind-38385 event (not a fallback default).
+    pub has_info_event: bool,
     pub order_count: usize,
     pub is_trusted: bool,
     pub community_label: Option<&'static str>,
+}
+
+/// Validate a list of user/deep-link supplied relay URLs: only `wss://` (or
+/// `ws://localhost` / `ws://127.0.0.1` for local dev) are permitted.
+pub fn validate_daemon_relays(relays: &[String]) -> Result<Vec<String>, String> {
+    if relays.is_empty() {
+        return Err("At least one relay URL is required".to_string());
+    }
+    let mut cleaned = Vec::new();
+    for raw in relays {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = nostr::types::url::Url::parse(trimmed)
+            .map_err(|_| format!("Invalid relay URL: {trimmed}"))?;
+        let scheme = parsed.scheme();
+        let host = parsed.host_str().unwrap_or_default();
+        let allowed = scheme == "wss"
+            || (scheme == "ws" && matches!(host, "localhost" | "127.0.0.1" | "::1"));
+        if !allowed {
+            return Err(format!(
+                "Relay URL must use wss:// (got {trimmed})"
+            ));
+        }
+        let normalized = parsed.to_string();
+        if !cleaned.iter().any(|existing| existing == &normalized) {
+            cleaned.push(normalized);
+        }
+    }
+    if cleaned.is_empty() {
+        return Err("At least one valid wss:// relay URL is required".to_string());
+    }
+    Ok(cleaned)
+}
+
+async fn fetch_targeted_or_auto(
+    filter: Filter,
+    include_indexers: bool,
+) -> Result<Vec<Event>, String> {
+    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    super::client::ensure_node_relays_connected().await;
+
+    let mut urls = super::client::daemon_relay_urls();
+    // Always include the canonical Mostro default relays so discovery works
+    // even when the user's current daemon uses a private/single relay.
+    for default_url in crate::relay::p2p_urls::MOSTRO_DEFAULT_RELAYS {
+        if let Ok(parsed) = nostr::types::RelayUrl::parse(default_url)
+            && !urls.contains(&parsed)
+        {
+            urls.push(parsed);
+        }
+    }
+    if include_indexers {
+        for idx in crate::stores::relay::nip65::get_indexer_relay_urls() {
+            if let Ok(parsed) = nostr::types::RelayUrl::parse(&idx)
+                && !urls.contains(&parsed)
+            {
+                urls.push(parsed);
+            }
+        }
+    }
+
+    let mut merged: HashMap<EventId, Event> = HashMap::new();
+    if !urls.is_empty() {
+        let targets: Vec<_> = urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+            &client,
+            crate::stores::nostr_client::FetchTarget::Targeted(targets),
+            crate::stores::nostr_client::FetchProfile::Slow,
+        )
+        .await
+        {
+            for ev in events {
+                merged.insert(ev.id, ev);
+            }
+        }
+    }
+    if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+        &client,
+        crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
+        crate::stores::nostr_client::FetchProfile::Std,
+    )
+    .await
+    {
+        for ev in events {
+            merged.insert(ev.id, ev);
+        }
+    }
+
+    Ok(merged.into_values().collect())
 }
 
 pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
@@ -30,17 +125,18 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
         .kind(NostrKind::Custom(38385))
         .custom_tag(SingleLetterTag::from_char('y').unwrap(), "mostro")
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "info")
-        .limit(50);
+        .limit(80);
 
     let order_filter = Filter::new()
         .kind(Kind::PeerToPeerOrder)
         .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
+        .custom_tag(SingleLetterTag::from_char('s').unwrap(), "pending")
         .since(Timestamp::from(lookback))
         .limit(500);
 
     let (info_result, order_result) = futures::join!(
-        crate::stores::nostr_client::fetch_events_aggregated(info_filter, std::time::Duration::from_secs(10)),
-        crate::stores::nostr_client::fetch_events_aggregated(order_filter, std::time::Duration::from_secs(10)),
+        fetch_targeted_or_auto(info_filter, false),
+        fetch_targeted_or_auto(order_filter, false),
     );
 
     let info_events = info_result?;
@@ -52,15 +148,35 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
         order_events.len()
     );
 
+    // Deduplicate replaceable kind-38383 events by (pubkey, d-tag) keeping the
+    // newest revision, then count ONLY active, non-expired `Pending` orders.
+    let mut latest_orders: HashMap<(String, String), Event> = HashMap::new();
+    for event in order_events {
+        let Some(d_tag) = event.tags.iter().find_map(|t| {
+            let s = t.as_slice();
+            if s.first().map(|v| v.as_str()) == Some("d") {
+                s.get(1).cloned()
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+        let key = (event.pubkey.to_hex(), d_tag);
+        let replace = latest_orders
+            .get(&key)
+            .is_none_or(|prev| event.created_at > prev.created_at);
+        if replace {
+            latest_orders.insert(key, event);
+        }
+    }
+
     let mut order_counts: HashMap<String, usize> = HashMap::new();
-    for event in &order_events {
-        let author = event.pubkey.to_hex();
-        let has_d = event.tags.iter().any(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some("d")
-        });
-        if has_d {
-            *order_counts.entry(author).or_insert(0) += 1;
+    for event in latest_orders.values() {
+        if let Ok(parsed) = crate::utils::nip69::parse_p2p_order(event)
+            && parsed.is_active()
+        {
+            *order_counts.entry(parsed.pubkey).or_insert(0) += 1;
         }
     }
 
@@ -69,21 +185,19 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
         let pk = event.pubkey.to_hex();
         let existing = by_pubkey.get(&pk).map(|(ts, _)| *ts).unwrap_or(0);
         if event.created_at.as_secs() as i64 > existing
-            && let Some(info) = MostroNodeInfo::from_event(event) {
-                by_pubkey.insert(pk, (event.created_at.as_secs() as i64, info));
-            }
+            && let Some(info) = MostroNodeInfo::from_event(event)
+        {
+            by_pubkey.insert(pk, (event.created_at.as_secs() as i64, info));
+        }
     }
 
+    // Ensure every trusted community node appears in the list even if its
+    // kind-38385 event wasn't cached on the current relay set yet.
+    let seen_pks: HashSet<String> = by_pubkey.keys().cloned().collect();
     let mut daemons: Vec<DiscoveredDaemon> = by_pubkey
         .into_iter()
         .map(|(pk, (_, info))| {
             let community = find_by_pubkey(&pk);
-            // C4: enqueue each discovered daemon's pubkey for kind-0
-            // metadata fetch so the discovery modal can render the
-            // daemon's name + picture instead of just a hex pubkey.
-            // Mirrors Mobile's `MostroNodesNotifier.fetchAllNodeMetadata`.
-            // Safe to call from non-component context — it just pushes
-            // onto a queue that the app shell drains.
             crate::stores::profiles::queue_profile_request(pk.clone());
             DiscoveredDaemon {
                 pubkey: pk.clone(),
@@ -91,61 +205,148 @@ pub async fn discover_daemons() -> Result<Vec<DiscoveredDaemon>, String> {
                 is_trusted: community.is_some(),
                 community_label: community.map(|c| c.region),
                 info,
+                has_info_event: true,
             }
         })
         .collect();
 
-    daemons.sort_by(|a, b| {
-        match (a.is_trusted, b.is_trusted) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => b.order_count.cmp(&a.order_count),
+    for community in super::communities::COMMUNITIES {
+        if !seen_pks.contains(community.pubkey) {
+            crate::stores::profiles::queue_profile_request(community.pubkey.to_string());
+            daemons.push(DiscoveredDaemon {
+                pubkey: community.pubkey.to_string(),
+                order_count: order_counts.get(community.pubkey).copied().unwrap_or(0),
+                is_trusted: true,
+                community_label: Some(community.region),
+                info: MostroNodeInfo::default(),
+                has_info_event: false,
+            });
         }
+    }
+
+    daemons.sort_by(|a, b| match (a.is_trusted, b.is_trusted) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => b.order_count.cmp(&a.order_count),
     });
 
     log::info!("Discovered {} unique Mostro daemons", daemons.len());
+    // Best-effort parallel kind-38389 health telemetry hydration for discovered daemons.
+    let health_pks: Vec<PublicKey> = daemons
+        .iter()
+        .filter_map(|d| PublicKey::from_hex(&d.pubkey).ok())
+        .collect();
+    if !health_pks.is_empty() {
+        let mut health_relays = crate::stores::relay::specialty::resolve_p2p_relay_urls();
+        if let Some(cfg) = super::node_config::try_get() {
+            for r in cfg.relays {
+                if !health_relays.iter().any(|existing| existing == &r) {
+                    health_relays.push(r);
+                }
+            }
+        }
+        super::health_store::fetch_health_for_daemons(&health_pks, &health_relays).await;
+    }
     Ok(daemons)
 }
 
-pub async fn switch_to_daemon(daemon: &DiscoveredDaemon) -> Result<(), String> {
-    let pk = daemon.pubkey.clone();
+/// Unified canonical daemon switcher used by Discovery, Settings, and Deep Links.
+///
+/// - Validates daemon pubkey and `wss://` relays.
+/// - When switching to a *different* daemon: enforces the active-trade &
+///   unclaimed-bond guard (unless `force == true`), clears daemon-scoped caches
+///   (`MOSTRO_NODE_INFO`, `DISPUTES`, `RATINGS`, `OWN_REPUTATION`, `MOSTRO_RATES`,
+///   `RESTORE_STATE`), persists the new config, connects relays, fetches a fresh
+///   kind-38385 info event if `info` is `None`, and restarts background monitors.
+/// - When saving config for the *same* daemon: preserves all cached capabilities
+///   (`pow`, `pow_first_contact`, `serbero`, `escrow_mode`, etc.) and reconnects relays.
+pub async fn switch_active_daemon(
+    mut target: MostroNodeConfig,
+    info: Option<MostroNodeInfo>,
+    force: bool,
+) -> Result<(), String> {
+    target.relays = validate_daemon_relays(&target.relays)?;
+    let target_pk = super::helpers::parse_node_pubkey(&target.pubkey)?;
+    target.pubkey = target_pk.to_hex();
 
-    // Safety guard: block switching daemons when the user has active
-    // (non-terminal) trades on the current daemon. Switching overwrites
-    // the relay config, so the background monitor and trade-detail page
-    // would stop receiving GiftWraps for those trades. The user should
-    // complete or cancel their active trades first.
-    let active = super::trade_store::active_trades_for_daemon();
-    let current_pk = super::node_config::try_get()
-        .map(|c| c.pubkey)
-        .unwrap_or_default();
-    if !active.is_empty() && !current_pk.is_empty() && current_pk != pk {
-        return Err(format!(
-            "Cannot switch daemons: you have {} active trade(s) on the current \
-             daemon. Please complete or cancel them before switching.",
-            active.len()
-        ));
+    let prev_cfg = super::node_config::try_get();
+    let daemon_changed = prev_cfg
+        .as_ref()
+        .is_some_and(|prev| !prev.pubkey.is_empty() && prev.pubkey != target.pubkey);
+
+    if daemon_changed && !force {
+        let active_count = super::trade_store::active_trades_for_daemon().len();
+        let unclaimed_bonds = super::trade_store::all_trades_for_daemon()
+            .into_iter()
+            .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
+            .count();
+        if active_count > 0 || unclaimed_bonds > 0 {
+            return Err(format!(
+                "Cannot switch daemons: you have {active_count} active trade(s) and {unclaimed_bonds} unclaimed bond payout(s) on the current daemon. Complete or cancel them first."
+            ));
+        }
     }
 
+    if !daemon_changed
+        && info.is_none()
+        && let Some(ref prev) = prev_cfg
+    {
+        target.copy_capabilities_from(prev);
+    }
+    if let Some(ref fresh_info) = info {
+        target.apply_info(fresh_info);
+        target.info_updated_at = crate::platform::timestamp::now_secs();
+    }
+
+    super::save_node_config(target.clone()).await?;
+
+    if daemon_changed {
+        *MOSTRO_NODE_INFO.write() = info.clone();
+        super::dispute_store::clear_all();
+        super::solver_dms::clear_memory();
+        super::pending_retry::clear();
+        super::ratings::clear_ratings();
+        super::restore::reset();
+        super::restore::clear_own_reputation();
+        crate::services::payments::btc_price::clear_mostro_rates();
+    } else if let Some(ref fresh_info) = info {
+        *MOSTRO_NODE_INFO.write() = Some(fresh_info.clone());
+    }
+
+    super::client::ensure_node_relays_connected().await;
+    if info.is_none() {
+        let _ = super::client::fetch_and_apply_daemon_info(target_pk, &target.relays).await;
+    }
+    if daemon_changed {
+        super::client::restart_monitors_for_daemon_switch().await;
+    }
+
+    Ok(())
+}
+
+pub async fn switch_to_daemon_with_force(
+    daemon: &DiscoveredDaemon,
+    force: bool,
+) -> Result<(), String> {
+    if daemon.has_info_event && daemon.info.is_legacy_v1() {
+        return Err(
+            "Cannot switch to this daemon: it only advertises legacy protocol v1 (NIP-59), which is incompatible with protocol v2."
+                .to_string(),
+        );
+    }
+
+    let pk = daemon.pubkey.clone();
     let relays = fetch_daemon_relays(&pk).await?;
 
     let label = daemon
         .community_label
         .map(|s| s.to_string())
+        .or_else(|| daemon.info.instance_name.clone())
         .or_else(|| daemon.info.lnd_node_alias.clone());
 
-    let mut cfg = MostroNodeConfig::new(pk, relays, label)?;
-    // Phase 6.2 (M14): copy ALL fields from the discovered daemon's info
-    // event into the persisted config. Previously only `pow` and
-    // `bond_payout_claim_window_days` were copied; all other parsed fields
-    // were lost on restart.
-    cfg.apply_info(&daemon.info);
-
-    super::save_node_config(cfg).await?;
-
-    *MOSTRO_NODE_INFO.write() = Some(daemon.info.clone());
-
-    Ok(())
+    let cfg = MostroNodeConfig::new(pk, relays, label)?;
+    let verified_info = daemon.has_info_event.then(|| daemon.info.clone());
+    switch_active_daemon(cfg, verified_info, force).await
 }
 
 async fn fetch_daemon_relays(pubkey_hex: &str) -> Result<Vec<String>, String> {
@@ -158,14 +359,14 @@ async fn fetch_daemon_relays(pubkey_hex: &str) -> Result<Vec<String>, String> {
         .kind(NostrKind::Custom(10002))
         .limit(1);
 
-    let events = crate::stores::nostr_client::fetch_events_aggregated(
-        filter,
-        std::time::Duration::from_secs(5),
-    )
-    .await?;
+    let events = fetch_targeted_or_auto(filter, true).await.unwrap_or_default();
 
-    if let Some(event) = events.iter().max_by_key(|e| e.created_at) {
-        let relays: Vec<String> = event
+    if let Some(event) = events
+        .iter()
+        .filter(|e| e.pubkey == pk && e.verify().is_ok())
+        .max_by_key(|e| e.created_at)
+    {
+        let raw_relays: Vec<String> = event
             .tags
             .iter()
             .filter_map(|t| {
@@ -177,8 +378,8 @@ async fn fetch_daemon_relays(pubkey_hex: &str) -> Result<Vec<String>, String> {
                 }
             })
             .collect();
-        if !relays.is_empty() {
-            return Ok(relays);
+        if let Ok(valid_relays) = validate_daemon_relays(&raw_relays) {
+            return Ok(valid_relays);
         }
     }
 
@@ -189,4 +390,24 @@ async fn fetch_daemon_relays(pubkey_hex: &str) -> Result<Vec<String>, String> {
     Err(format!(
         "Could not determine relays for daemon {pubkey_hex}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_daemon_relays_accepts_wss_and_localhost_rejects_insecure() {
+        let ok = validate_daemon_relays(&[
+            "wss://relay.mostro.network".to_string(),
+            "wss://relay.mostro.network".to_string(),
+            "ws://localhost:7777".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(ok.len(), 2);
+
+        assert!(validate_daemon_relays(&[]).is_err());
+        assert!(validate_daemon_relays(&["http://relay.example.com".to_string()]).is_err());
+        assert!(validate_daemon_relays(&["ws://evil.example.com".to_string()]).is_err());
+    }
 }

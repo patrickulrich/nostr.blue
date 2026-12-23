@@ -1,34 +1,38 @@
 //! NKBIP-03 Citation Utilities
 //!
-//! Handles parsing and creation of citation events:
+//! Handles parsing and creation of regular citation events:
 //! - Kind 30: Internal Nostr reference
 //! - Kind 31: External web reference
 //! - Kind 32: Hardcopy reference
 //! - Kind 33: Prompt reference (AI citations)
 //!
-//! Also handles citation markup in AsciiDoc content:
-//! - citation::end::nevent... - Endnotes
-//! - citation::foot::nevent... - Footnotes
-//! - citation::inline::nevent... - Inline "(Author, Year)"
-//! - citation::quote::nevent... - Block quotes
-//! - citation::prompt-end::nevent... - AI citation endnote
-//! - citation::prompt-inline::nevent... - AI citation inline
+//! Also handles citation markup in document content (canonical bracketed and bare forms):
+//! - `[[citation::end::nevent...]]` / `citation::end::nevent...` - Endnotes
+//! - `[[citation::foot::nevent...]]` / `citation::foot::nevent...` - Footnotes
+//! - `[[citation::foot-end::nevent...]]` - Footnote linked to endnote
+//! - `[[citation::inline::nevent...]]` - Inline "(Author, Year)"
+//! - `[[citation::quote::nevent...]]` - Block quotes with attribution
+//! - `[[citation::prompt-end::nevent...]]` - AI citation endnote
+//! - `[[citation::prompt-inline::nevent...]]` - AI citation inline
 use crate::event::{first_tag, tag_value};
+use crate::format::html_escape;
 use nostr::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-/// Internal Nostr reference (kind 30)
+
+/// Internal Nostr reference (kind 30, regular event)
 pub const KIND_INTERNAL_REF: u16 = 30;
-/// External web reference (kind 31)
+/// External web reference (kind 31, regular event)
 pub const KIND_EXTERNAL_WEB: u16 = 31;
-/// Hardcopy reference (kind 32)
+/// Hardcopy reference (kind 32, regular event)
 pub const KIND_HARDCOPY: u16 = 32;
-/// Prompt/AI reference (kind 33)
+/// Prompt/AI reference (kind 33, regular event)
 pub const KIND_PROMPT: u16 = 33;
+
 /// Type of citation
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CitationType {
     /// Internal Nostr reference (kind 30)
     Internal,
@@ -39,6 +43,7 @@ pub enum CitationType {
     /// AI prompt reference (kind 33)
     Prompt,
 }
+
 impl CitationType {
     /// Get the event kind for this citation type
     pub fn kind(&self) -> u16 {
@@ -49,6 +54,7 @@ impl CitationType {
             CitationType::Prompt => KIND_PROMPT,
         }
     }
+
     /// Create from event kind
     pub fn from_kind(kind: u16) -> Option<Self> {
         match kind {
@@ -60,8 +66,9 @@ impl CitationType {
         }
     }
 }
+
 /// Style of citation reference in content
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CitationStyle {
     /// Endnote (listed at end of document)
     End,
@@ -78,8 +85,9 @@ pub enum CitationStyle {
     /// AI prompt inline
     PromptInline,
 }
+
 impl CitationStyle {
-    /// Get the markup prefix for this style
+    /// Get the canonical markup prefix for this style
     pub fn markup_prefix(&self) -> &'static str {
         match self {
             CitationStyle::End => "citation::end::",
@@ -91,6 +99,12 @@ impl CitationStyle {
             CitationStyle::PromptInline => "citation::prompt-inline::",
         }
     }
+
+    /// Format a canonical bracketed NKBIP-03 markup macro `[[citation::<style>::<id>]]`
+    pub fn format_markup(&self, identifier: &str) -> String {
+        format!("[[{}{}]]", self.markup_prefix(), identifier)
+    }
+
     /// Parse from markup prefix
     pub fn from_prefix(prefix: &str) -> Option<Self> {
         match prefix {
@@ -105,18 +119,20 @@ impl CitationStyle {
         }
     }
 }
+
 /// A citation reference found in content
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitationReference {
-    /// The raw matched text
+    /// The raw matched text (including enclosing `[[...]]` if present)
     pub raw: String,
     /// Citation style (end, foot, inline, etc.)
     pub style: CitationStyle,
     /// The event identifier (nevent, note, naddr)
     pub identifier: String,
 }
+
 /// Base citation data (common to all types)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CitationBase {
     /// Event ID (hex)
     pub event_id: String,
@@ -135,14 +151,18 @@ pub struct CitationBase {
     /// Created timestamp
     pub created_at: u64,
 }
+
 /// Internal Nostr citation (kind 30)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InternalCitation {
     /// Base citation data
     #[serde(flatten)]
     pub base: CitationBase,
-    /// Referenced event coordinate (c tag: kind:pubkey:event_id)
+    /// Referenced event coordinate (`c` tag: `<kind>:<pubkey>:<event_id>`)
     pub coordinate: String,
+    /// Optional relay hint (`c` tag 3rd element)
+    #[serde(default)]
+    pub relay_hint: Option<String>,
     /// Publication date (ISO 8601)
     pub published_on: Option<String>,
     /// Location
@@ -150,8 +170,9 @@ pub struct InternalCitation {
     /// Geohash
     pub geohash: Option<String>,
 }
+
 /// External web citation (kind 31)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalWebCitation {
     /// Base citation data
     #[serde(flatten)]
@@ -171,8 +192,9 @@ pub struct ExternalWebCitation {
     /// Geohash
     pub geohash: Option<String>,
 }
+
 /// Hardcopy citation (kind 32)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardcopyCitation {
     /// Base citation data
     #[serde(flatten)]
@@ -198,8 +220,9 @@ pub struct HardcopyCitation {
     /// Geohash
     pub geohash: Option<String>,
 }
+
 /// AI prompt citation (kind 33)
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptCitation {
     /// Base citation data
     #[serde(flatten)]
@@ -211,14 +234,16 @@ pub struct PromptCitation {
     /// Website URL (if accessed via web)
     pub url: Option<String>,
 }
+
 /// Unified citation enum
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Citation {
     Internal(InternalCitation),
     ExternalWeb(ExternalWebCitation),
     Hardcopy(HardcopyCitation),
     Prompt(PromptCitation),
 }
+
 impl Citation {
     /// Get the citation type
     pub fn citation_type(&self) -> CitationType {
@@ -229,10 +254,12 @@ impl Citation {
             Citation::Prompt(_) => CitationType::Prompt,
         }
     }
+
     /// Get the event kind
     pub fn kind(&self) -> u16 {
         self.citation_type().kind()
     }
+
     /// Get the base citation data
     pub fn base(&self) -> &CitationBase {
         match self {
@@ -242,43 +269,59 @@ impl Citation {
             Citation::Prompt(c) => &c.base,
         }
     }
+
     /// Get a short display string for the citation
     pub fn short_display(&self) -> String {
         let base = self.base();
-        if !base.author.is_empty() {
+        if !base.author.is_empty() && !base.title.is_empty() {
             format!("{}, {}", base.author, base.title)
-        } else {
+        } else if !base.title.is_empty() {
             base.title.clone()
+        } else if !base.author.is_empty() {
+            base.author.clone()
+        } else {
+            truncate_identifier(&base.event_id)
         }
     }
 }
+
+/// Matches BOTH canonical bracketed `[[citation::<style>::<id>]]` and bare
+/// `citation::<style>::<id>` without unbalancing stray brackets.
 static CITATION_MARKUP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-            r"citation::(end|foot|foot-end|inline|quote|prompt-end|prompt-inline)::(n(?:event|ote|addr)[a-zA-Z0-9]+)",
-        )
-        .expect("Invalid citation markup regex")
+        r"(?:\[\[citation::(end|foot|foot-end|inline|quote|prompt-end|prompt-inline)::(n(?:event|ote|addr)[a-zA-Z0-9]+)\]\]|citation::(end|foot|foot-end|inline|quote|prompt-end|prompt-inline)::(n(?:event|ote|addr)[a-zA-Z0-9]+))",
+    )
+    .expect("Invalid citation markup regex")
 });
-/// Extract citation references from content
+
+fn capture_style_and_id<'a>(caps: &'a regex::Captures<'a>) -> Option<(&'a str, &'a str)> {
+    let style = caps.get(1).or_else(|| caps.get(3))?.as_str();
+    let id = caps.get(2).or_else(|| caps.get(4))?.as_str();
+    Some((style, id))
+}
+
+/// Extract citation references from content (both `[[citation::...]]` and bare `citation::...`).
 pub fn extract_citations(content: &str) -> Vec<CitationReference> {
     CITATION_MARKUP_REGEX
         .captures_iter(content)
         .filter_map(|cap| {
             let raw = cap.get(0)?.as_str().to_string();
-            let style_str = cap.get(1)?.as_str();
-            let identifier = cap.get(2)?.as_str().to_string();
+            let (style_str, id_str) = capture_style_and_id(&cap)?;
             let style = CitationStyle::from_prefix(style_str)?;
             Some(CitationReference {
                 raw,
                 style,
-                identifier,
+                identifier: id_str.to_string(),
             })
         })
         .collect()
 }
+
 /// Check if content contains any citation markup
 pub fn has_citations(content: &str) -> bool {
     CITATION_MARKUP_REGEX.is_match(content)
 }
+
 /// Resolved citation data for rendering (avoids circular dependency with store)
 #[derive(Clone, Debug)]
 pub struct ResolvedCitation {
@@ -305,6 +348,7 @@ pub struct ResolvedCitation {
     /// LLM name for prompt citations
     pub llm: Option<String>,
 }
+
 impl ResolvedCitation {
     /// Create from a Citation
     pub fn from_citation(identifier: String, citation: &Citation) -> Self {
@@ -327,7 +371,14 @@ impl ResolvedCitation {
                 c.page_range.clone(),
                 None,
             ),
-            Citation::Prompt(c) => (c.url.clone(), None, None, None, None, Some(c.llm.clone())),
+            Citation::Prompt(c) => (
+                c.url.clone(),
+                base.accessed_on.clone(),
+                None,
+                None,
+                None,
+                Some(c.llm.clone()),
+            ),
         };
         ResolvedCitation {
             identifier,
@@ -343,6 +394,7 @@ impl ResolvedCitation {
             llm,
         }
     }
+
     /// Format inline citation text "(Author, Year)" or "(Title)"
     pub fn inline_text(&self) -> String {
         if !self.author.is_empty() {
@@ -353,10 +405,17 @@ impl ResolvedCitation {
             }
         } else if !self.title.is_empty() {
             format!("({})", truncate_text(&self.title, 30))
+        } else if let Some(ref llm) = self.llm {
+            if let Some(year) = self.extract_year() {
+                format!("({}, {})", llm, year)
+            } else {
+                format!("({})", llm)
+            }
         } else {
             format!("[{}]", truncate_identifier(&self.identifier))
         }
     }
+
     /// Format bibliographic entry for footnotes/endnotes
     pub fn bibliographic_entry(&self) -> String {
         let mut parts = Vec::new();
@@ -380,7 +439,9 @@ impl ResolvedCitation {
         } else if let Some(ref url) = self.url {
             parts.push(url.clone());
         }
-        if let Some(ref llm) = self.llm {
+        if let Some(ref llm) = self.llm
+            && llm != &self.author
+        {
             parts.push(format!("AI: {}", llm));
         }
         if parts.is_empty() {
@@ -389,26 +450,30 @@ impl ResolvedCitation {
             parts.join(". ")
         }
     }
+
     fn extract_year(&self) -> Option<String> {
         self.published_on.as_ref().and_then(|date| {
-            if date.len() >= 4 {
-                Some(crate::format::safe_slice(date, 4).to_string())
+            let trimmed = date.trim();
+            if trimmed.len() >= 4 && trimmed.as_bytes()[..4].iter().all(|b| b.is_ascii_digit()) {
+                Some(crate::format::safe_slice(trimmed, 4).to_string())
             } else {
                 None
             }
         })
     }
 }
-/// Truncate text with ellipsis
+
 fn truncate_text(text: &str, max_len: usize) -> String {
     if text.len() <= max_len {
         text.to_string()
     } else {
-        // `saturating_sub`: `max_len == 0` used to underflow here.
-        format!("{}…", crate::format::safe_slice(text, max_len.saturating_sub(1)))
+        format!(
+            "{}…",
+            crate::format::safe_slice(text, max_len.saturating_sub(1))
+        )
     }
 }
-/// Truncate identifier for display
+
 fn truncate_identifier(identifier: &str) -> String {
     if identifier.len() > 12 {
         format!("{}…", crate::format::safe_slice(identifier, 12))
@@ -416,148 +481,151 @@ fn truncate_identifier(identifier: &str) -> String {
         identifier.to_string()
     }
 }
+
+fn citation_type_badge_html(citation_type: &CitationType) -> &'static str {
+    match citation_type {
+        CitationType::Internal => {
+            r#"<span class="citation-type-badge citation-type-internal" title="Nostr reference">Nostr</span>"#
+        }
+        CitationType::ExternalWeb => {
+            r#"<span class="citation-type-badge citation-type-external" title="Web reference">Web</span>"#
+        }
+        CitationType::Hardcopy => {
+            r#"<span class="citation-type-badge citation-type-hardcopy" title="Book or journal">Print</span>"#
+        }
+        CitationType::Prompt => {
+            r#"<span class="citation-type-badge citation-type-prompt" title="AI prompt citation">AI</span>"#
+        }
+    }
+}
+
 /// Render citation markup to HTML (basic version without resolved data).
-///
-/// Note: For full citation rendering with resolved data, use `render_citations_with_data()`.
-/// This is a convenience wrapper for cases where citation data isn't needed.
 pub fn render_citations(content: &str, _citations: &[Citation]) -> String {
     render_citations_with_data(content, &HashMap::new())
 }
-/// Render citation markup to HTML with resolved citation data
+
+/// Render citation markup to HTML with resolved citation data.
+///
+/// Emits safe in-app `/<identifier>` hrefs (instead of `nostr:` URLs stripped by HTML sanitizers),
+/// `id="fnrefN"` / `id="enrefN"` anchors for `↩` backlinks, and HTML-escapes all fields.
 pub fn render_citations_with_data(
     content: &str,
     resolved: &HashMap<String, ResolvedCitation>,
 ) -> String {
-    let mut footnote_counter = 0;
-    let mut endnote_counter = 0;
+    let mut footnote_counter = 0usize;
+    let mut endnote_counter = 0usize;
     CITATION_MARKUP_REGEX
-        .replace_all(
-            content,
-            |caps: &regex::Captures| {
-                let style_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let identifier = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                let style = CitationStyle::from_prefix(style_str);
-                let citation_data = resolved.get(identifier);
-                let is_resolved = citation_data.is_some();
-                let resolved_class = if is_resolved {
-                    ""
-                } else {
-                    " citation-unresolved"
-                };
-                match style {
-                    Some(CitationStyle::Inline) | Some(CitationStyle::PromptInline) => {
-                        let display = citation_data
-                            .map(|c| c.inline_text())
-                            .unwrap_or_else(|| {
-                                format!("[{}]", truncate_identifier(identifier))
-                            });
-                        let title_attr = citation_data
-                            .map(|c| format!(" title=\"{}\"", html_escape(&c.title)))
-                            .unwrap_or_default();
-                        format!(
-                            r#"<a href="nostr:{}" class="citation citation-inline{}" data-identifier="{}"{} data-resolved="{}">{}</a>"#,
-                            identifier,
-                            resolved_class,
-                            identifier,
-                            title_attr,
-                            is_resolved,
-                            display,
-                        )
-                    }
-                    Some(CitationStyle::Foot) => {
-                        footnote_counter += 1;
-                        let title_attr = citation_data
-                            .map(|c| format!(" title=\"{}\"", html_escape(&c.title)))
-                            .unwrap_or_default();
-                        format!(
-                            "<sup class=\"citation citation-footnote{}\" data-identifier=\"{}\"{}  data-resolved=\"{}\"><a href=\"#fn{}\">{}</a></sup>",
-                            resolved_class,
-                            identifier,
-                            title_attr,
-                            is_resolved,
-                            footnote_counter,
-                            footnote_counter,
-                        )
-                    }
-                    Some(CitationStyle::FootEnd) => {
-                        footnote_counter += 1;
-                        endnote_counter += 1;
-                        let title_attr = citation_data
-                            .map(|c| format!(" title=\"{}\"", html_escape(&c.title)))
-                            .unwrap_or_default();
-                        format!(
-                            "<sup class=\"citation citation-footnote citation-foot-end{}\" data-identifier=\"{}\"{}  data-resolved=\"{}\"><a href=\"#fn{}\">{}</a><a href=\"#en{}\" class=\"citation-end-ref\">[→]</a></sup>",
-                            resolved_class,
-                            identifier,
-                            title_attr,
-                            is_resolved,
-                            footnote_counter,
-                            footnote_counter,
-                            endnote_counter,
-                        )
-                    }
-                    Some(CitationStyle::End) | Some(CitationStyle::PromptEnd) => {
-                        endnote_counter += 1;
-                        let title_attr = citation_data
-                            .map(|c| format!(" title=\"{}\"", html_escape(&c.title)))
-                            .unwrap_or_default();
-                        format!(
-                            "<sup class=\"citation citation-endnote{}\" data-identifier=\"{}\"{}  data-resolved=\"{}\"><a href=\"#en{}\">{}</a></sup>",
-                            resolved_class,
-                            identifier,
-                            title_attr,
-                            is_resolved,
-                            endnote_counter,
-                            endnote_counter,
-                        )
-                    }
-                    Some(CitationStyle::Quote) => {
-                        let quote_content = citation_data
-                            .map(|c| html_escape(&c.content))
-                            .unwrap_or_default();
-                        let attribution = citation_data
-                            .map(|c| {
-                                let mut attr = String::new();
-                                if !c.author.is_empty() {
-                                    attr.push_str(&format!("— {}", c.author));
-                                    if !c.title.is_empty() {
-                                        attr.push_str(
-                                            &format!(", <cite>{}</cite>", html_escape(&c.title)),
-                                        );
-                                    }
-                                } else if !c.title.is_empty() {
-                                    attr.push_str(
-                                        &format!("— <cite>{}</cite>", html_escape(&c.title)),
-                                    );
-                                }
-                                attr
-                            })
-                            .unwrap_or_default();
-                        format!(
-                            r#"<figure class="citation citation-quote{}" data-identifier="{}" data-resolved="{}"><blockquote cite="nostr:{}">{}</blockquote><figcaption>{}</figcaption></figure>"#,
-                            resolved_class,
-                            identifier,
-                            is_resolved,
-                            identifier,
-                            quote_content,
-                            attribution,
-                        )
-                    }
-                    _ => caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string(),
+        .replace_all(content, |caps: &regex::Captures| {
+            let Some((style_str, identifier)) = capture_style_and_id(caps) else {
+                return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
+            };
+            let style = CitationStyle::from_prefix(style_str);
+            let citation_data = resolved.get(identifier);
+            let is_resolved = citation_data.is_some();
+            let resolved_class = if is_resolved {
+                ""
+            } else {
+                " citation-unresolved"
+            };
+            let safe_id = html_escape(identifier);
+            let title_attr = citation_data
+                .filter(|c| !c.title.is_empty())
+                .map(|c| format!(r#" title="{}""#, html_escape(&c.title)))
+                .unwrap_or_default();
+
+            match style {
+                Some(CitationStyle::Inline) | Some(CitationStyle::PromptInline) => {
+                    let display = citation_data
+                        .map(|c| c.inline_text())
+                        .unwrap_or_else(|| format!("[{}]", truncate_identifier(identifier)));
+                    format!(
+                        r#"<a href="/{id}" class="citation citation-inline{rc}" data-identifier="{id}" data-nostr-uri="nostr:{id}"{ta} data-resolved="{res}">{disp}</a>"#,
+                        id = safe_id,
+                        rc = resolved_class,
+                        ta = title_attr,
+                        res = is_resolved,
+                        disp = html_escape(&display),
+                    )
                 }
-            },
-        )
+                Some(CitationStyle::Foot) => {
+                    footnote_counter += 1;
+                    format!(
+                        r##"<sup id="fnref{n}" class="citation citation-footnote{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#fn{n}">{n}</a></sup>"##,
+                        n = footnote_counter,
+                        rc = resolved_class,
+                        id = safe_id,
+                        ta = title_attr,
+                        res = is_resolved,
+                    )
+                }
+                Some(CitationStyle::FootEnd) => {
+                    footnote_counter += 1;
+                    endnote_counter += 1;
+                    format!(
+                        r##"<sup id="fnref{fn_n}" class="citation citation-footnote citation-foot-end{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#fn{fn_n}">{fn_n}</a><a id="enref{en_n}" href="#en{en_n}" class="citation-end-ref">[→]</a></sup>"##,
+                        fn_n = footnote_counter,
+                        en_n = endnote_counter,
+                        rc = resolved_class,
+                        id = safe_id,
+                        ta = title_attr,
+                        res = is_resolved,
+                    )
+                }
+                Some(CitationStyle::End) | Some(CitationStyle::PromptEnd) => {
+                    endnote_counter += 1;
+                    format!(
+                        r##"<sup id="enref{n}" class="citation citation-endnote{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#en{n}">{n}</a></sup>"##,
+                        n = endnote_counter,
+                        rc = resolved_class,
+                        id = safe_id,
+                        ta = title_attr,
+                        res = is_resolved,
+                    )
+                }
+                Some(CitationStyle::Quote) => {
+                    let quote_content = citation_data
+                        .map(|c| html_escape(&c.content))
+                        .unwrap_or_default();
+                    let attribution = citation_data
+                        .map(|c| {
+                            let mut attr = String::new();
+                            if !c.author.is_empty() {
+                                attr.push_str(&format!("— {}", html_escape(&c.author)));
+                                if !c.title.is_empty() {
+                                    attr.push_str(&format!(
+                                        ", <cite>{}</cite>",
+                                        html_escape(&c.title)
+                                    ));
+                                }
+                            } else if !c.title.is_empty() {
+                                attr.push_str(&format!(
+                                    "— <cite>{}</cite>",
+                                    html_escape(&c.title)
+                                ));
+                            }
+                            attr
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        r#"<figure class="citation citation-quote{rc}" data-identifier="{id}" data-resolved="{res}"><blockquote>{quote}</blockquote><figcaption>{attr} <a href="/{id}" class="citation-link" data-nostr-uri="nostr:{id}">Source</a></figcaption></figure>"#,
+                        rc = resolved_class,
+                        id = safe_id,
+                        res = is_resolved,
+                        quote = quote_content,
+                        attr = attribution,
+                    )
+                }
+                None => caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string(),
+            }
+        })
         .to_string()
 }
-/// Escape HTML special characters
-use crate::format::html_escape;
+
 /// Generate footnotes HTML section (basic version).
-///
-/// Renders footnote-style citations at the bottom of sections.
-/// For full resolved citation data, use `generate_footnotes_html_with_data()`.
 pub fn generate_footnotes_html(citations: &[CitationReference]) -> String {
     generate_footnotes_html_with_data(citations, &HashMap::new())
 }
+
 /// Generate footnotes HTML section with resolved citation data
 pub fn generate_footnotes_html_with_data(
     citations: &[CitationReference],
@@ -571,7 +639,7 @@ pub fn generate_footnotes_html_with_data(
         return String::new();
     }
     let mut html = String::from(
-        "<section class=\"citation-footnotes\" aria-label=\"Footnotes\"><hr class=\"citation-divider\"><ol class=\"citation-list\">",
+        r#"<section class="citation-footnotes" aria-label="Footnotes"><hr class="citation-divider"><ol class="citation-list">"#,
     );
     for (i, citation) in footnotes.iter().enumerate() {
         let citation_data = resolved.get(&citation.identifier);
@@ -585,64 +653,64 @@ pub fn generate_footnotes_html_with_data(
             .map(|c| c.bibliographic_entry())
             .unwrap_or_else(|| citation.identifier.clone());
         let type_badge = citation_data
-            .map(|c| match c.citation_type {
-                CitationType::Internal => {
-                    "<span class=\"citation-type-badge citation-type-internal\" title=\"Nostr reference\">📌</span>"
-                }
-                CitationType::ExternalWeb => {
-                    "<span class=\"citation-type-badge citation-type-external\" title=\"Web reference\">🌐</span>"
-                }
-                CitationType::Hardcopy => {
-                    "<span class=\"citation-type-badge citation-type-hardcopy\" title=\"Book/Journal\">📖</span>"
-                }
-                CitationType::Prompt => {
-                    "<span class=\"citation-type-badge citation-type-prompt\" title=\"AI citation\">🤖</span>"
-                }
-            })
+            .map(|c| citation_type_badge_html(&c.citation_type))
             .unwrap_or("");
-        html.push_str(
-            &format!(
-                "<li id=\"fn{}\" class=\"citation-entry{}\">{}<a href=\"nostr:{}\" class=\"citation-link\">{}</a><a href=\"#fnref{}\" class=\"citation-backref\" aria-label=\"Back to content\">↩</a></li>",
-                i + 1,
-                resolved_class,
-                type_badge,
-                citation.identifier,
-                html_escape(&content),
-                i + 1,
-            ),
-        );
+        let safe_id = html_escape(&citation.identifier);
+        html.push_str(&format!(
+            r##"<li id="fn{n}" class="citation-entry{rc}">{badge}<a href="/{id}" class="citation-link" data-nostr-uri="nostr:{id}">{body}</a><a href="#fnref{n}" class="citation-backref" aria-label="Back to content">↩</a></li>"##,
+            n = i + 1,
+            rc = resolved_class,
+            badge = type_badge,
+            id = safe_id,
+            body = html_escape(&content),
+        ));
     }
     html.push_str("</ol></section>");
     html
 }
-/// Generate endnotes HTML section (basic version).
-///
-/// Renders endnote-style citations as a references section at the end.
-/// For full resolved citation data, use `generate_endnotes_html_with_data()`.
+
+/// Generate endnotes / References HTML section (basic version).
 pub fn generate_endnotes_html(citations: &[CitationReference]) -> String {
     generate_endnotes_html_with_data(citations, &HashMap::new())
 }
-/// Generate endnotes HTML section with resolved citation data
+
+/// Generate endnotes / References HTML section with resolved citation data.
+///
+/// Per NKBIP-03, includes `End`, `PromptEnd`, `FootEnd`, `Inline`, `PromptInline`,
+/// and `Quote` citations in the document's References list (preserving numbered
+/// backlinks for `End`/`PromptEnd`/`FootEnd` and deduplicating repeated inline/quote refs).
 pub fn generate_endnotes_html_with_data(
     citations: &[CitationReference],
     resolved: &HashMap<String, ResolvedCitation>,
 ) -> String {
-    let endnotes: Vec<_> = citations
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.style,
-                CitationStyle::End | CitationStyle::PromptEnd | CitationStyle::FootEnd
-            )
-        })
-        .collect();
-    if endnotes.is_empty() {
+    let mut numbered_endnotes: Vec<(&CitationReference, usize)> = Vec::new();
+    let mut extra_refs: Vec<&CitationReference> = Vec::new();
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+
+    for c in citations {
+        match c.style {
+            CitationStyle::End | CitationStyle::PromptEnd | CitationStyle::FootEnd => {
+                let idx = numbered_endnotes.len() + 1;
+                seen_ids.insert(c.identifier.as_str());
+                numbered_endnotes.push((c, idx));
+            }
+            CitationStyle::Inline | CitationStyle::PromptInline | CitationStyle::Quote => {
+                if seen_ids.insert(c.identifier.as_str()) {
+                    extra_refs.push(c);
+                }
+            }
+            CitationStyle::Foot => {}
+        }
+    }
+
+    if numbered_endnotes.is_empty() && extra_refs.is_empty() {
         return String::new();
     }
+
     let mut html = String::from(
-        "<section class=\"citation-endnotes\" aria-label=\"References\"><h2 class=\"citation-heading\">References</h2><ol class=\"citation-list\">",
+        r#"<section class="citation-endnotes" aria-label="References"><h2 class="citation-heading">References</h2><ol class="citation-list">"#,
     );
-    for (i, citation) in endnotes.iter().enumerate() {
+    for (citation, n) in &numbered_endnotes {
         let citation_data = resolved.get(&citation.identifier);
         let is_resolved = citation_data.is_some();
         let resolved_class = if is_resolved {
@@ -654,36 +722,47 @@ pub fn generate_endnotes_html_with_data(
             .map(|c| c.bibliographic_entry())
             .unwrap_or_else(|| citation.identifier.clone());
         let type_badge = citation_data
-            .map(|c| match c.citation_type {
-                CitationType::Internal => {
-                    "<span class=\"citation-type-badge citation-type-internal\" title=\"Nostr reference\">📌</span>"
-                }
-                CitationType::ExternalWeb => {
-                    "<span class=\"citation-type-badge citation-type-external\" title=\"Web reference\">🌐</span>"
-                }
-                CitationType::Hardcopy => {
-                    "<span class=\"citation-type-badge citation-type-hardcopy\" title=\"Book/Journal\">📖</span>"
-                }
-                CitationType::Prompt => {
-                    "<span class=\"citation-type-badge citation-type-prompt\" title=\"AI citation\">🤖</span>"
-                }
-            })
+            .map(|c| citation_type_badge_html(&c.citation_type))
             .unwrap_or("");
-        html.push_str(
-            &format!(
-                "<li id=\"en{}\" class=\"citation-entry{}\">{}<a href=\"nostr:{}\" class=\"citation-link\">{}</a><a href=\"#enref{}\" class=\"citation-backref\" aria-label=\"Back to content\">↩</a></li>",
-                i + 1,
-                resolved_class,
-                type_badge,
-                citation.identifier,
-                html_escape(&content),
-                i + 1,
-            ),
-        );
+        let safe_id = html_escape(&citation.identifier);
+        html.push_str(&format!(
+            r##"<li id="en{n}" class="citation-entry{rc}">{badge}<a href="/{id}" class="citation-link" data-nostr-uri="nostr:{id}">{body}</a><a href="#enref{n}" class="citation-backref" aria-label="Back to content">↩</a></li>"##,
+            n = n,
+            rc = resolved_class,
+            badge = type_badge,
+            id = safe_id,
+            body = html_escape(&content),
+        ));
+    }
+    for (idx, citation) in extra_refs.iter().enumerate() {
+        let n = numbered_endnotes.len() + idx + 1;
+        let citation_data = resolved.get(&citation.identifier);
+        let is_resolved = citation_data.is_some();
+        let resolved_class = if is_resolved {
+            ""
+        } else {
+            " citation-unresolved"
+        };
+        let content = citation_data
+            .map(|c| c.bibliographic_entry())
+            .unwrap_or_else(|| citation.identifier.clone());
+        let type_badge = citation_data
+            .map(|c| citation_type_badge_html(&c.citation_type))
+            .unwrap_or("");
+        let safe_id = html_escape(&citation.identifier);
+        html.push_str(&format!(
+            r#"<li id="en{n}" class="citation-entry{rc}">{badge}<a href="/{id}" class="citation-link" data-nostr-uri="nostr:{id}">{body}</a></li>"#,
+            n = n,
+            rc = resolved_class,
+            badge = type_badge,
+            id = safe_id,
+            body = html_escape(&content),
+        ));
     }
     html.push_str("</ol></section>");
     html
 }
+
 /// Parse an internal citation from a Kind 30 event
 pub fn parse_internal_citation(event: &Event) -> Result<InternalCitation, String> {
     if event.kind.as_u16() != KIND_INTERNAL_REF {
@@ -693,16 +772,25 @@ pub fn parse_internal_citation(event: &Event) -> Result<InternalCitation, String
             event.kind.as_u16()
         ));
     }
-    let base = parse_citation_base(event)?;
-    let coordinate = tag_value(event, "c").ok_or("Missing required 'c' tag (coordinate)")?;
+    let (coordinate, relay_hint) = get_tag_with_optional_second(event, "c")
+        .ok_or("Missing required 'c' tag (coordinate)")?;
+    let mut base = parse_citation_base(event);
+    if base.title.is_empty() {
+        base.title = base
+            .summary
+            .clone()
+            .unwrap_or_else(|| coordinate.clone());
+    }
     Ok(InternalCitation {
         base,
         coordinate,
+        relay_hint: relay_hint.filter(|r| !r.trim().is_empty()),
         published_on: tag_value(event, "published_on"),
         location: tag_value(event, "location"),
         geohash: tag_value(event, "g"),
     })
 }
+
 /// Parse an external web citation from a Kind 31 event
 pub fn parse_external_web_citation(event: &Event) -> Result<ExternalWebCitation, String> {
     if event.kind.as_u16() != KIND_EXTERNAL_WEB {
@@ -712,8 +800,11 @@ pub fn parse_external_web_citation(event: &Event) -> Result<ExternalWebCitation,
             event.kind.as_u16()
         ));
     }
-    let base = parse_citation_base(event)?;
     let url = tag_value(event, "u").ok_or("Missing required 'u' tag (URL)")?;
+    let mut base = parse_citation_base(event);
+    if base.title.is_empty() {
+        base.title = base.summary.clone().unwrap_or_else(|| url.clone());
+    }
     Ok(ExternalWebCitation {
         base,
         url,
@@ -725,6 +816,7 @@ pub fn parse_external_web_citation(event: &Event) -> Result<ExternalWebCitation,
         geohash: tag_value(event, "g"),
     })
 }
+
 /// Parse a hardcopy citation from a Kind 32 event
 pub fn parse_hardcopy_citation(event: &Event) -> Result<HardcopyCitation, String> {
     if event.kind.as_u16() != KIND_HARDCOPY {
@@ -734,7 +826,12 @@ pub fn parse_hardcopy_citation(event: &Event) -> Result<HardcopyCitation, String
             event.kind.as_u16()
         ));
     }
-    let base = parse_citation_base(event)?;
+    let mut base = parse_citation_base(event);
+    if base.title.is_empty() {
+        base.title = tag_value(event, "chapter_title")
+            .or_else(|| base.summary.clone())
+            .unwrap_or_else(|| "Untitled Hardcopy Citation".to_string());
+    }
     let published_in = get_tag_with_optional_second(event, "published_in");
     Ok(HardcopyCitation {
         base,
@@ -750,7 +847,11 @@ pub fn parse_hardcopy_citation(event: &Event) -> Result<HardcopyCitation, String
         geohash: tag_value(event, "g"),
     })
 }
-/// Parse a prompt citation from a Kind 33 event
+
+/// Parse a prompt citation from a Kind 33 event.
+///
+/// Per NKBIP-03, kind 33 events carry `llm`, `accessed_on`, `version`, `summary`,
+/// and optional `u` — they do NOT require `title` or `author` tags.
 pub fn parse_prompt_citation(event: &Event) -> Result<PromptCitation, String> {
     if event.kind.as_u16() != KIND_PROMPT {
         return Err(format!(
@@ -759,15 +860,26 @@ pub fn parse_prompt_citation(event: &Event) -> Result<PromptCitation, String> {
             event.kind.as_u16()
         ));
     }
-    let base = parse_citation_base(event)?;
     let llm = tag_value(event, "llm").ok_or("Missing required 'llm' tag")?;
+    let version = tag_value(event, "version");
+    let mut base = parse_citation_base(event);
+    if base.author.is_empty() {
+        base.author = llm.clone();
+    }
+    if base.title.is_empty() {
+        base.title = base.summary.clone().unwrap_or_else(|| match &version {
+            Some(v) if !v.trim().is_empty() => format!("{} ({})", llm, v),
+            _ => format!("AI Prompt ({})", llm),
+        });
+    }
     Ok(PromptCitation {
         base,
         llm,
-        version: tag_value(event, "version"),
+        version,
         url: tag_value(event, "u"),
     })
 }
+
 /// Parse any citation from an event
 pub fn parse_citation(event: &Event) -> Result<Citation, String> {
     let kind = event.kind.as_u16();
@@ -780,27 +892,22 @@ pub fn parse_citation(event: &Event) -> Result<Citation, String> {
         CitationType::Prompt => Ok(Citation::Prompt(parse_prompt_citation(event)?)),
     }
 }
-/// Parse base citation data from any citation event
-fn parse_citation_base(event: &Event) -> Result<CitationBase, String> {
-    let pubkey = event.pubkey.to_hex();
-    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let author = tag_value(event, "author").ok_or("Missing required 'author' tag")?;
-    Ok(CitationBase {
+
+/// Parse base citation data from any citation event (graceful on optional `title`/`author`)
+fn parse_citation_base(event: &Event) -> CitationBase {
+    CitationBase {
         event_id: event.id.to_hex(),
-        pubkey,
-        title,
-        author,
+        pubkey: event.pubkey.to_hex(),
+        title: tag_value(event, "title").unwrap_or_default(),
+        author: tag_value(event, "author").unwrap_or_default(),
         content: event.content.clone(),
         accessed_on: tag_value(event, "accessed_on"),
         summary: tag_value(event, "summary"),
         created_at: event.created_at.as_secs(),
-    })
+    }
 }
+
 /// Build a single filter for all citation events by an author.
-///
-/// Note: For high-level fetching with caching and parsing, use the
-/// `citation_store::fetch_citations_by_author()` function instead.
-/// This function returns a single Filter combining all citation kinds.
 pub fn citations_filter(author: &PublicKey, limit: usize) -> Filter {
     Filter::new()
         .kinds(vec![
@@ -812,59 +919,127 @@ pub fn citations_filter(author: &PublicKey, limit: usize) -> Filter {
         .author(*author)
         .limit(limit)
 }
+
 /// Build a filter for a specific citation type.
-///
-/// Note: For high-level fetching with caching, use
-/// `citation_store::fetch_citations_by_type()` instead.
 pub fn citation_type_filter(citation_type: CitationType, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(citation_type.kind()))
         .limit(limit)
 }
-/// Get tag with optional second value (e.g., published_in: journal, volume)
+
+/// Get tag with optional second value (e.g., `c`: coordinate + relay hint, `published_in`: journal + volume)
 fn get_tag_with_optional_second(event: &Event, tag_name: &str) -> Option<(String, Option<String>)> {
     let slice = first_tag(&event.tags, tag_name)?.as_slice();
-    Some((slice[1].clone(), slice.get(2).cloned()))
+    Some((
+        slice.get(1)?.clone(),
+        slice.get(2).filter(|s| !s.is_empty()).cloned(),
+    ))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn test_extract_citations() {
-        let content = "See citation::end::nevent1abc123 for more details.";
-        let citations = extract_citations(content);
-        assert_eq!(citations.len(), 1);
-        assert_eq!(citations[0].style, CitationStyle::End);
-        assert!(citations[0].identifier.starts_with("nevent1"));
-    }
-    #[test]
-    fn test_extract_multiple_citations() {
-        let content =
-            "First citation::inline::nevent1abc and second citation::foot::naddr1xyz here.";
+    fn test_extract_bracketed_and_bare_citations() {
+        let content = "See [[citation::end::nevent1abc123]] and citation::inline::nevent1def456.";
         let citations = extract_citations(content);
         assert_eq!(citations.len(), 2);
-        assert_eq!(citations[0].style, CitationStyle::Inline);
-        assert_eq!(citations[1].style, CitationStyle::Foot);
+        assert_eq!(citations[0].raw, "[[citation::end::nevent1abc123]]");
+        assert_eq!(citations[0].style, CitationStyle::End);
+        assert_eq!(citations[0].identifier, "nevent1abc123");
+        assert_eq!(citations[1].raw, "citation::inline::nevent1def456");
+        assert_eq!(citations[1].style, CitationStyle::Inline);
+        assert_eq!(citations[1].identifier, "nevent1def456");
     }
+
+    #[test]
+    fn test_render_citations_consumes_brackets_and_escapes_html() {
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "nevent1abc".to_string(),
+            ResolvedCitation {
+                identifier: "nevent1abc".to_string(),
+                title: "A <script>Title</script>".to_string(),
+                author: "Alice & Bob".to_string(),
+                content: "Quoted <text>".to_string(),
+                citation_type: CitationType::ExternalWeb,
+                url: Some("https://example.com".to_string()),
+                published_on: Some("2025-05-01".to_string()),
+                published_by: None,
+                doi: None,
+                page_range: None,
+                llm: None,
+            },
+        );
+        let rendered = render_citations_with_data(
+            "Intro [[citation::inline::nevent1abc]] note [[citation::foot::nevent1abc]] end [[citation::end::nevent1abc]]",
+            &resolved,
+        );
+        assert!(!rendered.contains("[["));
+        assert!(!rendered.contains("]]"));
+        assert!(!rendered.contains("nostr:nevent1abc\" class"));
+        assert!(rendered.contains(r#"href="/nevent1abc""#));
+        assert!(rendered.contains("Alice &amp; Bob, 2025"));
+        assert!(rendered.contains(r#"id="fnref1""#));
+        assert!(rendered.contains(r#"id="enref1""#));
+    }
+
+    #[test]
+    fn test_endnotes_include_inline_and_quote_citations() {
+        let citations = extract_citations(
+            "A [[citation::inline::nevent1one]] B [[citation::quote::nevent1two]] C [[citation::end::nevent1three]]",
+        );
+        let html = generate_endnotes_html(&citations);
+        assert!(html.contains("/nevent1one"));
+        assert!(html.contains("/nevent1two"));
+        assert!(html.contains("/nevent1three"));
+        assert!(html.contains(r##"href="#enref1""##));
+    }
+
+    #[test]
+    fn test_parse_prompt_citation_without_title_or_author() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(Kind::Custom(KIND_PROMPT), "Generated response text.")
+            .tags([
+                Tag::custom("llm", vec!["Claude"]),
+                Tag::custom("version", vec!["3.7"]),
+                Tag::custom("accessed_on", vec!["2026-01-15T12:00:00Z"]),
+                Tag::custom("summary", vec!["Explain NKBIP-03"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_prompt_citation(&ev).expect("kind 33 without title/author should parse");
+        assert_eq!(parsed.llm, "Claude");
+        assert_eq!(parsed.base.author, "Claude");
+        assert_eq!(parsed.base.title, "Explain NKBIP-03");
+    }
+
+    #[test]
+    fn test_parse_internal_citation_with_relay_hint() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(Kind::Custom(KIND_INTERNAL_REF), "Cited quote")
+            .tags([
+                Tag::custom("c", vec!["1:pubkeyhex:eventidhex", "wss://relay.example.com"]),
+                Tag::custom("title", vec!["Note Title"]),
+                Tag::custom("author", vec!["Satoshi"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_internal_citation(&ev).unwrap();
+        assert_eq!(parsed.coordinate, "1:pubkeyhex:eventidhex");
+        assert_eq!(parsed.relay_hint.as_deref(), Some("wss://relay.example.com"));
+    }
+
     #[test]
     fn test_has_citations() {
+        assert!(has_citations("[[citation::end::nevent1abc]]"));
         assert!(has_citations("citation::end::nevent1abc"));
         assert!(!has_citations("no citations here"));
     }
+
     #[test]
-    fn test_citation_style_prefix() {
-        assert_eq!(CitationStyle::End.markup_prefix(), "citation::end::");
-        assert_eq!(CitationStyle::Inline.markup_prefix(), "citation::inline::");
-    }
-    #[test]
-    fn test_citation_type_kind() {
-        assert_eq!(CitationType::Internal.kind(), 30);
-        assert_eq!(CitationType::ExternalWeb.kind(), 31);
-        assert_eq!(CitationType::Hardcopy.kind(), 32);
-        assert_eq!(CitationType::Prompt.kind(), 33);
-    }
-    #[test]
-    fn test_citation_type_from_kind() {
+    fn test_citation_type_roundtrip() {
         assert_eq!(CitationType::from_kind(30), Some(CitationType::Internal));
         assert_eq!(CitationType::from_kind(31), Some(CitationType::ExternalWeb));
         assert_eq!(CitationType::from_kind(32), Some(CitationType::Hardcopy));

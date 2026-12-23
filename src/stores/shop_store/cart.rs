@@ -1,72 +1,160 @@
 //! Cart management for the shop store
 //!
-//! Handles adding/removing items, quantity updates, shipping selection,
-//! and cart total recalculation.
+//! Handles adding/removing items (including Event Market pickup metadata),
+//! quantity updates, shipping selection, cart slide-over drawer control,
+//! cross-platform cart persistence, and satoshi total recalculation.
 
 use super::*;
+use crate::stores::shop_database::{clear_persisted_cart, load_persisted_cart, save_persisted_cart};
 
-/// Add a product to the cart
+/// Restore persisted cart items into memory (called on shop store initialization).
+pub fn restore_persisted_cart() {
+    let saved = load_persisted_cart();
+    if !saved.is_empty() && CART_ITEMS.peek().is_empty() {
+        *CART_ITEMS.write() = saved;
+        recalculate_cart_total();
+    }
+}
+
+/// Open the slide-over CartSheet from any `/marketplace/*` page.
+pub fn open_cart_drawer() {
+    *CART_DRAWER_OPEN.write() = true;
+}
+
+/// Close the slide-over CartSheet.
+pub fn close_cart_drawer() {
+    *CART_DRAWER_OPEN.write() = false;
+}
+
+/// Add a product to the cart (standard storefront listing).
 pub fn add_to_cart(product: Product, quantity: u32) {
+    add_to_cart_with_context(product, quantity, None, None, None);
+}
+
+/// Add a product to the cart with optional Event Market / fulfillment metadata.
+pub fn add_to_cart_with_context(
+    product: Product,
+    quantity: u32,
+    event_market_coord: Option<String>,
+    event_occurrence_coord: Option<String>,
+    fulfillment_mode: Option<String>,
+) {
+    let qty = quantity.max(1);
+    let max_stock = product.stock;
     let mut items = CART_ITEMS.write();
-    if let Some(existing) = items
-        .iter_mut()
-        .find(|item| item.product.naddr == product.naddr)
-    {
-        existing.quantity += quantity;
+    if let Some(existing) = items.iter_mut().find(|item| {
+        item.product.naddr == product.naddr
+            && item.event_occurrence_coord == event_occurrence_coord
+    }) {
+        let next = existing.quantity.saturating_add(qty);
+        existing.quantity = match max_stock {
+            Some(s) if s > 0 => next.min(s),
+            _ => next,
+        };
+        if fulfillment_mode.is_some() {
+            existing.fulfillment_mode = fulfillment_mode;
+        }
     } else {
+        let clamped_qty = match max_stock {
+            Some(s) if s > 0 => qty.min(s),
+            _ => qty,
+        };
         items.push(CartItem {
             product,
-            quantity,
+            quantity: clamped_qty,
             selected_shipping: None,
+            event_market_coord,
+            event_occurrence_coord,
+            fulfillment_mode,
         });
     }
+    let snapshot = items.clone();
     drop(items);
+    save_persisted_cart(&snapshot);
     recalculate_cart_total();
 }
 
-/// Update quantity for a cart item
+/// Update quantity for a cart item.
 pub fn update_cart_quantity(naddr: &str, quantity: u32) {
     let mut items = CART_ITEMS.write();
     if quantity == 0 {
         items.retain(|item| item.product.naddr != naddr);
     } else if let Some(item) = items.iter_mut().find(|item| item.product.naddr == naddr) {
-        item.quantity = quantity;
+        item.quantity = match item.product.stock {
+            Some(s) if s > 0 => quantity.min(s),
+            _ => quantity,
+        };
     }
+    let snapshot = items.clone();
     drop(items);
+    save_persisted_cart(&snapshot);
     recalculate_cart_total();
 }
 
-/// Remove an item from the cart
+/// Remove an item from the cart.
 pub fn remove_from_cart(naddr: &str) {
     let mut items = CART_ITEMS.write();
     items.retain(|item| item.product.naddr != naddr);
+    let snapshot = items.clone();
     drop(items);
+    save_persisted_cart(&snapshot);
     recalculate_cart_total();
 }
 
-/// Set shipping option for a cart item
+/// Remove all items belonging to a specific merchant (used after single-merchant checkout).
+#[allow(dead_code)]
+pub fn remove_merchant_items_from_cart(merchant_pubkey: &str) {
+    let mut items = CART_ITEMS.write();
+    items.retain(|item| !item.product.pubkey.eq_ignore_ascii_case(merchant_pubkey));
+    let snapshot = items.clone();
+    drop(items);
+    save_persisted_cart(&snapshot);
+    recalculate_cart_total();
+}
+
+/// Set shipping option for a cart item.
 pub fn set_cart_item_shipping(naddr: &str, shipping_naddr: Option<String>) {
     let mut items = CART_ITEMS.write();
     if let Some(item) = items.iter_mut().find(|item| item.product.naddr == naddr) {
         item.selected_shipping = shipping_naddr;
     }
+    let snapshot = items.clone();
     drop(items);
+    save_persisted_cart(&snapshot);
     recalculate_cart_total();
 }
 
-/// Clear the entire cart
+/// Clear the entire cart.
 pub fn clear_cart() {
     CART_ITEMS.write().clear();
     *CART_TOTAL_SATS.write() = 0;
+    clear_persisted_cart();
 }
 
-/// Get cart item count
+/// Get cart item count.
 pub fn get_cart_count() -> usize {
     CART_ITEMS
         .read()
         .iter()
         .map(|item| item.quantity as usize)
         .sum()
+}
+
+/// Group cart items by merchant pubkey (preserving insertion order).
+pub fn group_cart_by_merchant(items: &[CartItem]) -> Vec<(String, Vec<CartItem>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<CartItem>> = HashMap::new();
+    for item in items {
+        let pk = item.product.pubkey.clone();
+        if !grouped.contains_key(&pk) {
+            order.push(pk.clone());
+        }
+        grouped.entry(pk).or_default().push(item.clone());
+    }
+    order
+        .into_iter()
+        .filter_map(|pk| grouped.remove(&pk).map(|list| (pk, list)))
+        .collect()
 }
 
 /// Calculate the exact satoshi total for a single cart item, including quantity
@@ -82,6 +170,10 @@ pub fn calculate_item_total_sats(item: &CartItem) -> std::result::Result<u64, St
     let mut item_total = unit_sats
         .checked_mul(item.quantity as u64)
         .ok_or_else(|| format!("Price overflow for '{}'", item.product.title))?;
+    // Event Market pickup items incur zero shipping cost.
+    if item.fulfillment_mode.as_deref() == Some("pickup") {
+        return Ok(item_total);
+    }
     if let Some(shipping_naddr) = &item.selected_shipping {
         let shipping = get_cached_shipping(shipping_naddr).ok_or_else(|| {
             format!(
@@ -102,7 +194,7 @@ pub fn calculate_item_total_sats(item: &CartItem) -> std::result::Result<u64, St
     Ok(item_total)
 }
 
-/// Recalculate cart total (internal helper)
+/// Recalculate cart total (internal helper).
 pub(super) fn recalculate_cart_total() {
     let items = CART_ITEMS.read();
     let mut total: u64 = 0;
@@ -112,7 +204,7 @@ pub(super) fn recalculate_cart_total() {
                 total = total.saturating_add(item_sats);
             }
             Err(e) => {
-                log::warn!("{}", e);
+                log::debug!("Cart item conversion pending: {}", e);
             }
         }
     }

@@ -6,7 +6,8 @@
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
 use crate::hooks::use_stale_guard;
-use crate::routes::Route;
+use crate::routes::{MapQuery, Route};
+use nostrblue_protocol::places::Point;
 use crate::services::bible_api::{
     bible_book_display_name, format_biblical_year, normalize_bible_book_id,
     ChapterEntitiesResponse, EntityDetail, EntityRef, EntityVerseRef,
@@ -82,6 +83,9 @@ pub fn BibleContextPanel(
                     Some(Ok(resp)) => {
                         let people = &resp.chapter.people;
                         let places = &resp.chapter.places;
+                        let mapped = places.iter()
+                            .filter_map(|p| Point::new(p.latitude?, p.longitude?))
+                            .count();
                         let events = &resp.chapter.events;
                         let active = *subtab.read();
                         rsx! {
@@ -164,8 +168,17 @@ pub fn BibleContextPanel(
 
                             if (active == "all" || active == "places") && !places.is_empty() {
                                 div { class: "space-y-2",
-                                    h4 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
-                                        "Places & Geography"
+                                    div { class: "flex items-center justify-between gap-2",
+                                        h4 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                                            "Places & Geography"
+                                        }
+                                        if mapped > 0 {
+                                            Link {
+                                                class: "text-xs font-medium text-primary hover:underline",
+                                                to: Route::Maps { query: MapQuery::scripture(&translation, &book, chapter, None) },
+                                                "Map all ({mapped})"
+                                            }
+                                        }
                                     }
                                     div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
                                         for place in places.iter() {
@@ -193,15 +206,15 @@ pub fn BibleContextPanel(
                                                                 }
                                                             }
                                                         }
-                                                        if let Some((lat, lon)) = coords {
+                                                        if let Some((lat, lon)) = coords && let Some(point) = Point::new(lat, lon) {
                                                             div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
                                                                 span { class: "font-mono", "{lat:.3}°, {lon:.3}°" }
-                                                                a {
-                                                                    href: "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=10/{lat}/{lon}",
-                                                                    target: "_blank",
-                                                                    rel: "noopener noreferrer",
+                                                                Link {
+                                                                    to: Route::Maps {
+                                                                        query: MapQuery::scripture(&translation, &book, chapter, Some((point, &place.name))),
+                                                                    },
                                                                     class: "text-primary hover:underline",
-                                                                    "Map ↗"
+                                                                    "Open in Maps"
                                                                 }
                                                             }
                                                         }
@@ -297,6 +310,8 @@ pub fn BibleContextPanel(
             if let Some((_, ref entity_title, _)) = *selected_entity.read() {
                 EntityDetailModal {
                     title: entity_title.clone(),
+                    book: book.clone(),
+                    chapter,
                     translation: translation.clone(),
                     loading: *loading_detail.read(),
                     detail: entity_detail.read().clone(),
@@ -319,6 +334,8 @@ pub fn BibleContextPanel(
 #[component]
 fn EntityDetailModal(
     title: String,
+    book: String,
+    chapter: u32,
     translation: String,
     loading: bool,
     detail: Option<Result<EntityDetail, String>>,
@@ -376,17 +393,14 @@ fn EntityDetailModal(
                         },
                         Some(Ok(EntityDetail::Place(pl))) => rsx! {
                             div { class: "space-y-3",
-                                if let (Some(lat), Some(lon)) = (pl.latitude, pl.longitude) {
-                                    div { class: "flex items-center justify-between p-2.5 rounded-lg bg-muted/50 text-xs",
-                                        span { class: "font-mono", "{lat:.4}°, {lon:.4}°" }
-                                        a {
-                                            href: "https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=10/{lat}/{lon}",
-                                            target: "_blank",
-                                            rel: "noopener noreferrer",
-                                            class: "text-primary font-medium hover:underline",
-                                            "Open in OpenStreetMap ↗"
-                                        }
+                                if let (Some(lat), Some(lon)) = (pl.latitude, pl.longitude) && let Some(point) = Point::new(lat, lon) {
+                                    crate::components::map::MiniMap {
+                                        key: "{lat}-{lon}",
+                                        point,
+                                        label: title.clone(),
+                                        query: MapQuery::scripture(&translation, &book, chapter, Some((point, &title))),
                                     }
+                                    p { class: "text-xs text-muted-foreground font-mono", "{lat:.4}°, {lon:.4}°" }
                                 }
                                 for para in pl.description.iter() {
                                     p { class: "leading-relaxed text-foreground/90", "{para}" }

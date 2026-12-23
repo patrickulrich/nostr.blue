@@ -28,6 +28,10 @@ impl SpamVerdict {
     pub fn is_spam(&self) -> bool {
         !matches!(self, Self::Clean)
     }
+
+    pub fn is_clean(&self) -> bool {
+        matches!(self, Self::Clean)
+    }
 }
 
 /// Bounded sliding window tracking normalized note bodies seen from distinct

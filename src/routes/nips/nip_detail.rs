@@ -1,571 +1,973 @@
-use crate::components::{ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
-use crate::hooks::{use_author_metadata, use_mute_block_cache, use_relay_subscription, use_stale_guard};
-use crate::utils::nips_registry::registry;
+use crate::components::icons::{
+    AlertTriangleIcon, ArrowLeftIcon, EditIcon, ExternalLinkIcon, HeartIcon, InfoIcon,
+    MessageCircleIcon, RefreshIcon, ShareIcon, ZapIcon,
+};
+#[cfg(feature = "ai_chat")]
+use crate::components::icons::SparklesIcon;
+use crate::components::viewers::article_viewer::toc_rail::{
+    scroll_tracker_script, ArticleScrollTelemetry, ArticleTocList,
+};
+use crate::components::viewers::comment_thread_section::CommentThreadSection;
+use crate::components::content_menu::{ContentMenu, ContentMenuType};
+use crate::components::{
+    ArticleContent, AsciiDocContent, Nip05Badge, NoteFollowReportBanner, ProfileTrustBadge,
+    ProfileTrustSheet, ReplyComposer, ShareKind, ShareModal, ShareTarget, UserAvatar, ZapModal,
+};
+use crate::hooks::{
+    format_count, use_author_metadata, use_comment_thread_for_coordinate, use_mute_block_cache,
+    use_reaction, use_stale_guard, use_viewer_event, ReactionState, ViewerEventRef,
+};
 use crate::routes::Route;
-use crate::stores::nostr_client;
-use crate::utils::{build_thread_tree, truncate_pubkey};
+#[cfg(feature = "ai_chat")]
+use crate::stores::ui::ai_chat_seed_store::{
+    open_quick_ai, AiContextKind, AiContextPayload, AiQuickPrompt,
+};
+use crate::stores::{auth_store, nostr_client};
+use crate::utils::format::format_npub_short;
+use crate::utils::markdown::ArticleHeading;
+use crate::utils::nips_registry::registry::{
+    self, SpecStatus, SpecType, SupportedSpec,
+};
+use crate::utils::parsing::asciidoc::{detect_content_format, ContentFormat};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
-use std::time::Duration;
-use crate::components::{ShareModal, ShareTarget};
+use nostr_sdk::prelude::Coordinate;
 
-/// Load a registry spec's metadata and lazily fetch its bundled markdown body.
-#[allow(clippy::too_many_arguments)]
-async fn load_registry_spec(
-    spec: &'static registry::SupportedSpec,
-    stale: crate::hooks::use_stale_guard::StaleGuard,
-    token: u64,
-    mut nip_title: Signal<String>,
-    mut nip_content: Signal<Option<String>>,
-    mut spec_source: Signal<Option<registry::SpecType>>,
-    mut nip_kind: Signal<Option<String>>,
-    mut nip_upstream_url: Signal<Option<String>>,
-    mut loading: Signal<bool>,
-) {
-    nip_title.set(format!("{}: {}", spec.badge(), spec.title));
-    spec_source.set(Some(spec.spec_type));
-    nip_kind.set(spec.kinds.map(|s| s.to_string()));
-    nip_upstream_url.set(if spec.upstream_url.is_empty() {
-        None
-    } else {
-        Some(spec.upstream_url.to_string())
-    });
-    match registry::load_spec_notes(spec).await {
-        Ok(content) => {
-            if stale.current() == token {
-                nip_content.set(content);
-                loading.set(false);
+const SPEC_BODY_EL_ID: &str = "nb-spec-document-body";
+
+/// Format a Unix timestamp as `"Month DD, YYYY"` using chrono (never `Utc::now()`).
+fn format_event_date(ts_secs: u64) -> String {
+    chrono::DateTime::from_timestamp(ts_secs as i64, 0)
+        .map(|dt| dt.format("%B %d, %Y").to_string())
+        .unwrap_or_else(|| "Unknown date".to_string())
+}
+
+/// Interactive engagement row for a live `kind 30817` custom NIP.
+/// Isolated into a child component so `use_reaction` is invoked unconditionally.
+#[component]
+fn CustomNipEngagementBar(
+    event: NostrEvent,
+    comment_count: usize,
+    on_reply: EventHandler<()>,
+    on_zap: EventHandler<()>,
+    on_share: EventHandler<()>,
+) -> Element {
+    let reaction = use_reaction(event.id.to_hex(), event.pubkey.to_hex(), None);
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let is_liked = *reaction.is_liked.read();
+    let like_count = *reaction.like_count.read();
+    let is_pending = matches!(*reaction.state.read(), ReactionState::Pending);
+
+    rsx! {
+        div { class: "flex items-center flex-wrap gap-2 py-3.5 border-y border-border/70 my-6",
+            button {
+                r#type: "button",
+                class: format!(
+                    "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm font-medium transition cursor-pointer {}",
+                    if is_liked {
+                        "text-rose-600 dark:text-rose-400 bg-rose-500/12 border border-rose-500/25"
+                    } else {
+                        "bg-muted/50 text-foreground hover:bg-accent border border-transparent"
+                    },
+                ),
+                disabled: !has_signer || is_pending,
+                onclick: move |_| reaction.toggle_like.call(()),
+                HeartIcon { class: "w-4 h-4".to_string(), filled: is_liked }
+                span { "{format_count(like_count)}" }
             }
-        }
-        Err(e) => {
-            log::warn!("Failed to load bundled spec notes for {}: {}", spec.badge(), e);
-            if stale.current() == token {
-                nip_content.set(None);
-                loading.set(false);
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm font-medium bg-muted/50 text-foreground hover:bg-accent transition cursor-pointer",
+                onclick: move |_| on_reply.call(()),
+                MessageCircleIcon { class: "w-4 h-4".to_string() }
+                span { "{format_count(comment_count)}" }
+            }
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm font-medium bg-muted/50 text-foreground hover:bg-accent transition cursor-pointer",
+                onclick: move |_| on_zap.call(()),
+                ZapIcon { class: "w-4 h-4 text-amber-500".to_string() }
+                span { "Zap" }
+            }
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm font-medium bg-muted/50 text-foreground hover:bg-accent transition cursor-pointer ml-auto",
+                onclick: move |_| on_share.call(()),
+                ShareIcon { class: "w-4 h-4".to_string() }
+                span { "Share" }
             }
         }
     }
 }
 
-/// NIP detail page - displays either an official NIP from GitHub or a custom NIP from Nostr
+/// Protocol specification detail page — renders bundled NIPs/NBIPs/Community/NUTs/BUDs/NKBIPs/DIPs/Market
+/// specs as well as live `kind 30817` custom NIPs from Nostr relays.
 #[component]
 pub fn NipDetail(nip_id: String) -> Element {
-    let mut nip_content = use_signal(|| None::<String>);
-    let mut spec_source = use_signal(|| None::<registry::SpecType>);
-    let mut nip_title = use_signal(String::new);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    let mut is_custom = use_signal(|| false);
-    let mut custom_event = use_signal(|| None::<NostrEvent>);
-    let mut related_kinds = use_signal(Vec::<String>::new);
-    // Registry-spec fields (not used for custom NIPs).
-    let nip_kind = use_signal(|| None::<String>);
-    let nip_upstream_url = use_signal(|| None::<String>);
-    let author_pubkey = use_memo(move || custom_event.read().as_ref().map(|e| e.pubkey.to_hex()));
-    let author_metadata = use_author_metadata(author_pubkey.read().clone().unwrap_or_default());
-    let mut comments = use_signal(Vec::<NostrEvent>::new);
-    let mut loading_comments = use_signal(|| false);
+    let is_naddr = nip_id.starts_with("naddr");
+    let matched_spec: Option<&'static SupportedSpec> = registry::find(&nip_id);
+
+    // For live naddr specs, use unified 3-stage viewer resolution (cache -> DB -> hinted SWR).
+    let viewer_target = if is_naddr {
+        Some(ViewerEventRef::Naddr(nip_id.clone()))
+    } else {
+        None
+    };
+    let viewer = use_viewer_event(viewer_target, None);
+
+    // Bundled local markdown state (primary for registry specs; offline fallback for Community naddr specs).
+    let mut bundled_content = use_signal(|| None::<String>);
+    let mut bundled_loading = use_signal(|| !is_naddr);
+    let mut bundled_error = use_signal(|| None::<String>);
+    let load_stale = use_stale_guard();
+
+    // Live-update check for bundled specs with `spec.event` (NKBIPs & NBIP-01).
+    let mut checking_live = use_signal(|| false);
+    let mut live_update_event = use_signal(|| None::<NostrEvent>);
+    let mut live_check_status = use_signal(|| None::<String>);
+    let mut viewing_live_revision = use_signal(|| false);
+    let live_check_stale = use_stale_guard();
+
+    // Headings + scroll-spy state for sticky `xl:` ToC.
+    let mut headings = use_signal(Vec::<ArticleHeading>::new);
+    let mut active_heading = use_signal(|| None::<String>);
+
+    // UI modals & drawers.
     let mut show_comment_composer = use_signal(|| false);
     let mut show_share_modal = use_signal(|| false);
-    let mut is_liking = use_signal(|| false);
-    let mut is_liked = use_signal(|| false);
-    let mut like_count = use_signal(|| 0usize);
-    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let mut show_zap_modal = use_signal(|| false);
+    let mut show_trust_sheet = use_signal(|| false);
+    let trust_ore_stats = use_signal(|| None);
+
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
-    let nip_id_for_render = nip_id.clone();
-    let load_stale = use_stale_guard();
-    use_effect(move || {
-        let id = nip_id.clone();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let current_user_pubkey = auth_store::get_pubkey();
+
+    // Load bundled snapshot for non-naddr registry specs OR as offline fallback for Community naddr specs.
+    let nip_id_for_load = nip_id.clone();
+    use_effect(use_reactive(&nip_id_for_load, move |id| {
         let token = load_stale.bump();
-        spawn(async move {
-            loading.set(true);
-            error.set(None);
-            spec_source.set(None);
-            nip_content.set(None);
-            // Custom NIP (Nostr event).
-            if id.starts_with("naddr") {
-                is_custom.set(true);
-                if !client_initialized {
-                    log::info!("Waiting for client initialization before loading custom NIP...");
-                    return;
-                }
-                match nostr_client::fetch_custom_nip_by_naddr(&id).await {
-                    Ok(Some(event)) => {
-                        let title = event
-                            .tags
-                            .iter()
-                            .find(|t| t.kind() == "title")
-                            .and_then(|t| t.content().map(|s| s.to_string()))
-                            .unwrap_or_else(|| "Custom NIP".to_string());
-                        let kinds: Vec<String> = event
-                            .tags
-                            .iter()
-                            .filter(|t| {
-                                t.kind() == "k"
-                            })
-                            .filter_map(|t| t.content().map(|s| s.to_string()))
-                            .collect();
-                        nip_title.set(title);
-                        nip_content.set(Some(event.content.clone()));
-                        // Custom NIPs (kind 30817) may cross-reference any spec
-                        // family. Setting `Nip` here would mis-rewrite a bare
-                        // `04.md` link as NIP-04; `None` leaves cross-links as
-                        // upstream URLs, which is safe for arbitrary content.
-                        spec_source.set(None);
-                        related_kinds.set(kinds);
-                        custom_event.set(Some(event.clone()));
-                        loading.set(false);
-                    }
-                    Ok(None) => {
-                        error.set(Some("Custom NIP not found".to_string()));
-                        loading.set(false);
-                    }
-                    Err(e) => {
-                        error.set(Some(e));
-                        loading.set(false);
-                    }
-                }
-                return;
-            }
-            // Registry spec (metadata synchronous; markdown loaded lazily from bundled asset).
-            is_custom.set(false);
-            match registry::find(&id) {
-                Some(spec) => {
-                    load_registry_spec(
-                        spec,
-                        load_stale,
-                        token,
-                        nip_title,
-                        nip_content,
-                        spec_source,
-                        nip_kind,
-                        nip_upstream_url,
-                        loading,
-                    )
-                    .await;
-                }
-                None => {
-                    error.set(Some(format!("Unknown specification: {id}")));
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    use_effect(move || {
-        let event = custom_event.read();
-        if let Some(e) = event.as_ref() {
-            let event_id = e.id;
-            let coord = e.tags.identifier().map(|d| {
-                format!("{}:{}:{}", e.kind.as_u16(), e.pubkey.to_hex(), d)
-            });
-            spawn(async move {
-                loading_comments.set(true);
-                let mut filters = vec![Filter::new().kind(Kind::Comment).event(event_id).limit(500)];
-                if let Some(coord_str) = coord {
-                    filters.push(
-                        Filter::new()
-                            .kind(Kind::Comment)
-                            .custom_tag(SingleLetterTag::UPPERCASE_A, coord_str.clone())
-                            .limit(500),
-                    );
-                    filters.push(
-                        Filter::new()
-                            .kind(Kind::Comment)
-                            .custom_tag(SingleLetterTag::LOWERCASE_A, coord_str)
-                            .limit(500),
-                    );
-                }
-                let mut merged: std::collections::HashMap<EventId, NostrEvent> =
-                    std::collections::HashMap::new();
-                for filter in filters {
-                    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-                        .await
+        bundled_content.set(None);
+        bundled_error.set(None);
+        live_update_event.set(None);
+        live_check_status.set(None);
+        viewing_live_revision.set(false);
+        headings.set(Vec::new());
+        active_heading.set(None);
+
+        let spec = registry::find(&id);
+        if id.starts_with("naddr") {
+            // Preload local archive snapshot for Community / NBIP naddr specs so offline fallback is instant.
+            bundled_loading.set(false);
+            if let Some(s) = spec
+                && s.notes_file.is_some()
+            {
+                spawn(async move {
+                    if let Ok(Some(text)) = registry::load_spec_notes(s).await
+                        && !load_stale.is_stale(token)
                     {
-                        Ok(batch) => {
-                            for ev in batch {
-                                merged.insert(ev.id, ev);
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to fetch comments: {}", e);
-                        }
+                        bundled_content.set(Some(text));
                     }
-                }
-                let mut comment_events: Vec<NostrEvent> = merged.into_values().collect();
-                comment_events.sort_by_key(|a| a.created_at);
-                log::info!("Loaded {} comments for custom NIP", comment_events.len());
-                comments.set(comment_events);
-                loading_comments.set(false);
-            });
-        }
-    });
-
-    {
-        let custom_event_id = custom_event.read().as_ref().map(|e| e.id);
-        let comment_since = crate::hooks::use_pinned_since(custom_event_id);
-        let comment_filter_e = custom_event_id.map(|id| {
-            Filter::new()
-                .kind(Kind::Comment)
-                .event(id)
-                .since(comment_since)
-                .limit(0)
-        });
-        let comment_filter_upper_a = custom_event.read().as_ref().and_then(|event| {
-            event.tags.identifier().map(|d| {
-                Filter::new()
-                    .kind(Kind::Comment)
-                    .custom_tag(
-                        SingleLetterTag::UPPERCASE_A,
-                        format!("{}:{}:{}", event.kind.as_u16(), event.pubkey.to_hex(), d),
-                    )
-                    .since(comment_since)
-                    .limit(0)
-            })
-        });
-        use_relay_subscription(comment_filter_e, move |event: &nostr::event::Event| {
-            let already_exists = comments.read().iter().any(|e| e.id == event.id);
-            if !already_exists {
-                log::info!(
-                    "New comment received via streaming: {}",
-                    event.id.to_hex()
-                );
-                comments.write().push(event.clone());
+                });
             }
-        });
-        use_relay_subscription(comment_filter_upper_a, move |event: &nostr::event::Event| {
-            let already_exists = comments.read().iter().any(|e| e.id == event.id);
-            if !already_exists {
-                comments.write().push(event.clone());
-            }
-        });
-    }
-
-    use_effect(move || {
-        let event = custom_event.read();
-        if let Some(e) = event.as_ref() {
-            let event_id = e.id;
-            let current_user_pubkey = crate::stores::signer::SIGNER_INFO
-                .read()
-                .as_ref()
-                .map(|info| info.public_key.clone());
-            spawn(async move {
-                let filter = Filter::new()
-                    .kind(Kind::Reaction)
-                    .event(event_id)
-                    .limit(1000);
-                match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-                    Ok(mut reactions) => {
-                        // NIP-25: deduplicate per reactor pubkey (newest wins).
-                        reactions.sort_by(|a, b| {
-                            b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id))
-                        });
-                        let mut seen_authors = std::collections::HashSet::new();
-                        let mut positive_count = 0usize;
-                        let mut user_has_liked = false;
-                        for r in &reactions {
-                            if !seen_authors.insert(r.pubkey) {
-                                continue;
-                            }
-                            let c = r.content.trim();
-                            let is_positive = c == "+" || c == "❤️" || c == "👍" || c.is_empty();
-                            if is_positive {
-                                positive_count += 1;
-                            }
-                            if let Some(ref user_pk) = current_user_pubkey
-                                && r.pubkey.to_hex() == *user_pk
-                            {
-                                user_has_liked = is_positive;
-                            }
-                        }
-                        like_count.set(positive_count);
-                        if current_user_pubkey.is_some() {
-                            is_liked.set(user_has_liked);
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to fetch reactions: {}", e);
-                    }
-                }
-            });
-        }
-    });
-    let handle_like = move |_| {
-        if !has_signer || *is_liking.read() || *is_liked.read() {
             return;
         }
-        let event = custom_event.read();
-        if let Some(e) = event.as_ref() {
-            let event_id = e.id;
-            let event_pubkey = e.pubkey;
-            is_liking.set(true);
-            spawn(async move {
-                match nostr_client::publish_reaction(
-                    event_id.to_hex(),
-                    event_pubkey.to_hex(),
-                    "+".to_string(),
-                    None,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        is_liked.set(true);
-                        let new_count = *like_count.peek() + 1;
-                        like_count.set(new_count);
-                    }
-                    Err(e) => {
-                        log::error!("Failed to like: {}", e);
+
+        let Some(s) = spec else {
+            bundled_error.set(Some(format!("Unknown specification: {id}")));
+            bundled_loading.set(false);
+            return;
+        };
+        bundled_loading.set(true);
+        spawn(async move {
+            match registry::load_spec_notes(s).await {
+                Ok(content) => {
+                    if !load_stale.is_stale(token) {
+                        bundled_content.set(content);
+                        bundled_loading.set(false);
                     }
                 }
-                is_liking.set(false);
-            });
+                Err(e) => {
+                    log::warn!("Failed to load bundled spec notes for {}: {}", s.badge(), e);
+                    if !load_stale.is_stale(token) {
+                        bundled_error.set(Some(e));
+                        bundled_loading.set(false);
+                    }
+                }
+            }
+        });
+    }));
+
+    // Scroll-spy telemetry for sticky ToC.
+    use_effect(move || {
+        let ids: Vec<String> = headings.read().iter().map(|h| h.id.clone()).collect();
+        if ids.is_empty() {
+            return;
         }
-    };
-    let comment_tree = use_memo(move || {
-        let event = custom_event.read();
-        if let Some(e) = event.as_ref() {
-            build_thread_tree(comments.read().clone(), &e.id)
-        } else {
-            Vec::new()
-        }
+        let script = scroll_tracker_script(SPEC_BODY_EL_ID, &ids);
+        let mut eval = document::eval(&script);
+        spawn(async move {
+            while let Ok(val) = eval.recv::<ArticleScrollTelemetry>().await {
+                if *active_heading.peek() != val.active_heading {
+                    active_heading.set(val.active_heading);
+                }
+            }
+        });
     });
-    let author_display = use_memo(move || {
-        let event = custom_event.read();
-        if let Some(e) = event.as_ref() {
-            let pubkey = e.pubkey.to_hex();
-            author_metadata
-                .read()
-                .as_ref()
-                .and_then(crate::stores::profiles::display_name_or_name)
-                .unwrap_or_else(|| truncate_pubkey(&pubkey))
-        } else {
-            String::new()
-        }
+
+    // Derive active event (live custom NIP) and comment thread signals.
+    let custom_event_opt = viewer.event.read().clone();
+    let custom_event_id_memo = use_memo(move || viewer.event.read().as_ref().map(|e| e.id));
+    let custom_coord_memo = use_memo(move || {
+        viewer.event.read().as_ref().and_then(|e| {
+            e.tags
+                .identifier()
+                .map(|d| Coordinate::new(e.kind, e.pubkey).identifier(d))
+        })
     });
-    let author_picture = use_memo(move || {
+    let comment_thread = use_comment_thread_for_coordinate(custom_event_id_memo, custom_coord_memo);
+
+    let author_pubkey = custom_event_opt
+        .as_ref()
+        .map(|e| e.pubkey.to_hex())
+        .unwrap_or_default();
+    let author_metadata = use_author_metadata(author_pubkey.clone());
+    let author_display = if !author_pubkey.is_empty() {
         author_metadata
             .read()
             .as_ref()
-            .and_then(|m| m.picture.clone())
-            .map(|u| u.to_string())
-    });
-    let timestamp = use_memo(move || {
-        let event = custom_event.read();
-        if let Some(e) = event.as_ref() {
-            let ts = e.created_at.as_secs();
-            chrono::DateTime::from_timestamp(ts as i64, 0)
-                .map(|dt| dt.format("%B %d, %Y").to_string())
-                .unwrap_or_else(|| "Unknown date".to_string())
-        } else {
-            String::new()
-        }
-    });
-    if *loading.read() {
-        return rsx! {
-            div { class: "min-h-screen",
-                div { class: "p-4", ClientInitializing {} }
-            }
-        };
-    }
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "min-h-screen p-4",
-                div { class: "max-w-4xl mx-auto",
-                    div { class: "p-6 bg-destructive/10 border border-destructive rounded-lg text-center",
-                        h2 { class: "text-xl font-semibold mb-2 text-destructive",
-                            "Error Loading Specification"
-                        }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        Link {
-                            to: Route::NipsHome {},
-                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                            "← Back to Docs"
-                        }
+            .and_then(crate::stores::profiles::display_name_or_name)
+            .unwrap_or_else(|| format_npub_short(&author_pubkey))
+    } else {
+        String::new()
+    };
+    let author_picture = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.picture.clone());
+    let author_nip05 = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.nip05.clone())
+        .filter(|s| !s.trim().is_empty());
+    let author_lud16 = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.lud16.clone());
+    let author_lud06 = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.lud06.clone());
+    let is_own_nip = !author_pubkey.is_empty()
+        && current_user_pubkey
+            .as_deref()
+            .is_some_and(|me| me.eq_ignore_ascii_case(&author_pubkey));
+
+    // Determine whether we're showing the offline archived fallback for a Community naddr spec.
+    let using_offline_fallback = is_naddr
+        && custom_event_opt.is_none()
+        && !*viewer.loading.read()
+        && bundled_content.read().is_some();
+
+    // Effective rendered body, title, spec_source, and upstream URL.
+    let active_body: Option<String> = if *viewing_live_revision.read() {
+        live_update_event
+            .read()
+            .as_ref()
+            .map(|e| e.content.clone())
+            .or_else(|| bundled_content.read().clone())
+    } else if is_naddr {
+        custom_event_opt
+            .as_ref()
+            .map(|e| e.content.clone())
+            .or_else(|| bundled_content.read().clone())
+    } else {
+        bundled_content.read().clone()
+    };
+
+    let display_title = if let Some(ev) = custom_event_opt.as_ref() {
+        ev.tags
+            .iter()
+            .find(|t| t.kind() == "title")
+            .and_then(|t| t.content().map(str::to_string))
+            .or_else(|| matched_spec.map(|s| format!("{}: {}", s.badge(), s.title)))
+            .unwrap_or_else(|| "Custom NIP".to_string())
+    } else if let Some(spec) = matched_spec {
+        format!("{}: {}", spec.badge(), spec.title)
+    } else {
+        "Specification".to_string()
+    };
+
+    let spec_source_type: Option<SpecType> = matched_spec.map(|s| s.spec_type);
+
+    let upstream_url: Option<String> = matched_spec.and_then(|s| s.canonical_upstream_url());
+
+    let custom_related_kinds: Vec<String> = custom_event_opt
+        .as_ref()
+        .map(|ev| {
+            ev.tags
+                .iter()
+                .filter(|t| t.kind() == "k")
+                .filter_map(|t| {
+                    let slice = t.as_slice();
+                    let num = slice.get(1)?;
+                    if let Some(name) = slice.get(2).filter(|n| !n.trim().is_empty()) {
+                        Some(format!("{num} · {name}"))
+                    } else {
+                        Some(num.to_string())
                     }
-                }
-            }
-        };
-    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_loading = if is_naddr {
+        *viewer.loading.read() && custom_event_opt.is_none()
+    } else {
+        *bundled_loading.read()
+    };
+
+    let fatal_error: Option<String> = if is_naddr {
+        if custom_event_opt.is_none() && !*viewer.loading.read() && bundled_content.read().is_none()
+        {
+            Some(
+                viewer
+                    .error
+                    .read()
+                    .clone()
+                    .unwrap_or_else(|| "Custom NIP not found on connected relays.".to_string()),
+            )
+        } else {
+            None
+        }
+    } else {
+        bundled_error.read().clone()
+    };
+
+    let on_headings_ready = use_callback(move |list: Vec<ArticleHeading>| {
+        headings.set(list);
+    });
+
+    // Handle "Ask AI" (gated behind `#[cfg(feature = "ai_chat")]`).
+    #[cfg(feature = "ai_chat")]
+    let ai_title = display_title.clone();
+    #[cfg(feature = "ai_chat")]
+    let ai_nip_id = nip_id.clone();
+    #[cfg(feature = "ai_chat")]
+    let ai_body_preview = active_body.clone().unwrap_or_default();
+    #[cfg(feature = "ai_chat")]
+    let ai_impl_notes = matched_spec.and_then(|s| s.impl_notes).unwrap_or("");
+    #[cfg(feature = "ai_chat")]
+    let ai_kinds = matched_spec.and_then(|s| s.kinds).unwrap_or("");
+
+    let headings_snapshot = headings.read().clone();
+    let has_toc = headings_snapshot.len() >= 2;
+    let body_format = active_body
+        .as_deref()
+        .map(detect_content_format)
+        .unwrap_or(ContentFormat::Markdown);
+
+    let nip_id_for_share = nip_id.clone();
+    let share_title = display_title.clone();
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-4",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            // 52px frosted sticky header (Section 8A)
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "h-[52px] px-3 sm:px-4 flex items-center gap-2",
                     Link {
                         to: Route::NipsHome {},
-                        class: "p-2 rounded-lg hover:bg-accent transition",
-                        "← Back"
+                        aria_label: "Back to Protocol Docs",
+                        class: "p-2 -ml-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0",
+                        ArrowLeftIcon { class: "w-5 h-5".to_string() }
                     }
-                    h1 { class: "text-lg font-bold truncate flex-1", "{nip_title}" }
+                    h1 { class: "nb-font-editorial text-base sm:text-lg font-bold tracking-tight text-foreground truncate flex-1",
+                        "{display_title}"
+                    }
+                    if let Some(ref url) = upstream_url {
+                        a {
+                            href: "{url}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-muted/60 text-foreground hover:bg-accent border border-border/60 transition shrink-0",
+                            span { class: "hidden sm:inline", "Official Spec" }
+                            ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
+                    }
+                    {
+                        #[cfg(feature = "ai_chat")]
+                        {
+                            let t = ai_title.clone();
+                            let id = ai_nip_id.clone();
+                            let body = ai_body_preview.clone();
+                            let notes = ai_impl_notes.to_string();
+                            let kinds = ai_kinds.to_string();
+                            rsx! {
+                                button {
+                                    r#type: "button",
+                                    title: "Ask AI about this specification",
+                                    class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-primary/10 text-primary hover:bg-primary/20 border border-primary/20 transition shrink-0 cursor-pointer",
+                                    onclick: move |_| {
+                                        let excerpt: String = body.chars().take(400).collect();
+                                        let trimmed_body: String = body.chars().take(8000).collect();
+                                        let sys = format!(
+                                            "Protocol Specification: {t}\nKinds: {kinds}\nnostr.blue implementation notes: {notes}\n\nSpecification text:\n{trimmed_body}"
+                                        );
+                                        open_quick_ai(AiContextPayload {
+                                            kind: AiContextKind::Spec,
+                                            title: t.clone(),
+                                            subtitle: if kinds.is_empty() { None } else { Some(format!("Kinds: {kinds}")) },
+                                            excerpt,
+                                            system_context: sys,
+                                            source_route: Some(if id.starts_with("naddr") {
+                                                Route::AddressViewer { address: id.clone() }
+                                            } else {
+                                                Route::NipDetail { nip_id: id.clone() }
+                                            }),
+                                            suggested_prompts: vec![
+                                                AiQuickPrompt::new("Summarize spec", "Give a clear, concise summary of this protocol specification and its main rules."),
+                                                AiQuickPrompt::new("Show event JSON", "Show a complete, valid example Nostr event JSON for this specification with annotated tags."),
+                                                AiQuickPrompt::new("How nostr.blue uses it", "Explain how nostr.blue implements or extends this specification."),
+                                                AiQuickPrompt::new("Edge cases & security", "Highlight the most important edge cases, interoperability pitfalls, and security considerations in this spec."),
+                                            ],
+                                            auto_prompt: None,
+                                        });
+                                    },
+                                    SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { class: "hidden sm:inline", "Ask AI" }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "ai_chat"))]
+                        {
+                            rsx! {}
+                        }
+                    }
                     button {
-                        class: "p-2 rounded-lg hover:bg-accent transition",
+                        r#type: "button",
+                        aria_label: "Share specification",
+                        class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0 cursor-pointer",
                         onclick: move |_| show_share_modal.set(true),
-                        crate::components::icons::ShareIcon { class: "w-5 h-5" }
+                        ShareIcon { class: "w-4.5 h-4.5".to_string() }
                     }
                 }
             }
-            div { class: "max-w-4xl mx-auto p-4",
-                if *is_custom.read() {
-                    div { class: "flex items-center gap-4 mb-6 pb-6 border-b border-border",
-                        if let Some(pic) = author_picture().as_ref() {
-                            img {
-                                src: "{pic}",
-                                alt: "{author_display}",
-                                class: "w-12 h-12 rounded-full object-cover",
-                            }
-                        } else {
-                            div { class: "w-12 h-12 rounded-full bg-primary/20 flex items-center justify-center text-xl font-medium",
-                                "{author_display().chars().next().unwrap_or('?').to_uppercase()}"
-                            }
-                        }
-                        div { class: "flex-1",
-                            p { class: "font-medium", "{author_display}" }
-                            p { class: "text-sm text-muted-foreground", "{timestamp}" }
-                        }
-                        span { class: "px-3 py-1 rounded-full bg-primary/10 text-primary text-sm font-medium",
-                            "Custom NIP"
-                        }
+
+            if is_loading {
+                div { class: "max-w-4xl mx-auto px-4 py-8 space-y-4 animate-pulse",
+                    div { class: "h-7 bg-muted rounded-lg w-2/3" }
+                    div { class: "h-4 bg-muted rounded w-1/3" }
+                    div { class: "h-24 bg-muted rounded-2xl w-full" }
+                    div { class: "space-y-2.5 pt-2",
+                        div { class: "h-4 bg-muted rounded w-full" }
+                        div { class: "h-4 bg-muted rounded w-11/12" }
+                        div { class: "h-4 bg-muted rounded w-4/5" }
                     }
-                    if !related_kinds.read().is_empty() {
-                        div { class: "flex flex-wrap gap-2 mb-6",
-                            span { class: "text-sm text-muted-foreground mr-2", "Defines kinds:" }
-                            for kind in related_kinds.read().iter() {
-                                span { class: "px-2 py-1 rounded bg-muted text-muted-foreground font-mono text-sm",
-                                    "{kind}"
+                }
+            } else if let Some(ref err) = fatal_error {
+                div { class: "max-w-3xl mx-auto px-4 py-12",
+                    div { class: "rounded-2xl p-6 bg-destructive/10 border border-destructive/30 text-center space-y-4",
+                        div { class: "nb-orb-surface w-12 h-12 mx-auto rounded-2xl flex items-center justify-center text-destructive",
+                            AlertTriangleIcon { class: "w-6 h-6".to_string() }
+                        }
+                        div { class: "space-y-1",
+                            h2 { class: "text-lg font-semibold text-foreground",
+                                "Could Not Load Specification"
+                            }
+                            p { class: "text-sm text-muted-foreground", "{err}" }
+                        }
+                        div { class: "flex items-center justify-center gap-2",
+                            if is_naddr {
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 rounded-full bg-muted text-foreground hover:bg-accent text-sm font-medium transition cursor-pointer",
+                                    onclick: move |_| viewer.refresh.call(()),
+                                    "Retry"
                                 }
+                            }
+                            Link {
+                                to: Route::NipsHome {},
+                                class: "px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-sm font-medium transition",
+                                "Back to Protocol Docs"
                             }
                         }
                     }
                 }
-                if let Some(content) = nip_content.read().as_ref() {
-                    div { class: "mb-8",
-                        ArticleContent { content: content.clone(), spec_source: *spec_source.read() }
-                    }
-                }
-                if *is_custom.read() {
-                    div { class: "flex items-center gap-4 py-4 border-t border-b border-border mb-8",
-                        button {
-                            class: format!(
-                                "flex items-center gap-2 px-4 py-2 rounded-lg transition {}",
-                                if *is_liked.read() { "text-red-500 bg-red-500/10" } else { "hover:bg-accent" },
-                            ),
-                            disabled: !has_signer || *is_liking.read(),
-                            onclick: handle_like,
-                            crate::components::icons::HeartIcon { class: "w-5 h-5", filled: *is_liked.read() }
-                            span { "{like_count}" }
-                        }
-                        button {
-                            class: "flex items-center gap-2 px-4 py-2 rounded-lg hover:bg-accent transition",
-                            onclick: move |_| {
-                                let current = *show_comment_composer.read();
-                                show_comment_composer.set(!current);
-                            },
-                            crate::components::icons::MessageCircleIcon { class: "w-5 h-5" }
-                            span { "{comments.read().len()}" }
-                        }
-                        button {
-                            class: "flex items-center gap-2 px-4 py-2 rounded-lg hover:bg-accent transition",
-                            onclick: move |_| show_share_modal.set(true),
-                            crate::components::icons::ShareIcon { class: "w-5 h-5" }
-                            span { "Share" }
-                        }
-                    }
-                    if *show_comment_composer.read() && has_signer {
-                        if let Some(event) = custom_event.read().clone() {
-                            div { class: "mb-6",
-                                ReplyComposer {
-                                    target: event,
-                                    root_event: None,
-                                    on_close: move |_| show_comment_composer.set(false),
-                                    on_success: move |_| show_comment_composer.set(false),
+            } else {
+                div {
+                    class: if has_toc {
+                        "max-w-6xl mx-auto px-4 py-6 xl:grid xl:grid-cols-[minmax(0,1fr)_240px] xl:gap-8 items-start"
+                    } else {
+                        "max-w-4xl mx-auto px-4 py-6"
+                    },
+                    main { class: "min-w-0",
+                        // Offline archive fallback notice for Community `naddr` specs
+                        if using_offline_fallback {
+                            div { class: "mb-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 px-4 py-3 flex items-center justify-between gap-3 text-sm",
+                                div { class: "flex items-center gap-2.5 text-amber-800 dark:text-amber-200",
+                                    InfoIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                    span { "Archived snapshot · live relay event currently unavailable." }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-background/80 border border-border text-foreground hover:bg-accent transition shrink-0 cursor-pointer",
+                                    onclick: move |_| viewer.refresh.call(()),
+                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Retry"
                                 }
                             }
                         }
-                    }
-                    if !comments.read().is_empty() || *loading_comments.read() {
-                        div { class: "mt-8",
-                            h3 { class: "text-lg font-semibold mb-4",
-                                "Comments ({comments.read().len()})"
-                            }
-                            if *loading_comments.read() {
-                                div { class: "text-center py-4 text-muted-foreground",
-                                    "Loading comments..."
+
+                        // Author header for live `kind 30817` events
+                        if let Some(ev) = custom_event_opt.as_ref() {
+                            div { class: "mb-5 space-y-3 pb-5 border-b border-border/70",
+                                NoteFollowReportBanner { event_id: ev.id.to_hex() }
+                                div { class: "flex items-center gap-3 flex-wrap",
+                                    Link {
+                                        to: Route::Profile { pubkey: author_pubkey.clone() },
+                                        class: "shrink-0",
+                                        UserAvatar {
+                                            picture: author_picture.clone(),
+                                            name: author_display.clone(),
+                                            class: "w-11 h-11 rounded-full".to_string(),
+                                            author_pubkey: Some(author_pubkey.clone()),
+                                        }
+                                    }
+                                    div { class: "flex-1 min-w-0",
+                                        div { class: "flex items-center gap-2 flex-wrap",
+                                            Link {
+                                                to: Route::Profile { pubkey: author_pubkey.clone() },
+                                                class: "font-semibold text-foreground hover:text-primary transition truncate",
+                                                "{author_display}"
+                                            }
+                                            if let Some(ref nip05) = author_nip05 {
+                                                Nip05Badge {
+                                                    pubkey: author_pubkey.clone(),
+                                                    nip05: nip05.clone(),
+                                                    show_address: false,
+                                                }
+                                            }
+                                            ProfileTrustBadge {
+                                                pubkey_hex: author_pubkey.clone(),
+                                                is_own_profile: is_own_nip,
+                                                on_open_sheet: move |_| show_trust_sheet.set(true),
+                                            }
+                                        }
+                                        p { class: "text-xs text-muted-foreground mt-0.5",
+                                            "Kind 30817 · Updated {format_event_date(ev.created_at.as_secs())}"
+                                        }
+                                    }
+                                    div { class: "flex items-center gap-1.5 shrink-0",
+                                        if is_own_nip {
+                                            Link {
+                                                to: Route::NipNew { edit: Some(nip_id.clone()) },
+                                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-muted/70 text-foreground hover:bg-accent border border-border/60 transition",
+                                                EditIcon { class: "w-3.5 h-3.5".to_string() }
+                                                "Edit"
+                                            }
+                                        }
+                                        ContentMenu {
+                                            content_type: ContentMenuType::Article,
+                                            author_pubkey: author_pubkey.clone(),
+                                            naddr: nip_id.clone(),
+                                            event_id: Some(ev.id.to_hex()),
+                                            title: Some(display_title.clone()),
+                                        }
+                                    }
                                 }
-                            } else {
-                                div { class: "space-y-4",
-                                    for node in comment_tree().iter() {
-                                        ThreadedComment {
-                                            key: "{node.event.id}",
-                                            node: node.clone(),
-                                            depth: 0,
-                                            cached_muted_posts: cached_muted_posts.read().clone(),
-                                            cached_blocked_users: cached_blocked_users.read().clone(),
-                                            cached_muted_words: cached_muted_words.read().clone(),
+                                if !custom_related_kinds.is_empty() {
+                                    div { class: "flex flex-wrap items-center gap-1.5 pt-1",
+                                        span { class: "text-xs text-muted-foreground mr-1", "Defines kinds:" }
+                                        for k in custom_related_kinds.iter() {
+                                            span {
+                                                key: "ck-{k}",
+                                                class: "px-2 py-0.5 rounded-md bg-muted/70 text-muted-foreground font-mono text-xs",
+                                                "{k}"
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                }
-                if !*is_custom.read() {
-                    {
-                        let upstream_url = nip_upstream_url.read().clone();
-                        let kind = nip_kind.read().clone();
-                        let has_notes = nip_content.read().is_some();
-                        rsx! {
-                            // Kinds chips (registry specs like NKBIPs may carry kind metadata).
-                            if let Some(k) = kind.as_ref() {
-                                div { class: "flex flex-wrap gap-2 mb-6",
-                                    span { class: "text-sm text-muted-foreground mr-2",
-                                        "Defines:"
-                                    }
-                                    span { class: "px-2 py-1 rounded bg-muted text-muted-foreground font-mono text-sm",
+
+                        // Registry metadata strip (kinds chips) when not already shown via custom NIP header
+                        if custom_event_opt.is_none()
+                            && let Some(spec) = matched_spec
+                            && let Some(kinds) = spec.kinds
+                        {
+                            div { class: "mb-4 flex flex-wrap items-center gap-1.5",
+                                span { class: "text-xs font-medium text-muted-foreground mr-1", "Defines:" }
+                                for k in kinds.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    span {
+                                        key: "rk-{k}",
+                                        class: "px-2 py-0.5 rounded-md bg-muted/70 text-muted-foreground font-mono text-xs",
                                         "{k}"
                                     }
                                 }
                             }
-                            // Stub shown when no rich implementation notes are embedded yet.
-                            if !has_notes {
-                                div { class: "mt-4 p-6 rounded-lg border border-dashed border-border text-center",
-                                    p { class: "text-muted-foreground",
-                                        "Full implementation notes for nostr.blue are coming soon."
+                        }
+
+                        // Legacy / Superseded or External Draft banner
+                        if let Some(spec) = matched_spec {
+                            match spec.status {
+                                SpecStatus::Unrecommended { replacement_route, note } => rsx! {
+                                    div { class: "mb-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 p-4 flex items-start gap-3 text-sm",
+                                        AlertTriangleIcon { class: "w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5".to_string() }
+                                        div { class: "space-y-2 flex-1",
+                                            div { class: "flex items-center gap-2 flex-wrap",
+                                                span { class: "font-semibold text-foreground", "Legacy / Upstream Unrecommended" }
+                                            }
+                                            p { class: "text-muted-foreground leading-relaxed", "{note}" }
+                                            div { class: "flex flex-wrap gap-2",
+                                                if let Some(rep) = replacement_route {
+                                                    if let Some(target_spec) = registry::find(rep) {
+                                                        Link {
+                                                            to: Route::NipDetail { nip_id: target_spec.route_id() },
+                                                            class: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-background/85 border border-border text-primary hover:border-primary/50 transition",
+                                                            "View modern replacement: {target_spec.badge()} ({target_spec.title}) →"
+                                                        }
+                                                    }
+                                                }
+                                                if spec.spec_type == SpecType::Nip && spec.number == "EE" {
+                                                    a {
+                                                        href: "https://github.com/marmot-protocol/marmot",
+                                                        target: "_blank",
+                                                        rel: "noopener noreferrer",
+                                                        class: "inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium bg-background/85 border border-border text-primary hover:border-primary/50 transition",
+                                                        span { "Marmot Protocol Spec" }
+                                                        ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                SpecStatus::DraftExternal { note } => rsx! {
+                                    div { class: "mb-4 rounded-2xl bg-sky-500/10 border border-sky-500/25 px-4 py-3 flex items-start gap-2.5 text-sm",
+                                        InfoIcon { class: "w-4.5 h-4.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5".to_string() }
+                                        p { class: "text-muted-foreground",
+                                            span { class: "font-semibold text-foreground mr-1.5", "External Draft:" }
+                                            "{note}"
+                                        }
+                                    }
+                                },
+                                SpecStatus::Active => rsx! {},
+                            }
+                        }
+
+                        // "How nostr.blue implements this" callout card
+                        if let Some(spec) = matched_spec
+                            && let Some(notes) = spec.impl_notes
+                        {
+                            div { class: "mb-5 rounded-2xl bg-primary/6 border border-primary/20 p-4 space-y-2 text-sm",
+                                div { class: "flex items-center gap-2 font-semibold text-foreground",
+                                    InfoIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                                    span { "How nostr.blue implements this" }
+                                }
+                                p { class: "text-muted-foreground leading-relaxed", "{notes}" }
+                                if spec.spec_type == SpecType::Nip && spec.number == "52" {
+                                    Link {
+                                        to: Route::NipDetail { nip_id: "nbip-02".to_string() },
+                                        class: "inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline",
+                                        "Read NBIP-02: Calendar Extensions →"
+                                    }
+                                } else if spec.spec_type == SpecType::Nip && spec.number == "78" {
+                                    Link {
+                                        to: Route::NipDetail { nip_id: "nbip-03".to_string() },
+                                        class: "inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline",
+                                        "Read NBIP-03: Unified Encrypted Client Preferences →"
+                                    }
+                                } else if spec.spec_type == SpecType::Nip && spec.number == "23" {
+                                    Link {
+                                        to: Route::NipDetail { nip_id: "community-recipes".to_string() },
+                                        class: "inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline",
+                                        "Read Community: Recipes →"
                                     }
                                 }
                             }
-                            // Upstream spec link.
-                            if let Some(url) = upstream_url.as_ref() {
-                                div { class: "mt-8 pt-8 border-t border-border text-center text-sm text-muted-foreground",
-                                    p {
-                                        "Read the canonical specification "
-                                        a {
-                                            href: "{url}",
-                                            target: "_blank",
-                                            rel: "noopener noreferrer",
-                                            class: "text-primary hover:underline",
-                                            "upstream"
+                        }
+
+                        // NKBIP / NBIP Live-Event Strip (`spec.event.is_some()`)
+                        if !is_naddr
+                            && let Some(spec) = matched_spec
+                            && let Some(event_naddr) = spec.event
+                        {
+                            {
+                                let nkbip_meta = if spec.spec_type == SpecType::Nkbip {
+                                    registry::find_nkbip_catalog(spec.number)
+                                } else {
+                                    None
+                                };
+                                let live_kind_label = nkbip_meta
+                                    .map(|e| format!("kind {}", e.spec_kind))
+                                    .unwrap_or_else(|| "kind 30817".to_string());
+                                let mirror_label = nkbip_meta
+                                    .map(|e| if e.spec_kind == 30817 { "NostrHub" } else { "Wikistr (imwald.eu)" })
+                                    .unwrap_or("NostrHub");
+                                let mirror_url = nkbip_meta
+                                    .map(|e| e.web_mirror.to_string())
+                                    .unwrap_or_else(|| format!("https://nostrhub.io/{event_naddr}"));
+                                let addr_for_check = event_naddr.to_string();
+                                let is_viewing_live = *viewing_live_revision.read();
+                                let has_live_copy = live_update_event.read().is_some();
+
+                                rsx! {
+                                    div { class: "mb-5 rounded-2xl bg-card border border-border/70 p-4 space-y-3 text-sm",
+                                        div { class: "flex items-center justify-between gap-3 flex-wrap",
+                                            div { class: "flex items-center gap-2",
+                                                span { class: "w-2 h-2 rounded-full bg-emerald-500 shrink-0" }
+                                                span { class: "font-medium text-foreground",
+                                                    "Lives natively on Nostr ({live_kind_label})"
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-2 flex-wrap",
+                                                Link {
+                                                    to: Route::AddressViewer { address: event_naddr.to_string() },
+                                                    class: "inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                                                    "Open Live Event"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *checking_live.read(),
+                                                    class: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-muted/70 text-foreground hover:bg-accent border border-border/60 disabled:opacity-50 transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let addr = addr_for_check.clone();
+                                                        let token = live_check_stale.bump();
+                                                        checking_live.set(true);
+                                                        live_check_status.set(None);
+                                                        spawn(async move {
+                                                            match nostr_client::fetch_live_spec_event_by_naddr(&addr).await {
+                                                                Ok(Some(ev)) => {
+                                                                    if !live_check_stale.is_stale(token) {
+                                                                        let updated = format_event_date(ev.created_at.as_secs());
+                                                                        live_update_event.set(Some(ev));
+                                                                        viewing_live_revision.set(true);
+                                                                        live_check_status.set(Some(format!(
+                                                                            "Loaded live relay revision (updated {updated})."
+                                                                        )));
+                                                                    }
+                                                                }
+                                                                Ok(None) => {
+                                                                    if !live_check_stale.is_stale(token) {
+                                                                        live_check_status.set(Some(
+                                                                            "No live copy responded on connected relays; showing bundled snapshot.".to_string()
+                                                                        ));
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    if !live_check_stale.is_stale(token) {
+                                                                        live_check_status.set(Some(format!("Relay check failed: {e}")));
+                                                                    }
+                                                                }
+                                                            }
+                                                            if !live_check_stale.is_stale(token) {
+                                                                checking_live.set(false);
+                                                            }
+                                                        });
+                                                    },
+                                                    RefreshIcon { class: format!("w-3.5 h-3.5 {}", if *checking_live.read() { "animate-spin" } else { "" }) }
+                                                    span {
+                                                        if *checking_live.read() { "Checking relays…" } else { "Check Relays for Updates" }
+                                                    }
+                                                }
+                                                a {
+                                                    href: "{mirror_url}",
+                                                    target: "_blank",
+                                                    rel: "noopener noreferrer",
+                                                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                                    span { "{mirror_label}" }
+                                                    ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                                                }
+                                            }
                                         }
-                                        "."
+                                        if let Some(ref status) = *live_check_status.read() {
+                                            div { class: "flex items-center justify-between gap-2 text-xs text-muted-foreground pt-1 border-t border-border/50",
+                                                span { "{status}" }
+                                                if has_live_copy {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "text-primary font-medium hover:underline cursor-pointer shrink-0",
+                                                        onclick: move |_| {
+                                                            let cur = *viewing_live_revision.peek();
+                                                            viewing_live_revision.set(!cur);
+                                                        },
+                                                        if is_viewing_live { "Switch to bundled snapshot" } else { "View live relay revision" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if spec.spec_type == SpecType::Nkbip {
+                                            details { class: "text-xs text-muted-foreground pt-1 border-t border-border/50",
+                                                summary { class: "cursor-pointer hover:text-foreground transition",
+                                                    "Historical origin reference"
+                                                }
+                                                p { class: "mt-1.5 leading-relaxed",
+                                                    "Early 2024 drafts were originally published at "
+                                                    a {
+                                                        href: "https://github.com/limina1/NKBIPs",
+                                                        target: "_blank",
+                                                        rel: "noopener noreferrer",
+                                                        class: "text-primary hover:underline",
+                                                        "github.com/limina1/NKBIPs"
+                                                    }
+                                                    " (archived draft; the live Nostr events above are canonical)."
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                        }
+
+                        // Spec document body (auto-detects AsciiDoc vs Markdown!)
+                        if let Some(ref body) = active_body {
+                            div { id: "{SPEC_BODY_EL_ID}", class: "mb-8",
+                                match body_format {
+                                    ContentFormat::AsciiDoc | ContentFormat::Djot => rsx! {
+                                        AsciiDocContent {
+                                            content: body.clone(),
+                                            format: Some(body_format),
+                                            spec_source: spec_source_type,
+                                            container_id: Some(format!("{SPEC_BODY_EL_ID}-inner")),
+                                            on_headings_ready: Some(on_headings_ready),
+                                        }
+                                    },
+                                    ContentFormat::Markdown => rsx! {
+                                        ArticleContent {
+                                            content: body.clone(),
+                                            spec_source: spec_source_type,
+                                            container_id: Some(format!("{SPEC_BODY_EL_ID}-inner")),
+                                            on_headings_ready: Some(on_headings_ready),
+                                        }
+                                    },
+                                }
+                            }
+                        }
+
+                        // Live custom NIP engagement bar + NIP-22 threaded discussion
+                        if let Some(ev) = custom_event_opt.clone() {
+                            CustomNipEngagementBar {
+                                event: ev.clone(),
+                                comment_count: comment_thread.known_total(),
+                                on_reply: move |_| {
+                                    let cur = *show_comment_composer.peek();
+                                    show_comment_composer.set(!cur);
+                                },
+                                on_zap: move |_| show_zap_modal.set(true),
+                                on_share: move |_| show_share_modal.set(true),
+                            }
+                            if *show_comment_composer.read() && has_signer {
+                                div { class: "mb-6",
+                                    ReplyComposer {
+                                        target: ev.clone(),
+                                        root_event: None,
+                                        on_close: move |_| show_comment_composer.set(false),
+                                        on_success: move |new_ev: NostrEvent| {
+                                            comment_thread.add.call(new_ev);
+                                            show_comment_composer.set(false);
+                                        },
+                                    }
+                                }
+                            }
+                            CommentThreadSection {
+                                thread: comment_thread,
+                                root: ev,
+                                cached_muted_posts: cached_muted_posts.read().clone(),
+                                cached_blocked_users: cached_blocked_users.read().clone(),
+                                cached_muted_words: cached_muted_words.read().clone(),
+                                trailing: if has_signer {
+                                    Some(rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 rounded-full text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                            onclick: move |_| show_comment_composer.set(true),
+                                            "Add Comment"
+                                        }
+                                    })
+                                } else {
+                                    None
+                                },
+                            }
+                        } else if let Some(ref url) = upstream_url {
+                            div { class: "mt-8 pt-6 border-t border-border/70 flex items-center justify-between gap-3 flex-wrap text-xs text-muted-foreground",
+                                span { "Local archive bundled in nostr.blue for instant offline reading." }
+                                a {
+                                    href: "{url}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "inline-flex items-center gap-1 text-primary hover:underline font-medium",
+                                    span { "View canonical source upstream" }
+                                    ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                        }
+                    }
+
+                    // Sticky `xl:` Table of Contents rail
+                    if has_toc {
+                        aside { class: "hidden xl:block sticky top-[72px] max-h-[calc(100dvh-96px)] overflow-y-auto scrollbar-minimal pl-4 border-l border-border/60",
+                            p { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-2.5",
+                                "On this page"
+                            }
+                            ArticleTocList {
+                                headings: headings_snapshot,
+                                active_heading: active_heading.read().clone(),
                             }
                         }
                     }
                 }
             }
+
+            // Share modal (works for BOTH live custom NIPs and bundled registry specs!)
             if *show_share_modal.read() {
-                if let Some(event) = custom_event.read().clone() {
-                    ShareModal {
-                        target: ShareTarget::event(
-                            &event,
-                            Some(format!(
-                                "{}/{}",
-                                crate::stores::ui::settings_store::get_canonical_external_origin(),
-                                nip_id_for_render
-                            )),
-                        ),
-                        on_close: move |_| show_share_modal.set(false),
+                {
+                    let origin = crate::stores::ui::settings_store::get_canonical_external_origin();
+                    let target = if let Some(ev) = custom_event_opt.as_ref() {
+                        ShareTarget::event(ev, Some(format!("{origin}/{nip_id_for_share}")))
+                    } else {
+                        let page_url = if nip_id_for_share.starts_with("naddr") {
+                            format!("{origin}/{nip_id_for_share}")
+                        } else {
+                            format!("{origin}/nips/{nip_id_for_share}")
+                        };
+                        ShareTarget::content(
+                            share_title.clone(),
+                            page_url,
+                            ShareKind::Event("Protocol Spec"),
+                            None,
+                            None,
+                        )
+                    };
+                    rsx! {
+                        ShareModal {
+                            target,
+                            on_close: move |_| show_share_modal.set(false),
+                        }
                     }
+                }
+            }
+
+            // Zap modal for live custom NIPs
+            if *show_zap_modal.read()
+                && let Some(ev) = custom_event_opt.as_ref()
+            {
+                ZapModal {
+                    recipient_pubkey: author_pubkey.clone(),
+                    recipient_name: author_display.clone(),
+                    lud16: author_lud16.clone(),
+                    lud06: author_lud06.clone(),
+                    event_id: Some(ev.id.to_hex()),
+                    on_close: move |_| show_zap_modal.set(false),
+                }
+            }
+
+            // Profile Trust Sheet for live custom NIPs
+            if *show_trust_sheet.read() && !author_pubkey.is_empty() {
+                ProfileTrustSheet {
+                    open: show_trust_sheet,
+                    pubkey_hex: author_pubkey.clone(),
+                    display_name: author_display.clone(),
+                    ore_stats: trust_ore_stats,
                 }
             }
         }

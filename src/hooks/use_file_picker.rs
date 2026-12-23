@@ -111,9 +111,8 @@ impl FilePicker {
         #[cfg(all(feature = "native", not(feature = "mobile_platform")))]
         {
             spawn(async move {
-                let Some(handle) = rfd::FileDialog::new()
-                    .set_title("Select file")
-                    .pick_file()
+                let Some(handle) =
+                    crate::platform::download::pick_file_dialog("Select file", None)
                 else {
                     return;
                 };
@@ -166,6 +165,79 @@ impl FilePicker {
         }
     }
 
+    /// Open the picker for multiple files and hand `on_picked` every chosen
+    /// file (validated independently against `spec`).
+    ///
+    /// On web, clicks the hidden `<input type="file" multiple>` whose `onchange`
+    /// calls [`Self::take_input_multiple`]. On desktop, runs
+    /// `pick_files_dialog` off the UI thread and reads each chosen file via
+    /// `spawn_blocking`. On Android, delegates to the single-file native picker.
+    pub fn pick_multiple(
+        &self,
+        spec: FileSpec,
+        on_picked: impl Fn(Vec<FilePicked>) + Clone + 'static,
+    ) {
+        #[cfg(feature = "web")]
+        {
+            use wasm_bindgen::JsCast;
+
+            let _ = (&spec, &on_picked);
+            self.clear();
+            if let Some(input) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id(&self.input_id()))
+                .and_then(|element| element.dyn_into::<web_sys::HtmlInputElement>().ok())
+            {
+                input.click();
+            }
+        }
+        #[cfg(all(feature = "native", not(feature = "mobile_platform")))]
+        {
+            spawn(async move {
+                let paths =
+                    crate::platform::download::pick_files_dialog("Select files", None).await;
+                if paths.is_empty() {
+                    return;
+                }
+                let mut results = Vec::with_capacity(paths.len());
+                for path in paths {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let read = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
+                    let answer = match read {
+                        Ok(Ok(bytes)) => {
+                            let file = PickedFile {
+                                name: name.clone(),
+                                bytes,
+                                mime_type: mime_type_from_filename(&name).to_string(),
+                            };
+                            spec.refusal(&file).map_or(Ok(file), Err)
+                        }
+                        Ok(Err(error)) => Err(format!("Failed to read {name}: {error}")),
+                        Err(error) => Err(format!("Failed to read {name}: {error}")),
+                    };
+                    results.push(answer);
+                }
+                on_picked(results);
+            });
+        }
+        #[cfg(feature = "mobile_platform")]
+        {
+            self.pick(spec, move |single| on_picked(vec![single]));
+        }
+        #[cfg(not(any(
+            feature = "web",
+            all(feature = "native", not(feature = "mobile_platform")),
+            feature = "mobile_platform"
+        )))]
+        {
+            let _ = (spec, on_picked);
+        }
+    }
+
     /// For the file input's `onchange`: the file chosen there, under `spec`.
     pub fn take_input(&self, spec: FileSpec, on_picked: impl Fn(FilePicked) + Clone + 'static) {
         let input_id = self.input_id();
@@ -175,6 +247,27 @@ impl FilePicker {
                 Ok(file) => spec.refusal(&file).map_or(Ok(file), Err),
                 Err(error) => Err(error),
             });
+        });
+    }
+
+    /// For a `<input type="file" multiple>`'s `onchange`: reads all selected
+    /// files on web under `spec` (each validated independently).
+    pub fn take_input_multiple(
+        &self,
+        spec: FileSpec,
+        on_picked: impl Fn(Vec<FilePicked>) + Clone + 'static,
+    ) {
+        let input_id = self.input_id();
+        spawn(async move {
+            let picked = read_input_files(&input_id).await;
+            let validated = picked
+                .into_iter()
+                .map(|res| match res {
+                    Ok(file) => spec.refusal(&file).map_or(Ok(file), Err),
+                    Err(err) => Err(err),
+                })
+                .collect();
+            on_picked(validated);
         });
     }
 
@@ -228,6 +321,49 @@ async fn read_input_file(input_id: &str) -> FilePicked {
 #[cfg(not(feature = "web"))]
 async fn read_input_file(_input_id: &str) -> FilePicked {
     Err("File upload is not supported on this platform".to_string())
+}
+
+/// All files currently selected in a `<input type="file" multiple>` on web.
+#[cfg(feature = "web")]
+async fn read_input_files(input_id: &str) -> Vec<FilePicked> {
+    use js_sys::{ArrayBuffer, Uint8Array};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let Some(input) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(input_id))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+    else {
+        return vec![Err("File input not found".to_string())];
+    };
+    let Some(files) = input.files() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(files.length() as usize);
+    for idx in 0..files.length() {
+        let Some(file) = files.get(idx) else {
+            continue;
+        };
+        let res = match JsFuture::from(file.array_buffer()).await {
+            Ok(val) => match val.dyn_into::<ArrayBuffer>() {
+                Ok(buf) => Ok(PickedFile {
+                    name: file.name(),
+                    bytes: Uint8Array::new(&buf).to_vec(),
+                    mime_type: file.type_(),
+                }),
+                Err(_) => Err("Failed to decode file buffer".to_string()),
+            },
+            Err(_) => Err("Failed to read file".to_string()),
+        };
+        out.push(res);
+    }
+    out
+}
+
+#[cfg(not(feature = "web"))]
+async fn read_input_files(_input_id: &str) -> Vec<FilePicked> {
+    vec![Err("File upload is not supported on this platform".to_string())]
 }
 
 /// A picker for one place in the page.

@@ -5,8 +5,7 @@
 use crate::components::icons;
 #[cfg(feature = "podcasts")]
 use crate::components::podcast::episode_card::DisplayEpisode;
-#[cfg(feature = "podcasts")]
-use crate::routes::Route;
+use crate::routes::{MapQuery, Route};
 #[cfg(feature = "podcasts")]
 use crate::services::{podcast_index, podcast_rss::format_duration};
 use crate::services::{
@@ -854,6 +853,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                     categories: None,
                     trending_score: None,
                     value: None,
+                    ..Default::default()
                 };
                 Some(DisplayEpisode::from_podcast_index_episode(
                     episode,
@@ -1244,36 +1244,59 @@ struct GeohashCardProps {
 /// Geohash location card
 #[component]
 fn GeohashCard(props: GeohashCardProps) -> Element {
-    let geohash_url = format!("https://geohash.org/{}", props.geohash);
-    let osm_url = format!(
-        "https://www.openstreetmap.org/search?query={}",
-        props.geohash,
-    );
+    let bounds = nostrblue_protocol::places::Bounds::decode(&props.geohash);
+    let coords = bounds.map(|b| {
+        let c = b.center();
+        format!("{:.4}, {:.4}", c.lat, c.lon)
+    });
+    let query = MapQuery::geohash(&props.geohash);
     if props.compact {
         return rsx! {
-            a {
-                href: "{geohash_url}",
-                target: "_blank",
-                rel: "noopener noreferrer",
-                class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-green-500/10 text-green-600 dark:text-green-400 rounded-full hover:bg-green-500/20 transition",
-                icons::MapPinIcon { class: "w-3.5 h-3.5" }
-                "{props.geohash}"
+            if bounds.is_some() {
+                Link {
+                    to: Route::Maps { query },
+                    class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-green-500/10 text-green-600 dark:text-green-400 rounded-full hover:bg-green-500/20 transition",
+                    icons::MapPinIcon { class: "w-3.5 h-3.5" }
+                    "{props.geohash}"
+                }
+            } else {
+                span {
+                    class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full",
+                    icons::MapPinIcon { class: "w-3.5 h-3.5" }
+                    "{props.geohash}"
+                }
+            }
+        };
+    }
+    if bounds.is_some() {
+        return rsx! {
+            Link {
+                to: Route::Maps { query },
+                class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
+                div { class: "w-10 h-10 rounded bg-green-500/10 flex items-center justify-center shrink-0",
+                    icons::MapPinIcon { class: "w-5 h-5 text-green-500" }
+                }
+                div { class: "flex flex-col min-w-0",
+                    h4 { class: "font-semibold text-sm", "Location" }
+                    p { class: "text-xs text-muted-foreground font-mono",
+                        "{props.geohash}"
+                        if let Some(c) = coords {
+                            " · {c}"
+                        }
+                    }
+                    span { class: "text-xs text-primary mt-0.5", "View on Maps →" }
+                }
             }
         };
     }
     rsx! {
-        a {
-            href: "{osm_url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
-            div { class: "w-10 h-10 rounded bg-green-500/10 flex items-center justify-center shrink-0",
-                icons::MapPinIcon { class: "w-5 h-5 text-green-500" }
+        div { class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card max-w-sm",
+            div { class: "w-10 h-10 rounded bg-muted flex items-center justify-center shrink-0",
+                icons::MapPinIcon { class: "w-5 h-5 text-muted-foreground" }
             }
             div { class: "flex flex-col min-w-0",
                 h4 { class: "font-semibold text-sm", "Location" }
                 p { class: "text-xs text-muted-foreground font-mono", "{props.geohash}" }
-                span { class: "text-xs text-primary mt-0.5", "View on OpenStreetMap →" }
             }
         }
     }

@@ -38,6 +38,7 @@ const KEY_TRADE_INDEX: &str = "mostro_trade_index";
 const KEY_PRIVACY_MODE: &str = "mostro_privacy_mode";
 
 fn active_account_scope() -> Option<String> {
+    dioxus_core::Runtime::try_current()?;
     crate::stores::auth_store::get_pubkey()
         .map(|pk| pk.trim().to_ascii_lowercase())
         .filter(|pk| !pk.is_empty())
@@ -94,42 +95,97 @@ pub struct MostroKeys {
 impl MostroKeys {
 
     /// Derive a trade key at a specific index without mutating state.
-    /// Used to re-derive keys for session restore.
+    /// Used to re-derive keys for session restore and active trade routing.
     ///
-    /// In privacy mode, always returns the identity key regardless of index,
-    /// because the daemon requires `identity == sender` when `trade_index` is
-    /// `None` on the wire (see mostro `take_sell.rs:168-177`).
+    /// Index `0` always maps to `identity_keys` (privacy mode / identity path
+    /// `m/44'/1237'/38383'/0/0`). Non-zero indices `>= 1` always derive the
+    /// NIP-06 per-trade key regardless of the current global `privacy_mode`
+    /// toggle, so enabling privacy mode later never breaks decryption for
+    /// existing normal-mode active trades.
     pub fn get_trade_key_by_index(&self, index: u32) -> Result<Keys, String> {
-        if self.privacy_mode {
+        if index == 0 {
             Ok(self.identity_keys.clone())
         } else {
             nip06::derive_at(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, index)
         }
     }
 
+    /// Derive the trade key for a specific `Trade` record, honoring the
+    /// trade's own `trade_index` snapshot rather than the mutable global
+    /// privacy toggle.
+    ///
+    /// Both Reputation and Full Privacy trades allocate a fresh per-trade key
+    /// (`trade_index >= 1`) so Full Privacy trades are mutually unlinkable and
+    /// never expose the user's index-0 reputation identity on relays or in
+    /// `mostrod` (`is_user_present`). Legacy pre-upgrade Full Privacy records
+    /// stored with `trade_index: None` fall back to `identity_keys` so
+    /// in-flight trades remain decryptable across upgrades.
+    pub fn get_trade_key_for_trade(
+        &self,
+        trade_index: Option<u32>,
+        _trade_privacy_mode: bool,
+    ) -> Result<Keys, String> {
+        match trade_index {
+            Some(idx) if idx > 0 => nip06::derive_at(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, idx),
+            _ => Ok(self.identity_keys.clone()),
+        }
+    }
+
+    /// Return the identity keypair to pass to `send_mostro_message` for a
+    /// specific trade:
+    /// - Full Privacy mode (`trade_privacy_mode == true`): returns `trade_keys`
+    ///   so `event.identity == event.sender` (no separate identity proof,
+    ///   anonymous to `mostrod` and counterparties).
+    /// - Reputation mode (`trade_privacy_mode == false`): returns the user's
+    ///   master `identity_keys` (index 0).
+    pub fn signing_identity_keys<'a>(
+        &'a self,
+        trade_keys: &'a Keys,
+        trade_privacy_mode: bool,
+    ) -> &'a Keys {
+        if trade_privacy_mode {
+            trade_keys
+        } else {
+            &self.identity_keys
+        }
+    }
+
     /// Derive the NEXT trade key, persist the incremented index, and return the key.
     /// Trade index is monotonic — never reuses an index even on cancel/expire.
-    pub fn get_next_trade_key(&mut self) -> Result<Keys, String> {
-        let n = self.trade_index;
+    /// Persists the incremented index BEFORE mutating `self.trade_index` so
+    /// storage errors never diverge in-memory state.
+    fn allocate_next_trade_key_with(
+        &mut self,
+        persist: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<Keys, String> {
+        let n = self.trade_index.max(1);
         let key = self.get_trade_key_by_index(n)?;
         // saturating_add avoids a u32::MAX→0 wrap (which would collide with
         // the index-0 derivation path); saturating pins at MAX instead.
-        self.trade_index = n.saturating_add(1);
-        if let Err(e) = storage::set(&active_trade_index_key(), &self.trade_index) {
-            return Err(format!("failed to persist trade index: {e}"));
-        }
+        let next = n.saturating_add(1);
+        persist(next)?;
+        self.trade_index = next;
         Ok(key)
     }
 
-    /// Get the trade keys for a new protocol action (create/take order).
-    /// In privacy mode returns the identity key without incrementing the counter.
-    /// In normal mode derives and increments as `get_next_trade_key` does.
+    pub fn get_next_trade_key(&mut self) -> Result<Keys, String> {
+        self.allocate_next_trade_key_with(|next| {
+            storage::set(&active_trade_index_key(), &next)
+                .map_err(|e| format!("failed to persist trade index: {e}"))
+        })
+    }
+
+    /// Get a fresh unique trade keypair for a new protocol action (create/take).
+    ///
+    /// Both Reputation mode and Full Privacy mode allocate a fresh per-trade
+    /// key (`index >= 1`) so Full Privacy trades are never linked together and
+    /// never reuse the user's index-0 reputation identity key (per upstream
+    /// `mostro/src/util.rs:259-271` and `mostrix/docs/KEY_MANAGEMENT.md:74-83`).
+    /// Full Privacy separation is enforced at send time by passing
+    /// `signing_identity_keys(trade_keys, true)` (`event.identity == event.sender`)
+    /// and omitting `trade_index` on the wire (`None`).
     pub fn next_protocol_trade_keys(&mut self) -> Result<Keys, String> {
-        if self.privacy_mode {
-            Ok(self.identity_keys.clone())
-        } else {
-            self.get_next_trade_key()
-        }
+        self.get_next_trade_key()
     }
 
     /// Mostro daemon's `users.last_trade_index` is monotonic. When a remote
@@ -137,9 +193,10 @@ impl MostroKeys {
     /// past the highest known index.
     pub fn sync_trade_index(&mut self, remote: u32) -> Result<(), String> {
         if remote >= self.trade_index {
-            self.trade_index = remote.saturating_add(1);
-            storage::set(&active_trade_index_key(), &self.trade_index)
+            let next = remote.saturating_add(1);
+            storage::set(&active_trade_index_key(), &next)
                 .map_err(|e| format!("failed to persist trade index: {e}"))?;
+            self.trade_index = next;
         }
         Ok(())
     }
@@ -153,10 +210,10 @@ fn trade_index_lock() -> &'static std::sync::Mutex<()> {
     TRADE_INDEX_LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-/// Atomically allocate the next protocol trade keypair and its assigned index
-/// (`None` in privacy mode), persisting the incremented counter and updating
-/// `MOSTRO_KEYS` under a single lock so concurrent callers never collide.
-pub fn allocate_next_protocol_trade_keys() -> Result<(Keys, Option<u32>), String> {
+/// Atomically allocate the next protocol trade keypair, its local derivation
+/// index (`>= 1`), and a snapshot of the active `privacy_mode` flag under a
+/// single lock so concurrent callers never collide.
+pub fn allocate_next_protocol_trade_keys_with_mode() -> Result<(Keys, u32, bool), String> {
     let _guard = trade_index_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -164,13 +221,32 @@ pub fn allocate_next_protocol_trade_keys() -> Result<(Keys, Option<u32>), String
     let MostroKeyState::Ready(ref mut k) = *state else {
         return Err("Mostro keys not initialized".to_string());
     };
-    let assigned_index = if k.privacy_mode {
-        None
-    } else {
-        Some(k.trade_index)
-    };
+    let assigned_index = k.trade_index.max(1);
+    let privacy_mode = k.privacy_mode;
     let trade_keys = k.next_protocol_trade_keys()?;
-    Ok((trade_keys, assigned_index))
+    Ok((trade_keys, assigned_index, privacy_mode))
+}
+
+/// Atomically allocate the next protocol trade keypair and its assigned index,
+/// persisting the incremented counter and updating `MOSTRO_KEYS` under a single
+/// lock so concurrent callers never collide.
+pub fn allocate_next_protocol_trade_keys() -> Result<(Keys, Option<u32>), String> {
+    let (keys, idx, _privacy) = allocate_next_protocol_trade_keys_with_mode()?;
+    Ok((keys, Some(idx)))
+}
+
+/// Sync the local trade index past `remote` while holding `TRADE_INDEX_LOCK`,
+/// preventing concurrent `allocate_next_protocol_trade_keys` calls from racing
+/// with `RestoreSession` / `LastTradeIndex` updates.
+pub fn sync_trade_index_locked(remote: u32) -> Result<(), String> {
+    let _guard = trade_index_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut state = MOSTRO_KEYS.write();
+    let MostroKeyState::Ready(ref mut k) = *state else {
+        return Ok(());
+    };
+    k.sync_trade_index(remote)
 }
 
 /// Global reactive state. Read with `MOSTRO_KEYS()`, write via `*MOSTRO_KEYS.write()`.
@@ -306,15 +382,9 @@ pub fn try_get() -> Option<MostroKeys> {
     }
 }
 
-/// Write back a new trade_index to the global signal (single-lock update).
-/// Call after `get_next_trade_key()` or `sync_trade_index()` on a cloned `MostroKeys`
-/// — those methods persist to storage but do NOT update the reactive signal.
-pub fn write_back_trade_index(new_index: u32) {
-    MOSTRO_KEYS.with_mut(|state| {
-        if let MostroKeyState::Ready(k) = state {
-            k.trade_index = new_index;
-        }
-    });
+/// Read whether full privacy mode is currently enabled.
+pub fn is_privacy_mode() -> bool {
+    *MOSTRO_PRIVACY_MODE.read()
 }
 
 /// Set privacy mode and persist. Idempotent.
@@ -534,20 +604,62 @@ mod tests {
     }
 
     #[test]
-    fn test_privacy_mode_returns_identity_key_for_any_index() {
+    fn test_privacy_mode_isolation_and_identity_allocation() {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         let id = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let k3 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 3).unwrap();
         let mut mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
             identity_keys: id.clone(),
             privacy_mode: true,
         };
-        let tk = mk.get_trade_key_by_index(3).unwrap();
-        assert_eq!(tk.public_key().to_hex(), id.public_key().to_hex());
-        let next = mk.next_protocol_trade_keys().unwrap();
-        assert_eq!(next.public_key().to_hex(), id.public_key().to_hex());
-        assert_eq!(mk.trade_index, 5);
+        // Index 0 returns identity key; explicit index >= 1 ALWAYS derives NIP-06
+        // even when global privacy_mode is toggled on, so active normal-mode trades
+        // keep working if the user flips the global toggle mid-trade.
+        assert_eq!(
+            mk.get_trade_key_by_index(0).unwrap().public_key().to_hex(),
+            id.public_key().to_hex()
+        );
+        assert_eq!(
+            mk.get_trade_key_by_index(3).unwrap().public_key().to_hex(),
+            k3.public_key().to_hex()
+        );
+        // Legacy pre-upgrade privacy records with `trade_index: None` still fall
+        // back to `identity_keys`; new Full Privacy trades carry a fresh
+        // `trade_index >= 1` and derive an unlinkable per-trade key.
+        assert_eq!(
+            mk.get_trade_key_for_trade(None, true).unwrap().public_key().to_hex(),
+            id.public_key().to_hex()
+        );
+        assert_eq!(
+            mk.get_trade_key_for_trade(Some(3), true).unwrap().public_key().to_hex(),
+            k3.public_key().to_hex()
+        );
+        assert_eq!(
+            mk.get_trade_key_for_trade(Some(3), false).unwrap().public_key().to_hex(),
+            k3.public_key().to_hex()
+        );
+        // signing_identity_keys uses trade_keys in privacy mode (omitting the
+        // separate identity proof) and master identity_keys in normal mode.
+        assert_eq!(
+            mk.signing_identity_keys(&k3, true).public_key().to_hex(),
+            k3.public_key().to_hex()
+        );
+        assert_eq!(
+            mk.signing_identity_keys(&k3, false).public_key().to_hex(),
+            id.public_key().to_hex()
+        );
+        // Allocating the next protocol trade key in privacy mode derives a fresh
+        // per-trade key (index 5 != identity index 0) and advances trade_index
+        // only when persistence succeeds (avoids touching disk/localStorage in tests).
+        let k5 = nip06::derive_at(words, None, MOSTRO_ACCOUNT, 0, 5).unwrap();
+        let next = mk.allocate_next_trade_key_with(|_| Ok(())).unwrap();
+        assert_eq!(next.public_key().to_hex(), k5.public_key().to_hex());
+        assert_ne!(next.public_key().to_hex(), id.public_key().to_hex());
+        assert_eq!(mk.trade_index, 6);
+        assert!(mk.allocate_next_trade_key_with(|_| Err("io".to_string())).is_err());
+        assert_eq!(mk.trade_index, 6);
     }
 
     #[test]

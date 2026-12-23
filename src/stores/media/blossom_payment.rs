@@ -22,6 +22,31 @@ pub const MAX_PAYMENT_SATS: u64 = 10_000;
 /// before giving up (polls the proof map below).
 const PAYMENT_WAIT_SECS: u64 = 300;
 
+/// Which Blossom operation triggered a BUD-07 `402 Payment Required` prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaymentOperation {
+    #[default]
+    Upload,
+    Media,
+    Mirror,
+    Download,
+    Delete,
+    List,
+}
+
+impl PaymentOperation {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Media => "optimize media on",
+            Self::Mirror => "mirror",
+            Self::Download => "download",
+            Self::Delete => "delete",
+            Self::List => "list files on",
+        }
+    }
+}
+
 /// A payment challenge surfaced by a Blossom server (402).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaymentPrompt {
@@ -35,6 +60,8 @@ pub struct PaymentPrompt {
     pub requests: Vec<BlossomPaymentRequest>,
     /// Sanitized `X-Reason`, display only.
     pub reason: Option<String>,
+    /// Operation that triggered this 402 challenge.
+    pub operation: PaymentOperation,
 }
 
 impl PaymentPrompt {
@@ -51,6 +78,7 @@ impl PaymentPrompt {
     }
 
     /// The cashu `X-Cashu` request, if advertised.
+    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
     pub fn cashu_request(&self) -> Option<&BlossomPaymentRequest> {
         self.requests
             .iter()
@@ -193,6 +221,7 @@ pub(crate) mod account_reset_test_hooks {
             sha256: "aa".repeat(32),
             requests: Vec::new(),
             reason: None,
+            operation: PaymentOperation::Upload,
         });
         BLOSSOM_PAYMENT_PROOFS
             .lock()
@@ -382,22 +411,11 @@ pub async fn pay_with_cashu(details: &CashuDetails) -> Result<BlossomPaymentProo
     })
 }
 
-/// Pay a lightning challenge via WebLN, returning the preimage proof.
-/// Web only; other platforms open an external wallet (no preimage, so the
-/// retry is not possible automatically — the modal surfaces a manual path).
-pub async fn pay_lightning_webln(invoice: &str) -> Result<BlossomPaymentProof, String> {
-    let preimage = crate::platform::lightning::pay_webln_preimage(invoice).await?;
-    Ok(BlossomPaymentProof {
-        method: "lightning".to_string(),
-        proof: preimage,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
 
+    #[cfg(feature = "cashu")]
     #[test]
     fn decodes_nut_24_creqa_example() {
         // NUT-18 §Example encoded request (in-band variant of NUT-24).
@@ -408,6 +426,7 @@ mod tests {
         assert_eq!(details.mints, ["https://nofees.testnut.cashu.space"]);
     }
 
+    #[cfg(feature = "cashu")]
     #[test]
     fn decodes_nut_26_creqb_example() {
         // NUT-26 §Example bech32m-encoded request: 1000 sat, one mint.
@@ -419,8 +438,10 @@ mod tests {
         assert_eq!(details.mints, ["https://mint.example.com"]);
     }
 
+    #[cfg(feature = "cashu")]
     #[test]
     fn rejects_non_creq_and_wrong_unit() {
+        use base64::Engine as _;
         assert!(decode_cashu_request("cashuAtoken").is_err());
         // cdk's creqA parser uses the URL-safe alphabet (padding-indifferent),
         // so the test vector is URL_SAFE-encoded to match.

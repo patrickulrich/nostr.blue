@@ -12,6 +12,45 @@
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
 
+/// Open a native desktop file-picker dialog with an optional `(label, extensions)` filter.
+#[cfg(feature = "desktop")]
+pub fn pick_file_dialog(
+    title: &str,
+    filter: Option<(&str, &[&str])>,
+) -> Option<std::path::PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some((name, extensions)) = filter {
+        dialog = dialog.add_filter(name, extensions);
+    }
+    dialog.pick_file()
+}
+
+/// Open a native desktop multi-file picker dialog off the UI executor via
+/// `tokio::task::spawn_blocking`.
+#[cfg(feature = "desktop")]
+pub async fn pick_files_dialog(
+    title: &str,
+    filter: Option<(&str, &[&str])>,
+) -> Vec<std::path::PathBuf> {
+    let title = title.to_string();
+    let owned_filter = filter.map(|(name, exts)| {
+        (
+            name.to_string(),
+            exts.iter().map(|e| (*e).to_string()).collect::<Vec<_>>(),
+        )
+    });
+    tokio::task::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title);
+        if let Some((ref name, ref exts)) = owned_filter {
+            let refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+            dialog = dialog.add_filter(name, &refs);
+        }
+        dialog.pick_files().unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Save text content to a file with the given MIME type. On web, triggers a
 /// browser download. On desktop, opens a save dialog. On mobile (Android),
 /// triggers a Share Intent.

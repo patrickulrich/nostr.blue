@@ -1,24 +1,41 @@
-//! `/attestations` workspace: Feed, Requests, and Trust & Proficiency management.
+//! `/attestations` 4-tab Trust & Proof Hub:
+//! Feed, Requests, Verify & Inspect (NIP-03 OTS + 31871 + 34259 Ratings), and My Trust & Agents (NIP-OA).
 
 use crate::components::attestations::{
-    badges::format_validity_window, AttestModal, AttestationStatusBadge,
+    badges::format_validity_window, AttestModal, AttestationStatusBadge, AttestationTargetPreview,
+    OtsProofPill,
 };
-use crate::components::{ClientInitializing, UserAvatar};
+use crate::components::icons::{
+    CheckCircleIcon, CopyIcon, KeyIcon, LockIcon, RefreshIcon, SearchIcon, ShieldIcon,
+    TrashBinIcon, ZapOutlineIcon,
+};
+use crate::components::{
+    ClientInitializing, EntityRatingSummary, EntityRatingsList, PublishQueueIndicator, UserAvatar,
+    WotAuthorCue,
+};
 use crate::hooks::use_profile_typeahead::{use_profile_typeahead, TypeaheadOptions};
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::platform::clipboard::copy_to_clipboard;
+use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
+use crate::stores::social::agent_attestation_store::{self, HELD_AGENT_ATTESTATION};
 use crate::stores::social::attestation_store::{
     self, AttestationRecord, AttestationRequestRecord, TrustedAttestorTrustReason,
 };
 use crate::stores::social::wot_store;
-use crate::stores::{auth_store, profiles};
-use crate::utils::format::truncate_pubkey;
+use crate::stores::{auth_store, profiles, signer};
+use crate::utils::format::format_npub_short;
 use crate::utils::route_for_kind::{content_label_for_kind, route_for_event};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
+use nostr::nips::nip19::{FromBech32, Nip19};
 use nostrblue_protocol::attestations::{AssertionRef, EffectiveValidity};
 use nostrblue_protocol::nip85::{self, TrustedListDelegation};
+use nostrblue_protocol::owner_attestation::{
+    sign_owner_attestation, AttestationConditions, OwnerAttestation,
+};
+use nostrblue_protocol::ratings::RatingMark;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -26,6 +43,7 @@ use std::time::Duration;
 enum AttestationsTab {
     Feed,
     Requests,
+    Verify,
     Trust,
 }
 
@@ -61,44 +79,57 @@ pub fn Attestations(author: Option<String>) -> Element {
         .map(str::to_string);
 
     rsx! {
-        div { class: "min-h-screen max-w-4xl mx-auto pb-20",
-            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-sm border-b border-border px-4 py-3",
-                div { class: "flex items-center justify-between gap-3",
-                    div {
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            span { "🛡" }
-                            "Attestations"
+        div { class: "min-h-screen pb-20",
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top",
+                div { class: "max-w-4xl mx-auto",
+                    div { class: "h-[52px] px-3 sm:px-5 flex items-center justify-between gap-2",
+                        div { class: "flex items-center gap-2 min-w-0",
+                            div { class: "lg:hidden shrink-0",
+                                MobileMenuAvatarTrigger {}
+                            }
+                            h1 { class: "inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight truncate",
+                                ShieldIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
+                                span { "Attestations" }
+                            }
                         }
-                        p { class: "text-xs text-muted-foreground",
-                            "Web-of-Trust verifications, requests, and Trusted Lists"
+                        div { class: "flex items-center gap-1.5 shrink-0",
+                            PublishQueueIndicator {}
                         }
                     }
-                }
-                div { class: "flex gap-1 mt-3",
-                    for (tab, label) in [
-                        (AttestationsTab::Feed, "Feed"),
-                        (AttestationsTab::Requests, "Requests"),
-                        (AttestationsTab::Trust, "Trust & Proficiency"),
-                    ] {
-                        button {
-                            r#type: "button",
-                            class: if *active_tab.read() == tab {
-                                "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground transition"
-                            } else {
-                                "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition"
-                            },
-                            onclick: move |_| active_tab.set(tab),
-                            "{label}"
+                    nav { class: "px-3 sm:px-5 flex items-center gap-1 border-t border-border/40 overflow-x-auto scrollbar-none",
+                        for (tab, label) in [
+                            (AttestationsTab::Feed, "Feed"),
+                            (AttestationsTab::Requests, "Requests"),
+                            (AttestationsTab::Verify, "Verify & Inspect"),
+                            (AttestationsTab::Trust, "Trust & Agents"),
+                        ] {
+                            button {
+                                key: "{label}",
+                                r#type: "button",
+                                class: if *active_tab.read() == tab {
+                                    "px-3 py-2.5 text-xs sm:text-sm font-semibold text-foreground border-b-2 border-primary whitespace-nowrap cursor-pointer"
+                                } else {
+                                    "px-3 py-2.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent whitespace-nowrap cursor-pointer"
+                                },
+                                onclick: move |_| active_tab.set(tab),
+                                "{label}"
+                            }
                         }
                     }
                 }
             }
 
-            div { class: "p-4",
+            div { class: "max-w-4xl mx-auto px-3 sm:px-5 py-5",
                 match *active_tab.read() {
                     AttestationsTab::Feed => rsx! { AttestationsFeedTab { author_filter } },
                     AttestationsTab::Requests => rsx! { AttestationsRequestsTab {} },
-                    AttestationsTab::Trust => rsx! { AttestationsTrustTab {} },
+                    AttestationsTab::Verify => rsx! { AttestationsVerifyTab {} },
+                    AttestationsTab::Trust => rsx! {
+                        div { class: "space-y-6",
+                            AgentAuthPanel {}
+                            AttestationsTrustTab {}
+                        }
+                    },
                 }
             }
         }
@@ -211,7 +242,7 @@ fn AttestationsFeedTab(author_filter: Option<String>) -> Element {
         div { class: "space-y-4",
             if let Some(ref pk) = author_filter {
                 div { class: "flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-muted/50 border border-border text-xs",
-                    span { "Showing attestations issued by {truncate_pubkey(pk)}" }
+                    span { "Showing attestations issued by {format_npub_short(pk)}" }
                     Link {
                         to: crate::routes::Route::Attestations { author: None },
                         class: "text-primary hover:underline",
@@ -253,9 +284,10 @@ fn AttestationsFeedTab(author_filter: Option<String>) -> Element {
                     }
                     button {
                         r#type: "button",
-                        class: "px-2.5 py-1 text-xs rounded-lg border border-border hover:bg-accent",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-border hover:bg-accent cursor-pointer",
                         onclick: move |_| load_feed.call(()),
-                        "↻ Refresh"
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Refresh"
                     }
                 }
             }
@@ -281,14 +313,14 @@ fn AttestationsFeedTab(author_filter: Option<String>) -> Element {
                             let name = meta
                                 .as_ref()
                                 .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
-                                .unwrap_or_else(|| truncate_pubkey(&attestor));
+                                .unwrap_or_else(|| format_npub_short(&attestor));
                             let validity = rec.parsed.effective_validity(now, None);
                             let dest = route_for_event(&rec.event);
                             rsx! {
                                 Link {
                                     key: "{rec.parsed.event_id}",
                                     to: dest,
-                                    class: "block p-4 rounded-xl border border-border bg-card hover:bg-accent/20 transition space-y-2",
+                                    class: "block p-4 rounded-xl border border-border bg-card hover:border-primary/40 transition space-y-2.5",
                                     div { class: "flex items-center justify-between gap-2",
                                         div { class: "flex items-center gap-2 min-w-0",
                                             UserAvatar {
@@ -300,18 +332,22 @@ fn AttestationsFeedTab(author_filter: Option<String>) -> Element {
                                                 author_pubkey: Some(attestor.clone()),
                                             }
                                             div { class: "min-w-0",
-                                                div { class: "text-sm font-semibold truncate", "{name}" }
+                                                div { class: "flex items-center gap-1.5 min-w-0",
+                                                    span { class: "text-sm font-semibold truncate", "{name}" }
+                                                    WotAuthorCue { author_pubkey: attestor.clone() }
+                                                }
                                                 div { class: "text-[11px] text-muted-foreground",
                                                     "{crate::utils::format::format_relative_time_or(rec.parsed.created_at, \"just now\")} · {format_validity_window(rec.parsed.valid_from, rec.parsed.valid_to)}"
                                                 }
                                             }
                                         }
-                                        AttestationStatusBadge { validity }
+                                        div { class: "flex items-center gap-1.5 shrink-0",
+                                            OtsProofPill { event_id_hex: rec.parsed.event_id.clone() }
+                                            AttestationStatusBadge { validity }
+                                        }
                                     }
                                     if let Some(ref aref) = rec.parsed.assertion_ref {
-                                        div { class: "text-xs font-mono text-muted-foreground truncate",
-                                            "Target: {aref.canonical_key()}"
-                                        }
+                                        AttestationTargetPreview { assertion_ref: aref.clone() }
                                     }
                                     if !rec.parsed.content.trim().is_empty() {
                                         p { class: "text-sm text-foreground/90 line-clamp-3 whitespace-pre-wrap break-words",
@@ -402,9 +438,10 @@ fn AttestationsRequestsTab() -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: "px-2.5 py-1 text-xs rounded-lg border border-border hover:bg-accent",
+                    class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-border hover:bg-accent cursor-pointer",
                     onclick: move |_| load_requests.call(*for_me_only.read()),
-                    "↻ Refresh"
+                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Refresh"
                 }
             }
 
@@ -429,7 +466,7 @@ fn AttestationsRequestsTab() -> Element {
                             let name = meta
                                 .as_ref()
                                 .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
-                                .unwrap_or_else(|| truncate_pubkey(&requester));
+                                .unwrap_or_else(|| format_npub_short(&requester));
                             let detail_route = route_for_event(&req.event);
                             let target_ref = req.parsed.assertion_ref.clone();
                             let req_ref = nostrblue_protocol::attestations::assertion_ref_for_event(&req.event)
@@ -457,15 +494,16 @@ fn AttestationsRequestsTab() -> Element {
                                             }
                                         }
                                         div { class: "flex items-center gap-1.5 shrink-0",
-                                            if req.parsed.cashu_token.is_some() {
-                                                span { class: "px-2 py-0.5 text-[11px] rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-medium",
-                                                    "⚡ Bounty attached"
+                                            if cfg!(feature = "cashu") && req.parsed.cashu_token.is_some() {
+                                                span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-medium",
+                                                    ZapOutlineIcon { class: "w-3 h-3".to_string() }
+                                                    "Bounty attached"
                                                 }
                                             }
                                             if *HAS_SIGNER.read() {
                                                 button {
                                                     r#type: "button",
-                                                    class: "px-2.5 py-1 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                                                    class: "px-2.5 py-1 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
                                                     onclick: move |_| {
                                                         active_attest_target.set(Some((target_ref.clone(), req_ref.clone())));
                                                     },
@@ -474,9 +512,7 @@ fn AttestationsRequestsTab() -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "text-xs font-mono text-muted-foreground truncate",
-                                        "Target: {req.parsed.assertion_ref.canonical_key()}"
-                                    }
+                                    AttestationTargetPreview { assertion_ref: req.parsed.assertion_ref.clone() }
                                     if !req.parsed.content.trim().is_empty() {
                                         p { class: "text-sm text-foreground/90 whitespace-pre-wrap break-words",
                                             "{req.parsed.content}"
@@ -629,7 +665,7 @@ fn AttestationsTrustTab() -> Element {
                                                 },
                                                 span { class: "text-xs font-medium truncate", "{display}" }
                                                 span { class: "text-[11px] font-mono text-muted-foreground ml-auto",
-                                                    "{truncate_pubkey(&pk_hex)}"
+                                                    "{format_npub_short(&pk_hex)}"
                                                 }
                                             }
                                         }
@@ -654,7 +690,7 @@ fn AttestationsTrustTab() -> Element {
                                     let name = meta
                                         .as_ref()
                                         .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
-                                        .unwrap_or_else(|| truncate_pubkey(&pk));
+                                        .unwrap_or_else(|| format_npub_short(&pk));
                                     rsx! {
                                         span {
                                             key: "{pk}",
@@ -687,7 +723,7 @@ fn AttestationsTrustTab() -> Element {
                                 span {
                                     key: "prov-{r.attestor_pubkey}",
                                     class: "px-2 py-0.5 text-xs rounded-full bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30",
-                                    "{truncate_pubkey(&r.attestor_pubkey)} ({r.provider_pubkeys.len()} provider)"
+                                    "{format_npub_short(&r.attestor_pubkey)} ({r.provider_pubkeys.len()} provider)"
                                 }
                             }
                         }
@@ -830,7 +866,7 @@ fn AttestationsTrustTab() -> Element {
                                         class: "flex items-center justify-between gap-2 p-2.5 rounded-lg bg-muted/40 border border-border text-xs",
                                         div { class: "min-w-0",
                                             div { class: "font-mono font-medium truncate",
-                                                "{truncate_pubkey(&del.provider_pubkey)}"
+                                                "{format_npub_short(&del.provider_pubkey)}"
                                             }
                                             div { class: "text-muted-foreground",
                                                 "List kind {del.list_kind} · {scope_label}"
@@ -965,6 +1001,489 @@ fn AttestationsTrustTab() -> Element {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Private "Inspect / Verify Anything" workbench:
+/// Paste any `nevent1...`, `note1...`, `naddr1...`, `npub1...`, or hex ID to inspect
+/// live target metadata, NIP-03 Bitcoin OTS proofs, `kind 31871` attestations, and `kind 34259` star ratings.
+#[component]
+fn AttestationsVerifyTab() -> Element {
+    let mut query = use_signal(String::new);
+    let mut active_ref = use_signal(|| None::<AssertionRef>);
+    let mut active_event_id_for_ots = use_signal(|| None::<String>);
+    let mut active_rating_target = use_signal(|| None::<(RatingMark, String)>);
+    let mut attestations = use_signal(Vec::<AttestationRecord>::new);
+    let mut loading = use_signal(|| false);
+    let mut parse_err = use_signal(|| None::<String>);
+    let mut show_attest_modal = use_signal(|| false);
+    let guard = use_stale_guard();
+
+    let run_inspect = move |_| {
+        let raw = query.read().trim().trim_start_matches("nostr:").to_string();
+        if raw.is_empty() {
+            return;
+        }
+        parse_err.set(None);
+        let parsed: Option<(AssertionRef, Option<String>, (RatingMark, String))> =
+            if let Ok(nip19) = Nip19::from_bech32(&raw) {
+                match nip19 {
+                    Nip19::EventId(id) => {
+                        let hex = id.to_hex();
+                        Some((
+                            AssertionRef::EventId(hex.clone()),
+                            Some(hex.clone()),
+                            (RatingMark::Event, hex),
+                        ))
+                    }
+                    Nip19::Event(ev) => {
+                        let hex = ev.event_id.to_hex();
+                        Some((
+                            AssertionRef::EventId(hex.clone()),
+                            Some(hex.clone()),
+                            (RatingMark::Event, hex),
+                        ))
+                    }
+                    Nip19::Coordinate(c) => {
+                        let coord = format!(
+                            "{}:{}:{}",
+                            c.coordinate.kind.as_u16(),
+                            c.coordinate.public_key.to_hex(),
+                            c.coordinate.identifier
+                        );
+                        let mark = match c.coordinate.kind.as_u16() {
+                            30023 => RatingMark::Recipes,
+                            37515 => RatingMark::Places,
+                            30402 => RatingMark::Products,
+                            30040 => RatingMark::Books,
+                            _ => RatingMark::Event,
+                        };
+                        Some((AssertionRef::Address(coord.clone()), None, (mark, coord)))
+                    }
+                    Nip19::Pubkey(pk) => {
+                        let hex = pk.to_hex();
+                        Some((
+                            AssertionRef::Address(format!("0:{hex}:")),
+                            None,
+                            (RatingMark::Profile, hex),
+                        ))
+                    }
+                    Nip19::Profile(p) => {
+                        let hex = p.public_key.to_hex();
+                        Some((
+                            AssertionRef::Address(format!("0:{hex}:")),
+                            None,
+                            (RatingMark::Profile, hex),
+                        ))
+                    }
+                    _ => None,
+                }
+            } else if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+                let hex = raw.to_ascii_lowercase();
+                Some((
+                    AssertionRef::EventId(hex.clone()),
+                    Some(hex.clone()),
+                    (RatingMark::Event, hex),
+                ))
+            } else if raw.contains(':') && raw.split(':').count() >= 3 {
+                Some((
+                    AssertionRef::Address(raw.clone()),
+                    None,
+                    (RatingMark::Event, raw.clone()),
+                ))
+            } else {
+                None
+            };
+
+        let Some((aref, ots_eid, rating_pair)) = parsed else {
+            parse_err.set(Some(
+                "Paste a valid nevent1..., note1..., naddr1..., npub1..., or 64-char event hex ID."
+                    .to_string(),
+            ));
+            return;
+        };
+
+        let stamp = guard.bump();
+        active_ref.set(Some(aref.clone()));
+        active_event_id_for_ots.set(ots_eid);
+        active_rating_target.set(Some(rating_pair));
+        loading.set(true);
+        spawn(async move {
+            if let Ok(recs) = attestation_store::fetch_attestations_for_ref(&aref).await
+                && !guard.is_stale(stamp)
+            {
+                for r in &recs {
+                    profiles::queue_profile_request(r.parsed.attestor_pubkey.clone());
+                }
+                attestations.set(recs);
+            }
+            if !guard.is_stale(stamp) {
+                loading.set(false);
+            }
+        });
+    };
+
+    let now = crate::platform::timestamp::now_secs();
+
+    rsx! {
+        div { class: "space-y-5",
+            div { class: "p-4 sm:p-5 rounded-2xl border border-border bg-card space-y-3",
+                div {
+                    h2 { class: "text-sm font-bold text-foreground flex items-center gap-2",
+                        SearchIcon { class: "w-4 h-4 text-primary".to_string() }
+                        "Inspect & Verify Anything Privately"
+                    }
+                    p { class: "text-xs text-muted-foreground mt-0.5",
+                        "Paste any Nostr event, article, place, recipe, product, or profile ID to check Web-of-Trust attestations, Bitcoin OpenTimestamps proofs, and community star ratings."
+                    }
+                }
+                div { class: "flex flex-col sm:flex-row gap-2",
+                    input {
+                        class: "flex-1 px-3 py-2 text-xs sm:text-sm rounded-lg border border-border bg-background font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                        r#type: "text",
+                        placeholder: "nevent1..., note1..., naddr1..., npub1..., or 64-hex event ID",
+                        value: "{query}",
+                        oninput: move |e| query.set(e.value()),
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer shrink-0",
+                        onclick: run_inspect,
+                        "Inspect Proofs"
+                    }
+                }
+                if let Some(ref err) = *parse_err.read() {
+                    p { class: "text-xs text-destructive font-medium", "{err}" }
+                }
+            }
+
+            if let Some(ref aref) = *active_ref.read() {
+                div { class: "space-y-4",
+                    // Live Target Embed + OTS Anchor
+                    div { class: "p-4 rounded-2xl border border-border bg-card space-y-3",
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            h3 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                                "Target & Bitcoin Timestamp Proof"
+                            }
+                            div { class: "flex items-center gap-2 flex-wrap",
+                                if let Some(ref eid) = *active_event_id_for_ots.read() {
+                                    OtsProofPill {
+                                        event_id_hex: eid.clone(),
+                                        auto_verify: true,
+                                        allow_stamp: true,
+                                    }
+                                }
+                                if *HAS_SIGNER.read() {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-1 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer",
+                                        onclick: move |_| show_attest_modal.set(true),
+                                        "Attest Target"
+                                    }
+                                }
+                            }
+                        }
+                        AttestationTargetPreview { assertion_ref: aref.clone() }
+                    }
+
+                    // Kind 31871 Attestations
+                    div { class: "p-4 rounded-2xl border border-border bg-card space-y-3",
+                        h3 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                            "Attestations ({attestations.read().len()})"
+                        }
+                        if *loading.read() {
+                            p { class: "text-xs text-muted-foreground", "Checking relays for attestations..." }
+                        } else if attestations.read().is_empty() {
+                            p { class: "text-xs text-muted-foreground", "No kind 31871 attestations found for this target yet." }
+                        } else {
+                            div { class: "space-y-2.5",
+                                for rec in attestations.read().iter() {
+                                    {
+                                        let validity = rec.parsed.effective_validity(now, None);
+                                        let pk = rec.parsed.attestor_pubkey.clone();
+                                        let meta = profiles::get_profile_tracked(&pk);
+                                        let name = meta
+                                            .as_ref()
+                                            .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
+                                            .unwrap_or_else(|| format_npub_short(&pk));
+                                        rsx! {
+                                            div {
+                                                key: "{rec.parsed.event_id}",
+                                                class: "p-3 rounded-xl border border-border/70 bg-background space-y-1.5",
+                                                div { class: "flex items-center justify-between gap-2",
+                                                    div { class: "flex items-center gap-1.5 min-w-0",
+                                                        span { class: "text-xs font-semibold truncate", "{name}" }
+                                                        WotAuthorCue { author_pubkey: pk }
+                                                    }
+                                                    AttestationStatusBadge { validity, compact: true }
+                                                }
+                                                if !rec.parsed.content.trim().is_empty() {
+                                                    p { class: "text-xs text-foreground/90 whitespace-pre-wrap",
+                                                        "{rec.parsed.content}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Kind 34259 Mainstream Star Ratings
+                    if let Some((ref mark, ref target_key)) = *active_rating_target.read() {
+                        div { class: "p-4 rounded-2xl border border-border bg-card space-y-3",
+                            div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                h3 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground",
+                                    "Community Star Ratings (Kind 34259)"
+                                }
+                                EntityRatingSummary {
+                                    mark: mark.clone(),
+                                    target: target_key.clone(),
+                                    target_event_id: active_event_id_for_ots.read().clone(),
+                                }
+                            }
+                            EntityRatingsList {
+                                mark: mark.clone(),
+                                target: target_key.clone(),
+                            }
+                        }
+                    }
+                }
+
+                if *show_attest_modal.read() {
+                    AttestModal {
+                        assertion_ref: aref.clone(),
+                        on_close: move |_| show_attest_modal.set(false),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// NIP-OA Owner-to-Agent Relay Auth Attestation Manager (inside `Trust & Agents`).
+#[component]
+fn AgentAuthPanel() -> Element {
+    let toast = consume_toast();
+    let current_pk = auth_store::get_pubkey();
+    let mut paste_input = use_signal(String::new);
+    let mut agent_npub_input = use_signal(String::new);
+    let mut expiry_days = use_signal(|| 30u64);
+    let mut generated_json = use_signal(|| None::<String>);
+
+    use_effect(move || {
+        agent_attestation_store::ensure_restored_for_current_account();
+    });
+
+    let held = HELD_AGENT_ATTESTATION.read().clone();
+    let now = crate::platform::timestamp::now_secs();
+
+    rsx! {
+        div { class: "p-4 sm:p-5 rounded-2xl border border-border bg-card space-y-4",
+            div { class: "flex items-start justify-between gap-2",
+                div {
+                    h2 { class: "text-sm font-bold text-foreground flex items-center gap-2",
+                        KeyIcon { class: "w-4 h-4 text-primary".to_string() }
+                        "NIP-OA Owner-to-Agent Relay Auth"
+                    }
+                    p { class: "text-xs text-muted-foreground mt-0.5",
+                        "Hold a BIP-340 credential from an owner key to attach [\"auth\", ...] automatically on NIP-42 relay authentication, or sign a credential for one of your agents."
+                    }
+                }
+            }
+
+            // Section 1: Held credential for THIS active account
+            if let Some(ref my_pk) = current_pk {
+                div { class: "p-3.5 rounded-xl border border-border/80 bg-background space-y-2.5",
+                    div { class: "flex items-center justify-between gap-2",
+                        span { class: "text-xs font-semibold text-foreground flex items-center gap-1.5",
+                            LockIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                            "Held Credential for Active Account"
+                        }
+                        if let Some(ref att) = held {
+                            {
+                                let valid_now = att.is_valid_at(now, Some(22242));
+                                rsx! {
+                                    span {
+                                        class: if valid_now {
+                                            "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                        } else {
+                                            "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                                        },
+                                        if valid_now {
+                                            CheckCircleIcon { class: "w-3 h-3".to_string() }
+                                            "Active on NIP-42 AUTH"
+                                        } else {
+                                            "Expired / Not Yet Valid"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref att) = held {
+                        div { class: "flex items-center justify-between gap-2 text-xs text-muted-foreground",
+                            div { class: "min-w-0 space-y-0.5",
+                                p { class: "truncate",
+                                    "Owner: "
+                                    span { class: "font-mono text-foreground", "{format_npub_short(&att.owner_pubkey_hex)}" }
+                                }
+                                p { class: "font-mono text-[11px] truncate",
+                                    if att.conditions.is_empty() { "Conditions: unrestricted" } else { "Conditions: {att.conditions}" }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 cursor-pointer shrink-0",
+                                title: "Remove held credential",
+                                onclick: {
+                                    let pk = my_pk.clone();
+                                    move |_| agent_attestation_store::remove_held_attestation(&pk)
+                                },
+                                TrashBinIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                    } else {
+                        div { class: "flex flex-col sm:flex-row gap-2",
+                            input {
+                                class: "flex-1 px-3 py-1.5 text-xs font-mono rounded-lg border border-border bg-background",
+                                r#type: "text",
+                                placeholder: "Paste NIP-OA JSON or [\"auth\", owner_hex, conditions, sig_hex]",
+                                value: "{paste_input}",
+                                oninput: move |e| paste_input.set(e.value()),
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer shrink-0",
+                                onclick: {
+                                    let pk = my_pk.clone();
+                                    let t = toast;
+                                    move |_| {
+                                        let raw = paste_input.read().clone();
+                                        match OwnerAttestation::parse_user_input(&raw)
+                                            .and_then(|att| agent_attestation_store::store_held_attestation(&pk, att))
+                                        {
+                                            Ok(_) => {
+                                                paste_input.set(String::new());
+                                                t.success(
+                                                    "Credential verified & stored".to_string(),
+                                                    ToastOptions::new()
+                                                        .description("BIP-340 Schnorr proof valid; active for NIP-42 AUTH")
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                t.error(
+                                                    "Verification failed".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(err)
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                );
+                                            }
+                                        }
+                                    }
+                                },
+                                "Verify & Activate"
+                            }
+                        }
+                    }
+                }
+
+                // Section 2: Sign a new credential for an Agent key (requires local Keys signer)
+                if signer::is_active_signer_local() {
+                    div { class: "p-3.5 rounded-xl border border-border/80 bg-background space-y-2.5",
+                        span { class: "text-xs font-semibold text-foreground block",
+                            "Authorize an Agent Key (Owner Signer)"
+                        }
+                        div { class: "flex flex-col sm:flex-row gap-2",
+                            input {
+                                class: "flex-1 px-3 py-1.5 text-xs font-mono rounded-lg border border-border bg-background",
+                                r#type: "text",
+                                placeholder: "Agent npub1... or 64-hex pubkey",
+                                value: "{agent_npub_input}",
+                                oninput: move |e| agent_npub_input.set(e.value()),
+                            }
+                            select {
+                                class: "px-2.5 py-1.5 text-xs rounded-lg border border-border bg-background",
+                                value: "{expiry_days}",
+                                onchange: move |e| {
+                                    if let Ok(d) = e.value().parse::<u64>() {
+                                        expiry_days.set(d);
+                                    }
+                                },
+                                option { value: "7", "7 days (kind=22242)" }
+                                option { value: "30", "30 days (kind=22242)" }
+                                option { value: "365", "1 year (kind=22242)" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 rounded-lg text-xs font-semibold border border-border hover:bg-accent cursor-pointer shrink-0",
+                                onclick: move |_| {
+                                    let Some(signer::SignerType::Keys(keys)) = signer::get_signer() else {
+                                        return;
+                                    };
+                                    let agent_raw = agent_npub_input.read().trim().to_string();
+                                    let days = *expiry_days.read();
+                                    let now_ts = crate::platform::timestamp::now_secs();
+                                    let conds = AttestationConditions::format_canonical(
+                                        Some(22242),
+                                        Some(now_ts.saturating_sub(60)),
+                                        Some(now_ts + days * 86_400),
+                                    );
+                                    match sign_owner_attestation(&keys, &agent_raw, &conds) {
+                                        Ok(att) => {
+                                            let tag_arr = att.to_auth_tag().as_slice().to_vec();
+                                            if let Ok(json) = serde_json::to_string(&tag_arr) {
+                                                generated_json.set(Some(json));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            toast.error(
+                                                "Signing failed".to_string(),
+                                                ToastOptions::new()
+                                                    .description(err)
+                                                    .duration(Duration::from_secs(3))
+                                                    .permanent(false),
+                                            );
+                                        }
+                                    }
+                                },
+                                "Generate Tag"
+                            }
+                        }
+                        if let Some(ref json) = *generated_json.read() {
+                            div { class: "p-2.5 rounded-lg bg-muted/50 flex items-center justify-between gap-2",
+                                code { class: "text-[11px] font-mono break-all text-foreground", "{json}" }
+                                button {
+                                    r#type: "button",
+                                    class: "p-1.5 rounded hover:bg-accent text-muted-foreground hover:text-foreground shrink-0 cursor-pointer",
+                                    title: "Copy NIP-OA auth tag",
+                                    onclick: {
+                                        let txt = json.clone();
+                                        let t = toast;
+                                        move |_| {
+                                            let txt = txt.clone();
+                                            spawn(async move {
+                                                if copy_to_clipboard(&txt).await.is_ok() {
+                                                    t.success("Copied".to_string(), ToastOptions::new().description("NIP-OA auth tag copied").duration(Duration::from_secs(2)).permanent(false));
+                                                }
+                                            });
+                                        }
+                                    },
+                                    CopyIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                p { class: "text-xs text-muted-foreground", "Sign in to manage NIP-OA agent credentials." }
             }
         }
     }

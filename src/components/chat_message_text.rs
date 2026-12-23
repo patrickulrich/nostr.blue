@@ -12,14 +12,14 @@ use dioxus::prelude::*;
 use nostr::nips::nip19::{FromBech32, Nip19};
 use nostrblue_protocol::parsing::nostr_entities::clean_url_trailing_punctuation;
 use nostrblue_protocol::validation::safe_external_href;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 
 /// Quick-reaction emojis shared across NIP-17 DMs and Marmot MLS groups.
 pub const QUICK_REACTIONS: &[&str] = &["❤️", "👍", "😂", "🔥", "⚡", "🙏"];
 
-static CHAT_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+static CHAT_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
         (?P<url>https?://[^\s<>]+)

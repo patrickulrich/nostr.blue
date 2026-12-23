@@ -11,7 +11,7 @@ const MAX_LNURL_ERROR_BYTES: usize = 4 * 1024;
 // (`std::time::Instant::now` panics there with "time not implemented on
 // this platform"); the `instant` crate polyfills to `performance.now()` on
 // web and is a plain alias for `std::time::Instant` on native.
-use instant::Instant;
+use universal_time::Instant;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
@@ -289,6 +289,7 @@ async fn request_invoice(
         crate::utils::bolt11::InvoiceExpectation {
             expected_msats: Some(amount_msats),
             zap_request_json,
+            allowed_currencies: None,
         },
     )?;
     Ok(invoice)
@@ -369,7 +370,7 @@ pub async fn get_invoice_from_lud16(
 /// Check whether a Lightning Address (lud16) is reachable by fetching its
 /// LNURL-pay metadata without generating an invoice. Returns `Ok(())` if
 /// the address resolves and the pay endpoint responds.
-#[cfg_attr(not(any(feature = "marketplace", feature = "mostro")), allow(dead_code))]
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn check_lud16_reachable(lud16: &str) -> Result<(), String> {
     let url = lud16_to_url(lud16).map_err(|e| e.to_string())?;
     fetch_lnurl_pay_info_simple(&url).await.map_err(|e| e.to_string())?;
@@ -407,7 +408,7 @@ enum LnurlPubkeyState {
 
 struct LnurlNostrPubkeyEntry {
     state: LnurlPubkeyState,
-    /// `instant::Instant`: both the stamp and the freshness check
+    /// `universal_time::Instant`: both the stamp and the freshness check
     /// (`elapsed()`) must work on wasm, where std has no clock.
     checked_at: Instant,
 }
@@ -732,6 +733,7 @@ mod returned_invoice_tests {
                 crate::utils::bolt11::InvoiceExpectation {
                     expected_msats: Some(21_000),
                     zap_request_json: None,
+                    allowed_currencies: None,
                 },
             ),
             Err(LnUrlError::ParseError(_))

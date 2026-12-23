@@ -131,6 +131,11 @@ pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
 pub fn tab_default_kinds(tab: &str) -> Vec<Kind> {
     match tab {
         "articles" => vec![Kind::LongFormTextNote],
+        "events" => vec![
+            Kind::Custom(nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT),
+            Kind::Custom(nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT),
+            Kind::Custom(nostrblue_protocol::nip52::KIND_CALENDAR),
+        ],
         "photos" => vec![Kind::Custom(20), Kind::Custom(21), Kind::Custom(22)],
         "videos" => all_video_kinds(),
         _ => vec![Kind::TextNote],

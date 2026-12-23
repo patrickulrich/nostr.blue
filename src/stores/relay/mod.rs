@@ -58,7 +58,7 @@ pub use connection::ensure_chess_relays_connected;
 pub use coverage::{
     clear_coverage, cleanup_ephemeral_relays, compute_outbox_plan, connect_ephemeral_relays,
     get_relays_for_pubkey, ingest_event_provenance, prefetch_relay_lists_for_follows,
-    record_provenance, record_relay_hint, record_relay_list_from_event,
+    record_provenance, record_relay_hint, record_relay_hints, record_relay_list_from_event,
     record_relay_list_from_event_by_map, record_user_relays, resolve_user_relays,
     RelayCoverageMap, RelayPurpose, RELAY_COVERAGE,
 };
@@ -112,5 +112,6 @@ pub use specialty::{
     count_radio_stations, ensure_attestation_relay_connected, ensure_connected,
     ensure_dm_relays_connected, ensure_gif_relay, ensure_radio_relay_connected,
     ensure_search_relays_connected, ensure_video_relay, ensure_video_relay_connected_bounded,
-    p2p_urls, radio_publish_target_relays, resolve_p2p_relay_urls, urls as specialty_urls,
+    ensure_video_relay_url, p2p_urls, radio_publish_target_relays, resolve_p2p_relay_urls,
+    urls as specialty_urls,
 };

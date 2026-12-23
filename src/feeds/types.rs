@@ -28,6 +28,7 @@
 //! feed orchestration layer when merging interaction events.
 
 use nostr_sdk::prelude::{Event, EventId, Kind, PublicKey, Timestamp};
+use std::sync::Arc;
 #[cfg(test)]
 use nostr::event::FinalizeEvent;
 
@@ -96,11 +97,12 @@ impl InteractionSummary {
 #[derive(Clone, Debug)]
 pub enum FeedItem {
     /// A regular post from the feed (kind 1 text note or kind 1111 topic post).
-    OriginalPost(Event),
+    /// Wrapped in `Arc` so cloning feed lists/items is O(1).
+    OriginalPost(Arc<Event>),
     /// A repost (kind 6 or 16) with the original event and repost metadata.
     Repost {
         /// The original event that was reposted.
-        original: Event,
+        original: Arc<Event>,
         /// Public key of the user who reposted it.
         reposted_by: PublicKey,
         /// Timestamp when the repost was made.
@@ -112,7 +114,7 @@ pub enum FeedItem {
     /// by `process_events_to_feed_items`.
     Composite {
         /// The underlying note being interacted with.
-        underlying: Event,
+        underlying: Arc<Event>,
         /// Reposts of this note (dedup by reposter pubkey).
         reposts: Vec<RepostInfo>,
         /// Reactions to this note (dedup by reactor pubkey).
@@ -125,12 +127,39 @@ pub enum FeedItem {
 }
 
 impl FeedItem {
+    /// Construct an [`FeedItem::OriginalPost`] from an owned `Event` or `Arc<Event>`.
+    pub fn original(event: impl Into<Arc<Event>>) -> Self {
+        Self::OriginalPost(event.into())
+    }
+
+    /// Construct a [`FeedItem::Repost`] from an owned `Event` or `Arc<Event>`.
+    pub fn repost(
+        original: impl Into<Arc<Event>>,
+        reposted_by: PublicKey,
+        repost_timestamp: Timestamp,
+    ) -> Self {
+        Self::Repost {
+            original: original.into(),
+            reposted_by,
+            repost_timestamp,
+        }
+    }
+
     /// Get the underlying/visible event (the note that should be rendered).
     pub fn event(&self) -> &Event {
         match self {
-            FeedItem::OriginalPost(event) => event,
-            FeedItem::Repost { original, .. } => original,
-            FeedItem::Composite { underlying, .. } => underlying,
+            FeedItem::OriginalPost(event) => event.as_ref(),
+            FeedItem::Repost { original, .. } => original.as_ref(),
+            FeedItem::Composite { underlying, .. } => underlying.as_ref(),
+        }
+    }
+
+    /// O(1) `Arc` handle to the underlying/visible event (zero `Event` clone).
+    pub fn event_arc(&self) -> Arc<Event> {
+        match self {
+            FeedItem::OriginalPost(event) => Arc::clone(event),
+            FeedItem::Repost { original, .. } => Arc::clone(original),
+            FeedItem::Composite { underlying, .. } => Arc::clone(underlying),
         }
     }
 
@@ -408,7 +437,7 @@ mod tests {
     #[test]
     fn original_post_accessors() {
         let event = make_text_note("hello");
-        let item = FeedItem::OriginalPost(event.clone());
+        let item = FeedItem::original(event.clone());
         assert_eq!(item.event().id, event.id);
         assert_eq!(item.sort_timestamp(), event.created_at);
         assert!(item.repost_info().is_none());
@@ -420,11 +449,7 @@ mod tests {
         let original = make_text_note("original");
         let reposter = pk();
         let ts = Timestamp::from(999);
-        let item = FeedItem::Repost {
-            original: original.clone(),
-            reposted_by: reposter,
-            repost_timestamp: ts,
-        };
+        let item = FeedItem::repost(original.clone(), reposter, ts);
         assert_eq!(item.event().id, original.id);
         assert_eq!(item.sort_timestamp(), ts);
         let (by, at) = item.repost_info().unwrap();
@@ -437,7 +462,7 @@ mod tests {
         let event = make_text_note("underlying");
         let t2 = Timestamp::from(300);
         let item = FeedItem::Composite {
-            underlying: event,
+            underlying: Arc::new(event),
             reposts: vec![],
             reactions: vec![],
             zaps: vec![],
@@ -452,7 +477,7 @@ mod tests {
         let r1_by = pk();
         let r1_at = Timestamp::from(100);
         let item = FeedItem::Composite {
-            underlying: event,
+            underlying: Arc::new(event),
             reposts: vec![RepostInfo {
                 by: r1_by,
                 at: r1_at,
@@ -470,7 +495,7 @@ mod tests {
     fn composite_interaction_summary_counts_correctly() {
         let event = make_text_note("underlying");
         let item = FeedItem::Composite {
-            underlying: event,
+            underlying: Arc::new(event),
             reposts: vec![
                 RepostInfo {
                     by: pk(),
@@ -504,7 +529,7 @@ mod tests {
     fn merge_interaction_returns_true_for_new_reaction() {
         let event = make_text_note("underlying");
         let reaction = make_reaction_to(&event, "+");
-        let mut item = FeedItem::OriginalPost(event).into_composite();
+        let mut item = FeedItem::original(event).into_composite();
         assert!(item.merge_interaction(&reaction));
         if let FeedItem::Composite { reactions, .. } = &item {
             assert_eq!(reactions.len(), 1);
@@ -524,7 +549,7 @@ mod tests {
             .into_event_builder()
             .finalize(&reactor_keys) // SAME pubkey
             .unwrap();
-        let mut item = FeedItem::OriginalPost(event).into_composite();
+        let mut item = FeedItem::original(event).into_composite();
         assert!(item.merge_interaction(&reaction1));
         assert!(!item.merge_interaction(&reaction2)); // dup sender
     }
@@ -533,7 +558,7 @@ mod tests {
     fn merge_interaction_returns_false_for_non_composite() {
         let event = make_text_note("underlying");
         let reaction = make_reaction_to(&event, "+");
-        let mut item = FeedItem::OriginalPost(event);
+        let mut item = FeedItem::original(event);
         assert!(!item.merge_interaction(&reaction));
     }
 
@@ -542,11 +567,7 @@ mod tests {
         let original = make_text_note("original");
         let reposter = pk();
         let ts = Timestamp::from(500);
-        let item = FeedItem::Repost {
-            original: original.clone(),
-            reposted_by: reposter,
-            repost_timestamp: ts,
-        };
+        let item = FeedItem::repost(original.clone(), reposter, ts);
         let composite = item.into_composite();
         if let FeedItem::Composite {
             reposts,

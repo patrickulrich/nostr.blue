@@ -1,32 +1,44 @@
 //! Code Snippet Detail Page
 //!
-//! View a single NIP-C0 code snippet (Kind 1337).
+//! View a single NIP-C0 code snippet (Kind 1337) with pure-Rust syntax highlighting,
+//! line numbers, raw download, `CODE_PREFS` wrap/tab-size, and author profile row.
+use crate::components::code::{CodeAuthorRow, CodeFileViewer};
 use crate::components::viewers::ViewerHeader;
+use crate::components::CopyButton;
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_snippet_by_id;
 use crate::stores::nostr_client;
-use crate::utils::format_relative_time_or;
 use crate::utils::nip34::DisplaySnippet;
 use dioxus::prelude::*;
-use crate::components::CopyButton;
+use nostr::nips::nip19::ToBech32;
+
 /// Code snippet detail page component
 #[component]
 pub fn CodeSnippetViewer(note_id: String) -> Element {
     let mut snippet_result = use_signal(|| None::<Result<DisplaySnippet, String>>);
-    let note_id_for_effect = note_id.clone();
-    use_effect(move || {
-        let id = note_id_for_effect.clone();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        spawn(async move {
-            let result = fetch_snippet_by_id(&id).await;
-            snippet_result.set(Some(result));
-        });
-    });
+    let mut reload_tick = use_signal(|| 0u32);
+    let guard = use_stale_guard();
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    use_effect(use_reactive(
+        (&note_id, &client_initialized, &reload_tick),
+        move |(id, initialized, _tick)| {
+            if !initialized {
+                return;
+            }
+            let stamp = guard.bump();
+            snippet_result.set(None);
+            spawn(async move {
+                let result = fetch_snippet_by_id(&id).await;
+                if guard.is_stale(stamp) {
+                    return;
+                }
+                snippet_result.set(Some(result));
+            });
+        },
+    ));
     rsx! {
-        div { class: "min-h-screen",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
             ViewerHeader {
                 back_to: Some(Route::CodeSnippets {}),
                 title: "Snippet".to_string(),
@@ -34,19 +46,31 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
                     crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
                 },
             }
-            div { class: "p-4",
+            div { class: "max-w-5xl mx-auto px-3 sm:px-4 py-4",
                 match &*snippet_result.read() {
                     Some(Ok(s)) => rsx! {
                         SnippetContent { snippet: s.clone() }
                     },
                     Some(Err(e)) => rsx! {
-                        div { class: "text-center py-12",
-                            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
+                        div { class: "nb-orb-surface rounded-2xl border border-border/60 p-8 text-center space-y-3",
+                            div { class: "w-14 h-14 mx-auto rounded-full bg-destructive/10 flex items-center justify-center",
+                                crate::components::icons::InfoCircleIcon { class: "w-7 h-7 text-destructive".to_string() }
                             }
-                            h3 { class: "font-semibold text-lg mb-2", "Snippet Not Found" }
-                            p { class: "text-muted-foreground text-sm mb-4", "{e}" }
-                            Link { to: Route::CodeSnippets {}, class: "text-primary hover:underline", "← Back to Snippets" }
+                            h3 { class: "font-semibold text-lg", "Snippet Not Found" }
+                            p { class: "text-muted-foreground text-sm", "{e}" }
+                            div { class: "flex items-center justify-center gap-3 pt-1",
+                                button {
+                                    r#type: "button",
+                                    class: "px-4 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                    onclick: move |_| reload_tick.with_mut(|n| *n = n.wrapping_add(1)),
+                                    "Retry"
+                                }
+                                Link {
+                                    to: Route::CodeSnippets {},
+                                    class: "px-4 py-2 text-sm font-medium rounded-lg border border-border hover:bg-accent transition",
+                                    "Back to Snippets"
+                                }
+                            }
                         }
                     },
                     None => rsx! {
@@ -57,104 +81,126 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
         }
     }
 }
+
 #[component]
 fn SnippetContent(snippet: DisplaySnippet) -> Element {
-    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&snippet.pubkey);
-    let display_name = author_profile
-        .as_ref()
-        .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| snippet.pubkey_display());
-    rsx! {
-        div { class: "space-y-6",
-            div { class: "flex items-start justify-between",
-                div { class: "flex items-center gap-3",
-                    Link {
-                        to: Route::Profile {
-                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&snippet.pubkey),
+    let filename = snippet
+        .name
+        .clone()
+        .or_else(|| snippet.extension.as_ref().map(|ext| format!("snippet.{ext}")))
+        .or_else(|| snippet.display_language().map(|l| format!("snippet.{l}")))
+        .unwrap_or_else(|| "snippet.txt".to_string());
+    let language_override = snippet.display_language().map(str::to_string);
+
+    #[cfg(feature = "ai_chat")]
+    let ai_action = {
+        let s_name = snippet.name.clone().unwrap_or_else(|| "Code Snippet".to_string());
+        let s_lang = language_override.clone().unwrap_or_else(|| "code".to_string());
+        let s_code = snippet.code.clone();
+        let s_desc = snippet.description.clone().unwrap_or_default();
+        let s_id = snippet.event_id.clone();
+        Some(rsx! {
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-primary/10 text-primary hover:bg-primary/20 transition cursor-pointer",
+                title: "Ask AI about this snippet",
+                onclick: move |_| {
+                    let preview: String = s_code.chars().take(3200).collect();
+                    let excerpt = if !s_desc.is_empty() {
+                        s_desc.clone()
+                    } else {
+                        s_code.lines().take(3).collect::<Vec<_>>().join(" ")
+                    };
+                    crate::stores::ui::ai_chat_seed_store::open_quick_ai(
+                        crate::stores::ui::ai_chat_seed_store::AiContextPayload {
+                            kind: crate::stores::ui::ai_chat_seed_store::AiContextKind::CodeSnippet,
+                            title: s_name.clone(),
+                            subtitle: Some(format!("NIP-C0 {s_lang} snippet")),
+                            excerpt,
+                            system_context: format!(
+                                "NIP-C0 code snippet (event {s_id}, language {s_lang}):\n\n```{s_lang}\n{preview}\n```"
+                            ),
+                            source_route: Some(Route::CodeSnippetDetail { note_id: s_id.clone() }),
+                            suggested_prompts: vec![
+                                crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                    "Explain",
+                                    "Explain what this snippet does step by step.",
+                                ),
+                                crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                    "Review",
+                                    "Check this snippet for bugs, security issues, or edge cases.",
+                                ),
+                                crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                    "Refactor",
+                                    "Suggest a cleaner or more idiomatic way to write this.",
+                                ),
+                            ],
+                            auto_prompt: None,
                         },
-                        class: "w-10 h-10 rounded-full bg-muted flex items-center justify-center overflow-hidden",
-                        if let Some(picture) = author_profile.as_ref().and_then(|p| p.picture.as_ref()) {
-                            img {
-                                class: "w-full h-full object-cover",
-                                src: "{picture}",
-                                alt: "Author",
-                            }
-                        } else {
-                            span { class: "text-lg", "{display_name.chars().next().unwrap_or('?')}" }
-                        }
-                    }
-                    div {
-                        Link {
-                            to: Route::Profile {
-                                pubkey: crate::utils::nips::nip19_urls::profile_route_id(&snippet.pubkey),
-                            },
-                            class: "font-medium hover:underline",
-                            "{display_name}"
-                        }
-                        div { class: "text-sm text-muted-foreground",
-                            {format_relative_time_or(snippet.created_at, "Unknown")}
-                        }
-                    }
-                }
-                div { class: "px-2 py-1 text-xs rounded-full bg-green-500/10 text-green-500 border border-green-500/20",
-                    "Kind 1337"
-                }
+                    );
+                },
+                crate::components::icons::SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                span { "Ask AI" }
             }
-            if let Some(name) = &snippet.name {
-                h2 { class: "text-xl font-semibold", "{name}" }
-            }
-            if let Some(description) = &snippet.description {
-                p { class: "text-muted-foreground", "{description}" }
-            }
-            div { class: "flex flex-wrap gap-2",
-                if let Some(lang) = snippet.display_language() {
-                    span { class: "px-2 py-1 text-xs rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20",
-                        "{lang}"
+        })
+    };
+    #[cfg(not(feature = "ai_chat"))]
+    let ai_action: Option<Element> = None;
+
+    rsx! {
+        div { class: "space-y-5",
+            div { class: "rounded-2xl bg-card border border-border/60 shadow-xs p-4 sm:p-5 space-y-4",
+                div { class: "flex items-start justify-between gap-3 flex-wrap",
+                    CodeAuthorRow {
+                        pubkey: snippet.pubkey.clone(),
+                        timestamp: Some(snippet.created_at),
+                        show_wot_cue: true,
+                        avatar_class: "w-9 h-9".to_string(),
+                    }
+                    span { class: "px-2.5 py-1 text-xs font-medium rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20",
+                        "NIP-C0 · Kind 1337"
                     }
                 }
-                if let Some(ext) = &snippet.extension {
-                    span { class: "px-2 py-1 text-xs rounded-full bg-muted text-muted-foreground",
-                        ".{ext}"
-                    }
+                if let Some(name) = &snippet.name {
+                    h2 { class: "text-xl font-bold tracking-tight text-foreground", "{name}" }
                 }
-                if let Some(license) = &snippet.license {
-                    span { class: "px-2 py-1 text-xs rounded-full bg-muted text-muted-foreground",
-                        "{license}"
-                    }
+                if let Some(description) = &snippet.description {
+                    p { class: "text-sm text-muted-foreground leading-relaxed", "{description}" }
                 }
-            }
-            div { class: "border border-border rounded-lg overflow-hidden",
-                div { class: "px-4 py-2 bg-muted/50 border-b border-border flex items-center justify-between",
-                    span { class: "text-sm text-muted-foreground",
-                        if let Some(name) = &snippet.name {
-                            "{name}"
-                        } else if let Some(lang) = snippet.display_language() {
+                div { class: "flex flex-wrap gap-2",
+                    if let Some(lang) = snippet.display_language() {
+                        span { class: "px-2.5 py-0.5 text-xs font-medium rounded-full bg-primary/10 text-primary border border-primary/20",
                             "{lang}"
-                        } else {
-                            "code"
                         }
                     }
-                    CopyButton {
-                        value: snippet.code.clone(),
-                        label: "Copy".to_string(),
-                        copied_label: "Copied!".to_string(),
-                        title: "Copy the code".to_string(),
-                        icon: true,
-                        class: "px-3 py-1 text-xs rounded bg-accent hover:bg-accent/80 transition flex items-center gap-1".to_string(),
+                    if let Some(ext) = &snippet.extension {
+                        span { class: "px-2.5 py-0.5 text-xs font-mono rounded-full bg-muted text-muted-foreground",
+                            ".{ext}"
+                        }
+                    }
+                    if let Some(license) = &snippet.license {
+                        span { class: "px-2.5 py-0.5 text-xs rounded-full bg-muted text-muted-foreground",
+                            "{license}"
+                        }
                     }
                 }
-                pre { class: "p-4 overflow-x-auto text-sm font-mono bg-background",
-                    code { "{snippet.code}" }
-                }
             }
+
+            CodeFileViewer {
+                content: snippet.code.clone(),
+                filename,
+                language_override,
+                extra_actions: ai_action,
+            }
+
             if !snippet.dependencies.is_empty() {
-                div {
-                    h3 { class: "font-medium mb-2 text-sm", "Dependencies" }
+                div { class: "rounded-2xl bg-card border border-border/60 shadow-xs p-4",
+                    h3 { class: "font-semibold mb-2 text-sm text-foreground", "Dependencies" }
                     div { class: "flex flex-wrap gap-2",
                         for dep in snippet.dependencies.iter() {
                             span {
                                 key: "{dep}",
-                                class: "px-2 py-1 text-xs rounded bg-muted",
+                                class: "px-2.5 py-1 text-xs font-mono rounded-lg bg-muted text-foreground",
                                 "{dep}"
                             }
                         }
@@ -168,46 +214,70 @@ fn SnippetContent(snippet: DisplaySnippet) -> Element {
                             href: "{href}",
                             target: "_blank",
                             rel: "noopener noreferrer",
-                            class: "inline-flex items-center gap-2 text-sm text-primary hover:underline",
+                            class: "inline-flex items-center gap-2 text-sm font-medium text-primary hover:underline",
                             crate::components::icons::GithubIcon { class: "w-4 h-4".to_string() }
                             "View Repository"
                         }
                     }
                 }
             }
-            div { class: "pt-4 border-t border-border",
-                h3 { class: "font-medium mb-2 text-sm", "Share this snippet" }
-                div { class: "flex items-center gap-2",
-                    code { class: "flex-1 px-3 py-2 bg-muted rounded text-xs font-mono overflow-x-auto",
-                        "nostr:note1{snippet.event_id.chars().take(8).collect::<String>()}..."
+            div { class: "rounded-2xl bg-card border border-border/60 shadow-xs p-4 space-y-2",
+                h3 { class: "font-semibold text-sm text-foreground", "Share this snippet" }
+                {
+                    let nostr_uri = nostr::event::EventId::from_hex(&snippet.event_id)
+                        .ok()
+                        .and_then(|eid| {
+                            let author = nostr::key::PublicKey::from_hex(&snippet.pubkey).ok();
+                            let mut nevent = nostr::nips::nip19::Nip19Event::new(eid)
+                                .kind(nostr::event::Kind::Custom(1337));
+                            if let Some(pk) = author {
+                                nevent = nevent.author(pk);
+                            }
+                            nevent.to_bech32().ok().or_else(|| eid.to_bech32().ok())
+                        })
+                        .map(|bech| format!("nostr:{bech}"))
+                        .unwrap_or_else(|| snippet.event_id.clone());
+                    rsx! {
+                        div { class: "flex items-center gap-2",
+                            code { class: "flex-1 px-3 py-2 bg-muted rounded-lg text-xs font-mono overflow-x-auto scrollbar-styled",
+                                "{nostr_uri}"
+                            }
+                            CopyButton {
+                                value: nostr_uri,
+                                label: "Copy".to_string(),
+                                copied_label: "Copied!".to_string(),
+                                title: "Copy Nostr URI".to_string(),
+                                icon: true,
+                                class: "px-3 py-2 text-xs rounded-lg bg-accent hover:bg-accent/80 transition flex items-center gap-1 shrink-0".to_string(),
+                            }
+                        }
                     }
                 }
             }
         }
     }
 }
+
 #[component]
 fn LoadingSkeleton() -> Element {
     rsx! {
-        div { class: "space-y-6 animate-pulse",
-            div { class: "flex items-start justify-between",
-                div { class: "flex items-center gap-3",
-                    div { class: "w-10 h-10 rounded-full bg-muted" }
-                    div {
-                        div { class: "h-4 bg-muted rounded w-24 mb-2" }
-                        div { class: "h-3 bg-muted rounded w-16" }
+        div { class: "space-y-5 animate-pulse",
+            div { class: "rounded-2xl bg-card border border-border/60 p-5 space-y-4",
+                div { class: "flex items-start justify-between",
+                    div { class: "flex items-center gap-3",
+                        div { class: "w-9 h-9 rounded-full bg-muted" }
+                        div {
+                            div { class: "h-4 bg-muted rounded w-28 mb-2" }
+                            div { class: "h-3 bg-muted rounded w-16" }
+                        }
                     }
+                    div { class: "h-6 bg-muted rounded-full w-24" }
                 }
-                div { class: "h-6 bg-muted rounded w-16" }
+                div { class: "h-6 bg-muted rounded w-1/3" }
+                div { class: "h-4 bg-muted rounded w-2/3" }
             }
-            div { class: "h-6 bg-muted rounded w-1/3" }
-            div { class: "h-4 bg-muted rounded w-2/3" }
-            div { class: "flex gap-2",
-                div { class: "h-6 bg-muted rounded w-16" }
-                div { class: "h-6 bg-muted rounded w-12" }
-            }
-            div { class: "border border-border rounded-lg overflow-hidden",
-                div { class: "px-4 py-2 bg-muted/50 border-b border-border",
+            div { class: "rounded-2xl border border-border/60 overflow-hidden",
+                div { class: "px-4 py-2.5 bg-muted/50 border-b border-border/60",
                     div { class: "h-4 bg-muted rounded w-24" }
                 }
                 div { class: "p-4 space-y-2",
@@ -216,7 +286,6 @@ fn LoadingSkeleton() -> Element {
                     div { class: "h-3 bg-muted rounded w-4/6" }
                     div { class: "h-3 bg-muted rounded w-full" }
                     div { class: "h-3 bg-muted rounded w-3/4" }
-                    div { class: "h-3 bg-muted rounded w-1/2" }
                 }
             }
         }

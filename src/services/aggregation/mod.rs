@@ -27,7 +27,8 @@ mod streaming;
 pub use counting::*;
 pub use streaming::*;
 
-use instant::{Duration, Instant};
+use std::time::Duration;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr_sdk::prelude::{EventId, Kind};
 use std::collections::HashMap;
@@ -688,8 +689,8 @@ mod tests {
     fn test_cache_ttl_expiration() {
         let mut cache = CountsCache::new(10, Duration::from_secs(300));
         cache.insert("key".to_string(), InteractionCounts::default());
-        // Set cached_at to the past so the entry is expired
-        cache.cache.get_mut("key").unwrap().cached_at = Instant::now() - Duration::from_secs(600);
+        // Expire the entry by dropping the TTL to zero (elapsed >= 0 is never < 0)
+        cache.ttl = Duration::ZERO;
         assert!(cache.get("key").is_none());
         // Verify the expired entry was removed from the cache
         assert!(cache.cache.peek("key").is_none());

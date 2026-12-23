@@ -1,5 +1,10 @@
 pub mod use_comment_thread;
-pub use use_comment_thread::{use_comment_thread, CommentThread};
+pub use use_comment_thread::{
+    use_comment_thread, use_comment_thread_for_coordinate, CommentThread,
+};
+pub mod use_viewer_event;
+#[allow(unused_imports)]
+pub use use_viewer_event::{use_viewer_event, ViewerEventRef, ViewerEventResource};
 pub mod use_content_filter;
 pub use use_content_filter::{use_content_filter, use_content_filter_with_reposter, HiddenReason};
 #[cfg(feature = "cashu")]
@@ -58,6 +63,7 @@ pub use use_global_interaction::{
     update_global_user_reaction, GlobalInteractionProcessor, UseGlobalInteraction,
 };
 pub use use_infinite_scroll::use_infinite_scroll_with_generation;
+#[allow(unused_imports)]
 pub use use_lists::{delete_list, use_user_lists, UserList};
 pub use payto_targets::use_payto_targets;
 pub use use_long_press::{use_long_press, DEFAULT_LONG_PRESS_MS};
@@ -76,10 +82,14 @@ pub use use_nostr_resource::{
     use_nostr_resource, use_nostr_resource_public, use_nostr_resource_public_for, NostrResourceState,
 };
 #[allow(unused_imports)]
-pub use use_new_feed_items::{use_new_feed_items, LiveSubscriptionFilter, NewFeedItems};
+pub use use_new_feed_items::{
+    use_new_feed_items, use_new_feed_items_for_list, use_new_feed_items_typed,
+    LiveSubscriptionFilter, NewFeedItems,
+};
 #[allow(unused_imports)]
 pub use use_paginated_feed::{
-    use_paginated_feed, use_paginated_feed_with_mode, FeedPage, PagingMode, Paint,
+    use_paginated_feed, use_paginated_feed_with_local_cache, use_paginated_feed_with_mode,
+    FeedPage, PagingMode, Paint,
 };
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 #[cfg(feature = "mostro")]

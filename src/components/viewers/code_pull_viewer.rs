@@ -1,17 +1,21 @@
 //! Pull Request Detail Page
 //!
-//! View a single NIP-34 Git patch/PR (Kind 1617) with comments,
-//! diff viewer, code reviews, and merge controls.
+//! View a single NIP-34 Git patch (`1617`) or branch-based Pull Request (`1618`)
+//! with Markdown description, comments, diff viewer, code reviews, and merge controls.
 use super::ViewerHeader;
 use crate::components::code::status_badge::StatusDisplayContext;
-use crate::components::code::{DiffViewer, PRReviewSection};
-use crate::components::CodeStatusBadge;
+use crate::components::code::{
+    CodeCommentThread, CodeMarkdownBody, CodeModerationMenu, DiffViewer, PRReviewSection,
+};
+use crate::components::modal::DialogTitle;
+use crate::components::{CodeStatusBadge, Modal, NoteFollowReportBanner, UserAvatar, WotAuthorCue};
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::git_hosting::conflict_detection::{
     detect_conflicts, ConflictInfo, ConflictType,
 };
 use crate::services::git_hosting::pull_requests::{
-    fetch_line_comments_by_id, publish_line_comment_by_id, LineComment,
+    fetch_line_comments_by_id, publish_line_comment_by_id_with_side, LineComment,
 };
 use crate::services::git_hosting::reviews::fetch_pr_reviews;
 use crate::services::git_hosting::{
@@ -19,17 +23,14 @@ use crate::services::git_hosting::{
     publish_pr_update_by_id, update_pr_status_by_id,
 };
 use crate::stores::{auth_store, nostr_client};
-use crate::utils::format::{truncate_commit, truncate_pubkey};
+use crate::utils::format::truncate_commit;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{
-    GitComment, IssueStatus, PersistedReview, PullRequest, Repository, ReviewState,
+    IssueStatus, PersistedReview, PullRequest, Repository, ReviewState,
 };
 use crate::utils::permissions;
 use dioxus::prelude::*;
 use std::collections::HashMap;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
 
 /// Richer approval status returned by the approval resource
 #[derive(Clone, PartialEq, Default)]
@@ -79,36 +80,15 @@ pub fn CodePullViewer(note_id: String) -> Element {
         },
     ));
     rsx! {
-        div { class: "min-h-screen",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
             ViewerHeader {
                 back_to: Some(Route::CodeHome {}),
                 title: "Pull Request".to_string(),
                 title_icon: Some(rsx! {
-                    svg {
-                        "aria-hidden": "true",
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "18", cy: "18", r: "3" }
-                        circle { cx: "6", cy: "6", r: "3" }
-                        path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                        line {
-                            x1: "6",
-                            y1: "9",
-                            x2: "6",
-                            y2: "21",
-                        }
-                    }
+                    crate::components::icons::PullRequestIcon { class: "w-5 h-5".to_string() }
                 }),
             }
-            div { class: "p-4",
+            div { class: "max-w-5xl mx-auto p-3 sm:p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()
                     || pr_result.read().is_none()
                 {
@@ -126,7 +106,10 @@ pub fn CodePullViewer(note_id: String) -> Element {
                             }
                         },
                         Some(Err(e)) => rsx! {
-                            ErrorState { message: e.clone() }
+                            ErrorState {
+                                message: e.clone(),
+                                on_retry: move |_| refresh_trigger.with_mut(|v| *v = v.wrapping_add(1)),
+                            }
                         },
                         None => rsx! {
                             LoadingSkeleton {}
@@ -146,11 +129,19 @@ fn PRContent(
     on_pr_updated: EventHandler,
 ) -> Element {
     let open = use_signal(|| true);
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let can_write = is_authenticated && has_signer;
     let pr_id = pr.event_id.clone();
     let pr_pubkey = pr.pubkey.clone();
     let mut display_status = use_signal(|| pr.status);
     use_effect(use_reactive(&pr.status, move |status| {
         display_status.set(status);
+    }));
+
+    // Queue author profile fetch & read reactively
+    let pr_pubkey_for_profile = pr.pubkey.clone();
+    use_effect(use_reactive(&pr_pubkey_for_profile, move |pk| {
+        crate::stores::profiles::queue_profile_request(pk);
     }));
     let author_profile = crate::stores::profiles::get_cached_profile_tracked(&pr.pubkey);
     let author_name = author_profile
@@ -170,14 +161,14 @@ fn PRContent(
         }
         spawn(async move {
             if let Ok(r) = fetch_repository(&naddr).await
-                && repo_gen.current() == generation {
-                    repo.set(Some(r));
-                }
+                && repo_gen.current() == generation
+            {
+                repo.set(Some(r));
+            }
         });
     }));
 
-    // Permission checks: can_change_status includes author check; fall back to author-only when repo not loaded
-    let can_update_status = is_authenticated
+    let can_update_status = can_write
         && repo
             .read()
             .as_ref()
@@ -189,58 +180,60 @@ fn PRContent(
         .map(|r| r.required_approvals)
         .unwrap_or(0);
 
-    // Fetch reviews to check approval count
-    // Generation counter bumped when a new review is submitted, causing use_resource to refetch
+    // Fetch reviews reactively on pr_id, pr_pubkey, repo, and reviews_gen
     let reviews_gen = use_stale_guard();
-    let pr_id_for_reviews = pr_id.clone();
-    let pr_pubkey_for_reviews = pr_pubkey.clone();
-    let approval_status = use_resource(move || {
-        let _ = reviews_gen.track();
-        let id = pr_id_for_reviews.clone();
-        let pr_author = pr_pubkey_for_reviews.clone();
-        let maintainer_set: Vec<String> = repo
-            .read()
-            .as_ref()
-            .map(build_maintainers)
-            .unwrap_or_default();
-        async move {
-            match fetch_pr_reviews(&id).await {
-                Ok(reviews) => {
-                    let mut latest: HashMap<&str, &PersistedReview> = HashMap::new();
-                    // Filter out PR author's own reviews — authors cannot self-approve
-                    for r in reviews.iter().filter(|r| r.pubkey != pr_author) {
-                        match latest.get(r.pubkey.as_str()) {
-                            Some(existing) if existing.created_at > r.created_at => {}
-                            _ => {
-                                latest.insert(r.pubkey.as_str(), r);
+    let approval_status = use_resource(use_reactive(
+        (&pr_id, &pr_pubkey),
+        move |(id, pr_author)| {
+            let _ = reviews_gen.track();
+            let maintainer_set: Vec<String> = repo
+                .read()
+                .as_ref()
+                .map(build_maintainers)
+                .unwrap_or_default();
+            async move {
+                // Fail-closed until the repository's maintainer list is known
+                if maintainer_set.is_empty() {
+                    return ApprovalStatus::default();
+                }
+                match fetch_pr_reviews(&id).await {
+                    Ok(reviews) => {
+                        let mut latest: HashMap<&str, &PersistedReview> = HashMap::new();
+                        // Filter out PR author's own reviews — authors cannot self-approve
+                        for r in reviews.iter().filter(|r| r.pubkey != pr_author) {
+                            match latest.get(r.pubkey.as_str()) {
+                                Some(existing) if existing.created_at > r.created_at => {}
+                                _ => {
+                                    latest.insert(r.pubkey.as_str(), r);
+                                }
                             }
                         }
+                        let approved = latest
+                            .values()
+                            .filter(|r| {
+                                r.state == ReviewState::Approved
+                                    && maintainer_set.contains(&r.pubkey)
+                            })
+                            .count() as u32;
+                        let has_changes_requested = latest.values().any(|r| {
+                            r.state == ReviewState::ChangesRequested
+                                && maintainer_set.contains(&r.pubkey)
+                        });
+                        ApprovalStatus {
+                            approved,
+                            has_changes_requested,
+                            fetch_error: false,
+                        }
                     }
-                    let approved = latest
-                        .values()
-                        .filter(|r| {
-                            r.state == ReviewState::Approved
-                                && (maintainer_set.is_empty() || maintainer_set.contains(&r.pubkey))
-                        })
-                        .count() as u32;
-                    let has_changes_requested = latest.values().any(|r| {
-                        r.state == ReviewState::ChangesRequested
-                            && (maintainer_set.is_empty() || maintainer_set.contains(&r.pubkey))
-                    });
-                    ApprovalStatus {
-                        approved,
-                        has_changes_requested,
-                        fetch_error: false,
-                    }
+                    Err(_) => ApprovalStatus {
+                        approved: 0,
+                        has_changes_requested: false,
+                        fetch_error: true,
+                    },
                 }
-                Err(_) => ApprovalStatus {
-                    approved: 0,
-                    has_changes_requested: false,
-                    fetch_error: true,
-                },
             }
-        }
-    });
+        },
+    ));
 
     let has_enough_approvals = required_approvals == 0
         || approval_status
@@ -249,7 +242,7 @@ fn PRContent(
             .map(|status| status.approved >= required_approvals && !status.has_changes_requested)
             .unwrap_or(false);
 
-    let can_merge = is_authenticated
+    let can_merge = can_write
         && has_enough_approvals
         && repo
             .read()
@@ -263,7 +256,7 @@ fn PRContent(
         .map(build_maintainers)
         .unwrap_or_default();
 
-    let is_pr_author = is_authenticated && user_pubkey == pr.pubkey;
+    let is_pr_author = can_write && user_pubkey == pr.pubkey;
 
     let mut active_tab = use_signal(|| PrTab::Conversation);
     let mut new_comment = use_signal(String::new);
@@ -279,13 +272,11 @@ fn PRContent(
     let mut is_submitting_update = use_signal(|| false);
     let mut update_error = use_signal(|| None::<String>);
 
-    let pr_id_for_comments = pr_id.clone();
     let comments_gen = use_stale_guard();
-    let comments = use_resource(move || {
-        let id = pr_id_for_comments.clone();
-        let _gen = comments_gen.track(); // auto-dependency: reading this triggers refetch on increment
+    let comments = use_resource(use_reactive(&pr_id, move |id| {
+        let _gen = comments_gen.track();
         async move { fetch_pr_comments_by_id(&id).await }
-    });
+    }));
 
     // Fetch line-level comments for the Files Changed tab
     let mut line_comments: Signal<Vec<LineComment>> = use_signal(Vec::new);
@@ -311,6 +302,52 @@ fn PRContent(
         });
     }));
 
+    // Stable callback for DiffViewer (supports both old & new line comments)
+    let pr_id_for_lc = pr_id.clone();
+    let pr_author_for_lc = pr_pubkey.clone();
+    let handle_line_comment_with_side = use_callback(
+        move |(file, line_num, side, text): (String, usize, String, String)| {
+            let id = pr_id_for_lc.clone();
+            let author = pr_author_for_lc.clone();
+            line_comment_error.set(None);
+            let generation = line_comments_gen.bump();
+            spawn(async move {
+                match publish_line_comment_by_id_with_side(
+                    &id,
+                    &author,
+                    &text,
+                    &file,
+                    line_num,
+                    Some(side.as_str()),
+                )
+                .await
+                {
+                    Ok(_) => match fetch_line_comments_by_id(&id).await {
+                        Ok(lcs) => {
+                            if line_comments_gen.current() == generation {
+                                line_comments.set(lcs);
+                            }
+                        }
+                        Err(e) => {
+                            if line_comments_gen.current() == generation {
+                                line_comment_error.set(Some(format!(
+                                    "Comment published but failed to refresh: {e}"
+                                )));
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if line_comments_gen.current() == generation {
+                            line_comment_error.set(Some(format!(
+                                "Failed to publish line comment: {e}"
+                            )));
+                        }
+                    }
+                }
+            });
+        },
+    );
+
     let handle_status_change = {
         let pr_id = pr_id.clone();
         move |new_status: IssueStatus| {
@@ -326,7 +363,7 @@ fn PRContent(
                         status_error.set(None);
                     }
                     Err(e) => {
-                        status_error.set(Some(format!("Failed to update status: {}", e)));
+                        status_error.set(Some(format!("Failed to update status: {e}")));
                     }
                 }
                 is_updating_status.set(false);
@@ -337,6 +374,9 @@ fn PRContent(
     let handle_merge = {
         let mut handler = handle_status_change.clone();
         move |_| {
+            if *is_updating_status.peek() {
+                return;
+            }
             show_merge_confirm.set(false);
             handler(IssueStatus::Applied);
         }
@@ -347,10 +387,7 @@ fn PRContent(
         let pr_author = pr_pubkey.clone();
         move |_| {
             let content = new_comment.read().clone();
-            if content.trim().is_empty() {
-                return;
-            }
-            if *is_submitting.peek() {
+            if content.trim().is_empty() || *is_submitting.peek() {
                 return;
             }
             is_submitting.set(true);
@@ -384,8 +421,10 @@ fn PRContent(
             let parent = update_parent.read().trim().to_string();
             let id = pr_id.clone();
             let naddr = repo_naddr.clone();
-            if content.trim().is_empty() {
-                update_error.set(Some("Update content is required".to_string()));
+            if content.trim().is_empty() && commit.is_empty() {
+                update_error.set(Some(
+                    "Provide updated patch content or a new tip commit hash".to_string(),
+                ));
                 return;
             }
             if !commit.is_empty()
@@ -409,16 +448,8 @@ fn PRContent(
             is_submitting_update.set(true);
             update_error.set(None);
             spawn(async move {
-                let commit_opt = if commit.is_empty() {
-                    None
-                } else {
-                    Some(commit.as_str())
-                };
-                let parent_opt = if parent.is_empty() {
-                    None
-                } else {
-                    Some(parent.as_str())
-                };
+                let commit_opt = (!commit.is_empty()).then_some(commit.as_str());
+                let parent_opt = (!parent.is_empty()).then_some(parent.as_str());
                 match publish_pr_update_by_id(&id, &naddr, &content, commit_opt, parent_opt).await {
                     Ok(_) => {
                         show_update_form.set(false);
@@ -436,68 +467,136 @@ fn PRContent(
         }
     };
 
-    let title = if pr.is_cover_letter {
-        pr.content.lines().next().map(|s| s.to_string())
-    } else {
-        None
+    let display_title = pr.display_title();
+    let current_tab = *active_tab.read();
+    let loaded_comment_count = match comments.read().as_ref() {
+        Some(Ok(list)) => list.len(),
+        _ => pr.comment_count as usize,
     };
 
-    let current_tab = *active_tab.read();
+    // Keyboard navigation on WAI-ARIA tablist (Left/Right/Home/End)
+    let handle_tablist_keydown = move |evt: KeyboardEvent| match evt.key() {
+        Key::ArrowLeft | Key::ArrowRight => {
+            evt.prevent_default();
+            let next = match *active_tab.peek() {
+                PrTab::Conversation => PrTab::FilesChanged,
+                PrTab::FilesChanged => PrTab::Conversation,
+            };
+            active_tab.set(next);
+        }
+        Key::Home => {
+            evt.prevent_default();
+            active_tab.set(PrTab::Conversation);
+        }
+        Key::End => {
+            evt.prevent_default();
+            active_tab.set(PrTab::FilesChanged);
+        }
+        _ => {}
+    };
+
+    let show_conversation_body = !pr.content.trim().is_empty()
+        && (pr.is_cover_letter || pr.is_branch_pr() || !pr.content.contains("diff --git"));
 
     rsx! {
         div { class: "space-y-6",
+            NoteFollowReportBanner { event_id: pr.event_id.clone() }
             // Header section
             div { class: "space-y-4",
                 div { class: "flex items-start justify-between gap-4",
-                    h1 { class: "text-xl font-semibold",
-                        if let Some(t) = &title {
-                            "{t}"
-                        } else if pr.is_cover_letter {
-                            "Patch Set"
-                        } else {
-                            "PR #{pr.event_id.chars().take(8).collect::<String>()}"
+                    h1 { class: "text-xl font-semibold", "{display_title}" }
+                    div { class: "flex items-center gap-2 shrink-0",
+                        {
+                            #[cfg(feature = "ai_chat")]
+                            {
+                                let ai_title = display_title.clone();
+                                let ai_diff: String = pr.content.chars().take(4000).collect();
+                                let ai_id = pr_id.clone();
+                                let ai_branch = pr.branch_name.clone();
+                                rsx! {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-primary/10 text-primary hover:bg-primary/20 transition cursor-pointer",
+                                        onclick: move |_| {
+                                            crate::stores::ui::ai_chat_seed_store::open_quick_ai(
+                                                crate::stores::ui::ai_chat_seed_store::AiContextPayload {
+                                                    kind: crate::stores::ui::ai_chat_seed_store::AiContextKind::CodePullRequest,
+                                                    title: ai_title.clone(),
+                                                    subtitle: ai_branch.clone().map(|b| format!("Branch: {b}")),
+                                                    excerpt: ai_diff.lines().take(4).collect::<Vec<_>>().join(" "),
+                                                    system_context: format!(
+                                                        "NIP-34 Pull Request / Patch ({ai_id}):\nTitle: {ai_title}\n\n```diff\n{ai_diff}\n```"
+                                                    ),
+                                                    source_route: Some(Route::CodePullDetail { note_id: ai_id.clone() }),
+                                                    suggested_prompts: vec![
+                                                        crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                                            "Summarize diff",
+                                                            "Summarize what this pull request changes and why.",
+                                                        ),
+                                                        crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                                            "Review for bugs",
+                                                            "Review this patch for logic bugs, security issues, and regressions.",
+                                                        ),
+                                                        crate::stores::ui::ai_chat_seed_store::AiQuickPrompt::new(
+                                                            "Suggest tests",
+                                                            "What unit or integration tests should cover these changes?",
+                                                        ),
+                                                    ],
+                                                    auto_prompt: None,
+                                                },
+                                            );
+                                        },
+                                        crate::components::icons::SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                                        span { "Review with AI" }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "ai_chat"))]
+                            {
+                                rsx! {}
+                            }
                         }
-                    }
-                    CodeStatusBadge {
-                        status: *display_status.read(),
-                        context: StatusDisplayContext::PullRequest,
+                        CodeStatusBadge {
+                            status: *display_status.read(),
+                            context: StatusDisplayContext::PullRequest,
+                        }
+                        CodeModerationMenu {
+                            event_id: pr.event_id.clone(),
+                            author_pubkey: pr.pubkey.clone(),
+                            is_own: user_pubkey.eq_ignore_ascii_case(&pr.pubkey),
+                        }
                     }
                 }
                 div { class: "flex flex-wrap gap-2",
-                    if pr.is_cover_letter {
-                        span { class: "px-2 py-0.5 text-xs rounded-full bg-purple-500/10 text-purple-500 border border-purple-500/20",
+                    if pr.is_branch_pr() {
+                        span { class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
+                            "Pull Request"
+                        }
+                    } else if pr.is_cover_letter {
+                        span { class: "px-2 py-0.5 text-xs rounded-full bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/20",
                             "Cover Letter"
                         }
                     } else {
-                        span { class: "px-2 py-0.5 text-xs rounded-full bg-green-500/10 text-green-500 border border-green-500/20",
+                        span { class: "px-2 py-0.5 text-xs rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20",
                             "Patch"
                         }
                     }
-                    if *display_status.read() == IssueStatus::Applied {
-                        span { class: "px-2 py-0.5 text-xs rounded-full bg-purple-500/10 text-purple-500 border border-purple-500/20",
-                            "Merged"
-                        }
-                    }
                 }
-                div { class: "flex items-center gap-3",
+                div { class: "flex items-center gap-2.5 flex-wrap",
                     Link {
                         to: Route::Profile {
                             pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pr.pubkey),
                         },
                         class: "flex items-center gap-2 hover:underline",
-                        div { class: "w-6 h-6 rounded-full bg-muted flex items-center justify-center overflow-hidden",
-                            if let Some(picture) = author_profile.as_ref().and_then(|p| p.picture.as_ref()) {
-                                img {
-                                    class: "w-full h-full object-cover",
-                                    src: "{picture}",
-                                    alt: "Author",
-                                }
-                            } else {
-                                span { class: "text-xs", "{author_name.chars().next().unwrap_or('?')}" }
-                            }
+                        UserAvatar {
+                            picture: author_profile.as_ref().and_then(|p| p.picture.clone()),
+                            name: author_name.clone(),
+                            class: "w-6 h-6 rounded-full shrink-0".to_string(),
+                            author_pubkey: Some(pr.pubkey.clone()),
                         }
                         span { class: "text-sm font-medium", "{author_name}" }
                     }
+                    WotAuthorCue { author_pubkey: pr.pubkey.clone() }
                     span { class: "text-sm text-muted-foreground",
                         "opened "
                         {format_relative_time_or(pr.created_at, "Unknown")}
@@ -532,7 +631,7 @@ fn PRContent(
                         for label in pr.labels.iter() {
                             span {
                                 key: "{label}",
-                                class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20",
+                                class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
                                 "{label}"
                             }
                         }
@@ -552,6 +651,7 @@ fn PRContent(
                 div { class: "flex flex-wrap gap-2",
                     if can_merge && matches!(*display_status.read(), IssueStatus::Open | IssueStatus::Draft) {
                         button {
+                            r#type: "button",
                             class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 flex items-center gap-2",
                             disabled: *is_updating_status.read(),
                             onclick: move |_| show_merge_confirm.set(true),
@@ -561,6 +661,7 @@ fn PRContent(
                     }
                     if can_update_status && *display_status.read() != IssueStatus::Closed && *display_status.read() != IssueStatus::Applied {
                         button {
+                            r#type: "button",
                             class: "px-3 py-1.5 text-sm bg-destructive/10 text-destructive rounded-lg hover:bg-destructive/20 transition disabled:opacity-50",
                             disabled: *is_updating_status.read(),
                             onclick: {
@@ -572,6 +673,7 @@ fn PRContent(
                     }
                     if can_update_status && *display_status.read() == IssueStatus::Closed {
                         button {
+                            r#type: "button",
                             class: "px-3 py-1.5 text-sm bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition disabled:opacity-50",
                             disabled: *is_updating_status.read(),
                             onclick: {
@@ -596,9 +698,9 @@ fn PRContent(
                     let color_class = if changes_requested {
                         "bg-destructive/10 border-destructive/20 text-destructive"
                     } else if met {
-                        "bg-green-500/10 border-green-500/20 text-green-600"
+                        "bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-400"
                     } else {
-                        "bg-orange-500/10 border-orange-500/20 text-orange-600"
+                        "bg-amber-500/10 border-amber-500/20 text-amber-700 dark:text-amber-400"
                     };
                     rsx! {
                         div { class: "p-3 rounded-lg border text-sm {color_class}",
@@ -631,22 +733,10 @@ fn PRContent(
             if is_pr_author && *display_status.read() != IssueStatus::Applied && *display_status.read() != IssueStatus::Closed {
                 if !*show_update_form.read() {
                     button {
-                        class: "px-3 py-1.5 text-sm bg-accent text-foreground rounded-lg hover:bg-accent/80 transition flex items-center gap-1",
+                        r#type: "button",
+                        class: "px-3 py-1.5 text-sm bg-accent text-foreground rounded-lg hover:bg-accent/80 transition flex items-center gap-1.5",
                         onclick: move |_| show_update_form.set(true),
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }
-                        }
+                        crate::components::icons::EditIcon { class: "w-4 h-4".to_string() }
                         "Update PR"
                     }
                 } else {
@@ -661,7 +751,7 @@ fn PRContent(
                             value: "{update_content}",
                             oninput: move |e| update_content.set(e.value()),
                         }
-                        div { class: "grid grid-cols-2 gap-3",
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                             input {
                                 class: "px-3 py-2 bg-muted rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-primary font-mono",
                                 r#type: "text",
@@ -672,18 +762,20 @@ fn PRContent(
                             input {
                                 class: "px-3 py-2 bg-muted rounded-lg text-sm focus:outline-none focus:ring-1 focus:ring-primary font-mono",
                                 r#type: "text",
-                                placeholder: "Parent commit (optional)",
+                                placeholder: "Merge-base / parent commit (optional)",
                                 value: "{update_parent}",
                                 oninput: move |e| update_parent.set(e.value()),
                             }
                         }
                         div { class: "flex justify-end gap-2",
                             button {
+                                r#type: "button",
                                 class: "px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground transition",
                                 onclick: move |_| show_update_form.set(false),
                                 "Cancel"
                             }
                             button {
+                                r#type: "button",
                                 class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50",
                                 disabled: *is_submitting_update.read(),
                                 onclick: handle_submit_update,
@@ -704,7 +796,9 @@ fn PRContent(
                     open: open,
                     class: "bg-background rounded-xl p-6 max-w-md mx-4 shadow-lg".to_string(),
                     on_close: Some(EventHandler::new(move |_| {
-                        show_merge_confirm.set(false);
+                        if !*is_updating_status.peek() {
+                            show_merge_confirm.set(false);
+                        }
                     })),
                     DialogTitle { class: "text-lg font-semibold mb-2", "Merge Pull Request" }
                     p { class: "text-sm text-muted-foreground mb-4",
@@ -712,23 +806,30 @@ fn PRContent(
                     }
                     div { class: "flex justify-end gap-3",
                         button {
+                            r#type: "button",
                             class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition",
+                            disabled: *is_updating_status.read(),
                             onclick: move |_| show_merge_confirm.set(false),
                             "Cancel"
                         }
                         button {
-                            class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                            r#type: "button",
+                            class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
+                            disabled: *is_updating_status.read(),
                             onclick: handle_merge,
-                            "Confirm Merge"
+                            if *is_updating_status.read() { "Merging..." } else { "Confirm Merge" }
                         }
                     }
                 }
             }
 
-            // Tab navigation
-            div { class: "flex items-center gap-1 border-b border-border",
+            // Tab navigation (with Left/Right/Home/End keyboard handling)
+            div {
+                class: "flex items-center gap-1 border-b border-border",
                 role: "tablist",
+                onkeydown: handle_tablist_keydown,
                 button {
+                    r#type: "button",
                     class: if current_tab == PrTab::Conversation {
                         "flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium border-b-2 border-primary text-foreground -mb-px"
                     } else {
@@ -743,10 +844,11 @@ fn PRContent(
                     crate::components::icons::CommentIcon { class: "w-4 h-4".to_string() }
                     "Conversation"
                     span { class: "ml-1 px-1.5 py-0.5 text-xs rounded-full bg-muted text-muted-foreground",
-                        "{pr.comment_count}"
+                        "{loaded_comment_count}"
                     }
                 }
                 button {
+                    r#type: "button",
                     class: if current_tab == PrTab::FilesChanged {
                         "flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium border-b-2 border-primary text-foreground -mb-px"
                     } else {
@@ -770,133 +872,132 @@ fn PRContent(
                         role: "tabpanel",
                         id: "pr-panel-conversation",
                         aria_labelledby: "pr-tab-conversation",
-                    div { class: "grid grid-cols-1 lg:grid-cols-3 gap-6",
-                        // Main content: comments
-                        div { class: "lg:col-span-2 space-y-4",
-                            match &*comments.read() {
-                                Some(Ok(comment_list)) => rsx! {
-                                    div { class: "space-y-4",
-                                        for comment in comment_list.iter() {
-                                            CommentCard { key: "{comment.event_id}", comment: comment.clone() }
+                        div { class: "grid grid-cols-1 lg:grid-cols-3 gap-6",
+                            // Main content: PR description + comments
+                            div { class: "lg:col-span-2 space-y-4",
+                                if show_conversation_body {
+                                    div { class: "p-4 border border-border rounded-xl bg-card",
+                                        CodeMarkdownBody { content: pr.content.clone() }
+                                    }
+                                }
+                                match &*comments.read() {
+                                    Some(Ok(comment_list)) => rsx! {
+                                        CodeCommentThread {
+                                            comments: comment_list.clone(),
+                                            root_author_pubkey: pr.pubkey.clone(),
+                                            repo: repo.read().clone(),
                                         }
-                                        if comment_list.is_empty() {
-                                            p { class: "text-sm text-muted-foreground text-center py-4",
-                                                "No comments yet. Be the first to comment!"
+                                    },
+                                    Some(Err(e)) => rsx! {
+                                        p { class: "text-sm text-destructive", "Failed to load comments: {e}" }
+                                    },
+                                    None => rsx! {
+                                        div { class: "space-y-3",
+                                            for i in 0..2 {
+                                                div {
+                                                    key: "{i}",
+                                                    class: "p-3 border border-border rounded-lg animate-pulse",
+                                                    div { class: "h-4 bg-muted rounded w-1/4 mb-2" }
+                                                    div { class: "h-3 bg-muted rounded w-3/4" }
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                                Some(Err(e)) => rsx! {
-                                    p { class: "text-sm text-destructive", "Failed to load comments: {e}" }
-                                },
-                                None => rsx! {
-                                    div { class: "space-y-3",
-                                        for i in 0..2 {
-                                            div {
-                                                key: "{i}",
-                                                class: "p-3 border border-border rounded-lg animate-pulse",
-                                                div { class: "h-4 bg-muted rounded w-1/4 mb-2" }
-                                                div { class: "h-3 bg-muted rounded w-3/4" }
-                                            }
+                                    },
+                                }
+                                // Comment form
+                                if can_write {
+                                    div { class: "border border-border rounded-lg overflow-hidden",
+                                        textarea {
+                                            class: "w-full p-3 text-sm bg-background resize-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                            placeholder: "Write a comment (Markdown supported)...",
+                                            rows: 3,
+                                            value: "{new_comment}",
+                                            oninput: move |e| new_comment.set(e.value()),
                                         }
-                                    }
-                                },
-                            }
-                            // Comment form
-                            if is_authenticated {
-                                div { class: "border border-border rounded-lg overflow-hidden",
-                                    textarea {
-                                        class: "w-full p-3 text-sm bg-background resize-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-                                        placeholder: "Write a comment...",
-                                        rows: 3,
-                                        value: "{new_comment}",
-                                        oninput: move |e| new_comment.set(e.value()),
-                                    }
-                                    div { class: "px-3 py-2 bg-muted/50 border-t border-border flex items-center justify-between",
-                                        if let Some(error) = comment_error.read().as_ref() {
-                                            span { class: "text-xs text-destructive", "{error}" }
-                                        } else {
-                                            span { class: "text-xs text-muted-foreground", "Plain text" }
-                                        }
-                                        button {
-                                            class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50",
-                                            disabled: *is_submitting.read() || new_comment.read().trim().is_empty(),
-                                            onclick: handle_submit_comment,
-                                            if *is_submitting.read() {
-                                                "Submitting..."
+                                        div { class: "px-3 py-2 bg-muted/50 border-t border-border flex items-center justify-between",
+                                            if let Some(error) = comment_error.read().as_ref() {
+                                                span { class: "text-xs text-destructive", "{error}" }
                                             } else {
-                                                "Comment"
+                                                span { class: "text-xs text-muted-foreground", "Markdown supported" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50",
+                                                disabled: *is_submitting.read() || new_comment.read().trim().is_empty(),
+                                                onclick: handle_submit_comment,
+                                                if *is_submitting.read() {
+                                                    "Submitting..."
+                                                } else {
+                                                    "Comment"
+                                                }
                                             }
                                         }
                                     }
-                                }
-                            } else {
-                                div { class: "p-4 bg-muted rounded-lg text-center",
-                                    p { class: "text-sm text-muted-foreground", "Sign in to leave a comment" }
+                                } else if is_authenticated {
+                                    div { class: "p-4 bg-muted rounded-lg text-center",
+                                        p { class: "text-sm text-muted-foreground", "Connect your signer to leave a comment" }
+                                    }
+                                } else {
+                                    div { class: "p-4 bg-muted rounded-lg text-center",
+                                        p { class: "text-sm text-muted-foreground", "Sign in to leave a comment" }
+                                    }
                                 }
                             }
-                        }
 
-                        // Sidebar: reviews
-                        div { class: "space-y-4",
-                            PRReviewSection {
-                                pr_id: pr_id.clone(),
-                                pr_pubkey: pr_pubkey.clone(),
-                                maintainers: maintainers.clone(),
-                                user_pubkey: user_pubkey.clone(),
-                                is_authenticated: is_authenticated,
-                                on_review_submitted: move |_| {
-                                    reviews_gen.bump();
-                                },
-                            }
+                            // Sidebar: reviews
+                            div { class: "space-y-4",
+                                PRReviewSection {
+                                    pr_id: pr_id.clone(),
+                                    pr_pubkey: pr_pubkey.clone(),
+                                    maintainers: maintainers.clone(),
+                                    user_pubkey: user_pubkey.clone(),
+                                    is_authenticated: can_write,
+                                    required_approvals: Some(required_approvals),
+                                    on_review_submitted: move |_| {
+                                        reviews_gen.bump();
+                                    },
+                                }
 
-                            // Linked issues
-                            if !pr.linked_issues.is_empty() {
-                                div { class: "border border-border rounded-lg p-3",
-                                    h4 { class: "text-xs font-medium text-muted-foreground mb-2", "Linked Issues" }
-                                    div { class: "space-y-1",
-                                        for issue_id in pr.linked_issues.iter() {
-                                            Link {
-                                                key: "{issue_id}",
-                                                to: Route::CodeIssueDetail {
-                                                    note_id: issue_id.clone(),
-                                                },
-                                                class: "flex items-center gap-2 text-sm text-primary hover:underline",
-                                                crate::components::icons::InfoCircleIcon { class: "w-3 h-3 shrink-0".to_string() }
-                                                span { class: "font-mono text-xs truncate",
-                                                    "Closes #{issue_id.chars().take(8).collect::<String>()}"
+                                // Linked issues
+                                if !pr.linked_issues.is_empty() {
+                                    div { class: "border border-border rounded-lg p-3",
+                                        h4 { class: "text-xs font-medium text-muted-foreground mb-2", "Linked Issues" }
+                                        div { class: "space-y-1",
+                                            for issue_id in pr.linked_issues.iter() {
+                                                Link {
+                                                    key: "{issue_id}",
+                                                    to: Route::CodeIssueDetail {
+                                                        note_id: issue_id.clone(),
+                                                    },
+                                                    class: "flex items-center gap-2 text-sm text-primary hover:underline",
+                                                    crate::components::icons::InfoCircleIcon { class: "w-3 h-3 shrink-0".to_string() }
+                                                    span { class: "font-mono text-xs truncate",
+                                                        "Closes #{issue_id.chars().take(8).collect::<String>()}"
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            // Repository link
-                            if !pr.repository_naddr.is_empty() {
-                                div { class: "border border-border rounded-lg p-3",
-                                    h4 { class: "text-xs font-medium text-muted-foreground mb-2", "Repository" }
-                                    Link {
-                                        to: Route::CodeRepo {
-                                            naddr: pr.repository_naddr.clone(),
-                                        },
-                                        class: "text-sm text-primary hover:underline",
-                                        if pr.repository_naddr.chars().count() > 30 {
-                                            "{pr.repository_naddr.chars().take(30).collect::<String>()}..."
-                                        } else {
-                                            "{pr.repository_naddr}"
+                                // Repository link
+                                if !pr.repository_naddr.is_empty() {
+                                    div { class: "border border-border rounded-lg p-3",
+                                        h4 { class: "text-xs font-medium text-muted-foreground mb-2", "Repository" }
+                                        Link {
+                                            to: Route::CodeRepo {
+                                                naddr: pr.repository_naddr.clone(),
+                                            },
+                                            class: "text-sm text-primary hover:underline",
+                                            {repo.read().as_ref().map(|r| r.display_name().to_string()).unwrap_or_else(|| "View Repository".to_string())}
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    }
                 },
-                PrTab::FilesChanged => {
-                    let pr_id_for_handler = pr_id.clone();
-                    let pr_author_for_handler = pr_pubkey.clone();
-                    rsx! {
+                PrTab::FilesChanged => rsx! {
                     div {
                         role: "tabpanel",
                         id: "pr-panel-files-changed",
@@ -906,53 +1007,13 @@ fn PRContent(
                                 "{err}"
                             }
                         }
-                        if is_authenticated {
-                            DiffViewer {
-                                content: pr.content.clone(),
-                                is_cover_letter: pr.is_cover_letter,
-                                pr_event_id: Some(pr_id.clone()),
-                                line_comments: line_comments.read().clone(),
-                                on_line_comment: move |(file, line_num, text): (String, usize, String)| {
-                                    let id = pr_id_for_handler.clone();
-                                    let author = pr_author_for_handler.clone();
-                                    line_comment_error.set(None);
-                                    let generation = line_comments_gen.bump();
-                                    spawn(async move {
-                                        match publish_line_comment_by_id(&id, &author, &text, &file, line_num).await {
-                                            Ok(_) => {
-                                                // Refresh line comments after publishing
-                                                match fetch_line_comments_by_id(&id).await {
-                                                    Ok(lcs) => {
-                                                        if line_comments_gen.current() == generation {
-                                                            line_comments.set(lcs);
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        if line_comments_gen.current() == generation {
-                                                            log::warn!("Comment published but failed to refresh: {}", e);
-                                                            line_comment_error.set(Some(format!("Comment published but failed to refresh: {}", e)));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                if line_comments_gen.current() == generation {
-                                                    line_comment_error.set(Some(format!("Failed to publish line comment: {}", e)));
-                                                }
-                                            }
-                                        }
-                                    });
-                                },
-                            }
-                        } else {
-                            DiffViewer {
-                                content: pr.content.clone(),
-                                is_cover_letter: pr.is_cover_letter,
-                                pr_event_id: Some(pr_id.clone()),
-                                line_comments: line_comments.read().clone(),
-                            }
+                        DiffViewer {
+                            content: pr.content.clone(),
+                            is_cover_letter: pr.is_cover_letter,
+                            pr_event_id: Some(pr_id.clone()),
+                            line_comments: line_comments.read().clone(),
+                            on_line_comment_with_side: if can_write { Some(handle_line_comment_with_side) } else { None },
                         }
-                    }
                     }
                 },
             }
@@ -966,52 +1027,27 @@ fn PRContent(
 }
 
 #[component]
-fn CommentCard(comment: GitComment) -> Element {
-    let author_profile = crate::stores::profiles::get_cached_profile_tracked(&comment.pubkey);
-    let author_name = author_profile
-        .as_ref()
-        .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| truncate_pubkey(&comment.pubkey));
+fn ErrorState(message: String, on_retry: EventHandler<MouseEvent>) -> Element {
     rsx! {
-        div { class: "bg-card border border-border rounded-lg p-4",
-            div { class: "flex items-center gap-2 mb-2",
+        div { class: "nb-orb-surface rounded-2xl border border-destructive/30 p-8 text-center space-y-4 max-w-lg mx-auto",
+            div { class: "w-14 h-14 mx-auto rounded-full bg-destructive/10 flex items-center justify-center",
+                crate::components::icons::InfoCircleIcon { class: "w-7 h-7 text-destructive".to_string() }
+            }
+            h3 { class: "font-semibold text-lg", "Pull Request Not Found" }
+            p { class: "text-muted-foreground text-sm", "{message}" }
+            div { class: "flex items-center justify-center gap-2",
+                button {
+                    r#type: "button",
+                    class: "px-4 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                    onclick: move |e| on_retry.call(e),
+                    "Retry"
+                }
                 Link {
-                    to: Route::Profile {
-                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&comment.pubkey),
-                    },
-                    class: "flex items-center gap-2 hover:underline",
-                    div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center overflow-hidden",
-                        if let Some(picture) = author_profile.as_ref().and_then(|p| p.picture.as_ref()) {
-                            img {
-                                class: "w-full h-full object-cover",
-                                src: "{picture}",
-                                alt: "Author",
-                            }
-                        } else {
-                            span { class: "text-[10px]", "{author_name.chars().next().unwrap_or('?')}" }
-                        }
-                    }
-                    span { class: "text-sm font-medium", "{author_name}" }
-                }
-                span { class: "text-xs text-muted-foreground",
-                    {format_relative_time_or(comment.created_at, "Unknown")}
+                    to: Route::CodeHome {},
+                    class: "px-4 py-2 text-sm rounded-lg border border-border hover:bg-accent transition",
+                    "Back to Code"
                 }
             }
-            div { class: "text-sm", "{comment.content}" }
-        }
-    }
-}
-
-#[component]
-fn ErrorState(message: String) -> Element {
-    rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
-            }
-            h3 { class: "font-semibold text-lg mb-2", "Pull Request Not Found" }
-            p { class: "text-muted-foreground text-sm mb-4", "{message}" }
-            Link { to: Route::CodeHome {}, class: "text-primary hover:underline", "Back to Code" }
         }
     }
 }
@@ -1045,9 +1081,6 @@ fn LoadingSkeleton() -> Element {
 }
 
 /// Conflict detection banner for PRs.
-///
-/// Shows the parent commit info and runs heuristic conflict detection
-/// against the current state of the repository.
 #[component]
 fn ConflictDetectionBanner(
     parent_commit: String,
@@ -1060,8 +1093,7 @@ fn ConflictDetectionBanner(
     let mut show_details = use_signal(|| false);
     let detect_gen = use_stale_guard();
 
-    // Run conflict detection when repo is available
-    let repo_key = repo.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+    let repo_key = repo.as_ref().map(|r| r.naddr.clone()).unwrap_or_default();
     use_effect(use_reactive(
         (&diff_content, &parent_commit, &repo_key, &repo),
         move |(diff, parent, _repo_key, repo)| {
@@ -1089,13 +1121,13 @@ fn ConflictDetectionBanner(
     let conflict_count = conflicts.read().len();
     let (banner_class, icon_class) = if conflict_count > 0 {
         (
-            "p-3 rounded-lg border bg-orange-500/10 border-orange-500/20 text-sm",
-            "w-4 h-4 text-orange-400 shrink-0 mt-0.5",
+            "p-3 rounded-lg border bg-amber-500/10 border-amber-500/20 text-sm",
+            "w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5",
         )
     } else {
         (
             "p-3 rounded-lg border bg-blue-500/10 border-blue-500/20 text-sm",
-            "w-4 h-4 text-blue-500 shrink-0 mt-0.5",
+            "w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5",
         )
     };
 
@@ -1104,7 +1136,7 @@ fn ConflictDetectionBanner(
             div { class: "flex items-start gap-2",
                 crate::components::icons::InfoIcon { class: icon_class.to_string() }
                 div { class: "flex-1",
-                    p { class: if conflict_count > 0 { "text-orange-400" } else { "text-blue-500" },
+                    p { class: if conflict_count > 0 { "text-amber-700 dark:text-amber-400" } else { "text-blue-700 dark:text-blue-400" },
                         "Based on commit "
                         code { class: "px-1 py-0.5 bg-blue-500/10 rounded text-xs font-mono", "{short_parent}" }
                         if checking() {
@@ -1113,10 +1145,10 @@ fn ConflictDetectionBanner(
                             " — {conflict_count} potential conflict(s) detected"
                         }
                     }
-                    // Conflict details
                     if conflict_count > 0 && !checking() {
                         button {
-                            class: "text-xs text-orange-400/80 hover:text-orange-400 mt-1 underline",
+                            r#type: "button",
+                            class: "text-xs text-amber-700 dark:text-amber-400 mt-1 underline",
                             onclick: move |_| {
                                 let current = *show_details.read();
                                 show_details.set(!current);
@@ -1128,9 +1160,9 @@ fn ConflictDetectionBanner(
                                 for conflict in conflicts.read().iter() {
                                     {
                                         let (type_label, type_class) = match conflict.conflict_type {
-                                            ConflictType::ContextMismatch => ("Changed", "text-orange-400"),
-                                            ConflictType::FileDeleted => ("Deleted", "text-red-400"),
-                                            ConflictType::FileAlreadyExists => ("Exists", "text-yellow-400"),
+                                            ConflictType::ContextMismatch => ("Changed", "text-amber-600 dark:text-amber-400"),
+                                            ConflictType::FileDeleted => ("Deleted", "text-destructive"),
+                                            ConflictType::FileAlreadyExists => ("Exists", "text-amber-600 dark:text-amber-400"),
                                         };
                                         rsx! {
                                             div {

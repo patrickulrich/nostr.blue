@@ -1,10 +1,12 @@
+use crate::components::icons::{CheckCircleIcon, RefreshIcon, SparklesIcon, WarningTriangleAltIcon};
 use crate::components::ppq_settings_panel::PpqSettingsPanel;
 use crate::components::routstr_settings_panel::RoutstrSettingsPanel;
+use crate::services::ai_chat;
 use crate::services::mcp_client::{self, McpAuth};
 use crate::stores::ai_provider_store::{
     self, normalize_base_url, ppq_provider, resolve_providers, routstr_provider,
-    sanitize_provider_input, AiProviderKind, AiProviderState, CustomAiProvider, CustomMcpServer,
-    ProviderAuth,
+    sanitize_provider_input, AiProviderConfig, AiProviderKind, AiProviderState, CustomAiProvider,
+    CustomMcpServer, ProviderAuth, CUSTOM_PROVIDER_PRESETS,
 };
 use crate::hooks::{use_provider_state_sync, ProviderStateSync};
 use dioxus::prelude::*;
@@ -38,8 +40,13 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
     let mut mcp_endpoint = use_signal(String::new);
     let mut mcp_bearer = use_signal(String::new);
     let mut mcp_error = use_signal(|| None::<String>);
-    let mut mcp_test_status = use_signal(|| None::<String>);
+    let mut mcp_test_status = use_signal(|| None::<(bool, String)>);
     let mut mcp_testing = use_signal(|| false);
+    let mut test_connection_action = use_action(|prov: AiProviderConfig| async move {
+        ai_chat::test_provider_connection(&prov)
+            .await
+            .map_err(dioxus::CapturedError::from_display)
+    });
     let provider_state_ready = matches!(provider_state_load.read().as_ref(), Some(Ok(_)));
 
     use_effect(move || {
@@ -207,7 +214,33 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                     if editing_provider_id.read().is_some() { "Edit Custom Provider" } else { "Add Custom Provider" }
                 }
                 p { class: "mt-1 text-sm text-muted-foreground",
-                    "Configure a custom AI provider with local-only credentials."
+                    "Configure a custom AI provider with local-only credentials, or pick a 1-click preset below."
+                }
+                div { class: "mt-3 flex flex-wrap items-center gap-2",
+                    for preset in CUSTOM_PROVIDER_PRESETS {
+                        button {
+                            key: "{preset.id}",
+                            r#type: "button",
+                            disabled: !provider_state_ready || *is_saving.read(),
+                            class: "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1 text-xs font-medium text-foreground hover:border-primary/40 hover:bg-primary/5 transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                editing_provider_id.set(None);
+                                name.set(preset.name.to_string());
+                                provider_id.set(preset.id.to_string());
+                                base_url.set(preset.base_url.to_string());
+                                provider_kind.set(if preset.is_anthropic {
+                                    AiProviderKind::Anthropic
+                                } else {
+                                    AiProviderKind::OpenAiCompatible
+                                });
+                                model_name.set(preset.default_model_hint.to_string());
+                                save_error.set(None);
+                                test_connection_action.reset();
+                            },
+                            SparklesIcon { class: "w-3 h-3 text-primary".to_string() }
+                            "{preset.name}"
+                        }
+                    }
                 }
                 div { class: "mt-4 grid gap-4 md:grid-cols-2",
                     label { class: "block space-y-2",
@@ -272,7 +305,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                             disabled: !provider_state_ready || *is_saving.read(),
                             oninput: move |evt| model_name.set(evt.value()),
                         }
-                        p { class: "text-xs text-muted-foreground", "Leave blank to auto-detect models. Set to skip model discovery and use this model directly." }
+                        p { class: "text-xs text-muted-foreground", "Optional preferred model. Available models are still discovered automatically (falling back to this model if discovery is unavailable)." }
                     }
                     div { class: "space-y-2 md:col-span-2",
                         span { class: "text-sm font-medium text-foreground", "Authentication" }
@@ -295,7 +328,53 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                     p { class: "mt-4 text-sm text-red-600 dark:text-red-400", "{err}" }
                 }
 
+                if let Some(res) = test_connection_action.value() {
+                    match res {
+                        Ok(count_sig) => {
+                            let count = *count_sig.read();
+                            rsx! {
+                                div { class: "mt-4 inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300",
+                                    CheckCircleIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Connected · {count} model(s) discovered"
+                                }
+                            }
+                        }
+                        Err(err) => rsx! {
+                            div { class: "mt-4 inline-flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs font-medium text-destructive",
+                                WarningTriangleAltIcon { class: "w-3.5 h-3.5".to_string() }
+                                "{err}"
+                            }
+                        },
+                    }
+                }
+
                 div { class: "mt-5 flex flex-wrap items-center gap-3",
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer",
+                        disabled: !provider_state_ready || test_connection_action.pending() || base_url.read().trim().is_empty() || api_key.read().trim().is_empty(),
+                        onclick: move |_| {
+                            let url = normalize_base_url(&base_url.read());
+                            let key = sanitize_provider_input(&api_key.read());
+                            let kind = provider_kind.read().clone();
+                            let auth = match kind {
+                                AiProviderKind::Anthropic => ProviderAuth::XApiKey(key),
+                                AiProviderKind::Ppq | AiProviderKind::OpenAiCompatible => ProviderAuth::BearerToken(key),
+                            };
+                            let probe = AiProviderConfig {
+                                id: "probe".to_string(),
+                                name: sanitize_provider_input(&name.read()),
+                                base_url: url,
+                                provider_kind: kind,
+                                auth,
+                                is_builtin: false,
+                                default_model: None,
+                            };
+                            test_connection_action.call(probe);
+                        },
+                        RefreshIcon { class: if test_connection_action.pending() { "w-3.5 h-3.5 animate-spin".to_string() } else { "w-3.5 h-3.5".to_string() } }
+                        if test_connection_action.pending() { "Testing..." } else { "Test Connection" }
+                    }
                     button {
                         r#type: "button",
                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60",
@@ -457,7 +536,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                         let label = srv_name_test.clone();
                                                         spawn(async move {
                                                             mcp_testing.set(true);
-                                                            mcp_test_status.set(Some(format!("Testing {label}...")));
+                                                            mcp_test_status.set(Some((true, format!("Testing {label}..."))));
                                                             let auth = match tok.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                                                                 Some(t) => McpAuth::Bearer(t.to_string()),
                                                                 None => McpAuth::None,
@@ -469,14 +548,17 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                                 .and_then(|i| i.session_id);
                                                             match mcp_client::list_tools(&ep, sid.as_deref(), &auth, allow_priv).await {
                                                                 Ok(tools) => {
-                                                                    mcp_test_status.set(Some(format!(
-                                                                        "✓ {label}: connected ({} tool{} discovered)",
-                                                                        tools.len(),
-                                                                        if tools.len() == 1 { "" } else { "s" }
+                                                                    mcp_test_status.set(Some((
+                                                                        true,
+                                                                        format!(
+                                                                            "{label}: connected ({} tool{} discovered)",
+                                                                            tools.len(),
+                                                                            if tools.len() == 1 { "" } else { "s" }
+                                                                        ),
                                                                     )));
                                                                 }
                                                                 Err(e) => {
-                                                                    mcp_test_status.set(Some(format!("❌ {label}: {e}")));
+                                                                    mcp_test_status.set(Some((false, format!("{label}: {e}"))));
                                                                 }
                                                             }
                                                             mcp_testing.set(false);
@@ -518,8 +600,20 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                         }
                     }
 
-                    if let Some(status) = mcp_test_status.read().as_ref() {
-                        p { class: "text-xs text-muted-foreground", "{status}" }
+                    if let Some((ok, status)) = mcp_test_status.read().as_ref() {
+                        div {
+                            class: if *ok {
+                                "inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400"
+                            } else {
+                                "inline-flex items-center gap-1.5 text-xs text-destructive"
+                            },
+                            if *ok {
+                                CheckCircleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                            } else {
+                                WarningTriangleAltIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                            }
+                            span { "{status}" }
+                        }
                     }
 
                     div { class: "grid gap-3 pt-2 md:grid-cols-2",

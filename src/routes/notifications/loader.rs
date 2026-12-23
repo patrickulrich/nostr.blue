@@ -1,6 +1,6 @@
 use super::NotificationType;
 use crate::error::NostrBlueError;
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::{auth_store, nostr_client, notifications as notif_store};
 use nostr_sdk::prelude::{Event as NostrEvent, Filter, Kind, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -15,21 +15,36 @@ pub(super) fn extract_zap_amount(
     let recipient = my_pubkey?;
     crate::services::aggregation::extract_zap_amount_for_recipient(event, recipient)
 }
-/// Helper to get timestamp from notification
+
+/// Extract total satoshis from a NIP-61 Nutzap event (`kind 9321`) by summing
+/// the `amount` fields inside its `"proof"` JSON tags.
+#[cfg(feature = "cashu")]
+pub(super) fn extract_nutzap_amount(event: &NostrEvent) -> Option<u64> {
+    let mut total: u64 = 0;
+    for tag in event.tags.iter() {
+        if tag.kind() == "proof"
+            && let Some(raw) = tag.content()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+            && let Some(amt) = val.get("amount").and_then(|a| a.as_u64())
+        {
+            total = total.saturating_add(amt);
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Helper to get timestamp from notification.
 pub(super) fn get_timestamp(notification: &NotificationType) -> u64 {
-    match notification {
-        NotificationType::Mention(e)
-        | NotificationType::Reply(e)
-        | NotificationType::Reaction(e)
-        | NotificationType::Repost(e)
-        | NotificationType::Quote(e)
-        | NotificationType::Zap(e)
-        | NotificationType::AttestationRequest(e) => e.created_at.as_secs(),
-    }
+    get_event(notification).created_at.as_secs()
 }
 
-/// Helper to get event ID from notification
+/// Helper to get event ID from notification.
 pub(super) fn get_event_id(notification: &NotificationType) -> nostr::event::EventId {
+    get_event(notification).id
+}
+
+/// Underlying Nostr event of a classified notification.
+pub(super) fn get_event(notification: &NotificationType) -> &NostrEvent {
     match notification {
         NotificationType::Mention(e)
         | NotificationType::Reply(e)
@@ -37,14 +52,38 @@ pub(super) fn get_event_id(notification: &NotificationType) -> nostr::event::Eve
         | NotificationType::Repost(e)
         | NotificationType::Quote(e)
         | NotificationType::Zap(e)
-        | NotificationType::AttestationRequest(e) => e.id,
+        | NotificationType::BadgeAward(e)
+        | NotificationType::Highlight(e)
+        | NotificationType::WikiMergeRequest(e)
+        | NotificationType::AttestationRequest(e)
+        | NotificationType::EventInvite(e)
+        | NotificationType::EventRsvp(e)
+        | NotificationType::EventUpdate(e) => e,
+        #[cfg(feature = "cashu")]
+        NotificationType::Nutzap(e) => e,
     }
 }
 
-/// Classify an event into a notification type
-fn classify_notification(event: &NostrEvent, my_pubkey: &str) -> Option<NotificationType> {
-    // Skip self-notifications
-    if event.pubkey.to_hex() == my_pubkey {
+/// Best-effort hex pubkey of the human actor behind a notification (accounting
+/// for NIP-57 zap request senders while returning `None` for anonymous/private zaps).
+pub(super) fn extract_actor_pubkey(notification: &NotificationType) -> Option<String> {
+    use crate::utils::nips::dip03;
+    match notification {
+        NotificationType::Zap(e) => dip03::parse_description_event(e).and_then(|req| {
+            matches!(dip03::classify_anon(&req), dip03::AnonKind::None)
+                .then(|| req.pubkey.to_hex())
+        }),
+        other => Some(get_event(other).pubkey.to_hex()),
+    }
+}
+
+/// Classify a raw Nostr event into a typed [`NotificationType`] for `my_pubkey`.
+pub(super) fn classify_notification(
+    event: &NostrEvent,
+    my_pubkey: &str,
+) -> Option<NotificationType> {
+    // Skip self-notifications (except zap receipts whose signer is the LNURL provider).
+    if event.kind != Kind::ZapReceipt && event.pubkey.to_hex().eq_ignore_ascii_case(my_pubkey) {
         return None;
     }
 
@@ -66,11 +105,60 @@ fn classify_notification(event: &NostrEvent, my_pubkey: &str) -> Option<Notifica
                 Some(NotificationType::Mention(event.clone()))
             }
         }
+        Kind::Comment | Kind::Custom(1244) => Some(NotificationType::Reply(event.clone())),
+        Kind::Custom(20)
+        | Kind::Custom(21)
+        | Kind::Custom(22)
+        | Kind::Custom(1068)
+        | Kind::Custom(1222)
+        | Kind::LongFormTextNote => Some(NotificationType::Mention(event.clone())),
         Kind::Reaction => Some(NotificationType::Reaction(event.clone())),
-        Kind::Repost => Some(NotificationType::Repost(event.clone())),
-        Kind::ZapReceipt => Some(NotificationType::Zap(event.clone())),
+        Kind::Repost | Kind::GenericRepost => Some(NotificationType::Repost(event.clone())),
+        Kind::ZapReceipt => {
+            // Skip self-zaps where the zap request sender is the viewer.
+            if let Some(req) = crate::utils::nips::dip03::parse_description_event(event)
+                && matches!(
+                    crate::utils::nips::dip03::classify_anon(&req),
+                    crate::utils::nips::dip03::AnonKind::None
+                )
+                && req.pubkey.to_hex().eq_ignore_ascii_case(my_pubkey)
+            {
+                return None;
+            }
+            Some(NotificationType::Zap(event.clone()))
+        }
+        #[cfg(feature = "cashu")]
+        Kind::Custom(9321) => Some(NotificationType::Nutzap(event.clone())),
+        Kind::BadgeAward => {
+            if crate::utils::nip58::badge_award_is_authentic(event) {
+                Some(NotificationType::BadgeAward(event.clone()))
+            } else {
+                None
+            }
+        }
+        Kind::Custom(9802) => Some(NotificationType::Highlight(event.clone())),
+        Kind::Custom(818) => Some(NotificationType::WikiMergeRequest(event.clone())),
         Kind::Custom(k) if k == nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST => {
             Some(NotificationType::AttestationRequest(event.clone()))
+        }
+        Kind::Custom(k)
+            if k == nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT
+                || k == nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT =>
+        {
+            if let Ok(cal) = crate::utils::nip52::parse_calendar_event(event) {
+                if cal.is_cancelled()
+                    || crate::stores::calendar_store::get_my_rsvp(&cal.coordinate).is_some()
+                {
+                    Some(NotificationType::EventUpdate(event.clone()))
+                } else {
+                    Some(NotificationType::EventInvite(event.clone()))
+                }
+            } else {
+                None
+            }
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nip52::KIND_CALENDAR_RSVP => {
+            Some(NotificationType::EventRsvp(event.clone()))
         }
         _ => None,
     }
@@ -85,28 +173,13 @@ const NOTIFICATIONS_PAGE_LIMIT: usize = 100;
 ///
 /// Both the initial load and pagination are bounded by count, not time: the
 /// `#p` scope plus a relay-side `limit` makes each page a bounded, newest-first
-/// scan per relay. The initial load deliberately sets no `since`: a fixed
-/// lookback window combined with pagination that only arms after a non-empty
-/// first page guarantees a permanently empty view for any account whose
-/// latest relevant event is older than the window — and the same deadlock for
-/// a fresh install of an established account. Time bounds belong on the
-/// live-tail subscription (where they prevent re-fetching), not on history
-/// access.
-///
-/// The SDK persists fetched events into the shared event database, but every
-/// home-feed read path applies a per-page `since` floor
-/// (`pagination_since_floor` in `routes/home/feed_loaders.rs`), so
-/// notification backfill cannot surface there mid-scroll; it is only
-/// reachable by chronologically correct deep scrolling.
-fn build_notifications_filter(pubkey: nostr::key::PublicKey, until: Option<u64>) -> Filter {
+/// scan per relay.
+pub(super) fn build_notifications_filter(
+    pubkey: nostr::key::PublicKey,
+    until: Option<u64>,
+) -> Filter {
     let mut filter = Filter::new()
-        .kinds(vec![
-            Kind::TextNote,
-            Kind::Repost,
-            Kind::Reaction,
-            Kind::ZapReceipt,
-            Kind::Custom(nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST),
-        ])
+        .kinds(notif_store::notification_subscription_kinds())
         .pubkey(pubkey)
         .limit(NOTIFICATIONS_PAGE_LIMIT);
     if let Some(until_ts) = until {
@@ -115,49 +188,55 @@ fn build_notifications_filter(pubkey: nostr::key::PublicKey, until: Option<u64>)
     filter
 }
 
+/// Instant 0ms local SDK database hydration for frame-0 SWR painting before
+/// network relay streaming completes.
+pub(super) async fn load_cached_notifications() -> Vec<NotificationType> {
+    let Some(pubkey_str) = auth_store::get_pubkey() else {
+        return Vec::new();
+    };
+    let Ok(pubkey) = nostr::key::PublicKey::parse(&pubkey_str) else {
+        return Vec::new();
+    };
+    let filter = build_notifications_filter(pubkey, None).limit(200);
+    let Ok(events) = nostr_client::query_db(filter).await else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        if seen.insert(ev.id)
+            && let Some(n) = classify_notification(&ev, &pubkey_str)
+        {
+            out.push(n);
+        }
+    }
+    out.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+    out
+}
+
 /// Summary of one streamed notifications page, consumed by the initial-load,
 /// refresh, and load-more handlers to advance the pager cursor and decide
 /// whether another page remains.
 #[derive(Clone, Debug, Default)]
 pub(super) struct NotificationsPage {
-    /// Unique events delivered by the pool, before classification. Drives the
-    /// "page full" signal: classification can drop an entire relay page (e.g.
-    /// self-authored zap receipts), but the relay still advanced past those
-    /// events and more history may remain.
     pub(super) raw_count: usize,
-    /// Events classified into a notification type.
     pub(super) classified_count: usize,
-    /// Oldest event timestamp per relay origin, tracked from raw
-    /// (pre-classification) events. See [`NotificationsPage::cursor`].
     oldest_per_relay: HashMap<nostr::types::url::RelayUrl, u64>,
 }
 
 impl NotificationsPage {
     /// Gap-free backward cursor: the NEWEST of the per-relay page boundaries.
-    ///
-    /// Every page asks all READ relays the same `until`+`limit` query, so a
-    /// cursor at the max per-relay oldest cannot skip events: anything newer
-    /// than the cursor lies inside its own relay's returned page (within the
-    /// newest-`limit` cut, or that relay is exhausted above its oldest), and
-    /// anything at/below it is fetched by the next page. Overlap is re-fetched
-    /// and deduplicated by the caller. A cursor at the global oldest (the min
-    /// across events) would let a sparse relay's deep history jump past denser
-    /// relays' un-fetched middle bands, permanently skipping them.
     pub(super) fn cursor(&self) -> Option<u64> {
         self.oldest_per_relay.values().copied().max()
     }
 
-    /// Whether another page should be fetched. Never `true` without a cursor:
-    /// `load_more` re-issues the initial query when the cursor is `None`,
-    /// which would loop on the same page forever.
+    /// Whether another page should be fetched. Never `true` without a cursor.
     pub(super) fn has_more(&self) -> bool {
         self.raw_count >= NOTIFICATIONS_PAGE_LIMIT && self.cursor().is_some()
     }
 }
 
 /// Stream notifications with progressive loading.
-/// Calls on_notification for each notification as it arrives and returns a
-/// [`NotificationsPage`] summary for advancing the pager's cursor.
 pub(super) async fn stream_notifications<F>(
     until: Option<u64>,
     mut on_notification: F,
@@ -179,8 +258,10 @@ where
     let pubkey_for_classify = pubkey_str.clone();
     let mut page = NotificationsPage::default();
 
-    let stream_result =
-        nostr_client::stream_events_immediate_with_origin(filter, Duration::from_secs(10), |url, event| {
+    let stream_result = nostr_client::stream_events_immediate_with_origin(
+        filter,
+        Duration::from_secs(10),
+        |url, event| {
             let ts = event.created_at.as_secs();
             let entry = page.oldest_per_relay.entry(url.clone()).or_insert(u64::MAX);
             *entry = (*entry).min(ts);
@@ -189,8 +270,9 @@ where
                 page.classified_count += 1;
             }
             page.raw_count += 1;
-        })
-        .await;
+        },
+    )
+    .await;
 
     if let Err(e) = stream_result {
         log::error!("Failed to stream notifications: {:?}", e);
@@ -208,7 +290,6 @@ where
 
 /// Batch prefetch author metadata for notification authors (including zap request senders).
 pub(super) async fn prefetch_notification_authors(notifications: &[NotificationType]) {
-    use crate::utils::nips::dip03;
     use crate::utils::profile_prefetch;
     if notifications.is_empty() {
         return;
@@ -216,53 +297,64 @@ pub(super) async fn prefetch_notification_authors(notifications: &[NotificationT
     let mut seen = HashSet::new();
     let mut pubkeys = Vec::new();
     for notif in notifications {
-        let pk = match notif {
-            NotificationType::Mention(e)
-            | NotificationType::Reply(e)
-            | NotificationType::Reaction(e)
-            | NotificationType::Repost(e)
-            | NotificationType::Quote(e)
-            | NotificationType::AttestationRequest(e) => Some(e.pubkey),
-            NotificationType::Zap(e) => dip03::parse_description_event(e).and_then(|req| {
-                matches!(dip03::classify_anon(&req), dip03::AnonKind::None).then_some(req.pubkey)
-            }),
-        };
-        if let Some(pk) = pk
-            && seen.insert(pk) {
-                pubkeys.push(pk);
-            }
+        if let Some(pk_hex) = extract_actor_pubkey(notif)
+            && let Ok(pk) = nostr::key::PublicKey::from_hex(&pk_hex)
+            && seen.insert(pk)
+        {
+            pubkeys.push(pk);
+        }
     }
     profile_prefetch::prefetch_pubkeys(pubkeys).await;
 }
 
+/// Batch prefetch referenced target posts (`e` / `q` tags) and calendar events so
+/// cards never trigger per-card N+1 REQs.
 pub(super) async fn prefetch_notification_posts(notifications: &[NotificationType]) {
     if notifications.is_empty() {
         return;
     }
     let mut event_ids: Vec<nostr::event::EventId> = Vec::new();
     let mut seen: HashSet<nostr::event::EventId> = HashSet::new();
+    let mut calendar_coords: Vec<String> = Vec::new();
+    let mut seen_coords: HashSet<String> = HashSet::new();
     for notif in notifications {
+        if let NotificationType::EventRsvp(e) = notif {
+            if let Ok(rsvp) = crate::utils::nip52::parse_calendar_rsvp(e)
+                && !rsvp.event_coordinate.is_empty()
+                && seen_coords.insert(rsvp.event_coordinate.clone())
+            {
+                calendar_coords.push(rsvp.event_coordinate);
+            }
+            continue;
+        }
         let event = match notif {
             NotificationType::Reaction(e)
             | NotificationType::Repost(e)
             | NotificationType::Quote(e)
-            | NotificationType::Zap(e) => e,
+            | NotificationType::Zap(e)
+            | NotificationType::Reply(e)
+            | NotificationType::Highlight(e) => e,
+            #[cfg(feature = "cashu")]
+            NotificationType::Nutzap(e) => e,
             _ => continue,
         };
         for tag in event.tags.iter() {
-            // Collect referenced event IDs from `e` and `q` tags
-            // (0.44 matched TagStandard::Event | TagStandard::Quote).
             let referenced_id = match tag.kind() {
-                "e" | "q" => tag
+                "e" | "E" | "q" => tag
                     .content()
                     .and_then(|c| nostr::event::EventId::from_hex(c).ok()),
                 _ => None,
             };
             if let Some(event_id) = referenced_id
-                && seen.insert(event_id) {
-                    event_ids.push(event_id);
-                }
+                && seen.insert(event_id)
+            {
+                event_ids.push(event_id);
+            }
         }
+    }
+    if !calendar_coords.is_empty() {
+        let _ = crate::stores::calendar_store::fetch_events_by_coordinates_batch(&calendar_coords)
+            .await;
     }
     if event_ids.is_empty() {
         return;
@@ -287,6 +379,8 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
 
     fn test_relay(url: &str) -> nostr::types::url::RelayUrl {
         nostr::types::url::RelayUrl::parse(url).expect("valid relay url")
@@ -295,36 +389,68 @@ mod tests {
     #[test]
     fn notifications_filter_initial_load_is_count_bounded_not_time_bounded() {
         let pubkey = nostr::key::Keys::generate().public_key();
-
         let filter = build_notifications_filter(pubkey, None);
 
         assert_eq!(filter.limit, Some(NOTIFICATIONS_PAGE_LIMIT));
         assert_eq!(filter.until, None);
-        // No `since`: a fixed lookback window plus pagination that only arms
-        // after a non-empty first page permanently empties the view for any
-        // account whose latest relevant event is older than the window.
-        assert_eq!(
-            filter.since,
-            None,
-            "initial load must not pin a lookback window"
-        );
-        // The scope must stay #p-tagged to the user (single-letter, indexed).
+        assert_eq!(filter.since, None, "initial load must not pin a lookback window");
         let json = serde_json::to_string(&filter).expect("filter serializes");
         assert!(json.contains("\"#p\""), "#p scope missing: {json}");
-        assert!(
-            json.contains(&pubkey.to_hex()),
-            "pubkey missing from #p scope: {json}"
-        );
+        assert!(json.contains(&pubkey.to_hex()), "pubkey missing: {json}");
+        // Expanded kinds: NIP-22 comment (1111), GenericRepost (16), BadgeAward (8), Highlight (9802)
+        let kinds = filter.kinds.expect("kinds");
+        assert!(kinds.contains(&Kind::Comment));
+        assert!(kinds.contains(&Kind::GenericRepost));
+        assert!(kinds.contains(&Kind::BadgeAward));
+        assert!(kinds.contains(&Kind::Custom(9802)));
+        assert!(kinds.contains(&Kind::Custom(818)));
     }
 
     #[test]
     fn notifications_filter_pagination_is_unbounded() {
         let pubkey = nostr::key::Keys::generate().public_key();
-
         let filter = build_notifications_filter(pubkey, Some(1_234_567));
-
         assert_eq!(filter.until, Some(Timestamp::from(1_234_567)));
-        assert_eq!(filter.since, None, "pagination must scroll back unbounded");
+        assert_eq!(filter.since, None);
+    }
+
+    #[test]
+    fn classifies_comments_generic_reposts_highlights_and_wiki_merge_requests() {
+        let me = Keys::generate().public_key().to_hex();
+        let other = Keys::generate();
+
+        let comment = EventBuilder::new(Kind::Comment, "Great article!")
+            .finalize(&other)
+            .unwrap();
+        assert!(matches!(
+            classify_notification(&comment, &me),
+            Some(NotificationType::Reply(_))
+        ));
+
+        let grepost = EventBuilder::new(Kind::GenericRepost, "")
+            .finalize(&other)
+            .unwrap();
+        assert!(matches!(
+            classify_notification(&grepost, &me),
+            Some(NotificationType::Repost(_))
+        ));
+
+        let highlight = EventBuilder::new(Kind::Custom(9802), "Selected quote")
+            .finalize(&other)
+            .unwrap();
+        assert!(matches!(
+            classify_notification(&highlight, &me),
+            Some(NotificationType::Highlight(_))
+        ));
+
+        let merge_req = EventBuilder::new(Kind::Custom(818), "Fix typo")
+            .tag(Tag::hashtag("wiki"))
+            .finalize(&other)
+            .unwrap();
+        assert!(matches!(
+            classify_notification(&merge_req, &me),
+            Some(NotificationType::WikiMergeRequest(_))
+        ));
     }
 
     #[test]
@@ -334,57 +460,38 @@ mod tests {
             .insert(test_relay("wss://dense.example"), 1_000);
         page.oldest_per_relay
             .insert(test_relay("wss://sparse.example"), 10);
-
-        // NOT the global oldest (10): a cursor at 10 would skip the dense
-        // relay's un-fetched band (10, 1000].
         assert_eq!(page.cursor(), Some(1_000));
     }
 
     #[test]
-    fn notifications_page_empty_means_exhausted() {
-        let page = NotificationsPage::default();
+    fn notifications_page_empty_and_short_and_full_semantics() {
+        let empty = NotificationsPage::default();
+        assert_eq!(empty.cursor(), None);
+        assert!(!empty.has_more());
 
-        assert_eq!(page.cursor(), None);
-        assert!(!page.has_more(), "an empty all-time page is a true end");
-    }
-
-    #[test]
-    fn notifications_page_has_more_requires_cursor() {
-        // Full raw page but no cursor (no per-relay boundaries recorded):
-        // `load_more` would re-issue the initial query and loop otherwise.
-        let page = NotificationsPage {
+        let no_cursor = NotificationsPage {
             raw_count: NOTIFICATIONS_PAGE_LIMIT,
             ..Default::default()
         };
-        assert!(!page.has_more());
-    }
+        assert!(!no_cursor.has_more());
 
-    #[test]
-    fn notifications_page_full_raw_page_advances_even_when_nothing_classifies() {
-        // A relay page full of self-excluded events (e.g. zap receipts) must
-        // still arm pagination: the relays advanced past those events.
-        let mut page = NotificationsPage {
+        let mut full = NotificationsPage {
             raw_count: NOTIFICATIONS_PAGE_LIMIT,
             classified_count: 0,
             ..Default::default()
         };
-        page.oldest_per_relay
+        full.oldest_per_relay
             .insert(test_relay("wss://a.example"), 500);
+        assert!(full.has_more());
 
-        assert_eq!(page.cursor(), Some(500));
-        assert!(page.has_more());
-    }
-
-    #[test]
-    fn notifications_page_short_raw_page_ends_pagination() {
-        let mut page = NotificationsPage {
+        let mut short = NotificationsPage {
             raw_count: NOTIFICATIONS_PAGE_LIMIT - 1,
             classified_count: NOTIFICATIONS_PAGE_LIMIT - 1,
             ..Default::default()
         };
-        page.oldest_per_relay
+        short
+            .oldest_per_relay
             .insert(test_relay("wss://a.example"), 500);
-
-        assert!(!page.has_more());
+        assert!(!short.has_more());
     }
 }

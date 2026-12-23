@@ -20,6 +20,7 @@
 //! snapshot left the flag set for the rest of the process and no later
 //! enqueue ever started a debounce task again.
 
+use dioxus::prelude::ReadableExt;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::stores::user_prefs::blob::UserPrefsBlob;
@@ -202,6 +203,25 @@ pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
         return Err("Session changed before enqueueing preference blob".to_string());
     }
     *B::SLOT.last_published.write() = Some(event.id);
+    // Advance monotonicity & mark the unified blob authoritative so neither
+    // older relay replays nor `retry_failed_legacy_loads()` can roll back a
+    // freshly published unified preference edit with a frozen legacy d-tag.
+    let published_ts = event.created_at.as_secs();
+    let next_ts = B::SLOT
+        .event_created_at
+        .peek()
+        .map_or(published_ts, |prev| prev.max(published_ts));
+    *B::SLOT.event_created_at.write() = Some(next_ts);
+    *B::SLOT.load_state.write() = crate::stores::ui::sidebar_store::Nip78LoadState::Loaded;
+    // Keep the pubkey-scoped localStorage cache fresh right after publish so
+    // an immediate reload reflects our latest edit even before relays answer.
+    if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
+        let cache_key = format!("{}{pubkey}", B::SLOT.cache_prefix);
+        let cacheable = blob.sanitized_for_local_cache();
+        if let Ok(json) = serde_json::to_string(&cacheable) {
+            let _ = crate::platform::storage::set(&cache_key, &json);
+        }
+    }
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("user_prefs".to_string()),

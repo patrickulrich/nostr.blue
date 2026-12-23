@@ -12,7 +12,7 @@
 //! All state is process-global and keyed by `publisher_id` (one entry per
 //! concurrent nest — in practice there's only one).
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,8 +65,8 @@ impl Default for SessionState {
     }
 }
 
-static REGISTRY: Lazy<Mutex<HashMap<String, SessionState>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static REGISTRY: LazyLock<Mutex<HashMap<String, SessionState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn with_state<F, R>(publisher_id: &str, f: F) -> R
 where
@@ -123,6 +123,30 @@ pub fn is_speaker(publisher_id: &str) -> bool {
     with_state(publisher_id, |s| s.desired == DesiredState::Speaker)
 }
 
+/// Snapshot the speaker pubkeys currently tracked for `publisher_id`.
+pub fn tracked_subscriptions(publisher_id: &str) -> Vec<String> {
+    let map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(publisher_id)
+        .map(|s| s.subs.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Re-subscribe to a list of speaker pubkeys after a role-swap reconnect
+/// (`leave_room` + `join_room`), recording each successful subscription back
+/// into both reconnect state and `NEST_ROOM.subscribed_pubkeys`.
+pub async fn resubscribe_all(publisher_id: &str, pubkeys: &[String]) {
+    for pk in pubkeys {
+        match super::room::subscribe_to_participant(publisher_id, pk).await {
+            Ok(()) => {
+                crate::stores::social::nest_room_store::mark_subscribed(pk.clone());
+            }
+            Err(e) => {
+                log::warn!("Resubscribe to participant {pk} failed: {e}");
+            }
+        }
+    }
+}
+
 /// Remove all state for a publisher. Called by `room::leave_room`.
 pub fn clear(publisher_id: &str) {
     let mut map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,26 +198,68 @@ pub async fn recycle(publisher_id: &str) -> Result<(), String> {
     // Decide whether to come back as listener or speaker.
     let want_publish = desired == DesiredState::Speaker && !declined;
 
-    // Re-join with retry (exponential backoff is handled inside).
-    super::js_init(publisher_id).await?;
-    if !generation_is_current(publisher_id, expected_gen) {
-        let _ = super::js_disconnect(publisher_id).await;
-        return Ok(());
+    // Re-join with exponential backoff retry (1s, 2s, 4s; up to 3 attempts).
+    const MAX_RETRIES: u32 = 3;
+    let mut last_err = String::new();
+    let mut connected = false;
+    for attempt in 0..MAX_RETRIES {
+        if attempt > 0 {
+            let delay_ms = (1000u64 * (1u64 << (attempt - 1))).min(8_000) as u32;
+            crate::platform::timer::sleep_ms(delay_ms).await;
+        }
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
+        if let Err(e) = super::js_init(publisher_id).await {
+            last_err = e;
+            continue;
+        }
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
+        let jwt = match super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish)
+            .await
+        {
+            Ok(j) => j,
+            Err(e) => {
+                last_err = e;
+                let _ = super::js_disconnect(publisher_id).await;
+                continue;
+            }
+        };
+        if !generation_is_current(publisher_id, expected_gen) {
+            let _ = super::js_disconnect(publisher_id).await;
+            return Ok(());
+        }
+        match super::js_connect(
+            publisher_id,
+            &cfg.auth_url,
+            &cfg.relay_url,
+            &cfg.namespace,
+            &jwt,
+            &cfg.my_pubkey,
+        )
+        .await
+        {
+            Ok(()) => {
+                connected = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                let _ = super::js_disconnect(publisher_id).await;
+            }
+        }
     }
-    let jwt = super::authenticate_with_nest(&cfg.auth_url, &cfg.namespace, want_publish).await?;
-    if !generation_is_current(publisher_id, expected_gen) {
-        let _ = super::js_disconnect(publisher_id).await;
-        return Ok(());
+    if !connected {
+        return Err(if last_err.is_empty() {
+            "Reconnect failed".to_string()
+        } else {
+            last_err
+        });
     }
-    super::js_connect(
-        publisher_id,
-        &cfg.auth_url,
-        &cfg.relay_url,
-        &cfg.namespace,
-        &jwt,
-        &cfg.my_pubkey,
-    )
-    .await?;
     if !generation_is_current(publisher_id, expected_gen) {
         let _ = super::js_disconnect(publisher_id).await;
         return Ok(());

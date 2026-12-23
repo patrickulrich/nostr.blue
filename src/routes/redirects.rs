@@ -92,7 +92,16 @@ redirect! {
         Route::AddressViewer { address: nip19_urls::note_route_id(&photo_id, None) }
     }
     fn VideoDetail(video_id: String) -> Route {
-        Route::AddressViewer { address: nip19_urls::note_route_id(&video_id, None) }
+        let clean = video_id.split('?').next().unwrap_or(&video_id).trim();
+        let address = if clean.starts_with("naddr1")
+            || clean.starts_with("nevent1")
+            || clean.starts_with("note1")
+        {
+            clean.to_string()
+        } else {
+            nip19_urls::note_route_id(clean, None)
+        };
+        Route::AddressViewer { address }
     }
     #[cfg(feature = "code_hosting")]
     fn CodeIssueDetail(note_id: String) -> Route {
@@ -109,6 +118,16 @@ redirect! {
     #[cfg(feature = "code_hosting")]
     fn CodeSnippetDetail(note_id: String) -> Route {
         Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
+    }
+    #[cfg(feature = "chess")]
+    fn ChessPgnViewer(note_id: String) -> Route {
+        Route::AddressViewer {
+            address: nip19_urls::note_route_id_with_kind(
+                &note_id,
+                None,
+                Some(nostr::event::Kind::Custom(64)),
+            ),
+        }
     }
     fn LiveStreamDetail(note_id: String) -> Route { Route::AddressViewer { address: note_id } }
 
@@ -127,11 +146,10 @@ redirect! {
     // `/id/<address>`: the address at the root, where everything is read.
     fn Nip19Handler(identifier: String) -> Route { Route::AddressViewer { address: identifier } }
 
-    // Profiles.
-    fn Profile(pubkey: String) -> Route { Route::AddressViewer { address: pubkey } }
-    #[cfg(feature = "code_hosting")]
-    fn CodeUserProfile(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
-    fn WikiAuthor(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
+    // Profiles. (`/code/profile/:pubkey` mounts `CodeProfileViewer` directly;
+    // `/wiki/author/:pubkey` redirects to `/wiki/:npub` -> `WikiAuthorViewer`.)
+    fn Profile(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
+    fn WikiAuthor(pubkey: String) -> Route { Route::WikiSlug { slug: profile_address(&pubkey), prefer: None } }
 
     // A note. `from_voice` only says where it was opened from; the address
     // viewer reads that context itself.

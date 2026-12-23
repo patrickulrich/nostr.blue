@@ -14,11 +14,16 @@
 //!   double-debouncing, while keeping real-time DMs, MLS, Mostro, and
 //!   notifications running.
 
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
+use crate::stores::event_cache::CoordinateKey;
 use dioxus::prelude::*;
-use nostr::event::EventId;
+use nostr::event::{Event, EventId, Kind};
 use nostr::filter::Filter;
+use nostr::key::PublicKey;
 use nostr::types::url::RelayUrl;
-use std::collections::{HashMap, HashSet};
+use nostr::types::Timestamp;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -171,6 +176,16 @@ impl<K: Eq + Hash + Clone> RefCountedCoalescer<K> {
         self.notify.notified().await;
     }
 
+    /// Snapshot all currently active refcounted keys.
+    pub fn active_keys(&self) -> Vec<K> {
+        self.refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Number of currently active refcounted keys.
     #[cfg(test)]
     pub fn active_count(&self) -> usize {
@@ -187,23 +202,111 @@ impl<K: Eq + Hash + Clone> RefCountedCoalescer<K> {
     }
 }
 
-/// Shared refcounted coalescer for quoted/referenced events (`EventId`).
+const MAX_REF_HINT_ENTRIES: usize = 512;
+
+/// Shared refcounted coalescer for quoted/referenced events (`EventId`),
+/// chunked at 100 sorted IDs per relay REQ.
 pub static EVENT_REF_FINDER: LazyLock<RefCountedCoalescer<EventId>> =
-    LazyLock::new(|| RefCountedCoalescer::new(50));
+    LazyLock::new(|| RefCountedCoalescer::new(100));
+
+type EventRefHint = (Option<PublicKey>, Vec<String>);
+
+static EVENT_REF_HINTS: LazyLock<Mutex<HashMap<EventId, EventRefHint>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Shared refcounted coalescer for referenced coordinates (`naddr1` /
+/// [`CoordinateKey`]), grouped by `(kind, pubkey)` and chunked at 100 `#d`
+/// identifiers per relay REQ into `event_cache::ADDRESSABLES`.
+pub static COORD_REF_FINDER: LazyLock<RefCountedCoalescer<CoordinateKey>> =
+    LazyLock::new(|| RefCountedCoalescer::new(100));
+
+static COORD_REF_HINTS: LazyLock<Mutex<HashMap<CoordinateKey, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Acquire a referenced event ID for coalesced lookup into `event_cache::NOTES`.
+#[allow(dead_code)]
 pub fn acquire_event_ref(event_id: EventId) {
+    EVENT_REF_FINDER.acquire(event_id);
+}
+
+/// Acquire a referenced event ID with optional author and relay hints from
+/// `nevent1` or NIP-10/NIP-18 tags.
+pub fn acquire_event_ref_with_hints(
+    event_id: EventId,
+    author_hint: Option<PublicKey>,
+    relay_hints: Vec<String>,
+) {
+    if !relay_hints.is_empty() {
+        crate::stores::relay::hint_index::record_event_hints(&event_id, &relay_hints);
+    }
+    if author_hint.is_some() || !relay_hints.is_empty() {
+        let mut map = EVENT_REF_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_REF_HINT_ENTRIES
+            && !map.contains_key(&event_id)
+            && let Some(evict) = map.keys().next().copied()
+        {
+            map.remove(&evict);
+        }
+        let entry = map.entry(event_id).or_insert((None, Vec::new()));
+        if entry.0.is_none() {
+            entry.0 = author_hint;
+        }
+        for url in relay_hints {
+            if entry.1.len() < 5 && !entry.1.contains(&url) {
+                entry.1.push(url);
+            }
+        }
+    }
     EVENT_REF_FINDER.acquire(event_id);
 }
 
 /// Release a referenced event ID.
 pub fn release_event_ref(event_id: &EventId) {
-    EVENT_REF_FINDER.release(event_id);
+    if EVENT_REF_FINDER.release(event_id) {
+        EVENT_REF_HINTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(event_id);
+    }
+}
+
+/// Acquire a referenced addressable coordinate (`naddr1`) for coalesced lookup
+/// into `event_cache::ADDRESSABLES`.
+pub fn acquire_coord_ref(key: CoordinateKey, relay_hints: Vec<String>) {
+    if !relay_hints.is_empty() {
+        let coord_str = format!("{}:{}:{}", key.kind, key.pubkey.to_hex(), key.identifier);
+        crate::stores::relay::hint_index::record_coordinate_hints(&coord_str, &relay_hints);
+        let mut map = COORD_REF_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_REF_HINT_ENTRIES
+            && !map.contains_key(&key)
+            && let Some(evict) = map.keys().next().cloned()
+        {
+            map.remove(&evict);
+        }
+        let entry = map.entry(key.clone()).or_default();
+        for url in relay_hints {
+            if entry.len() < 5 && !entry.contains(&url) {
+                entry.push(url);
+            }
+        }
+    }
+    COORD_REF_FINDER.acquire(key);
+}
+
+/// Release a referenced addressable coordinate.
+pub fn release_coord_ref(key: &CoordinateKey) {
+    if COORD_REF_FINDER.release(key) {
+        COORD_REF_HINTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
 }
 
 /// Run the coalescer loop for [`EVENT_REF_FINDER`] (150ms coalesce window).
 /// Checks `event_cache::NOTES` first, then the local SDK database, and finally
-/// issues ONE single batched relay REQ for any remaining missing IDs.
+/// issues ONE batched relay REQ (routed via `hint_index`, explicit `nevent`
+/// relay hints, author outbox, and connected pool) for any remaining missing IDs.
 pub async fn run_event_ref_finder_loop() {
     loop {
         EVENT_REF_FINDER.notified().await;
@@ -220,33 +323,736 @@ pub async fn run_event_ref_finder_loop() {
         if missing.is_empty() {
             continue;
         }
+        missing.sort();
+        missing.dedup();
         // Local-DB-first: resolve already-persisted quoted notes instantaneously
         // without touching the network.
-        if let Some(client) = crate::stores::nostr_client::get_client() {
-            let db_filter = Filter::new().ids(missing.clone());
-            if let Ok(db_events) = client.database().query(db_filter).await {
-                let mut found_in_db: HashSet<EventId> = HashSet::with_capacity(db_events.len());
-                for event in &db_events {
-                    crate::stores::event_cache::ingest_event(event);
-                    found_in_db.insert(event.id);
-                }
-                if !found_in_db.is_empty() {
-                    missing.retain(|id| !found_in_db.contains(id));
-                }
+        let Some(client) = crate::stores::nostr_client::get_client() else {
+            continue;
+        };
+        let db_filter = Filter::new().ids(missing.clone());
+        if let Ok(db_events) = client.database().query(db_filter).await {
+            let mut found_in_db: HashSet<EventId> = HashSet::with_capacity(db_events.len());
+            for event in &db_events {
+                crate::stores::event_cache::ingest_event(event);
+                found_in_db.insert(event.id);
+            }
+            if !found_in_db.is_empty() {
+                missing.retain(|id| !found_in_db.contains(id));
             }
         }
         if missing.is_empty() {
             continue;
         }
-        let filter = Filter::new().ids(missing);
-        if let Ok(events) = crate::stores::nostr_client::fetch(
-            filter,
+
+        // Gather relay hints + author outbox targets for this missing batch.
+        let mut hint_urls: Vec<String> = Vec::new();
+        let mut author_hints: Vec<PublicKey> = Vec::new();
+        {
+            let hints_map = EVENT_REF_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+            for id in &missing {
+                if let Some((author, relays)) = hints_map.get(id) {
+                    if let Some(pk) = author
+                        && !author_hints.contains(pk)
+                    {
+                        author_hints.push(*pk);
+                    }
+                    for url in relays {
+                        let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(url);
+                        if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded)
+                            && !hint_urls.contains(&upgraded)
+                            && hint_urls.len() < 8
+                        {
+                            hint_urls.push(upgraded);
+                        }
+                    }
+                }
+                for url in crate::stores::relay::hint_index::hints_for_event(id) {
+                    let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(&url);
+                    if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded)
+                        && !hint_urls.contains(&upgraded)
+                        && hint_urls.len() < 8
+                    {
+                        hint_urls.push(upgraded);
+                    }
+                }
+            }
+        }
+
+        let filter = Filter::new().ids(missing.clone());
+        let mut target_urls: HashSet<RelayUrl> =
+            crate::stores::nostr_client::connected_read_relay_urls(&client, "event_ref_finder")
+                .await
+                .into_iter()
+                .collect();
+
+        if !author_hints.is_empty() {
+            let outbox = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+                &client,
+                &author_hints,
+                false,
+            )
+            .await;
+            for (url, _) in outbox.relay_authors {
+                target_urls.insert(url);
+            }
+        }
+
+        let ephemeral = if !hint_urls.is_empty() {
+            let guard = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                &client, &hint_urls,
+            )
+            .await;
+            for url_str in &guard.connected {
+                if let Ok(url) = RelayUrl::parse(url_str) {
+                    target_urls.insert(url);
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        let fetch_target = if !target_urls.is_empty() {
+            let targets: Vec<_> = target_urls
+                .into_iter()
+                .map(|url| (url, vec![filter.clone()]))
+                .collect();
+            crate::stores::nostr_client::FetchTarget::Targeted(targets)
+        } else {
+            crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
+        };
+
+        if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+            &client,
+            fetch_target,
             crate::stores::nostr_client::FetchProfile::Ui,
         )
         .await
         {
             for event in &events {
                 crate::stores::event_cache::ingest_event(event);
+            }
+        }
+        drop(ephemeral);
+    }
+}
+
+/// Group missing coordinates by `(kind, pubkey)` into chunked NIP-01 filters
+/// (at most 100 `#d` identifiers per filter).
+pub fn build_coord_batch_filters(coords: &[CoordinateKey]) -> Vec<Filter> {
+    let mut grouped: BTreeMap<(u16, PublicKey), Vec<String>> = BTreeMap::new();
+    for key in coords {
+        let entry = grouped.entry((key.kind, key.pubkey)).or_default();
+        if !entry.contains(&key.identifier) {
+            entry.push(key.identifier.clone());
+        }
+    }
+    let mut filters = Vec::new();
+    for ((kind, pubkey), mut identifiers) in grouped {
+        identifiers.sort();
+        let k = Kind::from(kind);
+        if k.is_replaceable() {
+            filters.push(Filter::new().kind(k).author(pubkey).limit(1));
+        } else {
+            for chunk in identifiers.chunks(100) {
+                filters.push(
+                    Filter::new()
+                        .kind(k)
+                        .author(pubkey)
+                        .identifiers(chunk.iter().cloned()),
+                );
+            }
+        }
+    }
+    filters
+}
+
+/// Run the coalescer loop for [`COORD_REF_FINDER`] (150ms coalesce window).
+/// Checks `event_cache::ADDRESSABLES`, queries local SDK DB first, then issues
+/// ONE batched relay REQ across connected + hinted + author-outbox relays.
+pub async fn run_coord_ref_finder_loop() {
+    loop {
+        COORD_REF_FINDER.notified().await;
+        wait_until_coalescers_active().await;
+        crate::platform::timer::sleep_ms(150).await;
+        let batch = COORD_REF_FINDER.drain_batch();
+        if batch.is_empty() {
+            continue;
+        }
+        let mut missing: Vec<CoordinateKey> = batch
+            .into_iter()
+            .filter(|k| crate::stores::event_cache::peek_addressable(k).is_none())
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let Some(client) = crate::stores::nostr_client::get_client() else {
+            continue;
+        };
+
+        // Local-DB-first check.
+        let db_filters = build_coord_batch_filters(&missing);
+        let mut found_in_db: HashSet<CoordinateKey> = HashSet::new();
+        for f in db_filters {
+            if let Ok(db_events) = client.database().query(f).await {
+                for ev in &db_events {
+                    crate::stores::event_cache::ingest_event(ev);
+                    if let Some(ck) = CoordinateKey::from_event(ev) {
+                        found_in_db.insert(ck);
+                    }
+                }
+            }
+        }
+        if !found_in_db.is_empty() {
+            missing.retain(|k| !found_in_db.contains(k));
+        }
+        if missing.is_empty() {
+            continue;
+        }
+
+        let mut hint_urls: Vec<String> = Vec::new();
+        let mut authors: Vec<PublicKey> = Vec::new();
+        {
+            let hints_map = COORD_REF_HINTS.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &missing {
+                if !authors.contains(&key.pubkey) {
+                    authors.push(key.pubkey);
+                }
+                if let Some(relays) = hints_map.get(key) {
+                    for url in relays {
+                        let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(url);
+                        if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded)
+                            && !hint_urls.contains(&upgraded)
+                            && hint_urls.len() < 8
+                        {
+                            hint_urls.push(upgraded);
+                        }
+                    }
+                }
+                let coord_str = format!("{}:{}:{}", key.kind, key.pubkey.to_hex(), key.identifier);
+                for url in crate::stores::relay::hint_index::hints_for_coordinate(&coord_str) {
+                    let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(&url);
+                    if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded)
+                        && !hint_urls.contains(&upgraded)
+                        && hint_urls.len() < 8
+                    {
+                        hint_urls.push(upgraded);
+                    }
+                }
+            }
+        }
+
+        let filters = build_coord_batch_filters(&missing);
+        if filters.is_empty() {
+            continue;
+        }
+        let mut target_urls: HashSet<RelayUrl> =
+            crate::stores::nostr_client::connected_read_relay_urls(&client, "coord_ref_finder")
+                .await
+                .into_iter()
+                .collect();
+        if missing.iter().any(|k| k.kind == 30311)
+            && let Some(livelier_url) =
+                crate::stores::relay::specialty::ensure_livestream_relays_connected(&client).await
+            && let Ok(parsed) = RelayUrl::parse(&livelier_url)
+        {
+            target_urls.insert(parsed);
+        }
+        if !authors.is_empty() {
+            let outbox = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+                &client, &authors, false,
+            )
+            .await;
+            for (url, _) in outbox.relay_authors {
+                target_urls.insert(url);
+            }
+        }
+        let ephemeral = if !hint_urls.is_empty() {
+            let guard = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                &client, &hint_urls,
+            )
+            .await;
+            for url_str in &guard.connected {
+                if let Ok(url) = RelayUrl::parse(url_str) {
+                    target_urls.insert(url);
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        let fetch_target = if !target_urls.is_empty() {
+            let targets: Vec<_> = target_urls
+                .into_iter()
+                .map(|url| (url, filters.clone()))
+                .collect();
+            crate::stores::nostr_client::FetchTarget::Targeted(targets)
+        } else {
+            crate::stores::nostr_client::FetchTarget::Auto(filters)
+        };
+
+        if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+            &client,
+            fetch_target,
+            crate::stores::nostr_client::FetchProfile::Ui,
+        )
+        .await
+        {
+            for ev in &events {
+                crate::stores::event_cache::ingest_event(ev);
+            }
+        }
+        drop(ephemeral);
+    }
+}
+
+// ─── Coalesced NIP-88 Poll Votes Registry & Live Stream ─────────────────────
+
+const POLL_VOTES_CAP: usize = 512;
+
+/// O(1) per-poll reactive table of deduplicated NIP-88 (`kind: 1018`) vote events.
+pub static POLL_VOTES_REGISTRY: GlobalEntityStore<EventId, Vec<Event>> =
+    Global::new(|| EntityMap::new(POLL_VOTES_CAP));
+
+/// Tracks whether the initial coalesced fetch has settled for each poll ID so
+/// 0-vote polls transition out of their loading skeleton cleanly.
+pub static POLL_VOTES_LOADED: GlobalEntityStore<EventId, bool> =
+    Global::new(|| EntityMap::new(POLL_VOTES_CAP));
+
+/// Refcounted coalescer for mounted `PollCard` vote lookups.
+pub static POLL_VOTES_COALESCER: LazyLock<RefCountedCoalescer<EventId>> =
+    LazyLock::new(|| RefCountedCoalescer::new(50));
+
+#[derive(Clone, Debug, Default)]
+struct PollVoteMeta {
+    ends_at: Option<Timestamp>,
+    relays: Vec<String>,
+}
+
+static POLL_VOTES_META: LazyLock<Mutex<HashMap<EventId, PollVoteMeta>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static POLL_LIVE_NOTIFY: LazyLock<tokio::sync::Notify> =
+    LazyLock::new(tokio::sync::Notify::new);
+
+/// NIP-88 vote deduplication: one winning vote per voter pubkey (newest
+/// `created_at` wins; lowest `EventId` breaks exact-second ties).
+pub fn deduplicate_poll_votes(events: Vec<Event>) -> Vec<Event> {
+    let mut map: HashMap<PublicKey, Event> = HashMap::new();
+    for event in events {
+        match map.entry(event.pubkey) {
+            Entry::Vacant(v) => {
+                v.insert(event);
+            }
+            Entry::Occupied(mut o) => {
+                if event.created_at > o.get().created_at
+                    || (event.created_at == o.get().created_at && event.id < o.get().id)
+                {
+                    o.insert(event);
+                }
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+/// Extract referenced poll event IDs (`#e` tags) from a NIP-88 vote event.
+fn poll_vote_target_ids(event: &Event) -> Vec<EventId> {
+    let mut ids = Vec::new();
+    for tag in event.tags.iter() {
+        if tag.kind() == "e"
+            && let Some(raw) = tag.content()
+            && let Ok(eid) = EventId::from_hex(raw)
+            && !ids.contains(&eid)
+        {
+            ids.push(eid);
+        }
+    }
+    ids
+}
+
+/// Register a mounted poll for coalesced initial vote loading and shared live
+/// `kind: 1018` vote streaming.
+pub fn acquire_poll_votes(poll_id: EventId, ends_at: Option<Timestamp>, relays: Vec<String>) {
+    let bounded_relays: Vec<String> = relays
+        .into_iter()
+        .map(|r| crate::utils::relay::upgrade_to_secure_relay_url(&r))
+        .filter(|u| crate::stores::relay::coverage::is_connectable_relay_url(u))
+        .take(5)
+        .collect();
+    {
+        let mut meta = POLL_VOTES_META.lock().unwrap_or_else(|e| e.into_inner());
+        meta.insert(
+            poll_id,
+            PollVoteMeta {
+                ends_at,
+                relays: bounded_relays,
+            },
+        );
+    }
+    if POLL_VOTES_COALESCER.acquire(poll_id) {
+        POLL_LIVE_NOTIFY.notify_one();
+    }
+}
+
+/// Release a mounted poll from the coalesced vote registry.
+pub fn release_poll_votes(poll_id: &EventId) {
+    if POLL_VOTES_COALESCER.release(poll_id) {
+        POLL_VOTES_META
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(poll_id);
+        POLL_LIVE_NOTIFY.notify_one();
+    }
+}
+
+/// Force a re-fetch of votes for `poll_id` (e.g. immediately after publishing a
+/// vote when the local event isn't already constructed).
+pub fn refresh_poll_votes(poll_id: EventId) {
+    let mut pending = POLL_VOTES_COALESCER
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pending.insert(poll_id) {
+        drop(pending);
+        POLL_VOTES_COALESCER.notify.notify_one();
+    }
+}
+
+/// O(1) reactive lookup of deduplicated NIP-88 votes for `poll_id`.
+pub fn get_poll_votes_tracked(poll_id: &EventId) -> Option<Vec<Event>> {
+    POLL_VOTES_REGISTRY.resolve().get_tracked(poll_id)
+}
+
+/// O(1) reactive lookup of whether `poll_id`'s initial coalesced vote fetch has
+/// completed.
+pub fn is_poll_votes_loaded_tracked(poll_id: &EventId) -> bool {
+    POLL_VOTES_LOADED
+        .resolve()
+        .get_tracked(poll_id)
+        .unwrap_or(false)
+}
+
+/// Merge a single newly arrived or optimistically published NIP-88 vote event
+/// into [`POLL_VOTES_REGISTRY`], enforcing `ends_at` and per-voter dedup.
+pub fn ingest_poll_vote_event(poll_id: EventId, event: Event) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let ends_at = POLL_VOTES_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&poll_id)
+        .and_then(|m| m.ends_at);
+    if let Some(until) = ends_at
+        && event.created_at > until
+    {
+        return;
+    }
+    let store = POLL_VOTES_REGISTRY.resolve();
+    let mut current = store.peek_entry(&poll_id).unwrap_or_default();
+    if current.iter().any(|e| e.id == event.id) {
+        return;
+    }
+    current.push(event);
+    let deduped = deduplicate_poll_votes(current);
+    store.insert_entry(poll_id, deduped);
+}
+
+fn merge_poll_votes_batch(
+    batch: &[EventId],
+    events: Vec<Event>,
+    mark_loaded: bool,
+) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let batch_set: HashSet<EventId> = batch.iter().copied().collect();
+    let ends_map: HashMap<EventId, Option<Timestamp>> = {
+        let meta = POLL_VOTES_META.lock().unwrap_or_else(|e| e.into_inner());
+        batch
+            .iter()
+            .map(|id| (*id, meta.get(id).and_then(|m| m.ends_at)))
+            .collect()
+    };
+    let mut grouped: HashMap<EventId, Vec<Event>> = HashMap::new();
+    for ev in events {
+        if ev.kind != Kind::PollResponse {
+            continue;
+        }
+        for target_id in poll_vote_target_ids(&ev) {
+            if !batch_set.contains(&target_id) {
+                continue;
+            }
+            if let Some(Some(until)) = ends_map.get(&target_id)
+                && ev.created_at > *until
+            {
+                continue;
+            }
+            grouped.entry(target_id).or_default().push(ev.clone());
+        }
+    }
+
+    let votes_store = POLL_VOTES_REGISTRY.resolve();
+    let loaded_store = POLL_VOTES_LOADED.resolve();
+    for poll_id in batch {
+        if let Some(new_votes) = grouped.remove(poll_id) {
+            let mut merged = votes_store.peek_entry(poll_id).unwrap_or_default();
+            merged.extend(new_votes);
+            let deduped = deduplicate_poll_votes(merged);
+            votes_store.insert_entry(*poll_id, deduped);
+        }
+        if mark_loaded {
+            loaded_store.insert_entry(*poll_id, true);
+        }
+    }
+}
+
+/// Coalescer loop for [`POLL_VOTES_COALESCER`] (150ms debounce).
+/// Resolves DB votes immediately, then issues ONE batched `#e` Kind 1018 REQ
+/// via `sub_assembler::coalesce_event_tag_filters` across connected READ and
+/// poll-declared relays (bounded & guarded).
+pub async fn run_poll_votes_coalescer_loop() {
+    loop {
+        POLL_VOTES_COALESCER.notified().await;
+        wait_until_coalescers_active().await;
+        crate::platform::timer::sleep_ms(150).await;
+        let batch = POLL_VOTES_COALESCER.drain_batch();
+        if batch.is_empty() {
+            continue;
+        }
+        let Some(client) = crate::stores::nostr_client::get_client() else {
+            continue;
+        };
+
+        // 1. Instant local SDK DB paint for all polls in the batch.
+        let db_filter = Filter::new().kind(Kind::PollResponse).events(batch.clone());
+        if let Ok(db_events) = client.database().query(db_filter).await {
+            let db_vec: Vec<Event> = db_events.into_iter().collect();
+            if !db_vec.is_empty() {
+                merge_poll_votes_batch(&batch, db_vec, false);
+            }
+        }
+
+        // 2. Collect bounded poll relays + connected READ relays for ONE batched REQ.
+        let mut poll_relay_urls: Vec<String> = Vec::new();
+        let mut per_poll_relays: HashMap<EventId, Vec<RelayUrl>> = HashMap::new();
+        {
+            let meta = POLL_VOTES_META.lock().unwrap_or_else(|e| e.into_inner());
+            for poll_id in &batch {
+                if let Some(m) = meta.get(poll_id) {
+                    let mut urls = Vec::new();
+                    for u in &m.relays {
+                        if let Ok(parsed) = RelayUrl::parse(u) {
+                            urls.push(parsed);
+                        }
+                        if poll_relay_urls.len() < 8 && !poll_relay_urls.contains(u) {
+                            poll_relay_urls.push(u.clone());
+                        }
+                    }
+                    if !urls.is_empty() {
+                        per_poll_relays.insert(*poll_id, urls);
+                    }
+                }
+            }
+        }
+
+        let read_relays =
+            crate::stores::nostr_client::connected_read_relay_urls(&client, "poll_votes").await;
+        let ephemeral = if !poll_relay_urls.is_empty() {
+            Some(
+                crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                    &client,
+                    &poll_relay_urls,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let connected_ephemeral: HashSet<RelayUrl> = ephemeral
+            .as_ref()
+            .map(|g| {
+                g.connected
+                    .iter()
+                    .filter_map(|u| RelayUrl::parse(u).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let shape = crate::stores::sub_assembler::CoalesceShape::from_kinds(
+            vec![Kind::PollResponse.as_u16()],
+            Some(500),
+        );
+        let mut requests: Vec<(RelayUrl, crate::stores::sub_assembler::CoalesceShape, EventId)> =
+            Vec::new();
+        for poll_id in &batch {
+            let mut targets_for_poll: Vec<RelayUrl> = Vec::new();
+            if let Some(declared) = per_poll_relays.get(poll_id) {
+                for url in declared {
+                    if connected_ephemeral.contains(url) || read_relays.contains(url) {
+                        targets_for_poll.push(url.clone());
+                    }
+                }
+            }
+            if targets_for_poll.is_empty() {
+                targets_for_poll.extend(read_relays.iter().cloned());
+            }
+            for url in targets_for_poll {
+                requests.push((url, shape.clone(), *poll_id));
+            }
+        }
+
+        let fetch_target = if !requests.is_empty() {
+            let targets = crate::stores::sub_assembler::coalesce_event_tag_filters(
+                "polls:votes",
+                requests,
+                None,
+            );
+            if !targets.is_empty() {
+                crate::stores::nostr_client::FetchTarget::Targeted(targets)
+            } else {
+                crate::stores::nostr_client::FetchTarget::Auto(vec![
+                    Filter::new().kind(Kind::PollResponse).events(batch.clone()),
+                ])
+            }
+        } else {
+            crate::stores::nostr_client::FetchTarget::Auto(vec![
+                Filter::new().kind(Kind::PollResponse).events(batch.clone()),
+            ])
+        };
+
+        let fetched = crate::stores::nostr_client::fetch_with_client(
+            &client,
+            fetch_target,
+            crate::stores::nostr_client::FetchProfile::Std,
+        )
+        .await
+        .unwrap_or_default();
+        drop(ephemeral);
+
+        merge_poll_votes_batch(&batch, fetched, true);
+    }
+}
+
+/// Shared single-REQ live vote subscription loop for all mounted `PollCard`s.
+/// Replaces N per-card live `use_relay_subscription` REQs with ONE coalesced
+/// `NotificationDispatcher`-routed `Kind::PollResponse` subscription.
+pub async fn run_poll_votes_live_loop() {
+    let mut active_guard: Option<crate::stores::subscription_manager::SpawnedSubscription> = None;
+    let mut retained_relays: Vec<String> = Vec::new();
+    let mut last_signature: (Vec<EventId>, Vec<String>) = (Vec::new(), Vec::new());
+
+    loop {
+        POLL_LIVE_NOTIFY.notified().await;
+        wait_until_coalescers_active().await;
+        crate::platform::timer::sleep_ms(200).await;
+
+        let mut active_ids = POLL_VOTES_COALESCER.active_keys();
+        active_ids.sort();
+        let mut poll_relays: Vec<String> = {
+            let meta = POLL_VOTES_META.lock().unwrap_or_else(|e| e.into_inner());
+            let mut set = HashSet::new();
+            for id in &active_ids {
+                if let Some(m) = meta.get(id) {
+                    for u in &m.relays {
+                        if set.len() < 8 {
+                            set.insert(u.clone());
+                        }
+                    }
+                }
+            }
+            set.into_iter().collect()
+        };
+        poll_relays.sort();
+
+        let signature = (active_ids.clone(), poll_relays.clone());
+        if signature == last_signature {
+            continue;
+        }
+
+        // Tear down prior live subscription and release prior poll relays.
+        if let Some(prev) = active_guard.take() {
+            prev.shutdown().await;
+        }
+        if !retained_relays.is_empty() {
+            let to_release = std::mem::take(&mut retained_relays);
+            crate::stores::relay::room_relays::release_view_relays(&to_release);
+            if let Some(client) = crate::stores::nostr_client::get_client() {
+                crate::stores::relay::room_relays::cleanup_room_relays(&client, &to_release).await;
+            }
+        }
+        last_signature = signature;
+
+        if active_ids.is_empty() {
+            continue;
+        }
+        let Some(client) = crate::stores::nostr_client::get_client() else {
+            last_signature = (Vec::new(), Vec::new());
+            continue;
+        };
+
+        // Retain any declared poll relays via refcounted room_relays.
+        let mut target_urls: HashSet<RelayUrl> =
+            crate::stores::nostr_client::connected_read_relay_urls(&client, "polls_live")
+                .await
+                .into_iter()
+                .collect();
+        if !poll_relays.is_empty() {
+            let membership =
+                crate::stores::relay::room_relays::ensure_room_relays(&client, &poll_relays).await;
+            crate::stores::relay::room_relays::retain_view_relays(&membership.newly_added);
+            retained_relays = membership.newly_added;
+            for u in &poll_relays {
+                if let Ok(url) = RelayUrl::parse(u) {
+                    target_urls.insert(url);
+                }
+            }
+        }
+
+        let live_filter = Filter::new()
+            .kind(Kind::PollResponse)
+            .events(active_ids.clone())
+            .since(Timestamp::now())
+            .limit(0);
+        let sub_target = if !target_urls.is_empty() {
+            let targets: Vec<_> = target_urls
+                .into_iter()
+                .map(|u| (u, vec![live_filter.clone()]))
+                .collect();
+            crate::stores::subscription_manager::SubTarget::Targeted(targets)
+        } else {
+            crate::stores::subscription_manager::SubTarget::Auto(live_filter)
+        };
+
+        let active_set: HashSet<EventId> = active_ids.into_iter().collect();
+        match crate::stores::subscription_manager::spawn_subscription_with_holder(
+            client,
+            sub_target,
+            None,
+            "polls:live".to_string(),
+            crate::stores::subscription_manager::stale_check(|| false),
+            crate::stores::subscription_manager::on_event(move |ev: &Event| {
+                if ev.kind != Kind::PollResponse {
+                    return;
+                }
+                for target_id in poll_vote_target_ids(ev) {
+                    if active_set.contains(&target_id) {
+                        ingest_poll_vote_event(target_id, ev.clone());
+                    }
+                }
+            }),
+        )
+        .await
+        {
+            Ok(guard) => {
+                active_guard = Some(guard);
+            }
+            Err(e) => {
+                log::debug!("polls:live coalesced subscription failed: {e}");
+                last_signature = (Vec::new(), Vec::new());
             }
         }
     }
@@ -465,6 +1271,25 @@ pub fn prune_disconnected_cursors(connected: &HashSet<RelayUrl>) {
 /// Reset all per-account coordinator queues and cursors (called on logout).
 pub fn clear_coordinator_state() {
     EVENT_REF_FINDER.clear();
+    EVENT_REF_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    COORD_REF_FINDER.clear();
+    COORD_REF_HINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    POLL_VOTES_COALESCER.clear();
+    POLL_VOTES_META
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    POLL_LIVE_NOTIFY.notify_one();
+    if dioxus_core::Runtime::try_current().is_some() {
+        POLL_VOTES_REGISTRY.resolve().clear_entries();
+        POLL_VOTES_LOADED.resolve().clear_entries();
+    }
     SUB_ID_TO_HOLDER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -555,5 +1380,40 @@ mod tests {
         assert!(screen_coalescers_paused());
         set_app_visibility(false);
         assert!(!screen_coalescers_paused());
+    }
+
+    #[test]
+    fn coord_batch_filters_group_by_kind_and_author() {
+        let k1 = nostr::key::Keys::generate().public_key();
+        let k2 = nostr::key::Keys::generate().public_key();
+        let coords = vec![
+            CoordinateKey::new(30023, k1, "b-post"),
+            CoordinateKey::new(30023, k1, "a-post"),
+            CoordinateKey::new(30023, k1, "a-post"), // dup
+            CoordinateKey::new(30023, k2, "other"),
+        ];
+        let filters = build_coord_batch_filters(&coords);
+        assert_eq!(filters.len(), 2);
+    }
+
+    #[test]
+    fn poll_votes_dedup_keeps_newest_and_tiebreaks_lowest_id() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        let voter = nostr::key::Keys::generate();
+        let ts = Timestamp::from(1_700_000_000);
+        let v1 = EventBuilder::new(Kind::PollResponse, "")
+            .custom_created_at(ts)
+            .tag(Tag::custom("response", ["a"]))
+            .finalize(&voter)
+            .unwrap();
+        let v2 = EventBuilder::new(Kind::PollResponse, "")
+            .custom_created_at(ts)
+            .tag(Tag::custom("response", ["b"]))
+            .finalize(&voter)
+            .unwrap();
+        let expected = v1.id.min(v2.id);
+        let d = deduplicate_poll_votes(vec![v1, v2]);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].id, expected);
     }
 }

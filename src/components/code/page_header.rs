@@ -1,10 +1,8 @@
 //! The sticky header a code page starts with: the way back, what the page
 //! is, and — where it has one — the thing it offers to do.
 
-use crate::components::icons::{
-    ArrowLeftIcon, ChatBubbleIcon, EditIcon, FilePlusIcon, IssueIcon, PlusIcon, PullRequestIcon,
-    SpinnerIcon,
-};
+use crate::components::icons::{ArrowLeftIcon, IssueIcon, PlusIcon, PullRequestIcon};
+use crate::components::PublishQueueIndicator;
 use crate::routes::Route;
 use dioxus::prelude::*;
 
@@ -13,9 +11,6 @@ use dioxus::prelude::*;
 pub enum CodeIcon {
     Issue,
     PullRequest,
-    Discussion,
-    Edit,
-    NewFile,
 }
 
 impl CodeIcon {
@@ -27,15 +22,6 @@ impl CodeIcon {
             Self::PullRequest => rsx! {
                 PullRequestIcon { class: "w-5 h-5".to_string() }
             },
-            Self::Discussion => rsx! {
-                ChatBubbleIcon { class: "w-5 h-5".to_string() }
-            },
-            Self::Edit => rsx! {
-                EditIcon { class: "w-5 h-5".to_string() }
-            },
-            Self::NewFile => rsx! {
-                FilePlusIcon { class: "w-5 h-5".to_string() }
-            },
         }
     }
 }
@@ -45,26 +31,6 @@ impl CodeIcon {
 pub struct CodeHeaderAction {
     pub label: String,
     pub to: Route,
-}
-
-/// A form's publish button: what it does while it publishes, and what it is
-/// called otherwise.
-#[component]
-pub fn PublishButton(busy: Signal<bool>, label: &'static str, onclick: EventHandler<MouseEvent>) -> Element {
-    rsx! {
-        button {
-            class: "px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-            r#type: "button",
-            disabled: *busy.read(),
-            onclick: move |evt| onclick.call(evt),
-            if *busy.read() {
-                SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
-                "Publishing..."
-            } else {
-                "{label}"
-            }
-        }
-    }
 }
 
 /// A code page's header. `trailing` sits at the right of the title where
@@ -86,34 +52,39 @@ pub fn CodePageHeader(
     children: Element,
 ) -> Element {
     rsx! {
-        div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-            div { class: "p-4 flex items-center justify-between",
-                div { class: "flex items-center gap-3",
+        header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+            div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2.5",
+                div { class: "flex items-center gap-2.5 min-w-0",
                     Link {
                         to: back_to,
-                        class: "text-muted-foreground hover:text-foreground",
+                        class: "p-1.5 -ml-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
                         aria_label: "{back_label}",
                         ArrowLeftIcon { class: "w-5 h-5".to_string() }
                     }
-                    div {
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
+                    div { class: "min-w-0",
+                        h1 { class: "text-base sm:text-lg font-bold tracking-tight flex items-center gap-2 truncate",
                             {icon.show()}
-                            "{title}"
+                            span { class: "truncate", "{title}" }
                         }
                         if let Some(subtitle) = subtitle.as_ref() {
-                            p { class: "text-sm text-muted-foreground", "{subtitle}" }
+                            p { class: "text-xs text-muted-foreground truncate leading-tight", "{subtitle}" }
                         }
                     }
                 }
-                if let Some(action) = action {
-                    Link {
-                        to: action.to,
-                        class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                        PlusIcon { class: "w-4 h-4".to_string() }
-                        "{action.label}"
+                div { class: "flex items-center gap-1.5 shrink-0",
+                    if let Some(action) = action {
+                        Link {
+                            to: action.to,
+                            class: "px-3 py-1.5 text-xs sm:text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition flex items-center gap-1",
+                            PlusIcon { class: "w-4 h-4".to_string() }
+                            "{action.label}"
+                        }
+                    }
+                    {trailing}
+                    div { class: "lg:hidden",
+                        PublishQueueIndicator {}
                     }
                 }
-                {trailing}
             }
             {children}
         }

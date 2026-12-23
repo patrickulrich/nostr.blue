@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 use dioxus::prelude::*;
 use stores::{
-    auth_store, feed_cache, music_player, nostr_client, nwc_store, reactions_store, relay,
+    auth_store, music_player, nostr_client, nwc_store, reactions_store, relay,
     settings_store, sidebar_store, theme_store,
 };
 #[cfg(feature = "marketplace")]
@@ -35,6 +35,9 @@ fn main() {
         // panic when multiple provider features get unified onto rustls
         // (issue #381). Idempotent and race-safe: errors are ignored if a
         // provider was already installed.
+        // rustls 0.23.49 deprecated `ring::default_provider` in favor of
+        // post-quantum aws-lc-rs, which violates our ring-only TLS policy (#381).
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let _ = env_logger::Builder::from_default_env()
             .filter_level(log::LevelFilter::Info)
@@ -45,7 +48,26 @@ fn main() {
         crate::platform::logging::init_tracing_bridge();
     }
     log::info!("Starting nostr.blue Rust client");
-    dioxus::launch(App);
+    #[cfg(feature = "desktop")]
+    {
+        let cfg = dioxus::desktop::Config::default().with_asynchronous_custom_protocol(
+            "nsite",
+            services::nsite::protocol_handler::handle_nsite_protocol_request,
+        );
+        dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
+    }
+    #[cfg(feature = "mobile_platform")]
+    {
+        let cfg = dioxus::mobile::Config::default().with_asynchronous_custom_protocol(
+            "nsite",
+            services::nsite::protocol_handler::handle_nsite_protocol_request,
+        );
+        dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
+    }
+    #[cfg(not(any(feature = "desktop", feature = "mobile_platform")))]
+    {
+        dioxus::launch(App);
+    }
 }
 
 /// WASM time provider for nostr/nostr-sdk 0.45 (universal-time crate).
@@ -189,7 +211,7 @@ fn spawn_unified_prefs_load_retry() {
     use crate::stores::user_prefs::USER_PREFS_STATE;
     crate::platform::spawn::spawn_forever_catch_unwind("prefs_load_retry", async move {
         const POLL_MS: u32 = 500;
-        let started = instant::Instant::now();
+        let started = universal_time::Instant::now();
         let mut retried_main = false;
         #[cfg(feature = "mostro")]
         let mut retried_mostro = false;
@@ -280,13 +302,13 @@ fn App() -> Element {
                 const SPIKE_MS: u64 = 2_000;
                 const WINDOW_TICKS: u32 = 20; // 10s at 500ms
                 const WINDOW_BUDGET_MS: u64 = 1_000;
-                let mut last_tick = instant::Instant::now();
+                let mut last_tick = universal_time::Instant::now();
                 let mut window_tick: u32 = 0;
                 let mut window_slip_ms: u64 = 0;
                 loop {
                     crate::platform::timer::sleep_ms(TICK_MS as u32).await;
                     let elapsed = last_tick.elapsed();
-                    last_tick = instant::Instant::now();
+                    last_tick = universal_time::Instant::now();
                     let slip_ms =
                         elapsed.as_millis().saturating_sub(TICK_MS.into()) as u64;
                     window_slip_ms = window_slip_ms.saturating_add(slip_ms);
@@ -317,20 +339,40 @@ fn App() -> Element {
         auth_store::init_auth();
         music_player::init_player();
         stores::downloads::store::init_downloads();
-        sidebar_store::init_sidebar_from_cache();
-        reactions_store::init_reactions_from_cache();
-        relay::init_local_relays_from_cache();
-        settings_store::init_settings_from_cache();
-        #[cfg(feature = "code_hosting")]
-        {
-            stores::code_store::load_watched_repos();
-            stores::code_store::load_forked_repos();
-        }
+        stores::downloads::maps::init_map_packs();
+        nostrblue_platform::map::register_offline_pack_resolver(
+            stores::downloads::maps::resolve_pack_url,
+        );
         #[cfg(feature = "weather")]
         {
             stores::weather::location_store::init_from_cache();
             stores::weather::weather_store::init_from_cache();
             stores::weather::weather_settings::init_settings();
+        }
+        if !stores::user_prefs::blob::init_main_prefs_from_cache() {
+            sidebar_store::init_sidebar_from_cache();
+            reactions_store::init_reactions_from_cache();
+            settings_store::init_settings_from_cache();
+        }
+        #[cfg(feature = "weather")]
+        {
+            nostrblue_weather::register_prefs_change_hook(|| {
+                crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
+                if crate::stores::auth_store::is_authenticated() {
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "weather_prefs_sync",
+                        async move {
+                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                        },
+                    );
+                }
+            });
+        }
+        relay::init_local_relays_from_cache();
+        #[cfg(feature = "code_hosting")]
+        {
+            stores::code_store::load_watched_repos();
+            stores::code_store::load_forked_repos();
         }
         #[cfg(feature = "mostro")]
         {
@@ -387,11 +429,6 @@ fn App() -> Element {
                             #[cfg(feature = "marketplace")]
                             if let Err(e) = shop_store::init_shop_store().await {
                                 log::warn!("Failed to initialize shop store: {}", e);
-                            }
-                        },
-                        async {
-                            if let Err(e) = feed_cache::init_feed_cache().await {
-                                log::warn!("Failed to initialize feed cache: {}", e);
                             }
                         },
                     );

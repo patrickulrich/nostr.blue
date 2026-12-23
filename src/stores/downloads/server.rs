@@ -1,12 +1,11 @@
-//! Minimal localhost HTTP server for serving downloaded media to the
-//! desktop WebView (Linux desktop only).
+//! Minimal localhost HTTP server for serving downloaded media and offline
+//! `.pmtiles` map packs to the WebView (Linux desktop and Android).
 //!
-//! The WebView `<audio>` element cannot load `file://` URLs from the secure
-//! `dioxus://` origin, and wry's custom-protocol request path does not
-//! reliably surface `Range` headers on webkit2gtk — so seeking is only
-//! guaranteed over real HTTP. This server binds `127.0.0.1:{ephemeral}` and
-//! serves files under the media dir with full Range/206 support. It runs on
-//! a dedicated std thread (local-file I/O, no async runtime needed).
+//! The WebView `<audio>` element and MapLibre/PMTiles `fetch()` cannot load
+//! `file://` URLs with HTTP Range requests from the `dioxus://` / `https://dioxus.localhost`
+//! origin. This server binds `127.0.0.1:{ephemeral}` and serves files under the
+//! media dir with full Range/206 + loopback CORS support. It runs on a
+//! dedicated std thread (local-file I/O, no async runtime needed).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -161,6 +160,22 @@ pub fn ensure_started() -> Option<u16> {
     Some(port)
 }
 
+/// Build a session-tokened loopback URL for a relative POSIX path under `media_dir()`.
+pub fn local_url_for_rel(rel_posix: &str) -> Option<String> {
+    let port = ensure_started()?;
+    let token = session_token();
+    let encoded = rel_posix
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if encoded.is_empty() {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}/{token}/{encoded}"))
+}
+
 fn handle_conn(mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     // Bound writes too: a stalled reader must not wedge the connection
@@ -170,7 +185,7 @@ fn handle_conn(mut stream: TcpStream) {
     let Some((method, path, range_header)) = read_request(&mut stream) else {
         return;
     };
-    if method != "GET" && method != "HEAD" {
+    if method != "GET" && method != "HEAD" && method != "OPTIONS" {
         write_simple(&mut stream, 405, "Method Not Allowed", b"");
         return;
     }
@@ -182,6 +197,21 @@ fn handle_conn(mut stream: TcpStream) {
         write_simple(&mut stream, 403, "Forbidden", b"");
         return;
     };
+    if method == "OPTIONS" {
+        let resp = concat!(
+            "HTTP/1.1 204 No Content\r\n",
+            "Access-Control-Allow-Origin: *\r\n",
+            "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
+            "Access-Control-Allow-Headers: Range, If-Match, If-None-Match\r\n",
+            "Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, ETag\r\n",
+            "Access-Control-Max-Age: 86400\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n",
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
     let Some(file_path) = resolve_path(root, relative_path) else {
         write_simple(&mut stream, 404, "Not Found", b"");
         return;
@@ -219,6 +249,11 @@ fn handle_conn(mut stream: TcpStream) {
     header.extend_from_slice(b"\r\nContent-Type: ");
     header.extend_from_slice(mime.as_bytes());
     header.extend_from_slice(b"\r\nAccept-Ranges: bytes");
+    header.extend_from_slice(b"\r\nAccess-Control-Allow-Origin: *");
+    header.extend_from_slice(
+        b"\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, ETag",
+    );
+    header.extend_from_slice(format!("\r\nETag: \"{total}\"").as_bytes());
     if status == 416 {
         header.extend_from_slice(
             format!("\r\nContent-Range: bytes */{total}\r\nContent-Length: 0").as_bytes(),
@@ -373,6 +408,9 @@ fn content_type(path: &Path) -> &'static str {
         "wav" => "audio/wav",
         "flac" => "audio/flac",
         "webm" => "audio/webm",
+        "pmtiles" => "application/vnd.pmtiles",
+        "pbf" | "mvt" => "application/x-protobuf",
+        "json" => "application/json",
         _ => "application/octet-stream",
     }
 }
@@ -427,6 +465,14 @@ mod tests {
         assert_eq!(
             content_type(Path::new("/x/y/episode.mp3")),
             "audio/mpeg"
+        );
+        assert_eq!(
+            content_type(Path::new("/x/y/city.pmtiles")),
+            "application/vnd.pmtiles"
+        );
+        assert_eq!(
+            content_type(Path::new("/x/y/tile.pbf")),
+            "application/x-protobuf"
         );
         assert_eq!(content_type(Path::new("/x/y/file")), "application/octet-stream");
     }

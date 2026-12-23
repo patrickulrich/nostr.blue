@@ -11,7 +11,7 @@ use super::{
 use crate::stores::nostr_client::get_client;
 use crate::stores::signer::SIGNER_INFO;
 use dioxus::prelude::ReadableExt;
-use instant::Duration;
+use std::time::Duration;
 use nostr::prelude::{Event, EventId, Kind, Timestamp};
 use std::collections::{HashMap, HashSet};
 

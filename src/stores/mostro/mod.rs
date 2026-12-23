@@ -16,6 +16,11 @@ pub static PENDING_CREATE_SUB: GlobalSignal<Option<(SubscriptionId, PublicKey)>>
 
 pub static TRADE_UNREAD: GlobalSignal<usize> = Signal::global(|| 0);
 
+/// Order ID currently open in `MostroTradeDetail` (prevents background
+/// session/chat listeners from incrementing `TRADE_UNREAD` or firing redundant
+/// notifications for the trade the user is actively viewing).
+pub static ACTIVE_TRADE_VIEW_ID: GlobalSignal<Option<String>> = Signal::global(|| None);
+
 /// Phase 2.3 (M4/M8): toast queue populated by the background trade
 /// monitor when a Mostro action arrives while no trade-detail page is
 /// mounted (or while the page is mounted but the user is not actively
@@ -44,6 +49,7 @@ pub fn drain_background_toasts() -> Vec<(String, String)> {
 }
 
 pub mod admin_keys;
+pub mod cashu_escrow;
 pub use nostrblue_mostro::chat;
 pub mod chat_log;
 pub mod chat_read_state;
@@ -57,6 +63,7 @@ pub mod discovery;
 pub mod dispute_store;
 pub use nostrblue_mostro::encrypted_attachment;
 pub mod flow;
+pub mod health_store;
 pub use nostrblue_mostro::helpers;
 pub mod i18n;
 pub mod keys;
@@ -64,12 +71,16 @@ pub mod nip78;
 pub mod node_config;
 pub mod notification_store;
 pub mod notifications;
+pub mod pending_retry;
 pub mod ratings;
 pub mod reconciliation;
+pub mod reputation_portability;
 pub mod restore;
+pub mod solver_dms;
 pub use nostrblue_mostro::source_tag;
 pub mod take;
 pub mod toast;
+pub mod trade_actions;
 pub mod trade_store;
 pub mod waiter;
 
@@ -93,14 +104,17 @@ pub use waiter::{prune_waiter, prune_waiters_for_order, register_waiter, try_sat
 pub use communities::{default_node_config, find_by_pubkey, MostroCommunity, COMMUNITIES};
 
 #[allow(unused_imports)]
-pub use discovery::{discover_daemons, switch_to_daemon, DiscoveredDaemon};
+pub use discovery::{
+    discover_daemons, switch_active_daemon, switch_to_daemon_with_force,
+    DiscoveredDaemon,
+};
 
 #[allow(unused_imports)]
 pub use client::{
-    active_trade_backfill_filter, active_trade_filter, apply_mostro_action,
-    backfill_active_trades, build_trade_key_map,
-    start_background_trade_monitor, ensure_node_relays_connected,
-    resolve_effective_pow, send_mostro_message, unwrap_mostro_response,
+    active_trade_filter, apply_mostro_action, backfill_active_trades,
+    ensure_node_relays_connected, fetch_and_apply_daemon_info, resolve_effective_pow,
+    resolve_effective_pow_for_action, send_mostro_message, start_background_trade_monitor,
+    unwrap_mostro_response, validate_pow_ceiling,
 };
 #[allow(unused_imports)]
 pub use flow::{
@@ -111,7 +125,7 @@ pub use flow::{
 #[allow(unused_imports)]
 pub use keys::{
     export_mnemonic, import_mnemonic, init, reset, set_privacy_mode, try_get,
-    write_back_trade_index, MostroKeyState, MostroKeys, MOSTRO_KEYS,
+    MostroKeyState, MostroKeys, MOSTRO_KEYS,
     MOSTRO_PRIVACY_MODE,
 };
 #[allow(unused_imports)]
@@ -124,7 +138,7 @@ pub use notification_store::{
     clear_all as clear_notifications, init_from_cache as init_notifications_from_cache,
     mark_all_read as mark_all_notifications_read, mark_read as mark_notification_read,
     push as push_notification, refresh_from_relays as refresh_notifications,
-    reset as reset_notifications, unread_count as unread_notification_count, MostroNotification,
+    reset as reset_notifications, MostroNotification,
     NOTIFICATIONS, NOTIFICATIONS_D_TAG,
 };
 #[allow(unused_imports)]
@@ -138,9 +152,9 @@ pub use node_config::{
 };
 #[allow(unused_imports)]
 pub use restore::{
-    handle_restore_event, init_from_cache as init_restore_from_cache,
+    fetch_own_user_info, handle_restore_event, init_from_cache as init_restore_from_cache,
     is_restore_in_progress, merge_small_orders, recover_order_by_id, request_last_trade_index,
-    request_restore, RestoreStage, RestoreState, RESTORE_STATE,
+    request_restore, RestoreStage, RestoreState, OWN_REPUTATION, RESTORE_STATE,
 };
 #[allow(unused_imports)]
 pub use source_tag::{parse_source_tag, ParsedSourceTag};
@@ -152,7 +166,7 @@ pub use reconciliation::reconcile_order_event;
 pub use cleanup::run_all_cleanup_loops;
 #[allow(unused_imports)]
 pub use ratings::{
-    clear_ratings, format_stars, parse_rating_event,
+    clear_ratings, parse_rating_event,
     rating_filter, record_peer_reputation, upsert_rating,
     RATINGS, RATING_EVENT_KIND,
 };
@@ -175,10 +189,19 @@ pub fn reset_mostro_memory() {
     creation_ledger::reset();
     *PENDING_CREATE_SUB.write() = None;
     *TRADE_UNREAD.write() = 0;
+    *ACTIVE_TRADE_VIEW_ID.write() = None;
     *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
     deeplink::clear_pending_daemon_switch_prompt();
     dispute_store::clear_all();
     ratings::clear_ratings();
+    waiter::clear_all();
+    restore::clear_own_reputation();
+    reputation_portability::clear_memory();
+    solver_dms::clear_memory();
+    health_store::clear_all();
+    pending_retry::clear();
+    chat_read_state::clear_unread_version();
+    crate::services::payments::btc_price::clear_mostro_rates();
     crate::stores::social::p2p_store::clear_caches();
 }
 
@@ -215,6 +238,13 @@ pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
 }
 
 fn reset_mostro_storage_inner(reset_node_config: bool, wipe_persisted_mnemonic: bool) {
+    // Clear chat transcripts and read state BEFORE `trade_store::clear_all()`
+    // so both indexed and trade-referenced storage keys are wiped cleanly.
+    chat_read_state::reset_all();
+    chat_log::clear_all();
+    reputation_portability::reset();
+    solver_dms::reset();
+    admin_keys::clear();
     if wipe_persisted_mnemonic {
         keys::reset();
     } else {
@@ -224,9 +254,9 @@ fn reset_mostro_storage_inner(reset_node_config: bool, wipe_persisted_mnemonic: 
         node_config::reset();
     }
     trade_store::clear_all();
+    crate::services::mostro_push::clear_registered_keys();
     nip78::reset();
     notification_store::reset();
-    chat_read_state::reset_all();
     restore::reset();
 }
 

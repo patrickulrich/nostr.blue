@@ -1,48 +1,112 @@
 //! Event Card Component
 //!
-//! Display card for NIP-52 calendar events and NIP-53 live activities
-use crate::components::SensitiveContent;
+//! Display card for NIP-52 calendar events and NIP-53 live activities.
+//! Uses `calendar_time` for local timezone formatting (respecting `CalendarSettings.use_24h`),
+//! O(1) reactive RSVP counts, private-by-default NIP-51 bookmarking, and quick actions.
+
+use crate::components::icons::{
+    BookmarkIcon, CalendarDaysIcon, ClockOutlineIcon, ExternalLinkIcon, LockIcon,
+    MapPinOutlineAltIcon, UsersGroupOutlineIcon, VideoCameraAltIcon,
+};
+use crate::components::{SensitiveContent, UserAvatar};
 use crate::routes::Route;
-use crate::stores::calendar_store::{get_rsvp_count, UnifiedEvent};
-use crate::utils::nip52::is_online_location;
+use crate::stores::bookmarks;
+use crate::stores::calendar_store::{
+    self, EventSource, RsvpStatus, UnifiedEvent,
+};
+use crate::stores::nostr_client::{is_following_cached, HAS_SIGNER};
+use crate::stores::profiles;
+use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
+use crate::utils::calendar_time;
+use crate::utils::ics;
 use crate::utils::time::format_relative_time;
+use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
-use chrono::{TimeZone, Utc};
 use dioxus::prelude::*;
+use dioxus::signals::ReadableExt;
+use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::types::time::Timestamp;
-#[cfg(feature = "web")]
-const MONTH_NAMES: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-#[cfg(feature = "web")]
-const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+use nostrblue_ui::{ActionMenuPanel, ActionMenuTrigger, MENU_ITEM_CLASS};
+
 fn get_event_detail_route(event: &UnifiedEvent) -> Route {
     Route::AddressViewer {
         address: event.naddr().to_string(),
     }
 }
-/// Render status badges for event cards
-fn render_badges(event: &UnifiedEvent) -> Element {
-    let status = get_event_status(event);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventStatus {
+    Cancelled,
+    Live,
+    HappeningNow,
+    Upcoming,
+    Ended,
+    None,
+}
+
+fn get_event_status(event: &UnifiedEvent, now_secs: u64) -> EventStatus {
+    if event.is_cancelled() {
+        return EventStatus::Cancelled;
+    }
+    if event.is_live() {
+        return EventStatus::Live;
+    }
+    let start_ts = event.start_timestamp();
+    if start_ts == 0 {
+        return EventStatus::None;
+    }
+    let end_ts = event
+        .end_timestamp()
+        .unwrap_or_else(|| start_ts.saturating_add(if event.is_all_day() { 86400 } else { 3600 }));
+    if now_secs >= start_ts && now_secs < end_ts {
+        EventStatus::HappeningNow
+    } else if now_secs < start_ts {
+        EventStatus::Upcoming
+    } else {
+        EventStatus::Ended
+    }
+}
+
+fn render_badges(event: &UnifiedEvent, now_secs: u64) -> Element {
+    let status = get_event_status(event, now_secs);
+    let countdown = if !event.is_cancelled() && event.start_timestamp() > 0 {
+        let end_ts = event.end_timestamp().unwrap_or_else(|| {
+            event
+                .start_timestamp()
+                .saturating_add(if event.is_all_day() { 86400 } else { 3600 })
+        });
+        calendar_time::format_relative_countdown(event.start_timestamp(), end_ts, now_secs)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
     rsx! {
         match status {
+            EventStatus::Cancelled => rsx! {
+                div { class: "absolute top-2 left-2 px-2 py-0.5 bg-destructive text-destructive-foreground text-[11px] font-bold rounded shadow uppercase",
+                    "CANCELLED"
+                }
+            },
             EventStatus::Live => rsx! {
-                div { class: "absolute top-2 left-2 px-2 py-1 bg-red-500 text-white text-xs font-bold rounded animate-pulse",
+                div { class: "absolute top-2 left-2 px-2 py-0.5 bg-red-600 text-white text-[11px] font-bold rounded shadow animate-pulse",
                     "LIVE"
                 }
             },
-            EventStatus::Upcoming => rsx! {
-                div { class: "absolute top-2 left-2 px-2 py-1 bg-blue-500 text-white text-xs font-bold rounded",
-                    "UPCOMING"
-                }
-            },
             EventStatus::HappeningNow => rsx! {
-                div { class: "absolute top-2 left-2 px-2 py-1 bg-blue-600 text-white text-xs font-bold rounded",
+                div { class: "absolute top-2 left-2 px-2 py-0.5 bg-red-600 text-white text-[11px] font-bold rounded shadow animate-pulse",
                     "HAPPENING NOW"
                 }
             },
+            EventStatus::Upcoming => rsx! {
+                if !countdown.is_empty() {
+                    div { class: "absolute top-2 left-2 px-2 py-0.5 bg-background/90 backdrop-blur text-foreground text-[11px] font-semibold rounded shadow",
+                        "{countdown}"
+                    }
+                }
+            },
             EventStatus::Ended => rsx! {
-                div { class: "absolute top-2 left-2 px-2 py-1 bg-gray-500 text-white text-xs font-bold rounded opacity-75",
+                div { class: "absolute top-2 left-2 px-2 py-0.5 bg-muted/90 text-muted-foreground text-[11px] font-bold rounded",
                     "ENDED"
                 }
             },
@@ -50,10 +114,64 @@ fn render_badges(event: &UnifiedEvent) -> Element {
         }
     }
 }
+
+fn format_unified_time_local(event: &UnifiedEvent, use_24h: bool) -> String {
+    match event {
+        UnifiedEvent::Calendar(cal) => {
+            calendar_time::format_event_range_local(&cal.start, cal.end.as_ref(), use_24h)
+        }
+        UnifiedEvent::Live(_) => {
+            let ts = event.start_timestamp();
+            if ts == 0 {
+                return "TBD".to_string();
+            }
+            calendar_time::local_datetime_from_ts(ts)
+                .map(|dt| {
+                    format!(
+                        "{} at {}",
+                        dt.format("%a, %b %-d"),
+                        calendar_time::format_dt_time(&dt, use_24h)
+                    )
+                })
+                .unwrap_or_else(|| "TBD".to_string())
+        }
+    }
+}
+
+fn date_tile_for_unified(event: &UnifiedEvent) -> (String, String) {
+    match event {
+        UnifiedEvent::Calendar(cal) => calendar_time::date_tile_parts(&cal.start),
+        UnifiedEvent::Live(_) => {
+            let ts = event.start_timestamp();
+            if ts == 0 {
+                ("LIVE".to_string(), "•".to_string())
+            } else {
+                calendar_time::local_date_from_ts(ts)
+                    .map(|d| (d.format("%b").to_string().to_uppercase(), d.format("%-d").to_string()))
+                    .unwrap_or_else(|| ("TBD".to_string(), "—".to_string()))
+            }
+        }
+    }
+}
+
+fn get_location_info(event: &UnifiedEvent) -> Option<(String, bool)> {
+    if let Some(venue) = event.venue_name() {
+        return Some((venue.to_string(), event.is_online()));
+    }
+    let first = event.locations().first()?;
+    if first.is_empty() {
+        return None;
+    }
+    Some((first.to_string(), event.is_online()))
+}
+
 #[component]
-pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: Option<Option<String>>) -> Element {
+pub fn EventCard(
+    event: UnifiedEvent,
+    #[props(default = None)] content_warning: Option<Option<String>>,
+) -> Element {
     let visibility = crate::stores::social::content_policy::use_metadata_visibility(
-        String::new(),
+        event.event_id().to_string(),
         event.pubkey().to_string(),
         event.created_at(),
         format!("{} {}", event.title(), event.summary().unwrap_or("")),
@@ -61,21 +179,106 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
     if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
         return rsx! {};
     }
-    let time_display = format_event_time(&event);
+
+    let nav = navigator();
+    let toast = consume_toast();
+    let use_24h = SETTINGS.resolve().calendar().read().use_24h_time;
+    let has_signer = *HAS_SIGNER.read();
+    let now_secs = crate::platform::timestamp::now_secs();
+
+    let mut menu_open = use_signal(|| false);
+    let mut rsvp_busy = use_signal(|| false);
+    let mut save_busy = use_signal(|| false);
+
+    let is_marmot = matches!(event.source(), EventSource::MarmotGroup { .. });
+    let is_external_ics = matches!(event.source(), EventSource::ExternalIcs { .. });
+    let is_cancelled = event.is_cancelled();
+    let can_open = !is_marmot && !is_external_ics && !event.naddr().is_empty();
+
+    let time_display = format_unified_time_local(&event, use_24h);
+    let (tile_month, tile_day) = date_tile_for_unified(&event);
     let location_info = get_location_info(&event);
-    let rsvp_count = if event.is_calendar_event() {
-        get_rsvp_count(event.coordinate())
-    } else {
-        0
-    };
+
+    let (rsvp_count, my_status, follows_going): (usize, Option<RsvpStatus>, Vec<String>) =
+        if event.is_calendar_event() && !is_marmot && !is_external_ics {
+            let rsvps = calendar_store::get_rsvps_tracked(event.coordinate());
+            let count = rsvps
+                .iter()
+                .filter(|r| r.status == RsvpStatus::Accepted)
+                .count();
+            let mine =
+                calendar_store::get_my_rsvp_tracked(event.coordinate()).map(|r| r.status);
+            let friends = rsvps
+                .iter()
+                .filter(|r| r.status == RsvpStatus::Accepted && is_following_cached(&r.pubkey))
+                .take(3)
+                .map(|r| r.pubkey.clone())
+                .collect();
+            (count, mine, friends)
+        } else {
+            (0, None, Vec::new())
+        };
+
+    let is_saved = !is_marmot && !is_external_ics && bookmarks::is_bookmarked(event.coordinate());
     let all_hashtags = event.hashtags();
     let hashtags: Vec<(usize, &str)> = all_hashtags.iter().take(3).copied().enumerate().collect();
     let extra_tags = all_hashtags.len().saturating_sub(3);
     let detail_route = get_event_detail_route(&event);
+
+    let coord_for_rsvp = event.coordinate().to_string();
+    let author_for_rsvp = event.pubkey().to_string();
+    let ev_id_for_rsvp = event.event_id().to_string();
+    let coord_for_save = event.coordinate().to_string();
+    let coord_for_public_bm = event.coordinate().to_string();
+    let cal_for_ics = match &event {
+        UnifiedEvent::Calendar(c) => Some(c.clone()),
+        UnifiedEvent::Live(_) => None,
+    };
+    let naddr_for_copy = event.naddr().to_string();
+
+    let handle_quick_rsvp = move |status: RsvpStatus| {
+        if *rsvp_busy.read() || is_cancelled {
+            return;
+        }
+        let coord = coord_for_rsvp.clone();
+        let author = author_for_rsvp.clone();
+        let ev_id = ev_id_for_rsvp.clone();
+        let toast_api = toast;
+        rsvp_busy.set(true);
+        spawn(async move {
+            let res = calendar_store::publish_rsvp_with_options(
+                &coord,
+                &author,
+                (!ev_id.is_empty()).then_some(ev_id.as_str()),
+                None,
+                status,
+                None,
+                "",
+            )
+            .await;
+            match res {
+                Ok(_) => toast_api.success(
+                    format!("RSVP: {}", status.display_name()),
+                    ToastOptions::new(),
+                ),
+                Err(e) => toast_api.error(format!("RSVP failed: {e}"), ToastOptions::new()),
+            }
+            rsvp_busy.set(false);
+        });
+    };
+
     rsx! {
-        Link {
-            to: detail_route,
-            class: "block rounded-lg border border-border bg-card overflow-hidden hover:shadow-md transition group",
+        div {
+            class: if is_cancelled {
+                "rounded-xl border border-destructive/40 bg-card overflow-hidden hover:shadow-md transition group opacity-85 cursor-pointer flex flex-col"
+            } else {
+                "rounded-xl border border-border bg-card overflow-hidden hover:shadow-md hover:border-primary/30 transition group cursor-pointer flex flex-col"
+            },
+            onclick: move |_| {
+                if can_open {
+                    nav.push(detail_route.clone());
+                }
+            },
             {
                 let safe_image_url = event.image().filter(|url| is_valid_http_url(url));
                 let image_section = if let Some(image_url) = safe_image_url {
@@ -88,14 +291,31 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
                                 loading: "lazy",
                                 referrerpolicy: "no-referrer",
                             }
-                            {render_badges(&event)}
+                            {render_badges(&event, now_secs)}
+                            // Date tile overlay bottom-right
+                            div { class: "absolute bottom-2 right-2 w-11 rounded-md border border-border/60 bg-background/95 backdrop-blur text-center shadow overflow-hidden",
+                                div { class: "bg-primary text-primary-foreground text-[9px] font-bold uppercase py-0.5 leading-none",
+                                    "{tile_month}"
+                                }
+                                div { class: "py-0.5 text-sm font-bold text-foreground leading-tight",
+                                    "{tile_day}"
+                                }
+                            }
                         }
                     }
                 } else {
                     rsx! {
-                        div { class: "relative h-40 bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center",
-                            crate::components::icons::CalendarDaysIcon { class: "w-12 h-12 text-muted-foreground/50".to_string() }
-                            {render_badges(&event)}
+                        div { class: "relative h-36 bg-gradient-to-br from-primary/15 to-secondary/20 flex items-center justify-center",
+                            CalendarDaysIcon { class: "w-11 h-11 text-muted-foreground/40".to_string() }
+                            {render_badges(&event, now_secs)}
+                            div { class: "absolute bottom-2 right-2 w-11 rounded-md border border-border/60 bg-background/95 backdrop-blur text-center shadow overflow-hidden",
+                                div { class: "bg-primary text-primary-foreground text-[9px] font-bold uppercase py-0.5 leading-none",
+                                    "{tile_month}"
+                                }
+                                div { class: "py-0.5 text-sm font-bold text-foreground leading-tight",
+                                    "{tile_day}"
+                                }
+                            }
                         }
                     }
                 };
@@ -105,22 +325,185 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
                     image_section
                 }
             }
-            div { class: "p-4",
-                h3 { class: "font-semibold text-foreground line-clamp-2 mb-2 group-hover:text-primary transition-colors",
-                    "{event.title()}"
+            div { class: "p-4 flex-1 flex flex-col",
+                div { class: "flex items-start justify-between gap-2 mb-1.5",
+                    h3 {
+                        class: if is_cancelled {
+                            "font-semibold text-muted-foreground line-through line-clamp-2"
+                        } else {
+                            "font-semibold text-foreground line-clamp-2 group-hover:text-primary transition-colors"
+                        },
+                        "{event.title()}"
+                    }
+                    if !is_marmot && !is_external_ics {
+                        div {
+                            class: "flex items-center gap-0.5 shrink-0 relative",
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            if has_signer {
+                                button {
+                                    r#type: "button",
+                                    class: if is_saved {
+                                        "p-1 rounded-full text-primary hover:bg-accent transition"
+                                    } else {
+                                        "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition"
+                                    },
+                                    title: if is_saved { "Remove saved event" } else { "Save privately" },
+                                    disabled: *save_busy.read(),
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        if *save_busy.read() {
+                                            return;
+                                        }
+                                        let coord = coord_for_save.clone();
+                                        let currently_saved = bookmarks::is_bookmarked(&coord);
+                                        let toast_api = toast;
+                                        save_busy.set(true);
+                                        spawn(async move {
+                                            let res = if currently_saved {
+                                                bookmarks::unbookmark_event(coord).await
+                                            } else {
+                                                bookmarks::bookmark_event_private(coord).await
+                                            };
+                                            if let Err(err) = res {
+                                                toast_api.error(format!("Bookmark failed: {err}"), ToastOptions::new());
+                                            }
+                                            save_busy.set(false);
+                                        });
+                                    },
+                                    BookmarkIcon { class: "w-4 h-4".to_string(), filled: is_saved }
+                                }
+                            }
+                            ActionMenuTrigger {
+                                label: "Event options".to_string(),
+                                is_open: menu_open,
+                                class: Some("p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition".to_string()),
+                                icon_class: "w-4 h-4".to_string(),
+                            }
+                            if *menu_open.read() {
+                                ActionMenuPanel {
+                                    label: "Event options".to_string(),
+                                    is_open: menu_open,
+                                    if has_signer && !bookmarks::is_bookmarked(&coord_for_public_bm) {
+                                        button {
+                                            r#type: "button",
+                                            role: "menuitem",
+                                            class: MENU_ITEM_CLASS,
+                                            onclick: {
+                                                let coord = coord_for_public_bm.clone();
+                                                let toast_api = toast;
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    menu_open.set(false);
+                                                    let coord = coord.clone();
+                                                    spawn(async move {
+                                                        match bookmarks::bookmark_event(coord).await {
+                                                            Ok(()) => toast_api.success("Bookmarked publicly".to_string(), ToastOptions::new()),
+                                                            Err(err) => toast_api.error(format!("Failed: {err}"), ToastOptions::new()),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Bookmark Publicly"
+                                        }
+                                    }
+                                    if let Some(ref cal) = cal_for_ics {
+                                        button {
+                                            r#type: "button",
+                                            role: "menuitem",
+                                            class: MENU_ITEM_CLASS,
+                                            onclick: {
+                                                let ev = cal.clone();
+                                                let toast_api = toast;
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    menu_open.set(false);
+                                                    let content = ics::export_event_to_ics(&ev);
+                                                    let filename = ics::safe_ics_filename(&ev.title, "event");
+                                                    match crate::platform::download::save_file(&filename, &content, "text/calendar;charset=utf-8") {
+                                                        Ok(()) => toast_api.success("Downloaded .ics".to_string(), ToastOptions::new()),
+                                                        Err(err) => toast_api.error(format!("Export failed: {err}"), ToastOptions::new()),
+                                                    }
+                                                }
+                                            },
+                                            "Download .ics"
+                                        }
+                                        a {
+                                            href: "{ics::google_calendar_url(cal)}",
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            role: "menuitem",
+                                            class: MENU_ITEM_CLASS,
+                                            onclick: move |e: MouseEvent| {
+                                                e.stop_propagation();
+                                                menu_open.set(false);
+                                            },
+                                            ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Google Calendar"
+                                        }
+                                        a {
+                                            href: "{ics::outlook_calendar_url(cal)}",
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            role: "menuitem",
+                                            class: MENU_ITEM_CLASS,
+                                            onclick: move |e: MouseEvent| {
+                                                e.stop_propagation();
+                                                menu_open.set(false);
+                                            },
+                                            ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+                                            "Outlook Calendar"
+                                        }
+                                    }
+                                    if !naddr_for_copy.is_empty() {
+                                        button {
+                                            r#type: "button",
+                                            role: "menuitem",
+                                            class: MENU_ITEM_CLASS,
+                                            onclick: {
+                                                let naddr = naddr_for_copy.clone();
+                                                let toast_api = toast;
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    menu_open.set(false);
+                                                    let url = format!(
+                                                        "{}/calendar/{}",
+                                                        settings_store::get_canonical_external_origin(),
+                                                        naddr
+                                                    );
+                                                    spawn(async move {
+                                                        match crate::platform::clipboard::copy_to_clipboard(&url).await {
+                                                            Ok(()) => toast_api.success("Link copied".to_string(), ToastOptions::new()),
+                                                            Err(err) => toast_api.error(format!("Copy failed: {err}"), ToastOptions::new()),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Copy Link"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                div { class: "flex items-center gap-2 text-sm text-muted-foreground mb-2",
-                    crate::components::icons::ClockOutlineIcon { class: "w-4 h-4 shrink-0".to_string() }
+                div { class: "flex items-center gap-2 text-xs text-muted-foreground mb-1.5",
+                    ClockOutlineIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
                     span { class: "truncate", "{time_display}" }
                 }
                 if let Some((location, is_online)) = &location_info {
-                    div { class: "flex items-center gap-2 text-sm text-muted-foreground mb-3",
+                    div { class: "flex items-center gap-2 text-xs text-muted-foreground mb-2.5",
                         if *is_online {
-                            crate::components::icons::VideoCameraAltIcon { class: "w-4 h-4 shrink-0 text-blue-500".to_string() }
+                            VideoCameraAltIcon { class: "w-3.5 h-3.5 shrink-0 text-blue-500".to_string() }
                         } else {
-                            crate::components::icons::MapPinOutlineAltIcon { class: "w-4 h-4 shrink-0 text-green-500".to_string() }
+                            MapPinOutlineAltIcon { class: "w-3.5 h-3.5 shrink-0 text-emerald-500".to_string() }
                         }
                         span { class: "truncate", "{location}" }
+                    }
+                }
+                if is_marmot {
+                    div { class: "mb-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium w-fit",
+                        LockIcon { class: "w-3 h-3".to_string() }
+                        "Private Group Event"
                     }
                 }
                 if !hashtags.is_empty() {
@@ -128,29 +511,92 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
                         for (idx , tag) in hashtags {
                             span {
                                 key: "tag-{idx}-{tag}",
-                                class: "px-2 py-0.5 text-xs bg-muted text-muted-foreground rounded-full",
+                                class: "px-2 py-0.5 text-[11px] bg-muted text-muted-foreground rounded-full",
                                 "#{tag}"
                             }
                         }
                         if extra_tags > 0 {
-                            span { class: "px-2 py-0.5 text-xs text-muted-foreground",
+                            span { class: "px-1.5 py-0.5 text-[11px] text-muted-foreground",
                                 "+{extra_tags}"
                             }
                         }
                     }
                 }
-                div { class: "flex items-center justify-between text-xs",
-                    if rsvp_count > 0 {
-                        div { class: "flex items-center gap-1 text-muted-foreground",
-                            crate::components::icons::UsersGroupOutlineIcon { class: "w-4 h-4".to_string() }
-                            span { "{rsvp_count} attending" }
+                div { class: "mt-auto pt-2.5 border-t border-border/60 flex items-center justify-between gap-2 text-xs",
+                    div { class: "flex items-center gap-1.5 text-muted-foreground min-w-0",
+                        if !follows_going.is_empty() {
+                            div { class: "flex items-center -space-x-1.5 shrink-0",
+                                for pk in follows_going.iter() {
+                                    {
+                                        let meta = profiles::get_profile_tracked(pk);
+                                        let fname = meta
+                                            .as_ref()
+                                            .and_then(profiles::display_name_or_name)
+                                            .unwrap_or_else(|| truncate_pubkey(pk));
+                                        let fpic = meta.and_then(|m| m.picture);
+                                        rsx! {
+                                            UserAvatar {
+                                                key: "ec-fg-{pk}",
+                                                picture: fpic,
+                                                name: fname,
+                                                class: "w-5 h-5 rounded-full ring-2 ring-card".to_string(),
+                                                disc_class: "bg-primary/20 text-primary text-[9px] font-bold".to_string(),
+                                                alt: "Following attendee".to_string(),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        div {}
+                        if rsvp_count > 0 {
+                            div { class: "flex items-center gap-1 truncate",
+                                UsersGroupOutlineIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                span { class: "truncate", "{rsvp_count} going" }
+                            }
+                        } else if event.is_all_day() {
+                            span { class: "px-2 py-0.5 bg-accent text-accent-foreground rounded text-[11px]",
+                                "All day"
+                            }
+                        }
                     }
-                    if event.is_all_day() {
-                        span { class: "px-2 py-0.5 bg-accent text-accent-foreground rounded text-xs",
-                            "All day"
+                    if has_signer && event.is_calendar_event() && !is_marmot && !is_external_ics && !is_cancelled {
+                        div {
+                            class: "flex items-center gap-1 shrink-0",
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            button {
+                                r#type: "button",
+                                class: if my_status == Some(RsvpStatus::Accepted) {
+                                    "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-600 text-white"
+                                } else {
+                                    "px-2.5 py-0.5 rounded-full text-[11px] font-medium border border-border hover:bg-accent text-foreground"
+                                },
+                                disabled: *rsvp_busy.read(),
+                                onclick: {
+                                    let mut on_rsvp = handle_quick_rsvp.clone();
+                                    move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        on_rsvp(RsvpStatus::Accepted);
+                                    }
+                                },
+                                "Going"
+                            }
+                            button {
+                                r#type: "button",
+                                class: if my_status == Some(RsvpStatus::Tentative) {
+                                    "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500 text-white"
+                                } else {
+                                    "px-2 py-0.5 rounded-full text-[11px] font-medium border border-border hover:bg-accent text-foreground"
+                                },
+                                disabled: *rsvp_busy.read(),
+                                onclick: {
+                                    let mut on_rsvp = handle_quick_rsvp.clone();
+                                    move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        on_rsvp(RsvpStatus::Tentative);
+                                    }
+                                },
+                                "Maybe"
+                            }
                         }
                     }
                 }
@@ -158,11 +604,15 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
         }
     }
 }
-/// Compact Event Card for sidebar/list views
+
+/// Compact Event Card for sidebar/list views.
 #[component]
-pub fn EventCardCompact(event: UnifiedEvent, #[props(default = None)] content_warning: Option<Option<String>>) -> Element {
+pub fn EventCardCompact(
+    event: UnifiedEvent,
+    #[props(default = None)] content_warning: Option<Option<String>>,
+) -> Element {
     let visibility = crate::stores::social::content_policy::use_metadata_visibility(
-        String::new(),
+        event.event_id().to_string(),
         event.pubkey().to_string(),
         event.created_at(),
         format!("{} {}", event.title(), event.summary().unwrap_or("")),
@@ -170,65 +620,109 @@ pub fn EventCardCompact(event: UnifiedEvent, #[props(default = None)] content_wa
     if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
         return rsx! {};
     }
-    let time_display = format_event_time_short(&event);
+
+    let use_24h = SETTINGS.resolve().calendar().read().use_24h_time;
+    let time_display = format_event_time_short(&event, use_24h);
+    let (tile_month, tile_day) = date_tile_for_unified(&event);
+    let is_cancelled = event.is_cancelled();
+    let is_marmot = matches!(event.source(), EventSource::MarmotGroup { .. });
+    let is_external_ics = matches!(event.source(), EventSource::ExternalIcs { .. });
+    let my_rsvp = if event.is_calendar_event() && !is_marmot && !is_external_ics {
+        calendar_store::get_my_rsvp_tracked(event.coordinate()).map(|r| r.status)
+    } else {
+        None
+    };
+
     let detail_route = get_event_detail_route(&event);
-    rsx! {
-        Link {
-            to: detail_route,
-            class: "flex items-center gap-3 p-3 hover:bg-accent/50 rounded-lg transition",
-            {
-                let safe_image_url = event.image().filter(|url| is_valid_http_url(url));
-                let image_el = if let Some(image_url) = safe_image_url {
-                    rsx! {
-                        img {
-                            src: "{image_url}",
-                            alt: "{event.title()}",
-                            class: "w-12 h-12 rounded object-cover shrink-0",
-                            loading: "lazy",
-                            referrerpolicy: "no-referrer",
-                        }
-                    }
-                } else {
-                    rsx! {
-                        div { class: "w-12 h-12 rounded bg-primary/10 flex items-center justify-center shrink-0",
-                            svg {
-                                "aria-hidden": "true",
-                                class: "w-6 h-6 text-primary",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z",
-                                }
-                            }
-                        }
-                    }
-                };
-                if let Some(reason) = content_warning.clone() {
-                    rsx! { SensitiveContent { reason, {image_el} } }
-                } else {
-                    image_el
+    let safe_image_url = event.image().filter(|url| is_valid_http_url(url));
+
+    let thumb_el = if let Some(image_url) = safe_image_url {
+        rsx! {
+            img {
+                src: "{image_url}",
+                alt: "{event.title()}",
+                class: "w-11 h-11 rounded-lg object-cover shrink-0",
+                loading: "lazy",
+                referrerpolicy: "no-referrer",
+            }
+        }
+    } else {
+        rsx! {
+            div { class: "w-11 h-11 rounded-lg border border-border overflow-hidden text-center bg-background shrink-0 flex flex-col justify-center",
+                div { class: "bg-primary text-primary-foreground text-[9px] font-bold uppercase py-0.5 leading-none",
+                    "{tile_month}"
+                }
+                div { class: "text-sm font-bold text-foreground leading-tight py-0.5",
+                    "{tile_day}"
                 }
             }
-            div { class: "flex-1 min-w-0",
-                h4 { class: "font-medium text-sm truncate", "{event.title()}" }
-                p { class: "text-xs text-muted-foreground", "{time_display}" }
+        }
+    };
+
+    let thumb_guarded = if let Some(reason) = content_warning {
+        rsx! { SensitiveContent { reason, {thumb_el} } }
+    } else {
+        thumb_el
+    };
+
+    let inner = rsx! {
+        {thumb_guarded}
+        div { class: "flex-1 min-w-0",
+            div { class: "flex items-center gap-1.5",
+                if is_marmot {
+                    LockIcon { class: "w-3 h-3 text-emerald-600 shrink-0".to_string() }
+                }
+                h4 {
+                    class: if is_cancelled {
+                        "font-medium text-sm text-muted-foreground line-through truncate"
+                    } else {
+                        "font-medium text-sm text-foreground truncate"
+                    },
+                    "{event.title()}"
+                }
             }
-            if event.is_live() {
-                div { class: "w-2 h-2 bg-red-500 rounded-full animate-pulse shrink-0" }
+            p { class: "text-xs text-muted-foreground truncate", "{time_display}" }
+        }
+        if is_cancelled {
+            span { class: "px-1.5 py-0.5 rounded bg-destructive/15 text-destructive text-[10px] font-bold shrink-0",
+                "Cancelled"
+            }
+        } else if event.is_live() {
+            div { class: "w-2 h-2 bg-red-500 rounded-full animate-pulse shrink-0" }
+        } else if let Some(status) = my_rsvp {
+            span {
+                class: match status {
+                    RsvpStatus::Accepted => "w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0",
+                    RsvpStatus::Tentative => "w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0",
+                    RsvpStatus::Declined => "w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0",
+                },
+                title: "{status.display_name()}",
+            }
+        }
+    };
+
+    if !is_marmot && !is_external_ics && !event.naddr().is_empty() {
+        rsx! {
+            Link {
+                to: detail_route,
+                class: "flex items-center gap-3 p-2.5 hover:bg-accent/50 rounded-lg transition",
+                {inner}
+            }
+        }
+    } else {
+        rsx! {
+            div { class: "flex items-center gap-3 p-2.5 rounded-lg bg-muted/30",
+                {inner}
             }
         }
     }
 }
-/// Skeleton loader for event cards
+
+/// Skeleton loader for event cards.
 #[component]
 pub fn EventCardSkeleton() -> Element {
     rsx! {
-        div { class: "rounded-lg border border-border bg-card overflow-hidden animate-pulse",
+        div { class: "rounded-xl border border-border bg-card overflow-hidden animate-pulse",
             div { class: "h-40 bg-muted" }
             div { class: "p-4",
                 div { class: "h-5 bg-muted rounded w-3/4 mb-2" }
@@ -247,18 +741,19 @@ pub fn EventCardSkeleton() -> Element {
                 }
                 div { class: "flex items-center justify-between",
                     div { class: "h-4 w-20 bg-muted rounded" }
-                    div { class: "h-4 w-12 bg-muted rounded" }
+                    div { class: "h-5 w-24 bg-muted rounded-full" }
                 }
             }
         }
     }
 }
-/// Skeleton loader for compact event cards
+
+/// Skeleton loader for compact event cards.
 #[component]
 pub fn EventCardCompactSkeleton() -> Element {
     rsx! {
-        div { class: "flex items-center gap-3 p-3 animate-pulse",
-            div { class: "w-12 h-12 rounded bg-muted shrink-0" }
+        div { class: "flex items-center gap-3 p-2.5 animate-pulse",
+            div { class: "w-11 h-11 rounded-lg bg-muted shrink-0" }
             div { class: "flex-1 min-w-0",
                 div { class: "h-4 bg-muted rounded w-3/4 mb-1" }
                 div { class: "h-3 bg-muted rounded w-1/2" }
@@ -266,161 +761,29 @@ pub fn EventCardCompactSkeleton() -> Element {
         }
     }
 }
-/// Format event time for display
-#[cfg(feature = "web")]
-fn format_event_time(event: &UnifiedEvent) -> String {
-    const MAX_TIMESTAMP: u64 = 253_402_300_799;
-    let ts = event.start_timestamp().min(MAX_TIMESTAMP);
-    if ts == 0 {
-        return "TBD".to_string();
-    }
-    let date = js_sys::Date::new(&(ts as f64 * 1000.0).into());
-    if event.is_all_day() {
-        let month = date.get_utc_month() as usize;
-        let day = date.get_utc_date();
-        let weekday = date.get_utc_day() as usize;
-        let weekday_name = WEEKDAY_NAMES.get(weekday).unwrap_or(&"");
-        let month_name = MONTH_NAMES.get(month).unwrap_or(&"");
-        format!("{}, {} {}", weekday_name, month_name, day)
-    } else {
-        let month = date.get_utc_month() as usize;
-        let day = date.get_utc_date();
-        let hours = date.get_utc_hours();
-        let minutes = date.get_utc_minutes();
-        let am_pm = if hours >= 12 { "PM" } else { "AM" };
-        let hour_12 = if hours == 0 {
-            12
-        } else if hours > 12 {
-            hours - 12
-        } else {
-            hours
-        };
-        let month_name = MONTH_NAMES.get(month).unwrap_or(&"");
-        format!(
-            "{} {} at {}:{:02} {} UTC",
-            month_name, day, hour_12, minutes, am_pm
-        )
-    }
-}
 
-#[cfg(not(feature = "web"))]
-fn format_event_time(event: &UnifiedEvent) -> String {
-    use chrono::{TimeZone, Utc};
+/// Format event time (short version for compact cards) using local timezone.
+fn format_event_time_short(event: &UnifiedEvent, use_24h: bool) -> String {
     let ts = event.start_timestamp();
     if ts == 0 {
         return "TBD".to_string();
     }
-    const MAX_TIMESTAMP: i64 = 253_402_300_799;
-    let ts_i64 = i64::try_from(ts)
-        .unwrap_or(MAX_TIMESTAMP)
-        .min(MAX_TIMESTAMP);
-    let Some(dt) = Utc.timestamp_opt(ts_i64, 0).single() else {
-        return "TBD".to_string();
-    };
-    if event.is_all_day() {
-        return dt.format("%b %-d").to_string();
-    }
-    dt.format("%b %-d at %-I:%M %p UTC").to_string()
-}
-/// Format event time (short version for compact cards)
-fn format_event_time_short(event: &UnifiedEvent) -> String {
-    const MAX_TIMESTAMP: u64 = 253_402_300_799;
-    let ts = event.start_timestamp().min(MAX_TIMESTAMP);
-    if ts == 0 {
-        return "TBD".to_string();
-    }
     let now_secs = crate::platform::timestamp::now_secs();
+    if event.is_all_day() {
+        return format_unified_time_local(event, use_24h);
+    }
     let diff = ts.abs_diff(now_secs);
-    if diff < 7 * 86400 {
+    if diff < 2 * 86400 {
         format_relative_time(Timestamp::from(ts))
     } else {
-        #[cfg(feature = "web")]
-        {
-            let date = js_sys::Date::new(&(ts as f64 * 1000.0).into());
-            let month = date.get_utc_month() as usize;
-            let day = date.get_utc_date();
-            let month_str = MONTH_NAMES.get(month).unwrap_or(&"");
-            format!("{} {}", month_str, day)
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            use chrono::{TimeZone, Utc};
-            const MAX_TIMESTAMP: i64 = 253_402_300_799;
-            let ts_i64 = i64::try_from(ts)
-                .unwrap_or(MAX_TIMESTAMP)
-                .min(MAX_TIMESTAMP);
-            let Some(dt) = Utc.timestamp_opt(ts_i64, 0).single() else {
-                return "TBD".to_string();
-            };
-            dt.format("%b %-d").to_string()
-        }
+        calendar_time::local_datetime_from_ts(ts)
+            .map(|dt| {
+                format!(
+                    "{} · {}",
+                    dt.format("%b %-d"),
+                    calendar_time::format_dt_time(&dt, use_24h)
+                )
+            })
+            .unwrap_or_else(|| "TBD".to_string())
     }
-}
-/// Get location info (location string, is_online flag)
-fn get_location_info(event: &UnifiedEvent) -> Option<(String, bool)> {
-    let locations = event.locations();
-    if locations.is_empty() {
-        return None;
-    }
-    let first_loc = &locations[0];
-    let is_online = is_online_location(first_loc);
-    let display_loc = if first_loc.chars().count() > 50 {
-        format!("{}...", first_loc.chars().take(47).collect::<String>())
-    } else {
-        first_loc.clone()
-    };
-    Some((display_loc, is_online))
-}
-/// Event status for display badges
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum EventStatus {
-    Live,
-    HappeningNow,
-    Upcoming,
-    Ended,
-    None,
-}
-/// Determine event status badge to display
-fn get_event_status(event: &UnifiedEvent) -> EventStatus {
-    if event.is_live() {
-        return EventStatus::Live;
-    }
-    let now_secs = crate::platform::timestamp::now_secs();
-    let start_ts = event.start_timestamp();
-    if start_ts == 0 {
-        return EventStatus::None;
-    }
-    if event.is_calendar_event() {
-        let end_ts = event.end_timestamp().unwrap_or_else(|| {
-            if event.is_all_day() {
-                next_all_day_timestamp(start_ts)
-            } else {
-                start_ts
-            }
-        });
-        if end_ts <= now_secs {
-            EventStatus::Ended
-        } else if start_ts > now_secs {
-            EventStatus::Upcoming
-        } else {
-            EventStatus::HappeningNow
-        }
-    } else {
-        EventStatus::None
-    }
-}
-
-fn next_all_day_timestamp(start_ts: u64) -> u64 {
-    const MAX_SAFE_TIMESTAMP: i64 = 253_402_300_799;
-    let ts_i64 = i64::try_from(start_ts)
-        .unwrap_or(MAX_SAFE_TIMESTAMP)
-        .min(MAX_SAFE_TIMESTAMP);
-    let Some(dt) = Utc.timestamp_opt(ts_i64, 0).single() else {
-        return start_ts.saturating_add(86_400);
-    };
-    dt.date_naive()
-        .succ_opt()
-        .and_then(|next_day| next_day.and_hms_opt(0, 0, 0))
-        .map(|next_midnight| next_midnight.and_utc().timestamp() as u64)
-        .unwrap_or_else(|| start_ts.saturating_add(86_400))
 }

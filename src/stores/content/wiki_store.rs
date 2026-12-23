@@ -1,36 +1,44 @@
-//! Wiki Store
-//! Handles NIP-54 Wiki Articles - Kind 30818
-//!
-//! Wiki articles feature:
-//! - AsciiDoc content with wikilinks
-//! - Normalized d-tag identifiers
-//! - Backlinks and forward links
-//! - Merge requests and redirects
+//! Wiki Store — NIP-54 (`kind 30818` articles, `kind 30819` redirects,
+//! `kind 818` merge requests, `kind 10101` preferred wiki authors,
+//! `kind 10102` wiki relays) + NKBIP-06 MIME tags + `#w` backlinks across
+//! `30818` and `30041`.
 #![allow(dead_code)]
+
+use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
+use crate::stores::relay;
+use crate::stores::social::wot_store;
+use crate::utils::nip54::{
+    extract_wikilinks, normalize_wiki_dtag, parse_merge_request, parse_wiki_article,
+    parse_wiki_redirect, rank_wiki_versions, wiki_articles_filter as build_wiki_filter,
+    wiki_backlinks_filter as build_backlinks_filter, wikilinks_to_tags, WikiArticle,
+    WikiMergeRequest, WikiRedirect, WikiVersionRank, KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE,
+    KIND_WIKI_REDIRECT,
+};
+use crate::utils::nkbip06::{
+    build_mime_filter_tag, extract_mime_from_event, NostrMimeType, CATEGORY_ARTICLE, USE_WIKI,
+};
+use crate::utils::parsing::asciidoc::{detect_content_format_for_event, ContentFormat};
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::time::Duration;
+
 type StdResult<T, E> = std::result::Result<T, E>;
-use crate::utils::nip54::{
-    extract_wikilinks, normalize_wiki_dtag, parse_merge_request, parse_wiki_article,
-    parse_wiki_redirect, wiki_articles_filter as build_wiki_filter,
-    wiki_backlinks_filter as build_backlinks_filter, wikilinks_to_tags, WikiArticle,
-    WikiMergeRequest, WikiRedirect, KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE, KIND_WIKI_REDIRECT,
-};
-use crate::utils::nkbip06::{
-    build_mime_filter_tag, extract_mime_from_event, generate_mime_tags, NostrMimeType,
-    CATEGORY_ARTICLE, USE_WIKI,
-};
-/// Cache sizes
-const WIKI_CACHE_SIZE: usize = 200;
-const BACKLINKS_CACHE_SIZE: usize = 100;
+
+/// NIP-51 Kind 10101: Good Wiki Authors (user's preferred wiki authors list).
+pub const KIND_WIKI_AUTHORS: u16 = 10101;
+/// NIP-51 Kind 10102: Good Wiki Relays (user's preferred wiki relays list).
+pub const KIND_WIKI_RELAYS: u16 = 10102;
+
+const WIKI_CACHE_SIZE: usize = 300;
+const BACKLINKS_CACHE_SIZE: usize = 150;
 const REDIRECTS_CACHE_SIZE: usize = 500;
 const MAX_REDIRECT_HOPS: usize = 5;
-/// Cached wiki page with metadata
+
+/// Cached wiki page with parsed NIP-54 + NKBIP-06 metadata and relay provenance.
 #[derive(Clone, Debug)]
 pub struct CachedWikiPage {
     pub event: NostrEvent,
@@ -41,13 +49,30 @@ pub struct CachedWikiPage {
     pub backward_links: Vec<String>,
     /// NKBIP-06 MIME type information
     pub mime_type: Option<NostrMimeType>,
+    /// Relay URLs where this event was observed (for provenance pills)
+    pub seen_on: Vec<String>,
 }
+
 impl PartialEq for CachedWikiPage {
     fn eq(&self, other: &Self) -> bool {
         self.a_tag == other.a_tag && self.event.created_at == other.event.created_at
     }
 }
-/// Wiki page metadata for list displays
+
+/// A backlink referencing a wiki topic from either a `kind 30818` wiki page
+/// or a `kind 30041` NKBIP-01 publication section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WikiBacklinkItem {
+    pub event: NostrEvent,
+    pub kind: u16,
+    pub title: String,
+    pub identifier: String,
+    pub summary: Option<String>,
+    pub author_pubkey: String,
+    pub naddr: String,
+}
+
+/// Wiki page metadata for sidebar/list displays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WikiMetadata {
     pub identifier: String,
@@ -57,82 +82,199 @@ pub struct WikiMetadata {
     pub created_at: u64,
     pub naddr: String,
 }
-/// Wiki engagement stats
-#[derive(Clone, Debug, Default)]
-pub struct WikiEngagement {
-    pub edits: usize,
-    pub backlinks: usize,
-    pub views: usize,
+
+/// A topic version ranked by NIP-54 trust/reaction/deference signals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RankedWikiVersion {
+    pub page: CachedWikiPage,
+    pub rank: WikiVersionRank,
+    pub positive_votes: usize,
+    pub negative_votes: usize,
+    pub deferred_to_pubkey: Option<String>,
 }
-/// Wiki page cache (keyed by a_tag: "30818:pubkey:identifier")
+
+/// Result returned when publishing a wiki page so callers can immediately
+/// navigate to the exact normalized slug without a cold-load race.
+#[derive(Clone, Debug)]
+pub struct PublishedWikiPage {
+    pub page: CachedWikiPage,
+    pub npub: String,
+    pub identifier: String,
+    pub naddr: String,
+}
+
+/// Parameters for publishing or updating a NIP-54 wiki page (`kind 30818`).
+#[derive(Clone, Debug, Default)]
+pub struct WikiPublishParams {
+    pub title: String,
+    pub content: String,
+    pub identifier: Option<String>,
+    pub summary: Option<String>,
+    pub topics: Vec<String>,
+    pub format: Option<ContentFormat>,
+    /// Optional fork reference `(a_tag, event_id, relay_hint)` for `fork` markers.
+    pub fork_source: Option<(String, String, Option<String>)>,
+    /// Optional deference target `(a_tag, event_id, relay_hint)` for `defer` markers.
+    pub defer_target: Option<(String, String, Option<String>)>,
+    /// Optional cross-cutting Nostr publish options (NIP-36/70/57).
+    pub publish_options: Option<nostr_client::publish_options::PublishOptions>,
+}
+
+/// Wiki page cache (keyed by a_tag: `"30818:<pubkey>:<identifier>"`).
 pub static WIKI_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedWikiPage>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(WIKI_CACHE_SIZE).unwrap())));
-/// Backlinks cache (keyed by identifier -> list of linking identifiers)
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(WIKI_CACHE_SIZE).unwrap()))
+    });
+
+/// Backlinks cache (keyed by normalized identifier -> list of linking identifiers).
 pub static BACKLINKS_CACHE: std::sync::LazyLock<
     std::sync::Mutex<LruCache<String, Vec<String>>>,
 > = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(BACKLINKS_CACHE_SIZE).unwrap()))
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(BACKLINKS_CACHE_SIZE).unwrap(),
+    ))
 });
-/// Redirects cache (source -> target identifier, bounded LRU)
+
+/// Redirects cache (normalized source -> normalized target identifier).
 pub static REDIRECTS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, String>>> =
     std::sync::LazyLock::new(|| {
-        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(REDIRECTS_CACHE_SIZE).unwrap()))
+        std::sync::Mutex::new(LruCache::new(
+            NonZeroUsize::new(REDIRECTS_CACHE_SIZE).unwrap(),
+        ))
     });
-/// Recent wiki pages for browse view
-pub static RECENT_WIKI_PAGES: GlobalSignal<Vec<WikiMetadata>> = GlobalSignal::new(Vec::new);
-/// Loading states
-pub static LOADING_WIKI: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_BACKLINKS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization flag
-pub static WIKI_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Get a wiki page from cache by identifier (scans all entries)
+
+/// Signed-in user's NIP-51 kind `10101` preferred wiki authors (hex pubkeys).
+pub static WIKI_PREFERRED_AUTHORS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
+
+/// Signed-in user's NIP-51 kind `10102` preferred wiki relays (wss:// URLs).
+pub static WIKI_USER_RELAYS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
+
+/// Reactive counter bumped when cached wiki pages change.
+pub static WIKI_CACHE_REVISION: GlobalSignal<u64> = GlobalSignal::new(|| 0);
+
 pub fn get_cached_wiki_page(identifier: &str) -> Option<CachedWikiPage> {
+    let norm = normalize_wiki_dtag(identifier);
     let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
-        .find(|(_, p)| p.article.identifier == identifier)
+        .filter(|(_, p)| p.article.identifier == identifier || p.article.identifier == norm)
+        .max_by_key(|(_, p)| p.event.created_at)
         .map(|(_, p)| p.clone())
 }
-/// Get a wiki page by a_tag (direct lookup)
+
 pub fn get_cached_wiki_page_by_a_tag(a_tag: &str) -> Option<CachedWikiPage> {
-    WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
+    WIKI_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(a_tag)
+        .cloned()
 }
-/// Get a wiki page by npub and identifier
+
 pub fn get_cached_wiki_page_by_npub(npub: &str, identifier: &str) -> Option<CachedWikiPage> {
-    let hex = PublicKey::from_bech32(npub).ok()?.to_hex();
-    let a_tag = format!("{}:{}:{}", KIND_WIKI_ARTICLE, hex, identifier);
-    get_cached_wiki_page_by_a_tag(&a_tag)
+    let hex = PublicKey::from_bech32(npub)
+        .or_else(|_| PublicKey::from_hex(npub))
+        .ok()?
+        .to_hex();
+    let exact = format!("{KIND_WIKI_ARTICLE}:{hex}:{identifier}");
+    if let Some(hit) = get_cached_wiki_page_by_a_tag(&exact) {
+        return Some(hit);
+    }
+    let norm = normalize_wiki_dtag(identifier);
+    if norm != identifier {
+        let alt = format!("{KIND_WIKI_ARTICLE}:{hex}:{norm}");
+        return get_cached_wiki_page_by_a_tag(&alt);
+    }
+    None
 }
-/// Get a wiki page by naddr (scans all entries)
+
 pub fn get_cached_wiki_page_by_naddr(naddr: &str) -> Option<CachedWikiPage> {
+    if let Ok(nip19) = Nip19Coordinate::from_bech32(naddr.trim()) {
+        let a_tag = format!(
+            "{}:{}:{}",
+            nip19.coordinate.kind.as_u16(),
+            nip19.coordinate.public_key.to_hex(),
+            nip19.coordinate.identifier
+        );
+        if let Some(hit) = get_cached_wiki_page_by_a_tag(&a_tag) {
+            return Some(hit);
+        }
+    }
     let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, p)| p.naddr == naddr)
         .map(|(_, p)| p.clone())
 }
-/// Get all cached wiki pages for a given identifier (multiple authors)
+
 pub fn get_cached_wiki_pages_by_identifier(identifier: &str) -> Vec<CachedWikiPage> {
+    let norm = normalize_wiki_dtag(identifier);
     let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
-        .filter(|(_, p)| p.article.identifier == identifier)
+        .filter(|(_, p)| p.article.identifier == identifier || p.article.identifier == norm)
         .map(|(_, p)| p.clone())
         .collect()
 }
-/// Cache a wiki page (keyed by a_tag)
-pub fn cache_wiki_page(page: CachedWikiPage) {
+
+/// Insert a wiki page into `WIKI_CACHE` and `event_cache::ADDRESSABLES`, never
+/// overwriting a newer `created_at` with an older revision.
+pub fn cache_wiki_page(mut page: CachedWikiPage) {
+    crate::stores::event_cache::ingest_event(&page.event);
     let a_tag = page.a_tag.clone();
-    WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(a_tag, page);
-}
-/// Cache multiple wiki pages
-pub fn cache_wiki_pages(pages: &[CachedWikiPage]) {
     let mut cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.peek(&a_tag) {
+        if existing.event.created_at > page.event.created_at {
+            return;
+        }
+        // Merge seen_on relay provenance and preserve known backlinks.
+        for r in &existing.seen_on {
+            if !page.seen_on.contains(r) {
+                page.seen_on.push(r.clone());
+            }
+        }
+        if page.backward_links.is_empty() && !existing.backward_links.is_empty() {
+            page.backward_links = existing.backward_links.clone();
+        }
+    }
+    cache.put(a_tag, page);
+    drop(cache);
+    let next = WIKI_CACHE_REVISION.peek().wrapping_add(1);
+    *WIKI_CACHE_REVISION.write() = next;
+}
+
+pub fn cache_wiki_pages(pages: &[CachedWikiPage]) {
+    if pages.is_empty() {
+        return;
+    }
+    let mut cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
     for page in pages {
-        cache.put(page.a_tag.clone(), page.clone());
+        crate::stores::event_cache::ingest_event(&page.event);
+        let a_tag = page.a_tag.clone();
+        let mut to_store = page.clone();
+        if let Some(existing) = cache.peek(&a_tag) {
+            if existing.event.created_at > to_store.event.created_at {
+                continue;
+            }
+            for r in &existing.seen_on {
+                if !to_store.seen_on.contains(r) {
+                    to_store.seen_on.push(r.clone());
+                }
+            }
+            if to_store.backward_links.is_empty() && !existing.backward_links.is_empty() {
+                to_store.backward_links = existing.backward_links.clone();
+            }
+        }
+        cache.put(a_tag, to_store);
+        changed = true;
+    }
+    drop(cache);
+    if changed {
+        let next = WIKI_CACHE_REVISION.peek().wrapping_add(1);
+        *WIKI_CACHE_REVISION.write() = next;
     }
 }
-/// Get backlinks for an identifier
+
 pub fn get_cached_backlinks(identifier: &str) -> Vec<String> {
     let normalized = normalize_wiki_dtag(identifier);
     BACKLINKS_CACHE
@@ -142,7 +284,7 @@ pub fn get_cached_backlinks(identifier: &str) -> Vec<String> {
         .cloned()
         .unwrap_or_default()
 }
-/// Cache backlinks for an identifier
+
 pub fn cache_backlinks(identifier: &str, backlinks: Vec<String>) {
     let normalized = normalize_wiki_dtag(identifier);
     BACKLINKS_CACHE
@@ -150,7 +292,7 @@ pub fn cache_backlinks(identifier: &str, backlinks: Vec<String>) {
         .unwrap_or_else(|e| e.into_inner())
         .put(normalized, backlinks);
 }
-/// Get redirect target for an identifier
+
 pub fn get_redirect_target(identifier: &str) -> Option<String> {
     let normalized = normalize_wiki_dtag(identifier);
     REDIRECTS_CACHE
@@ -159,11 +301,11 @@ pub fn get_redirect_target(identifier: &str) -> Option<String> {
         .peek(&normalized)
         .cloned()
 }
-/// Cache a redirect (ignoring self-redirects)
+
 pub fn cache_redirect(source: &str, target: &str) {
     let source_normalized = normalize_wiki_dtag(source);
     let target_normalized = normalize_wiki_dtag(target);
-    if source_normalized == target_normalized {
+    if source_normalized == target_normalized || target_normalized.is_empty() {
         return;
     }
     REDIRECTS_CACHE
@@ -172,7 +314,6 @@ pub fn cache_redirect(source: &str, target: &str) {
         .put(source_normalized, target_normalized);
 }
 
-/// Follow cached redirects iteratively with cycle detection and a [`MAX_REDIRECT_HOPS`] cap.
 fn resolve_redirect_chain(identifier: &str) -> String {
     let mut current = identifier.to_string();
     let mut visited = HashSet::new();
@@ -194,12 +335,13 @@ fn resolve_redirect_chain(identifier: &str) -> String {
     }
     current
 }
-/// Get all cached wiki pages
+
 pub fn get_all_cached_wiki_pages() -> Vec<CachedWikiPage> {
     let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.iter().map(|(_, p)| p.clone()).collect()
 }
-/// Clear all caches
+
+/// Clear all wiki caches and user wiki preference signals on logout/account switch.
 pub fn clear_cache() {
     WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     BACKLINKS_CACHE
@@ -210,10 +352,60 @@ pub fn clear_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    *RECENT_WIKI_PAGES.write() = Vec::new();
-    *WIKI_STORE_INITIALIZED.write() = false;
+    *WIKI_PREFERRED_AUTHORS.write() = Vec::new();
+    *WIKI_USER_RELAYS.write() = Vec::new();
+    *WIKI_CACHE_REVISION.write() = 0;
 }
-/// Parse an event into a CachedWikiPage
+
+/// Extract Djot `[Target][]` / `[display][Target]` wikilink targets alongside AsciiDoc `[[...]]`.
+pub fn extract_all_wikilink_targets(content: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // 1. AsciiDoc `[[target]]` / `[[target|display]]`
+    for wl in extract_wikilinks(content) {
+        let norm = normalize_wiki_dtag(&wl.target);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            targets.push(norm);
+        }
+    }
+
+    // 2. Djot `[term][]` / `[display][target]` reference links (excluding `[[...]]` macros)
+    for link in extract_djot_wikilink_targets(content) {
+        let norm = normalize_wiki_dtag(&link);
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            targets.push(norm);
+        }
+    }
+
+    targets
+}
+
+fn extract_djot_wikilink_targets(content: &str) -> Vec<String> {
+    use nostrblue_protocol::parsing::djot::{render_djot_document, DjotRenderOptions};
+    // Fast check: only run jotdown if brackets exist.
+    if !content.contains('[') {
+        return Vec::new();
+    }
+    let rendered = render_djot_document(content, &DjotRenderOptions::default());
+    let mut out = Vec::new();
+    let marker = "href=\"/wiki/";
+    let mut rest = rendered.html.as_str();
+    while let Some(idx) = rest.find(marker) {
+        rest = &rest[idx + marker.len()..];
+        if let Some(end) = rest.find(['"', '?', '#']) {
+            let slug = &rest[..end];
+            if !slug.is_empty() {
+                out.push(slug.to_string());
+            }
+            rest = &rest[end..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 pub fn parse_wiki_page_event(event: &NostrEvent) -> Option<CachedWikiPage> {
     let article = parse_wiki_article(event).ok()?;
     let naddr = Coordinate::new(Kind::Custom(KIND_WIKI_ARTICLE), event.pubkey)
@@ -226,10 +418,19 @@ pub fn parse_wiki_page_event(event: &NostrEvent) -> Option<CachedWikiPage> {
         event.pubkey.to_hex(),
         article.identifier,
     );
-    let forward_links: Vec<String> = extract_wikilinks(&event.content)
-        .iter()
-        .map(|link| normalize_wiki_dtag(&link.target))
-        .collect();
+    let mut forward_links: Vec<String> = Vec::new();
+    let mut seen_links: HashSet<String> = HashSet::new();
+    for t in &article.wikilink_targets {
+        let norm = normalize_wiki_dtag(t);
+        if !norm.is_empty() && seen_links.insert(norm.clone()) {
+            forward_links.push(norm);
+        }
+    }
+    for t in extract_all_wikilink_targets(&event.content) {
+        if seen_links.insert(t.clone()) {
+            forward_links.push(t);
+        }
+    }
     let mime_type = extract_mime_from_event(event);
     Some(CachedWikiPage {
         event: event.clone(),
@@ -239,9 +440,42 @@ pub fn parse_wiki_page_event(event: &NostrEvent) -> Option<CachedWikiPage> {
         forward_links,
         backward_links: vec![],
         mime_type,
+        seen_on: Vec::new(),
     })
 }
-/// Extract WikiMetadata from CachedWikiPage
+
+/// Deduplicate raw kind `30818` events by `(pubkey, d-tag)` keeping newest `created_at`.
+pub fn dedup_wiki_events(events: Vec<NostrEvent>) -> Vec<CachedWikiPage> {
+    let mut by_coord: HashMap<(PublicKey, String), CachedWikiPage> = HashMap::new();
+    for ev in events {
+        let Some(page) = parse_wiki_page_event(&ev) else {
+            continue;
+        };
+        let key = (page.event.pubkey, page.article.identifier.clone());
+        match by_coord.get(&key) {
+            Some(existing) if existing.event.created_at >= page.event.created_at => {}
+            _ => {
+                by_coord.insert(key, page);
+            }
+        }
+    }
+    let mut list: Vec<CachedWikiPage> = by_coord.into_values().collect();
+    list.sort_by_key(|p| std::cmp::Reverse(p.event.created_at));
+    list
+}
+
+/// Attach observed relay provenance (`seen_on` / coordinate hints) from `relay::hint_index`.
+pub async fn hydrate_seen_on(page: &mut CachedWikiPage) {
+    for r in relay::hint_index::hints_for_event(&page.event.id)
+        .into_iter()
+        .chain(relay::hint_index::hints_for_coordinate(&page.a_tag))
+    {
+        if !page.seen_on.contains(&r) {
+            page.seen_on.push(r);
+        }
+    }
+}
+
 pub fn extract_wiki_metadata(page: &CachedWikiPage) -> WikiMetadata {
     WikiMetadata {
         identifier: page.article.identifier.clone(),
@@ -252,11 +486,118 @@ pub fn extract_wiki_metadata(page: &CachedWikiPage) -> WikiMetadata {
         naddr: page.naddr.clone(),
     }
 }
-/// Build filter for wiki pages
+
+/// Query both local DB + connected READ relays AND user's `10102` + `WIKI_DISCOVERY`
+/// GOSSIP relays (`FetchProfile::Discovery` with `min_collect = 3s`) in parallel.
+async fn fetch_wiki_events_with_discovery(filter: Filter) -> StdResult<Vec<NostrEvent>, String> {
+    let db_and_read_fut =
+        nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(12));
+
+    let extra_relays: Vec<String> = WIKI_USER_RELAYS.peek().clone();
+    let wiki_discovery_fut = async move {
+        let Some(client) = nostr_client::get_client() else {
+            return Vec::new();
+        };
+        let urls = relay::specialty::ensure_wiki_relays_connected(
+            &client,
+            &extra_relays,
+            Duration::from_secs(4),
+        )
+        .await;
+        if urls.is_empty() {
+            return Vec::new();
+        }
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
+            .into_iter()
+            .map(|url| (url, vec![filter.clone()]))
+            .collect();
+        nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
+            .await
+            .unwrap_or_default()
+    };
+
+    let (read_res, discovery_events) = futures::future::join(db_and_read_fut, wiki_discovery_fut).await;
+    let mut combined = match read_res {
+        Ok(ev) => ev,
+        Err(e) if discovery_events.is_empty() => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    combined.extend(discovery_events);
+    Ok(combined)
+}
+
+/// Load a pubkey's NIP-51 kind `10101` preferred wiki authors (`p` tags).
+pub async fn fetch_preferred_wiki_authors(pubkey_hex: &str) -> Vec<String> {
+    let Ok(pk) = PublicKey::from_hex(pubkey_hex) else {
+        return Vec::new();
+    };
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_WIKI_AUTHORS))
+        .author(pk)
+        .limit(1);
+    let Ok(events) = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await else {
+        return Vec::new();
+    };
+    let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) else {
+        return Vec::new();
+    };
+    let mut authors = Vec::new();
+    for tag in latest.tags.iter() {
+        if tag.kind() == "p"
+            && let Some(val) = tag.content()
+            && !val.trim().is_empty()
+        {
+            authors.push(val.to_ascii_lowercase());
+        }
+    }
+    authors
+}
+
+/// Load a pubkey's NIP-51 kind `10102` preferred wiki relays (`relay` tags).
+pub async fn fetch_user_wiki_relays(pubkey_hex: &str) -> Vec<String> {
+    let Ok(pk) = PublicKey::from_hex(pubkey_hex) else {
+        return Vec::new();
+    };
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_WIKI_RELAYS))
+        .author(pk)
+        .limit(1);
+    let Ok(events) = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await else {
+        return Vec::new();
+    };
+    let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for tag in latest.tags.iter() {
+        if (tag.kind() == "relay" || tag.kind() == "r")
+            && let Some(val) = tag.content()
+            && (val.starts_with("wss://") || val.starts_with("ws://"))
+        {
+            urls.push(val.to_string());
+        }
+    }
+    urls
+}
+
+/// Load the signed-in user's NIP-51 kind `10101` & `10102` wiki preferences.
+pub async fn load_current_user_wiki_prefs() {
+    let Some(pk) = crate::stores::auth_store::get_pubkey() else {
+        return;
+    };
+    let (authors, relays) = futures::future::join(
+        fetch_preferred_wiki_authors(&pk),
+        fetch_user_wiki_relays(&pk),
+    )
+    .await;
+    *WIKI_PREFERRED_AUTHORS.write() = authors;
+    *WIKI_USER_RELAYS.write() = relays;
+}
+
 pub fn wiki_pages_filter(limit: usize) -> Filter {
     build_wiki_filter(limit)
 }
-/// Build filter for wiki pages with pagination
+
 pub fn wiki_pages_filter_paginated(limit: usize, until: Option<u64>) -> Filter {
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
@@ -266,64 +607,58 @@ pub fn wiki_pages_filter_paginated(limit: usize, until: Option<u64>) -> Filter {
     }
     filter
 }
-/// Build filter for wiki pages by author
+
 pub fn wiki_pages_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
         .author(pubkey)
         .limit(limit)
 }
-/// Build filter for a specific wiki page
-/// Note: We don't normalize here because the identifier should already be
-/// the actual d-tag from the event. Normalizing would break lookups for
-/// identifiers containing numbers (e.g., "nkbip-01" would become "nkbip").
+
 pub fn wiki_page_by_identifier_filter(identifier: &str) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
         .identifier(identifier)
 }
-/// Build filter for wiki page by author and identifier
+
 pub fn wiki_page_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
         .author(pubkey)
         .identifier(identifier)
 }
-/// Build filter for backlinks (pages linking to target)
+
 pub fn wiki_backlinks_filter(identifier: &str, limit: usize) -> Filter {
     build_backlinks_filter(identifier, limit)
 }
-/// Build filter for wiki redirects
+
 pub fn wiki_redirects_filter(limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_WIKI_REDIRECT))
         .limit(limit)
 }
-/// Build filter for a specific redirect
+
 pub fn wiki_redirect_filter(identifier: &str) -> Filter {
     let normalized = normalize_wiki_dtag(identifier);
     Filter::new()
         .kind(Kind::Custom(KIND_WIKI_REDIRECT))
         .identifier(&normalized)
 }
-/// Build filter for merge requests for a wiki page
+
 pub fn wiki_merge_requests_filter(a_tag: &str, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_MERGE_REQUEST))
         .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
         .limit(limit)
 }
-/// Build filter for wiki page reactions
+
 pub fn wiki_reactions_filter(a_tag: &str, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Reaction)
         .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
         .limit(limit)
 }
-/// Build filter for wiki pages by MIME type (NKBIP-06)
-///
-/// Filters wiki articles by their M tag (Nostr MIME type).
-/// Wiki articles have MIME type "article/wiki/replaceable"
+
 pub fn wiki_pages_by_mime_filter(limit: usize) -> Filter {
     let m_tag_value = build_mime_filter_tag(CATEGORY_ARTICLE, USE_WIKI, true);
     Filter::new()
@@ -331,372 +666,820 @@ pub fn wiki_pages_by_mime_filter(limit: usize) -> Filter {
         .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
         .limit(limit)
 }
-/// Build filter for wiki pages by custom MIME category
-pub fn wiki_pages_by_mime_category_filter(category: &str, use_case: &str, limit: usize) -> Filter {
-    let m_tag_value = build_mime_filter_tag(category, use_case, true);
-    Filter::new()
-        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
-        .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
-        .limit(limit)
-}
-/// Fetch wiki pages with pagination
+
+/// Fetch global wiki pages with pagination + addressable dedup.
 pub async fn fetch_wiki_pages(
     limit: usize,
     until: Option<u64>,
 ) -> StdResult<Vec<CachedWikiPage>, String> {
-    *LOADING_WIKI.write() = true;
     let filter = wiki_pages_filter_paginated(limit, until);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    *LOADING_WIKI.write() = false;
-    match result {
-        Ok(events) => {
-            let pages: Vec<CachedWikiPage> =
-                events.iter().filter_map(parse_wiki_page_event).collect();
-            cache_wiki_pages(&pages);
-            let metadata: Vec<WikiMetadata> = pages.iter().map(extract_wiki_metadata).collect();
-            *RECENT_WIKI_PAGES.write() = metadata;
-            *WIKI_STORE_INITIALIZED.write() = true;
-            log::info!("Fetched {} wiki pages", pages.len());
-            Ok(pages)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch wiki pages: {}", e);
-            Err(e)
-        }
-    }
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let pages = dedup_wiki_events(events);
+    cache_wiki_pages(&pages);
+    Ok(pages)
 }
-/// Fetch a wiki page by identifier (returns most recent across all authors)
+
+/// Fetch wiki pages authored by a list of pubkeys (Following / My Pages lenses).
+pub async fn fetch_wiki_pages_by_authors(
+    authors: Vec<PublicKey>,
+    limit: usize,
+    until: Option<u64>,
+) -> StdResult<Vec<CachedWikiPage>, String> {
+    if authors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
+        .authors(authors)
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let pages = dedup_wiki_events(events);
+    cache_wiki_pages(&pages);
+    Ok(pages)
+}
+
+/// Fetch wiki pages carrying a specific `#t` hashtag topic.
+pub async fn fetch_wiki_pages_by_hashtag(
+    topic: &str,
+    limit: usize,
+    until: Option<u64>,
+) -> StdResult<Vec<CachedWikiPage>, String> {
+    let tag = topic.trim().to_ascii_lowercase();
+    if tag.is_empty() {
+        return fetch_wiki_pages(limit, until).await;
+    }
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
+        .hashtag(tag)
+        .limit(limit);
+    if let Some(ts) = until {
+        filter = filter.until(Timestamp::from(ts));
+    }
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let pages = dedup_wiki_events(events);
+    cache_wiki_pages(&pages);
+    Ok(pages)
+}
+
+/// Fetch a wiki page by identifier (most recent across all authors).
 pub fn fetch_wiki_page_by_identifier(
     identifier: &str,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = StdResult<Option<CachedWikiPage>, String>> + '_>,
 > {
     Box::pin(async move {
-        let mut current = identifier.to_string();
-        let mut visited = HashSet::new();
-        visited.insert(normalize_wiki_dtag(&current));
-        for _ in 0..MAX_REDIRECT_HOPS {
-            let cached = get_cached_wiki_pages_by_identifier(&current);
-            if let Some(page) = cached.iter().max_by_key(|p| p.event.created_at) {
-                return Ok(Some(page.clone()));
-            }
-            if let Some(target) = get_redirect_target(&current) {
-                let normalized_target = normalize_wiki_dtag(&target);
-                if visited.insert(normalized_target) {
-                    current = target;
-                    continue;
-                }
-                log::warn!(
-                    "Wiki redirect cycle detected while resolving '{}' (revisited '{}')",
-                    identifier,
-                    target
-                );
-            }
-            break;
-        }
-        let cached = get_cached_wiki_pages_by_identifier(&current);
-        if let Some(page) = cached.iter().max_by_key(|p| p.event.created_at) {
-            return Ok(Some(page.clone()));
-        }
-        let filter = wiki_page_by_identifier_filter(&current);
-        let result =
-            crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-                .await;
-        match result {
-            Ok(events) => {
-                if let Some(event) = events.iter().max_by_key(|e| e.created_at)
-                    && let Some(page) = parse_wiki_page_event(event) {
-                        cache_wiki_page(page.clone());
-                        return Ok(Some(page));
-                    }
-                Ok(None)
-            }
-            Err(e) => {
-                log::error!("Failed to fetch wiki page: {}", e);
-                Err(e)
-            }
-        }
+        let current = resolve_redirect_chain(identifier);
+        let pages = fetch_wiki_pages_by_topic(&current).await?;
+        Ok(pages.into_iter().next())
     })
 }
-/// Fetch a wiki page by npub and identifier
-pub async fn fetch_wiki_page(npub: &str, identifier: &str) -> StdResult<Option<CachedWikiPage>, String> {
+
+/// Fetch a specific author's wiki page by `npub` (or hex) and identifier.
+pub async fn fetch_wiki_page(
+    npub: &str,
+    identifier: &str,
+) -> StdResult<Option<CachedWikiPage>, String> {
     let pubkey = PublicKey::from_bech32(npub)
-        .map_err(|e| format!("Invalid npub: {}", e))?;
-    let mut current = identifier.to_string();
-    let mut visited = HashSet::new();
-    visited.insert(normalize_wiki_dtag(&current));
-    for _ in 0..MAX_REDIRECT_HOPS {
-        if let Some(page) = get_cached_wiki_page_by_npub(npub, &current) {
-            return Ok(Some(page));
-        }
-        if let Some(target) = get_redirect_target(&current) {
-            let normalized_target = normalize_wiki_dtag(&target);
-            if visited.insert(normalized_target) {
-                current = target;
-                continue;
-            }
-            log::warn!(
-                "Wiki redirect cycle detected while resolving '{}' for {} (revisited '{}')",
-                identifier,
-                npub,
-                target
-            );
-        }
-        break;
+        .or_else(|_| PublicKey::from_hex(npub))
+        .map_err(|e| format!("Invalid author pubkey: {e}"))?;
+    let current = resolve_redirect_chain(identifier);
+    let norm = normalize_wiki_dtag(&current);
+
+    let mut identifiers = vec![current.clone()];
+    if !norm.is_empty() && norm != current {
+        identifiers.push(norm);
     }
-    if let Some(page) = get_cached_wiki_page_by_npub(npub, &current) {
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
+        .author(pubkey)
+        .identifiers(identifiers);
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    if let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
+        && let Some(mut page) = parse_wiki_page_event(&event)
+    {
+        hydrate_seen_on(&mut page).await;
+        cache_wiki_page(page.clone());
         return Ok(Some(page));
     }
-    let filter = wiki_page_by_coord_filter(pubkey, &current);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            if let Some(event) = events.iter().max_by_key(|e| e.created_at)
-                && let Some(page) = parse_wiki_page_event(event) {
-                    cache_wiki_page(page.clone());
-                    return Ok(Some(page));
-                }
-            Ok(None)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch wiki page: {}", e);
-            Err(e)
-        }
-    }
+    Ok(get_cached_wiki_page_by_npub(npub, &current))
 }
-/// Fetch all wiki pages for a given topic identifier (all authors)
+
+/// Fetch all wiki pages for a given topic identifier (deduplicated per author,
+/// querying both raw identifier and normalized `d`-tag across connected + wiki relays).
 pub async fn fetch_wiki_pages_by_topic(
     identifier: &str,
 ) -> StdResult<Vec<CachedWikiPage>, String> {
-    let filter = wiki_page_by_identifier_filter(identifier);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            let pages: Vec<CachedWikiPage> =
-                events.iter().filter_map(parse_wiki_page_event).collect();
-            cache_wiki_pages(&pages);
-            log::info!("Fetched {} wiki pages for topic '{}'", pages.len(), identifier);
-            Ok(pages)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch wiki pages for topic: {}", e);
-            Err(e)
+    let norm = normalize_wiki_dtag(identifier);
+    let mut ids = vec![identifier.to_string()];
+    if !norm.is_empty() && norm != identifier {
+        ids.push(norm);
+    }
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
+        .identifiers(ids)
+        .limit(100);
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let pages = dedup_wiki_events(events);
+    cache_wiki_pages(&pages);
+    Ok(pages)
+}
+
+/// Rank all author versions of a topic using NIP-54 signals:
+/// - Explicit `?prefer=<npub>` (if provided)
+/// - Signed-in user (`is_self`)
+/// - NIP-51 kind `10101` preferred wiki authors
+/// - Active Web of Trust (`wot_store`, strictly silent when `Inactive`)
+/// - Incoming deferrals (`defer` markers from other versions)
+/// - Net NIP-25 `+`/`-` reaction votes
+/// - Newest `created_at` tie-breaker
+pub async fn rank_wiki_topic_versions(
+    pages: Vec<CachedWikiPage>,
+    prefer_npub_or_hex: Option<&str>,
+) -> Vec<RankedWikiVersion> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+
+    let prefer_hex = prefer_npub_or_hex.and_then(|raw| {
+        PublicKey::from_bech32(raw)
+            .or_else(|_| PublicKey::from_hex(raw))
+            .ok()
+            .map(|pk| pk.to_hex())
+    });
+    let my_pubkey = crate::stores::auth_store::get_pubkey();
+    let wot_active = wot_store::is_wot_active();
+
+    let mut good_authors: HashSet<String> = WIKI_PREFERRED_AUTHORS
+        .peek()
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if let Some(ref pref_pk) = prefer_hex {
+        for a in fetch_preferred_wiki_authors(pref_pk).await {
+            good_authors.insert(a);
         }
     }
+
+    // Batch-fetch NIP-25 reactions across all candidate version event IDs.
+    let ids: Vec<EventId> = pages.iter().map(|p| p.event.id).collect();
+    let reaction_filter = Filter::new()
+        .kind(Kind::Reaction)
+        .events(ids)
+        .limit(1000);
+    let reactions = nostr_client::fetch_events_db_merge(reaction_filter, Duration::from_secs(6))
+        .await
+        .unwrap_or_default();
+
+    // Deduplicate reactions per (target_event_id, reactor_pubkey), keeping newest.
+    let mut latest_react: HashMap<(EventId, PublicKey), &NostrEvent> = HashMap::new();
+    for r in &reactions {
+        let Some(target_id) = r
+            .tags
+            .iter()
+            .rev()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content())
+            .and_then(|hex| EventId::from_hex(hex).ok())
+        else {
+            continue;
+        };
+        let key = (target_id, r.pubkey);
+        match latest_react.get(&key) {
+            Some(prev) if prev.created_at >= r.created_at => {}
+            _ => {
+                latest_react.insert(key, r);
+            }
+        }
+    }
+
+    let mut votes: HashMap<EventId, (usize, usize)> = HashMap::new();
+    for ((target_id, _), r) in latest_react {
+        let c = r.content.trim();
+        let entry = votes.entry(target_id).or_insert((0, 0));
+        if c == "-" || c == "👎" {
+            entry.1 += 1;
+        } else if c == "+" || c.is_empty() || c == "👍" || c == "❤️" || c == "🧡" {
+            entry.0 += 1;
+        }
+    }
+
+    // Count incoming deferrals pointing to each candidate coordinate.
+    let mut deferrals_in: HashMap<String, u32> = HashMap::new();
+    for p in &pages {
+        if let Some(ref defer_coord) = p.article.defer_to {
+            *deferrals_in.entry(defer_coord.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut by_coord: HashMap<String, (CachedWikiPage, usize, usize, Option<String>)> =
+        HashMap::new();
+    let mut ranks: Vec<WikiVersionRank> = Vec::with_capacity(pages.len());
+
+    for page in pages {
+        let pk_hex = page.event.pubkey.to_hex();
+        let (pos, neg) = votes.get(&page.event.id).copied().unwrap_or((0, 0));
+        let score = (pos as i64) - (neg as i64);
+        let deferred_to_pubkey = page.article.defer_to.as_deref().and_then(|coord| {
+            coord.split(':').nth(1).map(str::to_string)
+        });
+        let rank = WikiVersionRank {
+            coordinate: page.a_tag.clone(),
+            pubkey: pk_hex.clone(),
+            created_at: page.event.created_at.as_secs(),
+            is_preferred: prefer_hex
+                .as_deref()
+                .is_some_and(|pref| pref.eq_ignore_ascii_case(&pk_hex)),
+            is_self: my_pubkey
+                .as_deref()
+                .is_some_and(|me| me.eq_ignore_ascii_case(&pk_hex)),
+            is_good_wiki_author: good_authors.contains(&pk_hex.to_ascii_lowercase()),
+            in_wot: wot_active && wot_store::is_known_or_trusted(&pk_hex),
+            reaction_score: score,
+            deferrals_in: deferrals_in.get(&page.a_tag).copied().unwrap_or(0),
+            has_deferred_out: page.article.defer_to.is_some(),
+        };
+        by_coord.insert(page.a_tag.clone(), (page, pos, neg, deferred_to_pubkey));
+        ranks.push(rank);
+    }
+
+    rank_wiki_versions(&mut ranks);
+
+    ranks
+        .into_iter()
+        .filter_map(|rank| {
+            let (page, positive_votes, negative_votes, deferred_to_pubkey) =
+                by_coord.remove(&rank.coordinate)?;
+            Some(RankedWikiVersion {
+                page,
+                rank,
+                positive_votes,
+                negative_votes,
+                deferred_to_pubkey,
+            })
+        })
+        .collect()
 }
-/// Fetch a wiki page by naddr
+
+/// Fetch a wiki page by `naddr` (preserving all embedded relay hints via `fetch_event_by_id`).
 pub async fn fetch_wiki_page_by_naddr(naddr: &str) -> StdResult<Option<CachedWikiPage>, String> {
+    if let Ok(Some(located)) = nostr_client::fetch_event_by_id(naddr, FetchProfile::Std).await
+        && let Some(mut page) = parse_wiki_page_event(&located.event)
+    {
+        hydrate_seen_on(&mut page).await;
+        cache_wiki_page(page.clone());
+        return Ok(Some(page));
+    }
     if let Some(page) = get_cached_wiki_page_by_naddr(naddr) {
         return Ok(Some(page));
     }
-    let coord = Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
-    let identifier = coord.identifier;
+    let nip19 = Nip19Coordinate::from_bech32(naddr.trim())
+        .map_err(|e| format!("Invalid naddr: {e}"))?;
+    let identifier = nip19.coordinate.identifier;
     if identifier.is_empty() {
         return Err("No identifier in naddr".to_string());
     }
-    let filter = wiki_page_by_coord_filter(coord.public_key, &identifier);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            if let Some(event) = events.first()
-                && let Some(page) = parse_wiki_page_event(event) {
-                    cache_wiki_page(page.clone());
-                    return Ok(Some(page));
-                }
-            Ok(None)
-        }
-        Err(e) => Err(e),
+    let filter = wiki_page_by_coord_filter(nip19.coordinate.public_key, &identifier);
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    if let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
+        && let Some(mut page) = parse_wiki_page_event(&event)
+    {
+        hydrate_seen_on(&mut page).await;
+        cache_wiki_page(page.clone());
+        return Ok(Some(page));
     }
+    Ok(None)
 }
-/// Fetch backlinks for a wiki page
+
+/// Fetch `#w` backlinks across **both** `kind 30818` wiki pages and `kind 30041`
+/// publication sections.
+pub async fn fetch_wiki_backlink_items(
+    identifier: &str,
+    limit: usize,
+) -> StdResult<Vec<WikiBacklinkItem>, String> {
+    let filter = wiki_backlinks_filter(identifier, limit);
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let mut by_coord: HashMap<(u16, PublicKey, String), WikiBacklinkItem> = HashMap::new();
+    let mut wiki_pages_to_cache: Vec<CachedWikiPage> = Vec::new();
+
+    for ev in events {
+        let kind_u16 = ev.kind.as_u16();
+        let d_tag = ev.tags.identifier().unwrap_or_default().to_string();
+        if d_tag.is_empty() {
+            continue;
+        }
+        let key = (kind_u16, ev.pubkey, d_tag.clone());
+        if by_coord
+            .get(&key)
+            .is_some_and(|existing| existing.event.created_at >= ev.created_at)
+        {
+            continue;
+        }
+        let title = ev
+            .tags
+            .iter()
+            .find(|t| t.kind() == "title")
+            .and_then(|t| t.content())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| d_tag.replace('-', " "));
+        let summary = ev
+            .tags
+            .iter()
+            .find(|t| t.kind() == "summary")
+            .and_then(|t| t.content())
+            .map(str::to_string);
+        let naddr = Coordinate::new(ev.kind, ev.pubkey)
+            .identifier(&d_tag)
+            .to_bech32()
+            .unwrap_or_default();
+        if kind_u16 == KIND_WIKI_ARTICLE
+            && let Some(p) = parse_wiki_page_event(&ev)
+        {
+            wiki_pages_to_cache.push(p);
+        }
+        by_coord.insert(
+            key,
+            WikiBacklinkItem {
+                author_pubkey: ev.pubkey.to_hex(),
+                event: ev,
+                kind: kind_u16,
+                title,
+                identifier: d_tag,
+                summary,
+                naddr,
+            },
+        );
+    }
+
+    if !wiki_pages_to_cache.is_empty() {
+        cache_wiki_pages(&wiki_pages_to_cache);
+    }
+
+    let mut items: Vec<WikiBacklinkItem> = by_coord.into_values().collect();
+    items.sort_by_key(|i| std::cmp::Reverse(i.event.created_at));
+    let backlink_ids: Vec<String> = items.iter().map(|i| i.identifier.clone()).collect();
+    cache_backlinks(identifier, backlink_ids);
+    Ok(items)
+}
+
+/// Legacy helper returning only `kind 30818` backlinks.
 pub async fn fetch_wiki_backlinks(
     identifier: &str,
     limit: usize,
 ) -> StdResult<Vec<CachedWikiPage>, String> {
-    *LOADING_BACKLINKS.write() = true;
-    let filter = wiki_backlinks_filter(identifier, limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    *LOADING_BACKLINKS.write() = false;
-    match result {
-        Ok(events) => {
-            let pages: Vec<CachedWikiPage> =
-                events.iter().filter_map(parse_wiki_page_event).collect();
-            let backlink_ids: Vec<String> =
-                pages.iter().map(|p| p.article.identifier.clone()).collect();
-            cache_backlinks(identifier, backlink_ids);
-            cache_wiki_pages(&pages);
-            log::info!("Fetched {} backlinks for {}", pages.len(), identifier);
-            Ok(pages)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch backlinks: {}", e);
-            Err(e)
-        }
-    }
+    let items = fetch_wiki_backlink_items(identifier, limit).await?;
+    Ok(items
+        .into_iter()
+        .filter(|i| i.kind == KIND_WIKI_ARTICLE)
+        .filter_map(|i| parse_wiki_page_event(&i.event))
+        .collect())
 }
-/// Fetch wiki pages by author
+
+/// Fetch wiki pages by author (deduplicated per `d`-tag).
 pub async fn fetch_wiki_pages_by_author(
     pubkey_hex: &str,
     limit: usize,
 ) -> StdResult<Vec<CachedWikiPage>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let filter = wiki_pages_by_author_filter(pubkey, limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            let pages: Vec<CachedWikiPage> =
-                events.iter().filter_map(parse_wiki_page_event).collect();
-            cache_wiki_pages(&pages);
-            Ok(pages)
-        }
-        Err(e) => Err(e),
-    }
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let pages = dedup_wiki_events(events);
+    cache_wiki_pages(&pages);
+    Ok(pages)
 }
-/// Fetch redirects and cache them
+
+/// Fetch redirects (`kind 30819`) for a specific slug.
+pub async fn fetch_wiki_redirects_for_slug(slug: &str) -> StdResult<Vec<WikiRedirect>, String> {
+    let filter = wiki_redirect_filter(slug);
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let mut redirects: Vec<WikiRedirect> = events
+        .iter()
+        .filter_map(|e| parse_wiki_redirect(e).ok())
+        .collect();
+    redirects.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    for r in &redirects {
+        cache_redirect(&r.from, &r.to);
+    }
+    Ok(redirects)
+}
+
 pub async fn fetch_wiki_redirects(limit: usize) -> StdResult<Vec<WikiRedirect>, String> {
     let filter = wiki_redirects_filter(limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            let redirects: Vec<WikiRedirect> = events
-                .iter()
-                .filter_map(|e| parse_wiki_redirect(e).ok())
-                .collect();
-            for redirect in &redirects {
-                cache_redirect(&redirect.from, &redirect.to);
-            }
-            Ok(redirects)
-        }
-        Err(e) => Err(e),
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let redirects: Vec<WikiRedirect> = events
+        .iter()
+        .filter_map(|e| parse_wiki_redirect(e).ok())
+        .collect();
+    for redirect in &redirects {
+        cache_redirect(&redirect.from, &redirect.to);
     }
+    Ok(redirects)
 }
-/// Fetch merge requests for a wiki page
+
 pub async fn fetch_wiki_merge_requests(
     a_tag: &str,
     limit: usize,
 ) -> StdResult<Vec<WikiMergeRequest>, String> {
     let filter = wiki_merge_requests_filter(a_tag, limit);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await;
-    match result {
-        Ok(events) => {
-            let merge_requests: Vec<WikiMergeRequest> = events
-                .iter()
-                .filter_map(|e| parse_merge_request(e).ok())
-                .collect();
-            log::info!(
-                "Fetched {} merge requests for {}",
-                merge_requests.len(),
-                a_tag
-            );
-            Ok(merge_requests)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch merge requests: {}", e);
-            Err(e)
+    let events = fetch_wiki_events_with_discovery(filter).await?;
+    let mut merge_requests: Vec<WikiMergeRequest> = events
+        .iter()
+        .filter_map(|e| parse_merge_request(e).ok())
+        .collect();
+    merge_requests.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    Ok(merge_requests)
+}
+
+/// Fetch author's NIP-25 `+`/`-` reactions on kind `818` merge request events
+/// to determine which MRs were already accepted (`+`) or rejected (`-`).
+pub async fn fetch_mr_decisions_by_author(
+    author_pubkey_hex: &str,
+    mr_event_ids: &[String],
+) -> HashMap<String, char> {
+    let Ok(author_pk) = PublicKey::from_hex(author_pubkey_hex) else {
+        return HashMap::new();
+    };
+    let ids: Vec<EventId> = mr_event_ids
+        .iter()
+        .filter_map(|hex| EventId::from_hex(hex).ok())
+        .collect();
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let filter = Filter::new()
+        .kind(Kind::Reaction)
+        .author(author_pk)
+        .events(ids)
+        .limit(200);
+    let Ok(events) = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await else {
+        return HashMap::new();
+    };
+    let mut decisions: HashMap<String, (u64, char)> = HashMap::new();
+    for ev in events {
+        let Some(target_id) = ev
+            .tags
+            .iter()
+            .rev()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content())
+        else {
+            continue;
+        };
+        let c = ev.content.trim();
+        let mark = if c == "-" || c == "👎" {
+            '-'
+        } else if c == "+" || c.is_empty() || c == "👍" || c == "❤️" {
+            '+'
+        } else {
+            continue;
+        };
+        let ts = ev.created_at.as_secs();
+        match decisions.get(target_id) {
+            Some((prev_ts, _)) if *prev_ts >= ts => {}
+            _ => {
+                decisions.insert(target_id.to_string(), (ts, mark));
+            }
         }
     }
+    decisions.into_iter().map(|(k, (_, v))| (k, v)).collect()
 }
-/// Search wiki pages by title, content, or identifier
+
+/// Dual-path wiki search:
+/// 1. Exact `#d` lookup (`normalize_wiki_dtag(query)` — preserves digits & Unicode)
+/// 2. NIP-50 full-text search across search relays + `WIKI_DISCOVERY` relays + local cache scan
 pub async fn search_wiki_pages(
     query: &str,
     limit: usize,
 ) -> StdResult<Vec<CachedWikiPage>, String> {
-    let query_lower = query.to_lowercase();
-    let query_normalized = normalize_wiki_dtag(query);
-    let pages = fetch_wiki_pages(300, None).await?;
-    let matching: Vec<CachedWikiPage> = pages
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query_lower = trimmed.to_lowercase();
+    let query_normalized = normalize_wiki_dtag(trimmed);
+
+    // Path 1: exact #d topic lookup
+    let exact_fut = async {
+        if query_normalized.is_empty() {
+            Vec::new()
+        } else {
+            fetch_wiki_pages_by_topic(&query_normalized)
+                .await
+                .unwrap_or_default()
+        }
+    };
+
+    // Path 2: NIP-50 full-text search across search relays + connected relays
+    let nip50_fut = async {
+        let search_filter = Filter::new()
+            .kind(Kind::Custom(KIND_WIKI_ARTICLE))
+            .search(trimmed)
+            .limit(limit);
+        let mut combined = nostr_client::fetch_events_db_merge(
+            search_filter.clone(),
+            Duration::from_secs(8),
+        )
+        .await
+        .unwrap_or_default();
+
+        if let Some(client) = nostr_client::get_client() {
+            let search_urls =
+                crate::services::search::search_relays::get_connected_search_relays(&client).await;
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = search_urls
+                .into_iter()
+                .filter_map(|u| RelayUrl::parse(&u).ok())
+                .map(|url| (url, vec![search_filter.clone()]))
+                .collect();
+            if !targets.is_empty()
+                && let Ok(hits) =
+                    nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery)
+                        .await
+            {
+                combined.extend(hits);
+            }
+            // Also probe wiki discovery relays for NIP-50 (e.g. nostr.wine supports NIP-50!).
+            let wiki_urls = relay::specialty::ensure_wiki_relays_connected(
+                &client,
+                &[],
+                Duration::from_secs(4),
+            )
+            .await;
+            let wiki_targets: Vec<(RelayUrl, Vec<Filter>)> = wiki_urls
+                .into_iter()
+                .map(|url| (url, vec![search_filter.clone()]))
+                .collect();
+            if !wiki_targets.is_empty()
+                && let Ok(hits) =
+                    nostr_client::fetch(FetchTarget::Targeted(wiki_targets), FetchProfile::Discovery)
+                        .await
+            {
+                combined.extend(hits);
+            }
+        }
+        dedup_wiki_events(combined)
+    };
+
+    let (exact_hits, nip50_hits) = futures::future::join(exact_fut, nip50_fut).await;
+
+    // Merge local cache matches as an instant fallback.
+    let cached_hits: Vec<CachedWikiPage> = get_all_cached_wiki_pages()
         .into_iter()
         .filter(|p| {
-            if p.article.identifier.contains(&query_normalized) {
-                return true;
-            }
-            if p.article.title.to_lowercase().contains(&query_lower) {
-                return true;
-            }
-            if let Some(ref summary) = p.article.summary
-                && summary.to_lowercase().contains(&query_lower) {
-                    return true;
-                }
-            if p.event.content.to_lowercase().contains(&query_lower) {
-                return true;
-            }
-            false
+            (!query_normalized.is_empty() && p.article.identifier.contains(&query_normalized))
+                || p.article.title.to_lowercase().contains(&query_lower)
+                || p.article
+                    .summary
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&query_lower))
+                || p.event.content.to_lowercase().contains(&query_lower)
         })
-        .take(limit)
         .collect();
-    log::info!("Search '{}' found {} wiki pages", query, matching.len());
-    Ok(matching)
+
+    let mut by_coord: HashMap<(PublicKey, String), CachedWikiPage> = HashMap::new();
+    for page in exact_hits.into_iter().chain(nip50_hits).chain(cached_hits) {
+        let key = (page.event.pubkey, page.article.identifier.clone());
+        match by_coord.get(&key) {
+            Some(existing) if existing.event.created_at >= page.event.created_at => {}
+            _ => {
+                by_coord.insert(key, page);
+            }
+        }
+    }
+
+    let mut results: Vec<CachedWikiPage> = by_coord.into_values().collect();
+    cache_wiki_pages(&results);
+    // Prioritize exact slug matches, then title matches, then newest.
+    results.sort_by(|a, b| {
+        let a_exact = !query_normalized.is_empty() && a.article.identifier == query_normalized;
+        let b_exact = !query_normalized.is_empty() && b.article.identifier == query_normalized;
+        let a_title = a.article.title.to_lowercase().contains(&query_lower);
+        let b_title = b.article.title.to_lowercase().contains(&query_lower);
+        b_exact
+            .cmp(&a_exact)
+            .then_with(|| b_title.cmp(&a_title))
+            .then_with(|| b.event.created_at.cmp(&a.event.created_at))
+    });
+    results.truncate(limit);
+    Ok(results)
 }
-/// Publish a new wiki page
+
+/// Publish a NIP-54 wiki page (`kind 30818`) with full metadata:
+/// always preserves `title` capitalization, emits format-accurate `m` + NKBIP-06 `M` tags,
+/// `t` topic tags, `w` wikilink tags, optional `fork` / `defer` 4-element `a`+`e` tags,
+/// NIP-31 `alt`, and `PublishOptions`, warming `WIKI_CACHE` and `event_cache`.
+pub async fn publish_wiki_page_full(
+    params: WikiPublishParams,
+) -> StdResult<PublishedWikiPage, String> {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let title = params.title.trim();
+    if title.is_empty() {
+        return Err("Title is required".to_string());
+    }
+    let d_tag = params
+        .identifier
+        .as_deref()
+        .map(normalize_wiki_dtag)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_wiki_dtag(title));
+    if d_tag.is_empty() {
+        return Err("Identifier could not be derived from title".to_string());
+    }
+
+    let format = params.format.unwrap_or_else(|| {
+        detect_content_format_for_event(&params.content, Some(KIND_WIKI_ARTICLE), None, None)
+    });
+
+    let mut tags: Vec<Tag> = vec![
+        Tag::identifier(&d_tag),
+        // Always emit `title` tag so capitalization (e.g. "Bitcoin", "NIP-54") is never lost!
+        Tag::custom("title", vec![title.to_string()]),
+        Tag::custom("m", vec![format.mime_type().to_string()]),
+        Tag::custom(
+            "M",
+            vec![build_mime_filter_tag(CATEGORY_ARTICLE, USE_WIKI, true)],
+        ),
+        Tag::custom("alt", vec![format!("Wiki article: {title}")]),
+    ];
+
+    if let Some(ref s) = params.summary
+        && !s.trim().is_empty()
+    {
+        tags.push(Tag::custom("summary", vec![s.trim().to_string()]));
+    }
+
+    for topic in &params.topics {
+        let clean = topic.trim().trim_start_matches('#').to_lowercase();
+        if !clean.is_empty() {
+            tags.push(Tag::hashtag(clean));
+        }
+    }
+
+    // Emit `w` tags for both Djot and AsciiDoc wikilinks.
+    let mut emitted_w: HashSet<String> = HashSet::new();
+    for target in extract_all_wikilink_targets(&params.content) {
+        if emitted_w.insert(target.clone()) {
+            tags.push(Tag::custom("w", vec![target]));
+        }
+    }
+
+    // Optional NIP-54 fork tags (`a` + `e` with 4th-element `"fork"` marker).
+    if let Some((ref fork_a, ref fork_e, ref hint)) = params.fork_source {
+        let relay_hint = hint.clone().unwrap_or_default();
+        if !fork_a.is_empty() {
+            tags.push(Tag::custom(
+                "a",
+                vec![fork_a.clone(), relay_hint.clone(), "fork".to_string()],
+            ));
+        }
+        if !fork_e.is_empty() {
+            tags.push(Tag::custom(
+                "e",
+                vec![fork_e.clone(), relay_hint, "fork".to_string()],
+            ));
+        }
+    }
+
+    // Optional NIP-54 defer tags (`a` + `e` with 4th-element `"defer"` marker).
+    if let Some((ref defer_a, ref defer_e, ref hint)) = params.defer_target {
+        let relay_hint = hint.clone().unwrap_or_default();
+        if !defer_a.is_empty() {
+            tags.push(Tag::custom(
+                "a",
+                vec![defer_a.clone(), relay_hint.clone(), "defer".to_string()],
+            ));
+        }
+        if !defer_e.is_empty() {
+            tags.push(Tag::custom(
+                "e",
+                vec![defer_e.clone(), relay_hint, "defer".to_string()],
+            ));
+        }
+    }
+
+    if let Some(ref opts) = params.publish_options {
+        tags.extend(opts.to_nostr_tags());
+    }
+
+    let builder = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), &params.content).tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign: {e}"))?;
+    let signed = event.clone();
+    crate::stores::publish_queue::enqueue_and_await(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("wiki".to_string()),
+        None,
+        HashMap::new(),
+    )
+    .await?;
+
+    let page = parse_wiki_page_event(&signed)
+        .ok_or_else(|| "Published wiki event failed to parse".to_string())?;
+    cache_wiki_page(page.clone());
+
+    let npub = signed
+        .pubkey
+        .to_bech32()
+        .unwrap_or_else(|_| signed.pubkey.to_hex());
+    let write_relays: Vec<RelayUrl> = relay::nip65::get_write_relays()
+        .into_iter()
+        .take(3)
+        .filter_map(|r| RelayUrl::parse(&r).ok())
+        .collect();
+    let naddr = Nip19Coordinate::new(
+        Coordinate::new(Kind::Custom(KIND_WIKI_ARTICLE), signed.pubkey).identifier(&d_tag),
+        write_relays,
+    )
+    .to_bech32()
+    .unwrap_or_else(|_| page.naddr.clone());
+
+    Ok(PublishedWikiPage {
+        page,
+        npub,
+        identifier: d_tag,
+        naddr,
+    })
+}
+
+/// Legacy compatibility wrapper around [`publish_wiki_page_full`].
 pub async fn publish_wiki_page(
     title: &str,
     content: &str,
     identifier: Option<&str>,
     summary: Option<&str>,
 ) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let d_tag = identifier
-        .map(normalize_wiki_dtag)
-        .unwrap_or_else(|| normalize_wiki_dtag(title));
-    let mut tags: Vec<Tag> = vec![Tag::identifier(&d_tag)];
-    for mime_tag in generate_mime_tags(KIND_WIKI_ARTICLE) {
-        tags.push(mime_tag);
-    }
-    let title_from_dtag = d_tag.replace('-', " ");
-    if title.to_lowercase() != title_from_dtag {
-        tags.push(Tag::custom("title", vec![title]));
-    }
-    if let Some(s) = summary {
-        tags.push(Tag::custom("summary",
-            vec![s.to_string()],
-        ));
-    }
-    let wikilinks = extract_wikilinks(content);
-    tags.extend(wikilinks_to_tags(&wikilinks));
-    let builder = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("wiki".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await?;
-    Ok(event_id)
+    publish_wiki_page_full(WikiPublishParams {
+        title: title.to_string(),
+        content: content.to_string(),
+        identifier: identifier.map(str::to_string),
+        summary: summary.map(str::to_string),
+        ..Default::default()
+    })
+    .await
+    .map(|published| published.page.event.id.to_hex())
 }
-/// Publish a merge request for a wiki page
+
+/// Publish a NIP-54 deference (`defer`) pointing to another author's version of a topic.
+pub async fn publish_wiki_deferral(
+    target_page: &CachedWikiPage,
+    reason: Option<&str>,
+) -> StdResult<PublishedWikiPage, String> {
+    let relay_hint = target_page.seen_on.first().cloned();
+    let body = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Deferred to nostr:{}", target_page.naddr));
+    publish_wiki_page_full(WikiPublishParams {
+        title: target_page.article.title.clone(),
+        content: body,
+        identifier: Some(target_page.article.identifier.clone()),
+        summary: Some("Deferred to another author's version".to_string()),
+        defer_target: Some((
+            target_page.a_tag.clone(),
+            target_page.event.id.to_hex(),
+            relay_hint,
+        )),
+        ..Default::default()
+    })
+    .await
+}
+
+/// Publish a NIP-54 Merge Request (`kind 818`) with the required `"source"` marker on `e`.
 pub async fn publish_merge_request(
     target_a_tag: &str,
     target_pubkey_hex: &str,
     source_event_id: &str,
     reason: Option<&str>,
 ) -> StdResult<String, String> {
-    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
     let target_pubkey = PublicKey::from_hex(target_pubkey_hex)
-        .map_err(|e| format!("Invalid target pubkey: {}", e))?;
+        .map_err(|e| format!("Invalid target pubkey: {e}"))?;
     let source_id = EventId::from_hex(source_event_id)
-        .map_err(|e| format!("Invalid source event ID: {}", e))?;
+        .map_err(|e| format!("Invalid source event ID: {e}"))?;
+    let relay_hint = relay::nip65::get_write_relays()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+
     let tags: Vec<Tag> = vec![
-        Tag::custom("a", vec![target_a_tag.to_string()]),
-        Tag::event(source_id),
+        Tag::custom("a", vec![target_a_tag.to_string(), relay_hint.clone()]),
+        // NIP-54 requires the `"source"` marker on the `e` tag referencing the proposed fork.
+        Tag::custom(
+            "e",
+            vec![source_id.to_hex(), relay_hint, "source".to_string()],
+        ),
         Tag::public_key(target_pubkey),
+        Tag::custom("alt", vec!["Wiki merge request".to_string()]),
     ];
     let content = reason.unwrap_or("");
     let builder = EventBuilder::new(Kind::Custom(KIND_MERGE_REQUEST), content).tags(tags);
@@ -705,51 +1488,157 @@ pub async fn publish_merge_request(
         crate::stores::publish_queue::types::QueueEventType::Other("wiki".to_string()),
     )
     .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
+    .map_err(|e| format!("Failed to sign: {e}"))?;
+    Ok(event.id.to_hex())
 }
+
+pub async fn fetch_wiki_source_event(event_id_hex: &str) -> StdResult<Option<NostrEvent>, String> {
+    nostr_client::fetch_event_by_id(event_id_hex, FetchProfile::Ui)
+        .await
+        .map(|opt| opt.map(|loc| loc.event))
+        .map_err(|e| e.to_string())
+}
+
+/// Accept a NIP-54 merge request: publishes an updated `kind 30818` preserving
+/// title/summary/topics/format with `"merge"` attribution tags, warms `WIKI_CACHE`,
+/// AND publishes a NIP-25 `+` reaction on the `kind 818` MR event.
+pub async fn accept_wiki_merge_request(
+    current_page: &CachedWikiPage,
+    request: &WikiMergeRequest,
+    source_event: &NostrEvent,
+) -> StdResult<CachedWikiPage, String> {
+    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let d_tag = current_page.article.identifier.clone();
+    let source_parsed = parse_wiki_article(source_event).ok();
+    let title = source_parsed
+        .as_ref()
+        .map(|a| a.title.clone())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| current_page.article.title.clone());
+    let summary = source_parsed
+        .as_ref()
+        .and_then(|a| a.summary.clone())
+        .or_else(|| current_page.article.summary.clone());
+    let mut topics = current_page.article.topics.clone();
+    if let Some(ref sp) = source_parsed {
+        for t in &sp.topics {
+            if !topics.contains(t) {
+                topics.push(t.clone());
+            }
+        }
+    }
+    let merged_content = source_event.content.clone();
+    let source_mime = source_event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "m")
+        .and_then(|t| t.content());
+    let format = detect_content_format_for_event(
+        &merged_content,
+        Some(KIND_WIKI_ARTICLE),
+        source_mime,
+        Some(source_event.created_at.as_secs()),
+    );
+
+    let mut tags: Vec<Tag> = vec![
+        Tag::identifier(&d_tag),
+        Tag::custom("title", vec![title.clone()]),
+        Tag::custom("m", vec![format.mime_type().to_string()]),
+        Tag::custom(
+            "M",
+            vec![build_mime_filter_tag(CATEGORY_ARTICLE, USE_WIKI, true)],
+        ),
+        Tag::custom("alt", vec![format!("Wiki article: {title}")]),
+    ];
+    if let Some(ref s) = summary
+        && !s.trim().is_empty()
+    {
+        tags.push(Tag::custom("summary", vec![s.clone()]));
+    }
+    for topic in &topics {
+        tags.push(Tag::hashtag(topic.clone()));
+    }
+    let wikilinks = extract_wikilinks(&merged_content);
+    tags.extend(wikilinks_to_tags(&wikilinks));
+    for target in extract_all_wikilink_targets(&merged_content) {
+        if !wikilinks
+            .iter()
+            .any(|w| normalize_wiki_dtag(&w.target) == target)
+        {
+            tags.push(Tag::custom("w", vec![target]));
+        }
+    }
+    // NIP-54 attribution: link the merged source event and fork contributor.
+    tags.push(Tag::custom(
+        "e",
+        vec![source_event.id.to_hex(), String::new(), "merge".to_string()],
+    ));
+    if let Ok(requester_pk) = PublicKey::from_hex(&request.pubkey) {
+        tags.push(Tag::public_key(requester_pk));
+    }
+
+    let builder = EventBuilder::new(Kind::Custom(KIND_WIKI_ARTICLE), &merged_content).tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign merged wiki page: {e}"))?;
+    let published = event.clone();
+    crate::stores::publish_queue::enqueue_and_await(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("wiki".to_string()),
+        None,
+        HashMap::new(),
+    )
+    .await?;
+
+    // Per NIP-54, publish a `+` reaction tagging the accepted kind 818 merge request.
+    let _ = nostr_client::publish_reaction(
+        request.event_id.clone(),
+        request.pubkey.clone(),
+        "+".to_string(),
+        None,
+    )
+    .await;
+
+    let mut updated = parse_wiki_page_event(&published)
+        .ok_or_else(|| "Merged wiki event failed to parse".to_string())?;
+    updated.backward_links = current_page.backward_links.clone();
+    cache_wiki_page(updated.clone());
+    Ok(updated)
+}
+
+/// Reject a NIP-54 merge request by publishing a NIP-25 `-` reaction on the `kind 818` event.
+pub async fn reject_wiki_merge_request(request: &WikiMergeRequest) -> StdResult<String, String> {
+    nostr_client::publish_reaction(
+        request.event_id.clone(),
+        request.pubkey.clone(),
+        "-".to_string(),
+        None,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn test_wiki_metadata_title_from_identifier() {
-        let identifier = "hello-world";
-        let title: String = identifier
-            .replace('-', " ")
-            .split_whitespace()
-            .map(|word| {
-                let mut chars = word.chars();
-                match chars.next() {
-                    None => String::new(),
-                    Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(title, "Hello World");
-    }
+
     #[test]
     fn test_normalize_for_filter() {
-        let input = "Hello World!";
-        let normalized = normalize_wiki_dtag(input);
-        assert_eq!(normalized, "hello-world");
+        assert_eq!(normalize_wiki_dtag("Hello World!"), "hello-world");
+        assert_eq!(normalize_wiki_dtag("NIP-54"), "nip-54");
     }
 
     #[test]
     fn test_redirect_chain_breaks_cycles_and_bounds_hops() {
-        // Self-redirect is ignored on insertion.
         cache_redirect("self-loop-test", "self-loop-test");
         assert_eq!(get_redirect_target("self-loop-test"), None);
 
-        // Two-node cycle terminates instead of recursing forever.
         cache_redirect("cycle-a-test", "cycle-b-test");
         cache_redirect("cycle-b-test", "cycle-a-test");
-        let resolved_cycle = resolve_redirect_chain("cycle-a-test");
-        assert_eq!(resolved_cycle, "cycle-b-test");
+        assert_eq!(resolve_redirect_chain("cycle-a-test"), "cycle-b-test");
 
-        // Long chain stops after MAX_REDIRECT_HOPS (5).
-        // Use alphabetic identifiers because NIP-54 `normalize_wiki_dtag` strips digits.
         cache_redirect("hop-a-test", "hop-b-test");
         cache_redirect("hop-b-test", "hop-c-test");
         cache_redirect("hop-c-test", "hop-d-test");

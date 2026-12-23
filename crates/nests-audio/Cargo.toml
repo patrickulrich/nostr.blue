@@ -15,17 +15,19 @@ native = [
     "dep:moq-lite",
     "dep:opus",
     "dep:tokio",
+    "dep:universal-time",
     "dep:url",
     "dep:web-transport-quinn",
 ]
 
 [dependencies]
 cpal = { version = "0.15", optional = true }
-log = { version = "0.4", features = ["std"], optional = true }
+log = { workspace = true, optional = true }
 moq-lite = { version = "0.16", optional = true }
-opus = { version = "0.3", optional = true }
-tokio = { version = "1", features = ["rt", "sync", "macros", "time"], default-features = false, optional = true }
-url = { version = "2.5", optional = true }
+opus = { version = "0.4", optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"], optional = true }
+universal-time = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 # Ring-only TLS provider: default features pull aws-lc-rs which, unified with
 # the ring features used everywhere else (reqwest, cdk, tokio-rustls), leaves
 # rustls with two CryptoProviders and panics at first TLS use (issue #381).

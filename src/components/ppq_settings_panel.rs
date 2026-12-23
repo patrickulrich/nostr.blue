@@ -1,14 +1,64 @@
 use crate::components::ppq_import_form::PpqImportForm;
-use crate::services::ppq::{
-    self, PpqApiKey, PpqApiKeyInput, PpqBalance, PpqNwcAutoTopup, PpqTopupInvoice,
-};
+#[cfg(feature = "direct_digital_payments")]
+use crate::components::LightningInvoicePanel;
+use crate::hooks::use_provider_state_sync::ProviderStateSync;
+use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
+#[cfg(feature = "direct_digital_payments")]
+use crate::platform;
+use crate::services::ppq::{self, PpqApiKey, PpqApiKeyInput, PpqBalance};
+#[cfg(feature = "direct_digital_payments")]
+use crate::services::ppq::{PpqNwcAutoTopup, PpqTopupInvoice, PPQ_TOPUP_METHODS};
 use crate::stores::ai_provider_store::PpqAccountState;
+#[cfg(feature = "direct_digital_payments")]
 use crate::stores::nwc_store;
 use dioxus::prelude::*;
-use crate::hooks::use_provider_state_sync::ProviderStateSync;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::hooks::use_stale_guard::StaleGuard;
-use crate::components::LightningInvoicePanel;
+#[cfg(feature = "direct_digital_payments")]
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "direct_digital_payments")]
+const PPQ_PENDING_INVOICE_PREFIX: &str = "nostr_blue_ppq_pending_invoice_";
+#[cfg(feature = "direct_digital_payments")]
+const PPQ_INVOICE_MAX_AGE_MS: u64 = 2 * 60 * 60 * 1000;
+
+#[cfg(feature = "direct_digital_payments")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PersistedPpqInvoice {
+    invoice: PpqTopupInvoice,
+    saved_at_ms: u64,
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn ppq_pending_invoice_key(account_key: &str) -> String {
+    format!("{PPQ_PENDING_INVOICE_PREFIX}{account_key}")
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn load_pending_ppq_invoice(account_key: &str) -> Option<PpqTopupInvoice> {
+    let raw = platform::storage::get::<PersistedPpqInvoice>(&ppq_pending_invoice_key(account_key))
+        .ok()?;
+    let now_ms = platform::timestamp::now_millis();
+    if now_ms.saturating_sub(raw.saved_at_ms) > PPQ_INVOICE_MAX_AGE_MS
+        || raw.invoice.is_settled()
+        || raw.invoice.is_expired_or_failed()
+    {
+        return None;
+    }
+    Some(raw.invoice)
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn save_pending_ppq_invoice(account_key: &str, invoice: &PpqTopupInvoice) {
+    let record = PersistedPpqInvoice {
+        invoice: invoice.clone(),
+        saved_at_ms: platform::timestamp::now_millis(),
+    };
+    let _ = platform::storage::set(&ppq_pending_invoice_key(account_key), &record);
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn clear_pending_ppq_invoice(account_key: &str) {
+    let _ = platform::storage::delete(&ppq_pending_invoice_key(account_key));
+}
 
 #[component]
 pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> Element {
@@ -24,16 +74,36 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
     let mut balance = use_signal(|| None::<PpqBalance>);
     let balance_loading = use_signal(|| false);
     let balance_error = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_method = use_signal(|| "btc-lightning".to_string());
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_amount = use_signal(|| "10".to_string());
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_currency = use_signal(|| "USD".to_string());
-    let mut topup_invoice = use_signal(|| None::<PpqTopupInvoice>);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_invoice = use_signal(|| {
+        let account_key = crate::stores::ai_chat_store::current_account_key();
+        load_pending_ppq_invoice(&account_key)
+    });
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_poll_paused = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
+    let mut topup_settled_notice = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut topup_error = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
     let mut nwc = use_signal(|| None::<PpqNwcAutoTopup>);
+    #[cfg(feature = "direct_digital_payments")]
     let mut nwc_loading = use_signal(|| false);
+    #[cfg(feature = "direct_digital_payments")]
     let mut nwc_error = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
     let mut nwc_url = use_signal(String::new);
+    #[cfg(feature = "direct_digital_payments")]
     let mut nwc_threshold = use_signal(|| "10".to_string());
+    #[cfg(feature = "direct_digital_payments")]
     let mut nwc_topup_amount = use_signal(|| "10".to_string());
     let mut api_keys = use_signal(Vec::<PpqApiKey>::new);
     let keys_loading = use_signal(|| false);
@@ -66,20 +136,38 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
         last_loaded_credit_id.set(current_credit_id.clone());
         balance.set(None);
         api_keys.set(Vec::new());
-        nwc.set(None);
-        topup_invoice.set(None);
-        topup_error.set(None);
+        #[cfg(feature = "direct_digital_payments")]
+        {
+            nwc.set(None);
+            topup_invoice.set(None);
+            topup_error.set(None);
+        }
         let generation = request_generation.bump();
 
         let Some(credit_id) = current_credit_id else {
             return;
         };
 
+        let fallback_api_key = state
+            .read()
+            .ppq_account
+            .as_ref()
+            .map(|acct| {
+                acct.managed_api_key
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or(acct.api_key.as_str())
+                    .trim()
+                    .to_string()
+            })
+            .filter(|k| !k.is_empty());
+
         load_balance(
             balance,
             balance_loading,
             balance_error,
             credit_id.clone(),
+            fallback_api_key,
             Some((request_generation, generation)),
         );
         load_api_keys(
@@ -89,6 +177,7 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
             credit_id.clone(),
             Some((request_generation, generation)),
         );
+        #[cfg(feature = "direct_digital_payments")]
         load_nwc(
             nwc,
             nwc_loading,
@@ -97,6 +186,100 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
             Some((request_generation, generation)),
         );
     });
+
+    // Auto-poll pending PPQ top-up invoice every 3s until settled/expired
+    #[cfg(feature = "direct_digital_payments")]
+    {
+        use_future(move || async move {
+            let mut attempts = 0u32;
+            let mut last_id: Option<String> = None;
+            loop {
+                let current_inv = topup_invoice.read().clone();
+                let paused = *topup_poll_paused.read();
+                let Some(inv) = current_inv else {
+                    attempts = 0;
+                    last_id = None;
+                    platform::timer::sleep_ms(3000).await;
+                    continue;
+                };
+                if paused || inv.is_settled() || inv.is_expired_or_failed() {
+                    platform::timer::sleep_ms(3000).await;
+                    continue;
+                }
+                let is_fresh = last_id.as_deref() != Some(inv.invoice_id.as_str());
+                if is_fresh {
+                    last_id = Some(inv.invoice_id.clone());
+                    attempts = 0;
+                } else {
+                    platform::timer::sleep_ms(3000).await;
+                }
+                if topup_invoice
+                    .peek()
+                    .as_ref()
+                    .map(|cur| cur.invoice_id.as_str())
+                    != Some(inv.invoice_id.as_str())
+                    || *topup_poll_paused.peek()
+                {
+                    continue;
+                }
+                attempts += 1;
+                if attempts > 100 {
+                    topup_poll_paused.set(true);
+                    topup_error.set(Some(
+                        "Automatic polling paused. Click \"Refresh Invoice Status\" to check manually."
+                            .to_string(),
+                    ));
+                    continue;
+                }
+                let acct_opt = state.peek().ppq_account.clone();
+                let Some(acct) = acct_opt else {
+                    continue;
+                };
+                let api_key = acct
+                    .managed_api_key
+                    .as_deref()
+                    .filter(|k| !k.trim().is_empty())
+                    .unwrap_or(acct.api_key.as_str())
+                    .trim()
+                    .to_string();
+                if api_key.is_empty() {
+                    continue;
+                }
+                if let Ok(updated) = ppq::get_topup_status(&api_key, &inv.invoice_id).await {
+                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                    if updated.is_settled() {
+                        clear_pending_ppq_invoice(&account_key);
+                        topup_invoice.set(None);
+                        topup_poll_paused.set(false);
+                        topup_error.set(None);
+                        topup_settled_notice.set(Some(
+                            "Payment settled! Your PPQ credit balance has been updated."
+                                .to_string(),
+                        ));
+                        load_balance(
+                            balance,
+                            balance_loading,
+                            balance_error,
+                            acct.credit_id.clone(),
+                            Some(api_key),
+                            None,
+                        );
+                    } else if updated.is_expired_or_failed() {
+                        clear_pending_ppq_invoice(&account_key);
+                        topup_invoice.set(None);
+                        topup_poll_paused.set(false);
+                        topup_error.set(Some(
+                            "PPQ invoice expired or failed. Create a new invoice to try again."
+                                .to_string(),
+                        ));
+                    } else {
+                        save_pending_ppq_invoice(&account_key, &updated);
+                        topup_invoice.set(Some(updated));
+                    }
+                }
+            }
+        });
+    }
 
     let ppq_account = state.read().ppq_account.clone();
     let active_key_id = ppq_account
@@ -110,6 +293,7 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
     // Effective key mirrors ppq_provider(): prefer the active managed chat key,
     // falling back to the account default key. Imported accounts have no
     // account-default key, so topup requests must use the managed key.
+    #[cfg(feature = "direct_digital_payments")]
     let account_api_key = ppq_account
         .as_ref()
         .map(|account| {
@@ -122,16 +306,25 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                 .to_string()
         })
         .unwrap_or_default();
+    #[cfg(feature = "direct_digital_payments")]
     let main_nwc_status = nwc_store::NWC_STATUS.read().clone();
+    #[cfg(feature = "direct_digital_payments")]
     let main_nwc_uri = nwc_store::current_nwc_uri();
     let refresh_balance_credit_id = account_credit_id.clone();
     let refresh_keys_credit_id = account_credit_id.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let refresh_nwc_credit_id = account_credit_id.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let create_topup_api_key = account_api_key.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let create_topup_credit_id = account_credit_id.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let refresh_topup_api_key = account_api_key.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let refresh_topup_credit_id = account_credit_id.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let connect_nwc_credit_id = account_credit_id.clone();
+    #[cfg(feature = "direct_digital_payments")]
     let disconnect_nwc_credit_id = account_credit_id.clone();
     let key_form_credit_id = account_credit_id.clone();
 
@@ -140,7 +333,11 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
             div {
                 h3 { class: "text-base font-semibold text-foreground", "Built-In PPQ Account" }
                 p { class: "mt-1 text-sm text-muted-foreground",
-                    "PPQ is the default built-in AI provider. Create or manage the local PPQ account used for chat, funding, auto-topup, and managed API keys."
+                    if cfg!(feature = "direct_digital_payments") {
+                        "PPQ is the default built-in AI provider. Create or manage the local PPQ account used for chat, funding, auto-topup, and managed API keys."
+                    } else {
+                        "Connect an existing PPQ account by importing your Credit ID and managing your API keys."
+                    }
                 }
             }
 
@@ -174,11 +371,20 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                         class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
                         disabled: *account_action_loading.read() || *is_saving.read(),
                         onclick: move |_| {
+                            let fallback_key = state.read().ppq_account.as_ref().map(|a| {
+                                a.managed_api_key
+                                    .as_deref()
+                                    .filter(|k| !k.trim().is_empty())
+                                    .unwrap_or(a.api_key.as_str())
+                                    .trim()
+                                    .to_string()
+                            });
                             load_balance(
                                 balance,
                                 balance_loading,
                                 balance_error,
                                 refresh_balance_credit_id.clone(),
+                                fallback_key,
                                 None,
                             );
                         },
@@ -198,19 +404,30 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                         },
                         "Refresh Keys"
                     }
-                    button {
-                        class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent disabled:opacity-60",
-                        disabled: *account_action_loading.read() || *is_saving.read(),
-                        onclick: move |_| {
-                            load_nwc(
-                                nwc,
-                                nwc_loading,
-                                nwc_error,
-                                refresh_nwc_credit_id.clone(),
-                                None,
-                            );
-                        },
-                        "Refresh NWC"
+                    {
+                        #[cfg(feature = "direct_digital_payments")]
+                        {
+                            rsx! {
+                                button {
+                                    class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent disabled:opacity-60",
+                                    disabled: *account_action_loading.read() || *is_saving.read(),
+                                    onclick: move |_| {
+                                        load_nwc(
+                                            nwc,
+                                            nwc_loading,
+                                            nwc_error,
+                                            refresh_nwc_credit_id.clone(),
+                                            None,
+                                        );
+                                    },
+                                    "Refresh NWC"
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "direct_digital_payments"))]
+                        {
+                            rsx! {}
+                        }
                     }
                     button {
                         class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent disabled:opacity-60",
@@ -284,10 +501,43 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
             }
 
             if let Some(account) = ppq_account.clone() {
-                div { class: "rounded-xl border border-border p-4 space-y-4",
-                    h4 { class: "font-medium text-foreground", "Deposit Funds" }
+                {
+                    #[cfg(feature = "direct_digital_payments")]
+                    {
+                        rsx! {
+                            div { class: "rounded-xl border border-border p-4 space-y-4",
+                                h4 { class: "font-medium text-foreground", "Deposit Funds" }
                     p { class: "text-sm text-muted-foreground",
-                        "Create a PPQ Lightning invoice. Only Bitcoin Lightning deposits are supported here. The current built-in chat key is used to authenticate the topup request."
+                        "Choose a payment rail below to top up PPQ credits. Pending invoices auto-refresh every 3 seconds until settled."
+                    }
+                    div { class: "flex flex-wrap gap-2",
+                        for rail in PPQ_TOPUP_METHODS {
+                            {
+                                let is_selected = topup_method.read().as_str() == rail.id;
+                                rsx! {
+                                    button {
+                                        key: "{rail.id}",
+                                        r#type: "button",
+                                        disabled: *topup_loading.read(),
+                                        class: if is_selected {
+                                            "inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground cursor-pointer"
+                                        } else {
+                                            "inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer"
+                                        },
+                                        onclick: move |_| {
+                                            topup_method.set(rail.id.to_string());
+                                            topup_currency.set(rail.default_currency.to_string());
+                                        },
+                                        "{rail.label}"
+                                        if let Some(badge) = rail.bonus_badge {
+                                            span { class: "rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300",
+                                                "{badge}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     div { class: "grid gap-4 md:grid-cols-2",
                         label { class: "space-y-2",
@@ -309,10 +559,11 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             }
                         }
                     }
-                    p { class: "text-xs text-muted-foreground", "Payment method: Bitcoin Lightning. Supported currencies: USD, BTC, SATS." }
+                    p { class: "text-xs text-muted-foreground", "Supported currencies: USD, BTC, SATS. Lightning deposits include a 5% PPQ bonus." }
                     div { class: "flex flex-wrap gap-3",
                         button {
-                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60",
+                            r#type: "button",
+                            class: "rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:bg-primary/90 disabled:opacity-60 cursor-pointer",
                             disabled: *topup_loading.read(),
                             onclick: move |_| {
                                 let amount = match parse_optional_f64(&topup_amount.read()) {
@@ -333,18 +584,24 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                                 }
                                 topup_loading.set(true);
                                 topup_error.set(None);
+                                topup_settled_notice.set(None);
+                                let method = topup_method.read().clone();
                                 let currency = topup_currency.read().trim().to_uppercase();
                                 let api_key = create_topup_api_key.clone();
                                 let credit_id = create_topup_credit_id.clone();
+                                let account_key = crate::stores::ai_chat_store::current_account_key();
                                 spawn(async move {
-                                    match ppq::create_topup_invoice(&api_key, "btc-lightning", amount, &currency).await {
+                                    match ppq::create_topup_invoice(&api_key, &method, amount, &currency).await {
                                         Ok(invoice) => {
+                                            save_pending_ppq_invoice(&account_key, &invoice);
+                                            topup_poll_paused.set(false);
                                             topup_invoice.set(Some(invoice));
                                             load_balance(
                                                 balance,
                                                 balance_loading,
                                                 balance_error,
                                                 credit_id,
+                                                Some(api_key),
                                                 None,
                                             );
                                         }
@@ -356,7 +613,8 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             if *topup_loading.read() { "Creating Invoice..." } else { "Create Invoice" }
                         }
                         button {
-                            class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent disabled:opacity-60",
+                            r#type: "button",
+                            class: "rounded-lg border border-border px-4 py-2 text-sm transition hover:bg-accent disabled:opacity-60 cursor-pointer",
                             disabled: *topup_loading.read() || topup_invoice.read().is_none(),
                             onclick: move |_| {
                                 let Some(invoice_id) = topup_invoice.read().as_ref().map(|invoice| invoice.invoice_id.clone()) else {
@@ -367,17 +625,27 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                                     return;
                                 }
                                 topup_loading.set(true);
+                                topup_poll_paused.set(false);
                                 let api_key = refresh_topup_api_key.clone();
                                 let credit_id = refresh_topup_credit_id.clone();
+                                let account_key = crate::stores::ai_chat_store::current_account_key();
                                 spawn(async move {
                                     match ppq::get_topup_status(&api_key, &invoice_id).await {
                                         Ok(invoice) => {
-                                            topup_invoice.set(Some(invoice));
+                                            if invoice.is_settled() {
+                                                clear_pending_ppq_invoice(&account_key);
+                                                topup_invoice.set(None);
+                                                topup_settled_notice.set(Some("Payment settled! Balance refreshed.".to_string()));
+                                            } else {
+                                                save_pending_ppq_invoice(&account_key, &invoice);
+                                                topup_invoice.set(Some(invoice));
+                                            }
                                             load_balance(
                                                 balance,
                                                 balance_loading,
                                                 balance_error,
                                                 credit_id,
+                                                Some(api_key),
                                                 None,
                                             );
                                         }
@@ -388,6 +656,23 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             },
                             "Refresh Invoice Status"
                         }
+                        if topup_invoice.read().is_some() {
+                            button {
+                                r#type: "button",
+                                class: "rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| {
+                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                    clear_pending_ppq_invoice(&account_key);
+                                    topup_invoice.set(None);
+                                    topup_poll_paused.set(false);
+                                    topup_error.set(None);
+                                },
+                                "Dismiss Invoice"
+                            }
+                        }
+                    }
+                    if let Some(msg) = topup_settled_notice.read().as_ref() {
+                        p { class: "text-sm text-emerald-600 dark:text-emerald-400", "{msg}" }
                     }
                     if let Some(err) = topup_error.read().as_ref() {
                         p { class: "text-sm text-red-600 dark:text-red-400", "{err}" }
@@ -397,8 +682,8 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                     }
                 }
 
-                div { class: "rounded-xl border border-border p-4 space-y-4",
-                    h4 { class: "font-medium text-foreground", "NWC Auto-Topup" }
+                            div { class: "rounded-xl border border-border p-4 space-y-4",
+                                h4 { class: "font-medium text-foreground", "NWC Auto-Topup" }
                     p { class: "text-sm text-muted-foreground",
                         "Connect PPQ auto-topup to your site-wide Nostr Wallet Connect wallet, or paste a wallet URI manually if you want PPQ to use a different wallet."
                     }
@@ -540,6 +825,17 @@ pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> 
                             }
                             if let Some(url) = nwc_state.nwc_url.as_ref() {
                                 p { class: "break-all text-muted-foreground", "{url}" }
+                            }
+                        }
+                    }
+                }
+                        }
+                    }
+                    #[cfg(not(feature = "direct_digital_payments"))]
+                    {
+                        rsx! {
+                            p { class: "text-xs text-muted-foreground",
+                                "Manage credits and billing directly in your PPQ account, then manage or activate your API keys below."
                             }
                         }
                     }
@@ -829,6 +1125,7 @@ fn InfoCard(title: String, value: String, subtle: String) -> Element {
 
 /// The account's outstanding top-up invoice: what it is for, and — as every
 /// Lightning invoice is shown — the QR code and the ways to pay it.
+#[cfg(feature = "direct_digital_payments")]
 #[component]
 fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
     let payment_request = invoice
@@ -877,6 +1174,7 @@ fn load_balance(
     mut balance_loading: Signal<bool>,
     mut balance_error: Signal<Option<String>>,
     credit_id: String,
+    fallback_api_key: Option<String>,
     request_generation: Option<(StaleGuard, u64)>,
 ) {
     balance_loading.set(true);
@@ -887,7 +1185,16 @@ fn load_balance(
                 .as_ref()
                 .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
-        match ppq::get_balance(&credit_id).await {
+        let res = if !credit_id.trim().is_empty() {
+            ppq::get_balance(&credit_id).await
+        } else if let Some(ref key) = fallback_api_key
+            && !key.trim().is_empty()
+        {
+            ppq::get_balance_with_api_key(key).await
+        } else {
+            Err("No PPQ Credit ID or API key available".to_string())
+        };
+        match res {
             Ok(next_balance) => {
                 if current() {
                     balance.set(Some(next_balance));
@@ -938,6 +1245,7 @@ fn load_api_keys(
     });
 }
 
+#[cfg(feature = "direct_digital_payments")]
 fn load_nwc(
     mut nwc: Signal<Option<PpqNwcAutoTopup>>,
     mut nwc_loading: Signal<bool>,

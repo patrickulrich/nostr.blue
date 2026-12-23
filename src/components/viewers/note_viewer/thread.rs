@@ -54,7 +54,7 @@ const SWEEP_RESOLVE_DEADLINE: Duration = Duration::from_secs(8);
 /// the TTL only needs `fetch_local_db_counts` + the live stream + the
 /// cache-served batch.
 static RECENT_THREAD_SWEEPS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<EventId, instant::Instant>>,
+    std::sync::Mutex<HashMap<EventId, universal_time::Instant>>,
 > = std::sync::OnceLock::new();
 const THREAD_SWEEP_TTL_SECS: u64 = 90;
 const THREAD_SWEEP_MAP_CAP: usize = 64;
@@ -65,7 +65,7 @@ const THREAD_SWEEP_MAP_CAP: usize = 64;
 pub(super) fn thread_sweep_cooldown_active(root: EventId) -> bool {
     let map = RECENT_THREAD_SWEEPS.get_or_init(Default::default);
     let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = instant::Instant::now();
+    let now = universal_time::Instant::now();
     if guard.len() >= THREAD_SWEEP_MAP_CAP {
         guard.retain(|_, swept_at| now.duration_since(*swept_at).as_secs() < THREAD_SWEEP_TTL_SECS);
     }
@@ -91,11 +91,11 @@ pub(super) async fn resolve_author_read_relays_concurrently(authors: &[PublicKey
         async move { relay::coverage::resolve_user_relays(&hex, RelayPurpose::Read).await }
     }))
     .buffer_unordered(SWEEP_RESOLVE_CONCURRENCY);
-    let deadline = instant::Instant::now() + SWEEP_RESOLVE_DEADLINE;
+    let deadline = universal_time::Instant::now() + SWEEP_RESOLVE_DEADLINE;
     let mut urls: Vec<String> = Vec::new();
     let mut authors_left = authors.len();
     while authors_left > 0 {
-        let time_left = deadline.saturating_duration_since(instant::Instant::now());
+        let time_left = deadline.duration_since(universal_time::Instant::now());
         if time_left.is_zero() {
             log::warn!(
                 "Thread sweep: relay resolution deadline hit with {} authors unresolved; \

@@ -37,7 +37,7 @@
 //! valid JSON or has no text is ignored.
 
 use nostr::event::Tag;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 
 /// Label namespace owned by nostr.blue (`L` label + `l` labeled value).
@@ -260,7 +260,7 @@ fn clamp_num(value: Option<&serde_json::Value>, fallback: f64, min: f64, max: f6
 /// Whether an event's tags mark it as a story (either label namespace, or
 /// the generic lowercase labeled value `["l","story",…]` used by other
 /// story-capable clients).
-fn has_story_label(tags: &[Tag]) -> bool {
+pub fn has_story_label(tags: &[Tag]) -> bool {
     tags.iter().any(|tag| {
         let kind = tag.kind();
         if kind == "L" {
@@ -273,10 +273,15 @@ fn has_story_label(tags: &[Tag]) -> bool {
     })
 }
 
+/// Whether `(kind, tags)` represent a story (works for both signed `Event`
+/// and unsigned gift-wrapped `UnsignedEvent` rumors).
+pub fn is_story_tags(kind: u16, tags: &[Tag]) -> bool {
+    (kind == KIND_PICTURE || kind == KIND_SHORT_VIDEO) && has_story_label(tags)
+}
+
 /// Whether the event is a story: kind 20/22 media carrying the story labels.
 pub fn is_story_event(event: &nostr::event::Event) -> bool {
-    let kind = event.kind.as_u16();
-    (kind == KIND_PICTURE || kind == KIND_SHORT_VIDEO) && has_story_label(&event.tags)
+    is_story_tags(event.kind.as_u16(), &event.tags)
 }
 
 /// Remove every story from `events`, in place; returns how many went.
@@ -292,14 +297,14 @@ pub fn without_stories(events: &mut Vec<nostr::event::Event>) -> usize {
     before - events.len()
 }
 
-/// The text stickers of a story event, at most [`STORY_TEXT_MAX_COUNT`].
-/// Events that are not stories carry none.
-pub fn overlays(event: &nostr::event::Event) -> Vec<StoryText> {
-    if !is_story_event(event) {
+/// The text stickers of a story given its kind and tags, at most
+/// [`STORY_TEXT_MAX_COUNT`]. Non-stories carry none.
+pub fn overlays_from_tags(kind: u16, tags: &[Tag]) -> Vec<StoryText> {
+    if !is_story_tags(kind, tags) {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for tag in event.tags.iter() {
+    for tag in tags.iter() {
         if tag.kind() == STORY_TEXT_TAG
             && let Some(raw) = tag.content()
                 && let Some(text) = StoryText::parse(raw) {
@@ -310,6 +315,12 @@ pub fn overlays(event: &nostr::event::Event) -> Vec<StoryText> {
                 }
     }
     out
+}
+
+/// The text stickers of a story event, at most [`STORY_TEXT_MAX_COUNT`].
+/// Events that are not stories carry none.
+pub fn overlays(event: &nostr::event::Event) -> Vec<StoryText> {
+    overlays_from_tags(event.kind.as_u16(), &event.tags)
 }
 
 /// The story label tags written on every published story: both namespaces,
@@ -336,8 +347,8 @@ pub fn story_kind(is_video: bool) -> nostr::event::Kind {
 /// not glued to a previous word) from the given texts, deduplicated, first
 /// occurrence first.
 pub fn extract_hashtags(texts: &[&str]) -> Vec<String> {
-    static HASHTAG: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?u)(?:^|[\s(\[{])(#[\p{L}\p{M}\p{N}_]+)").unwrap());
+    static HASHTAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?u)(?:^|[\s(\[{])(#[\p{L}\p{M}\p{N}_]+)").unwrap());
     let mut out: Vec<String> = Vec::new();
     for text in texts {
         for cap in HASHTAG.captures_iter(text) {

@@ -62,13 +62,23 @@ fn intensity_class(count: u32, max_count: u32) -> &'static str {
 
 #[component]
 pub fn ContributionGraph(pubkey: String) -> Element {
-    let contribution_data = use_resource(use_reactive(&pubkey, |pk| async move {
+    let initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    let contribution_data = use_resource(use_reactive((&pubkey, &initialized), |(pk, ready)| async move {
+        if !ready {
+            return Ok(Vec::new());
+        }
         let parsed = PublicKey::parse(&pk).map_err(|e| format!("Invalid pubkey: {e}"))?;
         fetch_contribution_graph(&parsed).await
     }));
 
     rsx! {
         div { class: "bg-card border border-border rounded-lg p-4",
+            if !initialized {
+                div { class: "py-4",
+                    div { class: "h-4 w-48 bg-muted rounded animate-pulse mb-3" }
+                    div { class: "h-24 bg-muted rounded animate-pulse" }
+                }
+            } else {
             match &*contribution_data.read() {
                 Some(Ok(weeks)) => {
                     rsx! { ContributionGrid { weeks: weeks.clone() } }
@@ -89,6 +99,7 @@ pub fn ContributionGraph(pubkey: String) -> Element {
                         }
                     }
                 }
+            }
             }
         }
     }

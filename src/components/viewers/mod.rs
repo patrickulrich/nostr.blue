@@ -1,9 +1,12 @@
 pub mod article_viewer;
 pub mod attestation_viewer;
+pub mod availability_viewer;
 pub mod bookmark_set_viewer;
 pub mod comment_thread_section;
 pub mod community_viewer;
+pub mod directory_viewer;
 pub mod badge_viewer;
+pub mod calendar_collection_viewer;
 pub mod calendar_event_viewer;
 #[cfg(feature = "chess")]
 pub mod chess_pgn_viewer;
@@ -43,6 +46,7 @@ pub mod podcast_nostr_viewer;
 pub mod poll_viewer;
 pub mod profile;
 pub mod profile_viewer;
+pub mod publication_section_viewer;
 pub mod publication_viewer;
 pub mod radio_viewer;
 pub mod recipe_viewer;
@@ -50,6 +54,7 @@ pub mod recipe_viewer;
 pub mod shop_collection_viewer;
 #[cfg(feature = "marketplace")]
 pub mod shop_product_viewer;
+pub mod video_list_viewer;
 pub mod video_viewer;
 pub mod viewer_shell;
 pub mod voice_viewer;
@@ -60,10 +65,13 @@ pub mod workout_viewer;
 
 pub use article_viewer::ArticleViewer;
 pub use attestation_viewer::AttestationViewer;
+pub use availability_viewer::AvailabilityViewer;
 pub use bookmark_set_viewer::BookmarkSetViewer;
 pub use comment_thread_section::CommentThreadSection;
 pub use community_viewer::CommunityViewer;
+pub use directory_viewer::DirectoryViewer;
 pub use badge_viewer::BadgeViewer;
+pub use calendar_collection_viewer::CalendarCollectionViewer;
 pub use calendar_event_viewer::CalendarEventViewer;
 #[cfg(feature = "chess")]
 pub use chess_pgn_viewer::ChessPgnViewer;
@@ -102,6 +110,7 @@ pub use podcast_episode_viewer::PodcastEpisodeViewer;
 pub use podcast_nostr_viewer::PodcastNostrViewer;
 pub use poll_viewer::PollViewer;
 pub use profile_viewer::ProfileViewer;
+pub use publication_section_viewer::PublicationSectionViewer;
 pub use publication_viewer::PublicationViewer;
 pub use radio_viewer::RadioViewer;
 pub use recipe_viewer::RecipeViewer;
@@ -109,6 +118,7 @@ pub use recipe_viewer::RecipeViewer;
 pub use shop_collection_viewer::ShopCollectionViewer;
 #[cfg(feature = "marketplace")]
 pub use shop_product_viewer::ShopProductViewer;
+pub use video_list_viewer::VideoListViewer;
 pub use video_viewer::VideoViewer;
 pub use viewer_shell::{ViewerHeader, ViewerShell};
 pub use voice_viewer::VoiceViewer;

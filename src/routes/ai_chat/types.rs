@@ -1,13 +1,14 @@
+use crate::hooks::use_stale_guard::StaleGuard;
 use crate::services::ai_chat::ChatModelKind;
 use crate::stores::ai_chat_store::PersistedChatState;
 use std::hash::{Hash, Hasher};
-use crate::hooks::use_stale_guard::StaleGuard;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayMessage {
     pub id: String,
     pub role: DisplayRole,
     pub content: String,
+    pub reasoning: Option<String>,
     pub images: Vec<ChatImage>,
     pub tool_calls: Vec<ExecutedToolCall>,
 }
@@ -19,7 +20,7 @@ pub struct ChatImage {
     pub title: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayRole {
     User,
     Assistant,
@@ -99,6 +100,16 @@ pub enum PendingProviderSaveAction {
     #[default]
     None,
     BootstrapPpq,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelFilterTab {
+    #[default]
+    All,
+    Chat,
+    Reasoning,
+    Vision,
+    Image,
 }
 
 pub fn history_save_snapshot_key(

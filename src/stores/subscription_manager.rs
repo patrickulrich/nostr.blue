@@ -147,6 +147,7 @@ impl Drop for SpawnedSubscription {
 /// to pool-auto routing only when nothing survives. Shared by the
 /// aggregation interaction streamer and [`subscribe_target_with_id`] (and
 /// through it [`spawn_subscription_opts`]).
+#[allow(dead_code)]
 pub async fn subscribe_target(
     client: &Client,
     target: SubTarget,
@@ -330,7 +331,7 @@ pub fn stale_check(f: impl Fn() -> bool + 'static) -> StaleCheck {
 }
 
 /// Build a [`SubFilter`]; see [`on_event`].
-#[allow(clippy::arc_with_non_send_sync)]
+#[allow(dead_code, clippy::arc_with_non_send_sync)]
 pub fn sub_filter(f: impl Fn(&SubscriptionId) -> bool + 'static) -> SubFilter {
     std::sync::Arc::new(std::sync::Mutex::new(Box::new(f)))
 }
@@ -345,7 +346,41 @@ pub async fn spawn_subscription(
     is_stale: StaleCheck,
     on_event: OnEvent,
 ) -> Result<SpawnedSubscription, String> {
-    spawn_subscription_opts(client, target, close_opts, false, is_stale, on_event, None).await
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        false,
+        None,
+        is_stale,
+        on_event,
+        None,
+    )
+    .await
+}
+
+/// Component-scoped [`spawn_subscription_opts`] that registers `holder_id` in
+/// `subscription_coordinator` BEFORE the REQ goes out so fast EOSE frames never
+/// race holder registration (and unregisters it automatically if subscribe fails).
+pub async fn spawn_subscription_with_holder(
+    client: Arc<Client>,
+    target: SubTarget,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    holder_id: String,
+    is_stale: StaleCheck,
+    on_event: OnEvent,
+) -> Result<SpawnedSubscription, String> {
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        false,
+        Some(holder_id),
+        is_stale,
+        on_event,
+        None,
+    )
+    .await
 }
 
 /// App-lifetime [`spawn_subscription_opts`]: the listener survives route
@@ -358,7 +393,17 @@ pub async fn spawn_subscription_forever(
     is_stale: StaleCheck,
     on_event: OnEvent,
 ) -> Result<SpawnedSubscription, String> {
-    spawn_subscription_opts(client, target, close_opts, true, is_stale, on_event, None).await
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        true,
+        None,
+        is_stale,
+        on_event,
+        None,
+    )
+    .await
 }
 
 /// [`spawn_subscription_forever`] with a stream-end hook — see [`OnEnd`].
@@ -370,8 +415,17 @@ pub async fn spawn_subscription_forever_with_end(
     on_event: OnEvent,
     on_end: OnEnd,
 ) -> Result<SpawnedSubscription, String> {
-    spawn_subscription_opts(client, target, close_opts, true, is_stale, on_event, Some(on_end))
-        .await
+    spawn_subscription_opts(
+        client,
+        target,
+        close_opts,
+        true,
+        None,
+        is_stale,
+        on_event,
+        Some(on_end),
+    )
+    .await
 }
 
 /// Subscribe and fan events to `on_event` through the notification
@@ -392,11 +446,13 @@ pub async fn spawn_subscription_forever_with_end(
 ///   from the effect re-run that already unsubscribes old ids).
 /// - `forever`: app-lifetime scope vs component scope.
 /// - `on_end`: optional one-shot stream-end hook (see [`OnEnd`]).
+#[allow(clippy::too_many_arguments)]
 async fn spawn_subscription_opts(
     client: Arc<Client>,
     target: SubTarget,
     close_opts: Option<SubscribeAutoCloseOptions>,
     forever: bool,
+    holder_id: Option<String>,
     is_stale: StaleCheck,
     on_event: OnEvent,
     on_end: Option<OnEnd>,
@@ -424,6 +480,12 @@ async fn spawn_subscription_opts(
     }
 
     let sub_id = SubscriptionId::generate();
+    if let Some(ref holder) = holder_id {
+        crate::stores::subscription_coordinator::register_subscription_holder(
+            &sub_id,
+            holder.clone(),
+        );
+    }
 
     if let Some((handle, mut rx)) =
         crate::stores::notification_dispatcher::DispatcherHandle::create(sub_id.clone())
@@ -443,6 +505,7 @@ async fn spawn_subscription_opts(
         if let Err(e) =
             subscribe_target_with_id(&client, target, close_opts, sub_id.clone()).await
         {
+            crate::stores::subscription_coordinator::unregister_subscription_holder(&sub_id);
             handle.unregister().await;
             return Err(format!("spawn_subscription: subscribe failed: {e}"));
         }
@@ -520,6 +583,7 @@ async fn spawn_subscription_opts(
         if let Err(e) =
             subscribe_target_with_id(&client, target, close_opts, sub_id.clone()).await
         {
+            crate::stores::subscription_coordinator::unregister_subscription_holder(&sub_id);
             let _ = cancel_tx.send(());
             return Err(format!("spawn_subscription: subscribe failed: {e}"));
         }
@@ -746,6 +810,7 @@ impl ReqWatcher {
 }
 
 /// Which subscription ids a [`spawn_stream_listener`] listener delivers.
+#[allow(dead_code)]
 pub type SubFilter = std::sync::Arc<std::sync::Mutex<Box<dyn Fn(&SubscriptionId) -> bool>>>;
 
 /// A long-lived listener on the client's notification stream that hands
@@ -758,6 +823,7 @@ pub type SubFilter = std::sync::Arc<std::sync::Mutex<Box<dyn Fn(&SubscriptionId)
 /// boilerplate: both event shapes are consumed and deduplicated, the stale
 /// check runs before every callback, and the listener ends when the stream
 /// does. Component-scoped, like [`spawn_subscription`].
+#[allow(dead_code)]
 pub fn spawn_stream_listener(
     client: Arc<Client>,
     is_stale: StaleCheck,

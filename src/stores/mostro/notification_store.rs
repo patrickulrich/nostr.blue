@@ -34,8 +34,11 @@ use crate::stores::publish_queue::{self, types::QueueEventType};
 /// NIP-78 d-tag for the notifications list event.
 pub const NOTIFICATIONS_D_TAG: &str = "nostr.blue/p2p/notifications";
 
-/// Local cache key (in `platform::storage`).
-const CACHE_KEY: &str = "mostro_notifications_v1";
+/// Local cache key prefix (scoped per account pubkey & NIP-44 encrypted so
+/// sensitive P2P trade/dispute history is never written in plaintext storage).
+const CACHE_KEY_PREFIX: &str = "mostro_notifications_v2_";
+/// Legacy unencrypted cache key cleaned up on load/reset.
+const LEGACY_CACHE_KEY: &str = "mostro_notifications_v1";
 
 /// Maximum entries kept in memory + cache + on-wire.
 const CAP: usize = 200;
@@ -79,17 +82,44 @@ pub static NOTIFICATIONS: GlobalSignal<Vec<MostroNotification>> = Signal::global
 
 // ── Local cache ───────────────────────────────────────────────────────
 
+fn scoped_cache_key() -> Option<String> {
+    auth_store::get_pubkey().map(|pk| format!("{CACHE_KEY_PREFIX}{pk}"))
+}
+
 fn read_cache() -> Vec<MostroNotification> {
-    storage::get::<String>(CACHE_KEY)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
+    let Some(key) = scoped_cache_key() else {
+        return Vec::new();
+    };
+    if let Ok(ciphertext) = storage::get::<String>(&key)
+        && let Ok(parsed) =
+            crate::stores::private_app_data::decrypt_json_from_self::<Vec<MostroNotification>>(
+                &ciphertext,
+            )
+    {
+        return parsed;
+    }
+    // Migrate & scrub legacy plaintext cache if present.
+    if let Ok(legacy_json) = storage::get::<String>(LEGACY_CACHE_KEY) {
+        let _ = storage::delete(LEGACY_CACHE_KEY);
+        if let Ok(parsed) = serde_json::from_str::<Vec<MostroNotification>>(&legacy_json) {
+            let _ = write_cache(&parsed);
+            return parsed;
+        }
+    }
+    Vec::new()
 }
 
 fn write_cache(list: &[MostroNotification]) -> Result<(), String> {
-    let json = serde_json::to_string(list)
-        .map_err(|e| format!("failed to serialize notifications: {e}"))?;
-    storage::set(CACHE_KEY, &json).map_err(|e| format!("failed to cache notifications: {e}"))
+    let Some(key) = scoped_cache_key() else {
+        return Ok(());
+    };
+    let _ = storage::delete(LEGACY_CACHE_KEY);
+    // Fail closed: never persist P2P notification history in plaintext storage.
+    let encrypted = match crate::stores::private_app_data::encrypt_json_to_self(list) {
+        Ok(ct) => ct,
+        Err(_) => return Ok(()),
+    };
+    storage::set(&key, &encrypted).map_err(|e| format!("failed to cache notifications: {e}"))
 }
 
 /// Synchronously load the cache into the global signal. Call this at app
@@ -147,18 +177,51 @@ pub fn mark_read(id: &str) {
     }
 }
 
-/// Mark all notifications as read.
-pub fn mark_all_read() {
+/// Mark all notifications matching `daemon_pk` (or all daemons when `None`) as read.
+pub fn mark_all_read_for_daemon(daemon_pk: Option<&str>) {
     let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = NOTIFICATIONS.write();
-    let any_unread = list.iter().any(|n| n.read_at.is_none());
-    if !any_unread {
+    let mut changed = false;
+    for n in list.iter_mut() {
+        let matches = daemon_pk.is_none_or(|pk| {
+            pk.is_empty()
+                || n.daemon_pubkey.is_empty()
+                || n.daemon_pubkey.eq_ignore_ascii_case(pk)
+        });
+        if matches && n.read_at.is_none() {
+            n.read_at = Some(now);
+            changed = true;
+        }
+    }
+    if !changed {
         return;
     }
-    for n in list.iter_mut() {
-        if n.read_at.is_none() {
-            n.read_at = Some(now);
+    let snapshot = list.clone();
+    drop(list);
+    let _ = write_cache(&snapshot);
+    publish_debounced();
+}
+
+/// Mark all notifications as read.
+#[allow(dead_code)]
+pub fn mark_all_read() {
+    mark_all_read_for_daemon(None);
+}
+
+/// Clear notifications matching `daemon_pk` (or all daemons when `None`).
+pub fn clear_all_for_daemon(daemon_pk: Option<&str>) {
+    let mut list = NOTIFICATIONS.write();
+    let before = list.len();
+    match daemon_pk.filter(|pk| !pk.is_empty()) {
+        Some(pk) => {
+            list.retain(|n| {
+                !n.daemon_pubkey.is_empty() && !n.daemon_pubkey.eq_ignore_ascii_case(pk)
+            });
         }
+        None => list.clear(),
+    }
+    if list.len() == before {
+        return;
     }
     let snapshot = list.clone();
     drop(list);
@@ -168,29 +231,38 @@ pub fn mark_all_read() {
 
 /// Clear all notifications (user action). Also publishes an empty record
 /// to relays so the state syncs across devices.
+#[allow(dead_code)]
 pub fn clear_all() {
-    let mut list = NOTIFICATIONS.write();
-    if list.is_empty() {
-        return;
-    }
-    list.clear();
-    drop(list);
-    let _ = write_cache(&[]);
-    publish_debounced();
+    clear_all_for_daemon(None);
 }
 
 /// Wipe local state. Used on logout.
 pub fn reset() {
-    let _ = storage::delete(CACHE_KEY);
+    if let Some(key) = scoped_cache_key() {
+        let _ = storage::delete(&key);
+    }
+    let _ = storage::delete(LEGACY_CACHE_KEY);
     *NOTIFICATIONS.write() = Vec::new();
     *dirty_cell()
         .write()
         .unwrap_or_else(|e| e.into_inner()) = false;
 }
 
-/// Count of unread notifications (for sidebar badge).
-pub fn unread_count() -> usize {
-    NOTIFICATIONS.read().iter().filter(|n| n.read_at.is_none()).count()
+/// Count of unread notifications for the active daemon (falls back to all when
+/// no daemon is configured; legacy entries with empty `daemon_pubkey` included).
+pub fn unread_count_for_daemon(daemon_pk: Option<&str>) -> usize {
+    NOTIFICATIONS
+        .read()
+        .iter()
+        .filter(|n| {
+            n.read_at.is_none()
+                && daemon_pk.is_none_or(|pk| {
+                    pk.is_empty()
+                        || n.daemon_pubkey.is_empty()
+                        || n.daemon_pubkey.eq_ignore_ascii_case(pk)
+                })
+        })
+        .count()
 }
 
 // ── Cap enforcement ───────────────────────────────────────────────────
@@ -380,20 +452,19 @@ pub async fn publish() -> Result<(), String> {
 
     let snapshot: Vec<MostroNotification> = NOTIFICATIONS.read().clone();
 
-    let builder =
-        match crate::stores::private_app_data::build_encrypted_event_builder(
-            NOTIFICATIONS_D_TAG,
-            &snapshot,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                log::warn!("Falling back to plaintext notifications event: {e}");
-                let content = serde_json::to_string(&snapshot)
-                    .map_err(|e| format!("Failed to serialize notifications: {e}"))?;
-                EventBuilder::new(Kind::from(30078), content)
-                    .tag(Tag::identifier(NOTIFICATIONS_D_TAG))
-            }
-        };
+    let builder = match crate::stores::private_app_data::build_encrypted_event_builder(
+        NOTIFICATIONS_D_TAG,
+        &snapshot,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            // Fail closed: never publish P2P trade notification history in
+            // plaintext on public relays. Keep `PUBLISH_DIRTY` set so the
+            // next tick retries once Mostro keys are initialized.
+            log::debug!("Skipping encrypted notifications publish (keys unavailable): {e}");
+            return Ok(());
+        }
+    };
 
     let event = publish_queue::signing::sign_event_builder(builder)
         .await

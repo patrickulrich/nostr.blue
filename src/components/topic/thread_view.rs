@@ -5,7 +5,7 @@ use crate::components::{RichContent, ZapModal};
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::stores::profiles::get_cached_profile_tracked;
-use crate::stores::topic_store::{TopicThread, VoteCounts};
+use crate::stores::topic_store::{TopicPost, TopicThread, VoteCounts};
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,8 @@ pub fn ThreadView(
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
+    #[props(default)] root_thread_id: String,
+    #[props(default)] on_reply: Option<EventHandler<TopicPost>>,
 ) -> Element {
     rsx! {
         div {
@@ -38,6 +40,8 @@ pub fn ThreadView(
                     cached_muted_posts: cached_muted_posts.clone(),
                     cached_blocked_users: cached_blocked_users.clone(),
                     cached_muted_words: cached_muted_words.clone(),
+                    root_thread_id: root_thread_id.clone(),
+                    on_reply,
                 }
             }
         }
@@ -68,6 +72,8 @@ fn ThreadNode(
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
+    #[props(default)] root_thread_id: String,
+    #[props(default)] on_reply: Option<EventHandler<TopicPost>>,
 ) -> Element {
     let post_id_for_check = thread.post.id.clone();
     let author_pubkey_for_check = thread.post.pubkey.clone();
@@ -176,6 +182,8 @@ fn ThreadNode(
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
                         cached_muted_words: cached_muted_words.clone(),
+                        root_thread_id: root_thread_id.clone(),
+                        on_reply,
                     }
                 }
             }
@@ -197,13 +205,23 @@ fn ThreadNode(
     }
 
     let profile = get_cached_profile_tracked(&thread.post.pubkey);
+    let has_named_profile = profile
+        .as_ref()
+        .and_then(|p| p.resolved_name())
+        .is_some();
+    let (anon_label, anon_tone) = nostrblue_protocol::topics::compute_tripcode_badge(
+        &thread.post.pubkey,
+        if root_thread_id.is_empty() {
+            &thread.post.topic
+        } else {
+            &root_thread_id
+        },
+    );
+    let short_id = nostrblue_protocol::topics::short_post_id(&thread.post.id);
     let author_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| {
-            let truncated: String = thread.post.pubkey.chars().take(8).collect();
-            format!("{}...", truncated)
-        });
+        .unwrap_or_else(|| anon_label.clone());
     let author_picture = profile.as_ref().and_then(|p| p.picture.clone());
     let has_lightning = profile
         .as_ref()
@@ -280,19 +298,47 @@ fn ThreadNode(
                                         loading: "lazy",
                                     }
                                 }
-                                span { class: "font-medium", "{author_name}" }
+                                if has_named_profile {
+                                    span { class: "font-medium", "{author_name}" }
+                                } else {
+                                    span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold border {anon_tone}",
+                                        "{anon_label}"
+                                    }
+                                }
+                            }
+                            span { class: "font-mono text-[11px] text-primary/80", ">>{short_id}" }
+                            if thread.post.pow_bits >= nostrblue_protocol::topics::DEFAULT_ANON_POW_BITS {
+                                span { class: "px-1.5 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 font-mono text-[10px]",
+                                    "{thread.post.pow_bits}b PoW"
+                                }
                             }
                             span { "\u{00B7}" }
                             span { "{time_ago}" }
                         }
-                        if has_lightning {
-                            button {
-                                class: "p-0.5 rounded hover:bg-yellow-500/10 hover:text-yellow-500 transition",
-                                onclick: move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    show_zap_modal.set(true);
-                                },
-                                crate::components::icons::ZapFilledIcon { class: "w-3.5 h-3.5".to_string() }
+                        div { class: "flex items-center gap-1.5",
+                            if let Some(reply_cb) = on_reply {
+                                button {
+                                    r#type: "button",
+                                    class: "px-2 py-0.5 rounded-full text-[11px] font-medium hover:bg-accent text-muted-foreground hover:text-primary transition cursor-pointer",
+                                    onclick: {
+                                        let target_post = thread.post.clone();
+                                        move |e: MouseEvent| {
+                                            e.stop_propagation();
+                                            reply_cb.call(target_post.clone());
+                                        }
+                                    },
+                                    "Reply"
+                                }
+                            }
+                            if has_lightning {
+                                button {
+                                    class: "p-0.5 rounded hover:bg-yellow-500/10 hover:text-yellow-500 transition",
+                                    onclick: move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        show_zap_modal.set(true);
+                                    },
+                                    crate::components::icons::ZapFilledIcon { class: "w-3.5 h-3.5".to_string() }
+                                }
                             }
                         }
                     }
@@ -317,6 +363,8 @@ fn ThreadNode(
                         cached_muted_posts: cached_muted_posts.clone(),
                         cached_blocked_users: cached_blocked_users.clone(),
                         cached_muted_words: cached_muted_words.clone(),
+                        root_thread_id: root_thread_id.clone(),
+                        on_reply,
                     }
                 }
             }

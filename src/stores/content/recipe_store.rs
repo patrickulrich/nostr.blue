@@ -55,6 +55,9 @@ pub static LOADING_RECIPES: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static LOADING_CHEFS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization flag
 pub static RECIPE_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
+/// Active user's encrypted Recipe Keepers (`kind 30078`, `d = "nostr.blue/kitchen-keepers"`).
+pub static KITCHEN_KEEPERS: GlobalSignal<nostrblue_protocol::recipes::cookbook_export::KitchenKeepers> =
+    GlobalSignal::new(nostrblue_protocol::recipes::cookbook_export::KitchenKeepers::default);
 /// Get a recipe from cache by a_tag
 pub fn get_cached_recipe(a_tag: &str) -> Option<CachedRecipe> {
     RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
@@ -86,9 +89,13 @@ pub fn get_all_cached_recipes() -> Vec<CachedRecipe> {
 /// Clear recipe cache
 pub fn clear_cache() {
     RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *TRENDING_RECIPES.write() = Vec::new();
-    *POPULAR_CHEFS.write() = Vec::new();
-    *RECIPE_STORE_INITIALIZED.write() = false;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *TRENDING_RECIPES.write() = Vec::new();
+        *POPULAR_CHEFS.write() = Vec::new();
+        *RECIPE_STORE_INITIALIZED.write() = false;
+        *KITCHEN_KEEPERS.write() =
+            nostrblue_protocol::recipes::cookbook_export::KitchenKeepers::default();
+    }
 }
 /// Parse a Kind 30023 event into a CachedRecipe
 pub fn parse_recipe_event(event: &NostrEvent) -> Option<CachedRecipe> {
@@ -108,7 +115,12 @@ pub fn parse_recipe_event(event: &NostrEvent) -> Option<CachedRecipe> {
         Ok(n) => n,
         Err(_) => return None,
     };
-    let parsed = parse_recipe(&event.content).ok();
+    let parsed = parse_recipe(&event.content)
+        .ok()
+        .or_else(|| {
+            let lenient = crate::utils::recipe::parse_recipe_lenient(&event.content);
+            (!lenient.ingredients.is_empty() || !lenient.directions.is_empty()).then_some(lenient)
+        });
     Some(CachedRecipe {
         event: event.clone(),
         metadata,
@@ -225,7 +237,7 @@ async fn fetch_with_multiple_filters(
     let results = futures::future::join_all(
         filters
             .into_iter()
-            .map(|filter| crate::stores::nostr_client::fetch_events_aggregated(filter, timeout)),
+            .map(|filter| crate::stores::nostr_client::fetch_events_db_merge(filter, timeout)),
     )
     .await;
     for result in results {
@@ -361,15 +373,15 @@ pub async fn fetch_recipe_engagement(a_tag: &str) -> StdResult<RecipeEngagement,
     let comments_filter = recipe_comments_filter(a_tag, 200);
     let zaps_filter = recipe_zaps_filter(a_tag, 100);
     let (reactions_result, comments_result, zaps_result) = futures::join!(
-        crate::stores::nostr_client::fetch_events_aggregated(
+        crate::stores::nostr_client::fetch_events_db_merge(
             reactions_filter,
             Duration::from_secs(5)
         ),
-        crate::stores::nostr_client::fetch_events_aggregated(
+        crate::stores::nostr_client::fetch_events_db_merge(
             comments_filter,
             Duration::from_secs(5)
         ),
-        crate::stores::nostr_client::fetch_events_aggregated(zaps_filter, Duration::from_secs(5)),
+        crate::stores::nostr_client::fetch_events_db_merge(zaps_filter, Duration::from_secs(5)),
     );
     let likes = reactions_result
         .map(|events| {
@@ -515,10 +527,7 @@ pub async fn search_recipes(query: &str, limit: usize) -> StdResult<Vec<CachedRe
                     return true;
                 }
             }
-            if r.event.content.to_lowercase().contains(&query_lower) {
-                return true;
-            }
-            false
+            r.event.content.to_lowercase().contains(&query_lower)
         })
         .take(limit)
         .collect();
@@ -551,7 +560,7 @@ pub async fn publish_recipe(
         Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX, slug)),
         Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX_ALT, slug)),
         Tag::custom("published_at",
-            vec![Timestamp::now().as_secs().to_string()],
+            vec![crate::platform::timestamp::now_secs().to_string()],
         ),
     ];
     if let Some(s) = summary {
@@ -609,7 +618,7 @@ pub async fn fork_recipe(
         Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX, slug)),
         Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX_ALT, slug)),
         Tag::custom("published_at",
-            vec![Timestamp::now().as_secs().to_string()],
+            vec![crate::platform::timestamp::now_secs().to_string()],
         ),
         Tag::custom("forked-from",
             vec![original.a_tag.clone()],
@@ -667,7 +676,7 @@ pub async fn update_recipe(
         Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX, original_slug)),
         Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX_ALT, original_slug)),
         Tag::custom("published_at",
-            vec![Timestamp::now().as_secs().to_string()],
+            vec![crate::platform::timestamp::now_secs().to_string()],
         ),
     ];
     if let Some(s) = summary {
@@ -781,7 +790,7 @@ pub async fn fetch_recipe_bookmarks(user_pubkey: &str) -> StdResult<Vec<String>,
         .hashtag(RECIPE_TAG_PREFIX)
         .limit(1);
     let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5))
+        crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5))
             .await?;
     // A replaceable event: when relays disagree, the newest version wins.
     Ok(events
@@ -953,6 +962,348 @@ pub async fn compute_popular_tags(limit: usize) -> StdResult<Vec<TagWithCount>, 
     tags.truncate(limit);
     log::info!("Computed {} popular tags", tags.len());
     Ok(tags)
+}
+
+/// Optional extra metadata attached to a published/updated recipe (Kitchen Soundtrack, Voice Tips, Source URL).
+#[derive(Clone, Debug, Default)]
+pub struct RecipePublishExtras {
+    pub soundtrack_coord: Option<String>,
+    pub voice_tip_ids: Vec<String>,
+    pub source_url: Option<String>,
+    /// Optional upstream recipe coordinate when forking (also adds 20%/80% NIP-57 zap split).
+    pub forked_from: Option<(String, String)>,
+}
+
+/// Publish a new recipe with optional NBIP/NIP-A0 Kitchen Soundtrack, Voice Tips, Source URL, or Fork splits.
+pub async fn publish_recipe_with_extras(
+    title: &str,
+    summary: Option<&str>,
+    image_urls: &[String],
+    content: &str,
+    tags: Vec<String>,
+    extras: RecipePublishExtras,
+) -> StdResult<String, String> {
+    let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
+    if !*crate::stores::nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let slug = crate::utils::recipe_slug(title);
+    let mut event_tags: Vec<Tag> = vec![
+        Tag::identifier(&slug),
+        Tag::custom("title", vec![title]),
+        Tag::hashtag(RECIPE_TAG_PREFIX),
+        Tag::hashtag(RECIPE_TAG_PREFIX_ALT),
+        Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX, slug)),
+        Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX_ALT, slug)),
+        Tag::custom(
+            "published_at",
+            vec![crate::platform::timestamp::now_secs().to_string()],
+        ),
+    ];
+    if let Some(s) = summary
+        && !s.trim().is_empty()
+    {
+        event_tags.push(Tag::custom("summary", vec![s.trim().to_string()]));
+    }
+    for img in image_urls {
+        if let Ok(url) = Url::parse(img) {
+            event_tags.push(Tag::custom("image", vec![url.to_string()]));
+        }
+    }
+    if let Some(ref sc) = extras.soundtrack_coord
+        && !sc.trim().is_empty()
+    {
+        event_tags.push(Tag::custom(
+            "a",
+            vec![sc.trim().to_string(), String::new(), "soundtrack".to_string()],
+        ));
+    }
+    for eid in &extras.voice_tip_ids {
+        if !eid.trim().is_empty() {
+            event_tags.push(Tag::custom(
+                "e",
+                vec![eid.trim().to_string(), String::new(), "voice-tip".to_string()],
+            ));
+        }
+    }
+    if let Some(ref src) = extras.source_url
+        && crate::utils::validation::is_valid_http_url(src)
+    {
+        event_tags.push(Tag::custom("r", vec![src.trim().to_string()]));
+    }
+    if let Some((ref orig_coord, ref orig_pk)) = extras.forked_from {
+        event_tags.push(Tag::custom("forked-from", vec![orig_coord.clone()]));
+        if let Ok(pk) = PublicKey::parse(orig_pk) {
+            event_tags.push(Tag::public_key(pk));
+            if let Ok(my_pk) = crate::stores::nostr_client::get_cached_pubkey() {
+                let my_hex = my_pk.to_hex();
+                if my_hex != *orig_pk {
+                    event_tags.push(Tag::custom("zap", vec![my_hex, String::new(), "80".to_string()]));
+                    event_tags.push(Tag::custom(
+                        "zap",
+                        vec![orig_pk.clone(), String::new(), "20".to_string()],
+                    ));
+                }
+            }
+        }
+    }
+    for tag in tags {
+        let tag_slug = tag.to_lowercase().replace(' ', "-");
+        event_tags.push(Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX, tag_slug)));
+        event_tags.push(Tag::hashtag(format!("{}-{}", RECIPE_TAG_PREFIX_ALT, tag_slug)));
+    }
+    let builder = EventBuilder::new(Kind::LongFormTextNote, content).tags(event_tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign: {}", e))?;
+    crate::stores::publish_queue::enqueue_and_await(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Other("recipe".to_string()),
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await?;
+    let pubkey = crate::stores::nostr_client::get_cached_pubkey()?;
+    crate::stores::nostr_client::make_naddr_with_hints(KIND_RECIPE, &pubkey, &slug).await
+}
+
+/// Reactive O(1) check whether a recipe `a_tag` is saved in the user's personal Keepers list.
+pub fn is_kitchen_keeper_reactive(a_tag: &str) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    KITCHEN_KEEPERS
+        .read()
+        .recipe_coords
+        .iter()
+        .any(|c| c == a_tag)
+}
+
+/// Load the user's encrypted Recipe Keepers (`kind 30078`, `d = "nostr.blue/kitchen-keepers"`).
+pub async fn load_kitchen_keepers() -> nostrblue_protocol::recipes::cookbook_export::KitchenKeepers {
+    use nostrblue_protocol::recipes::cookbook_export::{KitchenKeepers, KITCHEN_KEEPERS_D_TAG};
+    let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
+        return KitchenKeepers::default();
+    };
+    let local_key = format!("nostrblue_kitchen_keepers_v1:{pubkey_hex}");
+    let mut best = crate::platform::storage::get::<KitchenKeepers>(&local_key).unwrap_or_default();
+
+    if *crate::stores::nostr_client::HAS_SIGNER.peek()
+        && let Ok(pk) = PublicKey::parse(&pubkey_hex)
+    {
+        let filter = Filter::new()
+            .author(pk)
+            .kind(Kind::Custom(30078))
+            .identifier(KITCHEN_KEEPERS_D_TAG)
+            .limit(3);
+        if let Ok(events) =
+            crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await
+            && let Some(newest) = events
+                .iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            && let Some(signer) = crate::stores::signer::get_signer()
+            && let Ok(json) = signer.as_nostr_signer().nip44_decrypt(&pk, &newest.content).await
+            && let Ok(remote) = serde_json::from_str::<KitchenKeepers>(&json)
+            && remote.updated_at >= best.updated_at
+        {
+            best = remote;
+            let _ = crate::platform::storage::set(&local_key, &best);
+        }
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        *KITCHEN_KEEPERS.write() = best.clone();
+    }
+    best
+}
+
+/// Toggle a recipe `a_tag` in the user's encrypted Recipe Keepers list.
+pub async fn toggle_kitchen_keeper(a_tag: &str) -> StdResult<bool, String> {
+    use nostrblue_protocol::recipes::cookbook_export::KITCHEN_KEEPERS_D_TAG;
+    let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
+        return Err("Sign in to save Keepers.".to_string());
+    };
+    let mut keepers = KITCHEN_KEEPERS.peek().clone();
+    let now_saved = if let Some(pos) = keepers.recipe_coords.iter().position(|c| c == a_tag) {
+        keepers.recipe_coords.remove(pos);
+        false
+    } else {
+        keepers.recipe_coords.insert(0, a_tag.to_string());
+        true
+    };
+    keepers.updated_at = crate::platform::timestamp::now_secs();
+    if dioxus::core::Runtime::try_current().is_some() {
+        *KITCHEN_KEEPERS.write() = keepers.clone();
+    }
+    let local_key = format!("nostrblue_kitchen_keepers_v1:{pubkey_hex}");
+    let _ = crate::platform::storage::set(&local_key, &keepers);
+
+    if !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Ok(now_saved);
+    }
+    let pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let json = serde_json::to_string(&keepers).map_err(|e| format!("Serialize error: {e}"))?;
+    let signer = crate::stores::signer::get_signer()
+        .ok_or("Signer not initialized")?
+        .as_nostr_signer();
+    let ciphertext = signer
+        .nip44_encrypt(&pk, &json)
+        .await
+        .map_err(|e| format!("Encrypt error: {e}"))?;
+    let builder = EventBuilder::new(Kind::Custom(30078), ciphertext).tags([
+        Tag::identifier(KITCHEN_KEEPERS_D_TAG),
+        Tag::custom("alt", vec!["Encrypted recipe keepers".to_string()]),
+    ]);
+    let outbox = crate::stores::relay::nip65::OUTBOX_RELAYS.peek().clone();
+    if !outbox.is_empty() {
+        crate::stores::publish_queue::enqueue_builder_targeted(
+            builder,
+            QueueEventType::Other("keepers".to_string()),
+            outbox,
+        )
+        .await?;
+    } else {
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
+            QueueEventType::Other("keepers".to_string()),
+        )
+        .await?;
+    }
+    Ok(now_saved)
+}
+
+/// Fetch community "I Made This!" (PlatedBy) notes referencing a recipe coordinate.
+pub async fn fetch_plated_notes(recipe_a_tag: &str, limit: usize) -> StdResult<Vec<NostrEvent>, String> {
+    let filter = Filter::new()
+        .kind(Kind::TextNote)
+        .custom_tag(SingleLetterTag::from_char('a').unwrap(), recipe_a_tag)
+        .limit(limit);
+    let mut events =
+        crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await?;
+    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    Ok(events)
+}
+
+/// Publish an "I Made This!" PlatedBy note referencing a recipe coordinate (with optional photo URL).
+pub async fn publish_plated_note(
+    recipe: &CachedRecipe,
+    note: &str,
+    photo_url: Option<&str>,
+) -> StdResult<String, String> {
+    if !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Err("Sign in to share your plate.".to_string());
+    }
+    let d_tag = recipe
+        .metadata
+        .identifier
+        .as_deref()
+        .ok_or("Recipe has no identifier")?;
+    let coord = Coordinate::new(Kind::LongFormTextNote, recipe.event.pubkey).identifier(d_tag);
+    let mut tags = vec![
+        Tag::coordinate(coord, None),
+        Tag::public_key(recipe.event.pubkey),
+        Tag::hashtag("plated"),
+        Tag::hashtag(RECIPE_TAG_PREFIX),
+    ];
+    let mut content = if note.trim().is_empty() {
+        format!("I made {}! #plated #nostrcooking", recipe.metadata.title)
+    } else {
+        note.trim().to_string()
+    };
+    if let Some(url) = photo_url.filter(|u| crate::utils::validation::is_valid_http_url(u)) {
+        if !content.contains(url) {
+            content.push_str(&format!("\n\n{url}"));
+        }
+        tags.push(Tag::custom("imeta", vec![format!("url {url}")]));
+    }
+    let builder = EventBuilder::new(Kind::TextNote, content).tags(tags);
+    let ev = crate::stores::publish_queue::enqueue_builder(builder, QueueEventType::Note).await?;
+    Ok(ev.id.to_hex())
+}
+
+/// Fetch short-form cooking video **Bites** (`kind 22` / `34236`) tagged with recipe hashtags.
+pub async fn fetch_recipe_bites(limit: usize) -> StdResult<Vec<NostrEvent>, String> {
+    use nostrblue_protocol::recipes::cookbook_export::{is_recipe_bite_event, RECIPE_BITE_HASHTAGS};
+    let mut filters = Vec::new();
+    for tag in RECIPE_BITE_HASHTAGS.iter().take(4) {
+        filters.push(
+            Filter::new()
+                .kinds([Kind::Custom(22), Kind::Custom(34236)])
+                .hashtag(*tag)
+                .limit(limit),
+        );
+    }
+    let mut events = fetch_with_multiple_filters(filters, Duration::from_secs(6)).await?;
+    events.retain(is_recipe_bite_event);
+    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    events.truncate(limit);
+    Ok(events)
+}
+
+/// Fetch NIP-A0 Voice Kitchen Tips (`kind 1244` / `1222`) attached to or referencing a recipe.
+pub async fn fetch_voice_kitchen_tips(recipe: &CachedRecipe) -> StdResult<Vec<NostrEvent>, String> {
+    let mut filters = vec![
+        Filter::new()
+            .kinds([Kind::Custom(1244), Kind::Custom(1222)])
+            .custom_tag(SingleLetterTag::from_char('A').unwrap(), &recipe.a_tag)
+            .limit(30),
+        Filter::new()
+            .kinds([Kind::Custom(1244), Kind::Custom(1222)])
+            .custom_tag(SingleLetterTag::from_char('a').unwrap(), &recipe.a_tag)
+            .limit(30),
+    ];
+    let explicit_ids: Vec<EventId> = recipe
+        .metadata
+        .voice_tip_ids
+        .iter()
+        .filter_map(|hex| EventId::from_hex(hex).ok())
+        .collect();
+    if !explicit_ids.is_empty() {
+        filters.push(Filter::new().ids(explicit_ids));
+    }
+    let mut events = fetch_with_multiple_filters(filters, Duration::from_secs(6)).await?;
+    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    Ok(events)
+}
+
+/// Publish a NIP-A0 Voice Kitchen Tip (`kind 1244`) on a recipe with an uploaded audio URL.
+pub async fn publish_voice_kitchen_tip(
+    recipe: &CachedRecipe,
+    audio_url: &str,
+    caption: &str,
+    duration_secs: Option<u32>,
+) -> StdResult<String, String> {
+    if !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Err("Sign in to share a voice tip.".to_string());
+    }
+    if !crate::utils::validation::is_valid_http_url(audio_url) {
+        return Err("Please upload or provide a valid audio URL.".to_string());
+    }
+    let author_hex = recipe.event.pubkey.to_hex();
+    let mut imeta_parts = vec![format!("url {}", audio_url.trim())];
+    if let Some(dur) = duration_secs {
+        imeta_parts.push(format!("duration {dur}"));
+    }
+    let mut tags = vec![
+        Tag::custom("A", vec![recipe.a_tag.clone()]),
+        Tag::custom("K", vec![KIND_RECIPE.to_string()]),
+        Tag::custom("P", vec![author_hex.clone()]),
+        Tag::custom("a", vec![recipe.a_tag.clone()]),
+        Tag::custom("k", vec![KIND_RECIPE.to_string()]),
+        Tag::custom("p", vec![author_hex]),
+        Tag::custom("imeta", imeta_parts),
+        Tag::hashtag("voice-tip"),
+        Tag::hashtag(RECIPE_TAG_PREFIX),
+    ];
+    if !caption.trim().is_empty() {
+        tags.push(Tag::custom("alt", vec![caption.trim().to_string()]));
+    }
+    let builder = EventBuilder::new(Kind::Custom(1244), audio_url.trim()).tags(tags);
+    let ev = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        QueueEventType::Other("voice-tip".to_string()),
+    )
+    .await?;
+    Ok(ev.id.to_hex())
 }
 
 #[cfg(test)]

@@ -111,20 +111,31 @@ pub fn map_action_to_notification(
             format!("An admin settled order {short_id}. Payout is in progress."),
         ),
         A::PaymentFailed => {
-            // Bug #7 fix: include the retry schedule from the payload so
-            // the user knows how many attempts remain and when the next
-            // retry will happen.
-            let retry_info = match payload {
-                Some(P::PaymentFailed(info)) => format!(
-                    " Attempt {}, daemon retries in {}s.",
-                    info.payment_attempts, info.payment_retries_interval
-                ),
-                _ => String::new(),
+            let (reason_hint, retry_info) = match payload {
+                Some(P::PaymentFailed(info)) => {
+                    let hint = match info.reason {
+                        Some(mostro_core::prelude::PaymentFailedReason::PayeeUnreachable) => {
+                            " Wallet unreachable — open your wallet and keep it online."
+                        }
+                        Some(mostro_core::prelude::PaymentFailedReason::NoRoute) => {
+                            " No route found — try an invoice from another wallet."
+                        }
+                        _ => "",
+                    };
+                    (
+                        hint,
+                        format!(
+                            " Attempt {}, daemon retries in {}s.",
+                            info.payment_attempts, info.payment_retries_interval
+                        ),
+                    )
+                }
+                _ => ("", String::new()),
             };
             (
                 "Payment failed".into(),
                 format!(
-                    "The payout for order {short_id} failed. A new invoice may be needed.{retry_info}"
+                    "The payout for order {short_id} failed.{reason_hint} A new invoice may be needed.{retry_info}"
                 ),
             )
         }
@@ -176,9 +187,46 @@ pub fn map_action_to_notification(
             "New message".into(),
             format!("New chat message on order {short_id}"),
         ),
-        A::TradePubkey => (
-            "Counterparty revealed".into(),
-            format!("The counterparty's trade pubkey was disclosed ({short_id})"),
+        A::TradePubkey => {
+            if matches!(payload, Some(P::Peer(_))) {
+                (
+                    "Counterparty revealed".into(),
+                    format!("The counterparty's trade pubkey was disclosed ({short_id})"),
+                )
+            } else {
+                (
+                    "Trade key rotated".into(),
+                    format!("Your maker trade pubkey was rotated ({short_id})"),
+                )
+            }
+        }
+        A::PayerDeclared => (
+            "Payer account declared".into(),
+            if trade.is_buyer() {
+                format!("Your fiat payer commitment was recorded ({short_id})")
+            } else {
+                format!("Buyer declared their fiat payer account ({short_id})")
+            },
+        ),
+        A::PaymentHistory => (
+            "Payer history received".into(),
+            format!("Mostro delivered fiat payer history for order {short_id}"),
+        ),
+        A::ReputationExported => (
+            "Reputation exported".into(),
+            "Signed portable reputation attestation received from daemon".into(),
+        ),
+        A::ReputationImported => (
+            "Reputation imported".into(),
+            "Portable reputation attestation merged on daemon".into(),
+        ),
+        A::CashuEscrowLocked => (
+            "Cashu escrow locked".into(),
+            format!("2-of-3 Cashu escrow locked for order {short_id}"),
+        ),
+        A::CashuPmSignature => (
+            "Cashu escrow signature".into(),
+            format!("Daemon delivered Cashu escrow signature ({short_id})"),
         ),
         // Actions that don't warrant a notification:
         A::NewOrder
@@ -222,24 +270,23 @@ fn trade_short_id(order_id: &str) -> String {
 ///
 /// Returns `None` for actions that don't warrant a persisted notification
 /// (same allow-list as `map_action_to_notification`).
-pub fn build_notification(
+/// Build a structured [`MostroNotification`] for the given action using an
+/// optional authoritative Nostr event timestamp (`event_created_at`) so
+/// duplicate deliveries across live subscription + backfill collapse to the
+/// exact same stable dedup `id`.
+pub fn build_notification_at(
     action: mostro_core::prelude::Action,
     trade: &Trade,
     payload: Option<&mostro_core::prelude::Payload>,
+    event_created_at: Option<i64>,
 ) -> Option<super::notification_store::MostroNotification> {
     let action_str = format!("{action:?}");
     let (title, body) = map_action_to_notification(action, trade, payload)?;
-    // Normalize the Debug form to kebab-case to match mostro-core convention
-    // (e.g. "PayInvoice" -> "pay-invoice"). Mirrors mostro-core's
-    // `#[serde(rename_all = "kebab-case")]` on Action.
     let action_str = to_kebab_case(&action_str);
 
     let dispute_id = trade.dispute_id.clone();
-    let now = crate::platform::timestamp::now_secs() as i64;
-    // Stable id: action + order_id + created_at-second so multiple distinct
-    // events on the same trade get distinct notifications, but a duplicate
-    // delivery (e.g. backfill + live sub) collapses to the same id.
-    let id = format!("{action_str}-{}-{now}", trade.order_id);
+    let ts = event_created_at.unwrap_or_else(|| crate::platform::timestamp::now_secs() as i64);
+    let id = format!("{action_str}-{}-{ts}", trade.order_id);
     Some(super::notification_store::MostroNotification {
         id,
         order_id: Some(trade.order_id.clone()),
@@ -248,9 +295,19 @@ pub fn build_notification(
         action_str,
         title,
         body,
-        created_at: now,
+        created_at: ts,
         read_at: None,
     })
+}
+
+/// Build a structured [`MostroNotification`] for the given action (wall-clock fallback).
+#[allow(dead_code)]
+pub fn build_notification(
+    action: mostro_core::prelude::Action,
+    trade: &Trade,
+    payload: Option<&mostro_core::prelude::Payload>,
+) -> Option<super::notification_store::MostroNotification> {
+    build_notification_at(action, trade, payload, None)
 }
 
 
@@ -267,13 +324,33 @@ fn to_kebab_case(s: &str) -> String {
 }
 
 /// Dispatch a local notification via the shared platform notification bridge.
+///
+/// Honors `MOSTRO_SETTINGS.hide_notification_previews` so sensitive fiat amounts,
+/// payment methods, and order IDs are never leaked on lock screens when enabled.
 pub fn show_notification(title: &str, body: &str) {
-    crate::platform::os_notify::send(
+    let (os_title, os_body) = if crate::stores::ui::p2p_settings::hide_notification_previews() {
+        (
+            "Mostro Trade Update",
+            "Open nostr.blue to view your trade activity.",
+        )
+    } else {
+        (title, body)
+    };
+    let now_ts = crate::platform::timestamp::now_secs();
+    crate::stores::ui::notifications::dispatch_category_os_alert(
+        nostrblue_protocol::notification_policy::AlertCategory::Trade,
         crate::platform::os_notify::NotifyKind::Trade,
-        title,
-        body,
+        &format!("mostro-{now_ts}"),
+        None,
+        Some("mostro"),
+        now_ts,
+        None,
+        os_title,
+        os_body,
         Some("/mostro"),
         true,
+        true,
+        false,
     );
 }
 
@@ -359,10 +436,7 @@ mod tests {
     #[test]
     fn test_payment_failed_includes_retry_schedule() {
         let trade = default_test_trade(crate::stores::mostro::trade_store::TradeStatus::Settled);
-        let info = mostro_core::prelude::PaymentFailedInfo {
-            payment_attempts: 3,
-            payment_retries_interval: 120,
-        };
+        let info = mostro_core::prelude::PaymentFailedInfo::new(3, 120);
         let payload = mostro_core::prelude::Payload::PaymentFailed(info);
         let result = map_action_to_notification(
             mostro_core::prelude::Action::PaymentFailed,

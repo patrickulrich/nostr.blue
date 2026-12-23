@@ -140,6 +140,7 @@ pub enum PagingMode {
     Sentinel,
     /// Load subsequent pages only when the page calls `feed.load_more`; keeps
     /// scroll observers and polling inactive.
+    #[allow(dead_code)]
     Manual,
 }
 

@@ -83,7 +83,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .unwrap();
-        FeedItem::OriginalPost(event)
+        FeedItem::original(event)
     }
 
     fn ts_of(item: &FeedItem) -> u64 {

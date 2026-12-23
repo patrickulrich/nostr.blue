@@ -1307,26 +1307,43 @@ pub(super) fn render_channel_minicard(event: &Event, channel_id: &str) -> Elemen
     }
 }
 
-/// Render a citation minicard with HoverCard preview
+/// Render a citation minicard with HoverCard preview and click-through to `Route::CitationDetail`.
 pub(super) fn render_citation_minicard(citation: &Citation) -> Element {
     let base = citation.base();
     let title = base.title.clone();
     let author = base.author.clone();
     let citation_type = citation.citation_type();
     let style = get_citation_style(&citation_type);
-    let type_icon = style.emoji;
     let type_text = style.label;
     let type_color = style.text_class;
+    let target_id = nostr_sdk::prelude::EventId::from_hex(&base.event_id)
+        .ok()
+        .and_then(|id| {
+            let mut nev = nostr::nips::nip19::Nip19Event::new(id)
+                .kind(nostr_sdk::prelude::Kind::Custom(citation.kind()));
+            if let Ok(pk) = nostr_sdk::prelude::PublicKey::from_hex(&base.pubkey) {
+                nev = nev.author(pk);
+            }
+            nev.to_bech32().ok()
+        })
+        .unwrap_or_else(|| base.event_id.clone());
     rsx! {
         div {
             class: "relative my-2",
             onclick: move |e: MouseEvent| e.stop_propagation(),
-            div { class: "flex items-center gap-2 p-2 border border-border rounded-lg bg-card",
-                div { class: "w-8 h-8 rounded bg-muted shrink-0 flex items-center justify-center",
-                    span { class: "text-sm", "{type_icon}" }
+            Link {
+                to: Route::CitationDetail { naddr: target_id },
+                class: "flex items-center gap-2.5 p-2.5 border border-border/70 rounded-xl bg-card hover:border-primary/40 transition",
+                div { class: "w-8 h-8 rounded-lg shrink-0 flex items-center justify-center {style.badge_class()}",
+                    crate::components::citation::card::CitationTypeIcon {
+                        citation_type: citation_type.clone(),
+                        class: "w-4 h-4".to_string(),
+                    }
                 }
                 div { class: "flex-1 min-w-0",
-                    p { class: "font-medium text-sm truncate", "{title}" }
+                    p { class: "font-medium text-sm text-foreground truncate",
+                        if title.is_empty() { "Untitled Citation" } else { "{title}" }
+                    }
                     if !author.is_empty() {
                         p { class: "text-xs text-muted-foreground truncate", "by {author}" }
                     }
@@ -1337,9 +1354,12 @@ pub(super) fn render_citation_minicard(citation: &Citation) -> Element {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
-                        class: "w-72 p-4 bg-popover border border-border rounded-lg shadow-lg",
-                        div { class: "flex items-center gap-2 mb-2",
-                            span { class: "text-lg", "{type_icon}" }
+                        class: "w-72 p-4 bg-popover border border-border rounded-xl shadow-lg",
+                        div { class: "flex items-center gap-1.5 mb-2",
+                            crate::components::citation::card::CitationTypeIcon {
+                                citation_type,
+                                class: "w-4 h-4".to_string(),
+                            }
                             span { class: "text-xs font-medium {type_color}", "{type_text}" }
                         }
                         h4 { class: "font-bold mb-1", "{title}" }

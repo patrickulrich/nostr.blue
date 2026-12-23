@@ -244,6 +244,7 @@ fn MemberRow(member: ListMember, is_removing: bool, on_remove: EventHandler<Stri
     }
 }
 /// Helper to get display name for a pubkey
+#[allow(dead_code)]
 fn get_member_display_name(pubkey: &str) -> String {
     profiles::get_profile(pubkey)
         .and_then(|m| crate::stores::profiles::display_name_or_name(&m))

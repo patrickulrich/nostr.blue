@@ -1,18 +1,21 @@
 use crate::error::NostrBlueError;
-use crate::feeds::classify::classify_event;
+use crate::feeds::classify::{
+    classify_event_dynamic, filter_hydrated_repost_item, DynamicFeedRules, RepliesMode,
+};
+use crate::feeds::definition::{FeedSortOrder, FeedSource, HomeContentTypes};
 use crate::hooks::use_stale_guard::StaleGuard;
 use crate::routes::home::engagement::fetch_and_stream_interactions;
 use crate::routes::home::feed_loaders::{
-    load_following_feed_streaming, load_following_with_replies, load_global_feed,
-    load_people_list_feed, load_relay_feed, prefetch_author_metadata,
-    prefetch_author_metadata_with_relays, sync_following_feed_page, FEED_LIMIT,
+    load_following_feed_streaming, load_following_with_replies, load_global_feed_with_wot,
+    load_people_list_feed, load_relay_feed, prefetch_author_metadata, sync_following_feed_page,
+    FEED_LIMIT,
 };
 use crate::routes::home::progressive_paint::{
     enqueue_count_anchors, rendered_feed_snapshot, set_loaded_with_probe,
 };
 use crate::routes::home::types::FeedType;
 use crate::services::aggregation::InteractionStreamHandle;
-use crate::stores::feed_cache::{self, FeedCacheKey};
+use crate::feeds::cache::{self as feed_cache, FeedCacheKey};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::debounced_collector::DebouncedCollector;
 use crate::utils::{DataState, FeedItem};
@@ -22,8 +25,20 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-/// Delay before the one-shot **settle pass** re-runs the feed fetch.
-pub(super) const SETTLE_PASS_DELAY_MS: u32 = 15_000;
+/// Composite trigger key tracked by the Home epoch coordinator so in-place
+/// fallbacks (such as `Following -> Global` when the user has 0 contacts) can
+/// update the recorded feed type without triggering a duplicate network fetch.
+#[derive(Clone, PartialEq)]
+pub(super) struct HomeEpochKey {
+    pub(super) refresh: u32,
+    pub(super) feed_type: FeedType,
+    pub(super) signer_available: bool,
+    pub(super) relays_applied: bool,
+    pub(super) wake: u32,
+    pub(super) pubkey: String,
+    pub(super) content_types: HomeContentTypes,
+    pub(super) open_wot_only: bool,
+}
 
 /// Everything the shared feed network phase needs. `Copy` so the initial
 /// load and its settle pass can each hold one; `token` is the epoch's
@@ -32,6 +47,7 @@ pub(super) const SETTLE_PASS_DELAY_MS: u32 = 15_000;
 #[derive(Clone, Copy)]
 pub(super) struct FeedPhaseCtx {
     pub(super) feed_type: Signal<FeedType>,
+    pub(super) last_loaded_key: Signal<HomeEpochKey>,
     pub(super) feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     pub(super) pending_posts: Signal<Vec<FeedItem>>,
     pub(super) feed_reset_generation: StaleGuard,
@@ -46,6 +62,9 @@ pub(super) struct FeedPhaseCtx {
     pub(super) cached_count: usize,
     pub(super) pending_count_flush: Signal<Vec<EventId>>,
     pub(super) count_flush_nonce: StaleGuard,
+    pub(super) relay_feed_ephemeral_urls: Signal<Vec<String>>,
+    pub(super) home_content_types: HomeContentTypes,
+    pub(super) open_wot_only: bool,
 }
 
 /// Whether an item is already on screen or already waiting in the banner.
@@ -103,13 +122,13 @@ pub(super) fn buffer_new_item(
 /// ([`spawn_repost_hydration_buffer`]); anything else is not this feed's.
 pub(super) fn buffer_live_event(
     event: &nostr::event::Event,
-    rules: crate::feeds::classify::FeedRules,
+    rules: &DynamicFeedRules,
     pending_posts: Signal<Vec<FeedItem>>,
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     stale: StaleGuard,
     token: u64,
 ) {
-    if rules == crate::feeds::classify::FeedRules::BROADCAST {
+    if rules.replies == RepliesMode::Broadcast {
         let pk = event.pubkey.to_hex();
         let trusted = nostr_client::is_following_cached(&pk)
             || crate::stores::social::wot_store::is_known_or_trusted(&pk);
@@ -117,19 +136,22 @@ pub(super) fn buffer_live_event(
             return;
         }
     }
-    if let Some(feed_item) = classify_event(event, rules) {
+    if let Some(feed_item) = classify_event_dynamic(event, rules) {
         buffer_new_item(feed_item, pending_posts, feed_state);
-    } else if let Some(original_ref) = crate::utils::repost::repost_original_ref(event)
-        && crate::feeds::repost_hydration::hydration_eligible(&original_ref) {
-            spawn_repost_hydration_buffer(
-                event.clone(),
-                original_ref,
-                pending_posts,
-                feed_state,
-                stale,
-                token,
-            );
-        }
+    } else if rules.content_types.reposts
+        && let Some(original_ref) = crate::utils::repost::repost_original_ref(event)
+        && crate::feeds::repost_hydration::hydration_eligible(&original_ref)
+    {
+        spawn_repost_hydration_buffer(
+            event.clone(),
+            original_ref,
+            rules.clone(),
+            pending_posts,
+            feed_state,
+            stale,
+            token,
+        );
+    }
 }
 
 /// Buffer items into the pending-posts banner ("Show N new posts"),
@@ -166,33 +188,59 @@ fn buffer_pending_items(
 }
 
 /// The full known feed state for the disk cache: rendered ∪ accumulated ∪
-/// buffered.
+/// buffered, honoring `sort_order`.
 pub(super) fn cache_store_snapshot(
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     pending_posts: Signal<Vec<FeedItem>>,
     accumulated: Vec<FeedItem>,
+    sort_order: FeedSortOrder,
 ) -> Vec<FeedItem> {
-    let merged = feed_cache::merge_feed_items(rendered_feed_snapshot(feed_state), accumulated);
-    feed_cache::merge_feed_items(merged, pending_posts.read().clone())
+    let merged =
+        feed_cache::merge_feed_items_ordered(rendered_feed_snapshot(feed_state), accumulated, sort_order);
+    feed_cache::merge_feed_items_ordered(merged, pending_posts.read().clone(), sort_order)
 }
 
-/// Disk-cache key for a feed surface + viewer pubkey.
-pub(super) fn cache_key_for_feed(feed_type: &FeedType, pubkey: &str) -> FeedCacheKey {
+/// Versioned disk-cache key for a feed surface + viewer pubkey + active
+/// content-type/definition/WoT fingerprint so filter edits immediately
+/// invalidate stale cache slots.
+pub(super) fn cache_key_for_feed(
+    feed_type: &FeedType,
+    pubkey: &str,
+    home_content_types: HomeContentTypes,
+    open_wot_only: bool,
+) -> FeedCacheKey {
     match feed_type {
         FeedType::Following => FeedCacheKey::Following {
             pubkey: pubkey.to_string(),
-        },
+        }
+        .with_fingerprint(home_content_types.cache_fingerprint()),
         FeedType::FollowingWithReplies => FeedCacheKey::FollowingWithReplies {
             pubkey: pubkey.to_string(),
-        },
-        FeedType::Global => FeedCacheKey::Global,
+        }
+        .with_fingerprint(home_content_types.cache_fingerprint()),
+        FeedType::Global => FeedCacheKey::Global.with_fingerprint(format!(
+            "{}:wot{}",
+            home_content_types.cache_fingerprint(),
+            u8::from(open_wot_only)
+        )),
         FeedType::PeopleList(list) => FeedCacheKey::PeopleList {
             pubkey: pubkey.to_string(),
             list_id: list.identifier.clone(),
-        },
+        }
+        .with_fingerprint(home_content_types.cache_fingerprint()),
         FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => FeedCacheKey::RelayFeed {
             urls: feed_type.relay_urls().join(","),
-        },
+        }
+        .with_fingerprint(format!(
+            "{}:wot{}",
+            home_content_types.cache_fingerprint(),
+            u8::from(open_wot_only)
+        )),
+        FeedType::Custom(def) => FeedCacheKey::Custom {
+            pubkey: pubkey.to_string(),
+            feed_id: def.id.clone(),
+        }
+        .with_fingerprint(def.cache_fingerprint()),
     }
 }
 
@@ -219,8 +267,23 @@ pub(super) fn should_merge_paint(
     !feed_type_changed && !pubkey_changed && has_rendered_data
 }
 
+/// Union of the disk-cache paint and the rendered feed — sorted by `sort_order`,
+/// deduped by visible event id (rendered wins), capped to the live feed cap.
+pub(super) fn merge_and_cap_ordered(
+    cached: Vec<FeedItem>,
+    rendered: Vec<FeedItem>,
+    sort_order: FeedSortOrder,
+) -> Vec<FeedItem> {
+    let mut list = crate::feeds::list::FeedList::from_sorted_items(
+        feed_cache::merge_feed_items_ordered(cached, rendered, sort_order),
+    );
+    list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
+    list.into_items()
+}
+
 /// Union of the disk-cache paint and the rendered feed — desc-sorted,
 /// deduped by visible event id (rendered wins), capped to the live feed cap.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn merge_and_cap(cached: Vec<FeedItem>, rendered: Vec<FeedItem>) -> Vec<FeedItem> {
     merge_and_cap_with(cached, rendered, crate::feeds::list::DEFAULT_FEED_CAP)
 }
@@ -247,10 +310,13 @@ pub(super) struct CachedFeed {
     pub(super) count: usize,
 }
 
-/// Read the feed's disk cache. A store that cannot be read is no cache.
-pub(super) async fn read_cached_feed(cache_key: &FeedCacheKey) -> CachedFeed {
+/// Read the feed's disk cache honoring `sort_order`. A store that cannot be read is no cache.
+pub(super) async fn read_cached_feed(
+    cache_key: &FeedCacheKey,
+    sort_order: FeedSortOrder,
+) -> CachedFeed {
     CachedFeed {
-        items: feed_cache::load_cached_feed(cache_key, FEED_LIMIT)
+        items: feed_cache::load_cached_feed_ordered(cache_key, FEED_LIMIT, sort_order)
             .await
             .unwrap_or_default(),
         cursor: feed_cache::load_feed_cursor(cache_key).await,
@@ -269,10 +335,16 @@ pub(super) struct Epoch {
 
 /// Whether an epoch that waits for its signer stops at the cache.
 pub(super) fn waits_for_signer(feed_type: &FeedType) -> bool {
-    matches!(
-        feed_type,
-        FeedType::Following | FeedType::FollowingWithReplies | FeedType::PeopleList(_)
-    )
+    match feed_type {
+        FeedType::Following | FeedType::FollowingWithReplies | FeedType::PeopleList(_) => true,
+        FeedType::Custom(def) => def.sources.iter().any(|src| {
+            matches!(
+                src,
+                FeedSource::Following | FeedSource::PeopleList { .. } | FeedSource::InterestSet { .. }
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// Paint an epoch's disk cache and return the fetch partition threshold.
@@ -308,7 +380,11 @@ pub(super) fn paint_cached_feed(
             epoch.pubkey_changed,
             epoch.has_data,
         ) {
-            merge_and_cap(cached.items.to_vec(), rendered_before)
+            merge_and_cap_ordered(
+                cached.items.to_vec(),
+                rendered_before,
+                feed_type.sort_order(),
+            )
         } else {
             cached.items.to_vec()
         };
@@ -319,10 +395,12 @@ pub(super) fn paint_cached_feed(
 }
 
 /// Realtime fallback for NIP-18 reposts whose `content` does not embed the
-/// original event.
+/// original event, validating against [`DynamicFeedRules`] and open-feed spam
+/// rules before buffering.
 fn spawn_repost_hydration_buffer(
     repost: nostr::event::Event,
     original_ref: EventId,
+    rules: DynamicFeedRules,
     pending: Signal<Vec<FeedItem>>,
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     rt_stale: StaleGuard,
@@ -346,15 +424,21 @@ fn spawn_repost_hydration_buffer(
                     crate::feeds::repost_hydration::record_hydration_failure(original_ref);
                     return;
                 }
-                buffer_new_item(
-                    FeedItem::Repost {
-                        original,
-                        reposted_by: repost.pubkey,
-                        repost_timestamp: repost.created_at,
-                    },
-                    pending,
-                    feed_state,
-                );
+                if rules.replies == RepliesMode::Broadcast {
+                    let pk = original.pubkey.to_hex();
+                    let trusted = nostr_client::is_following_cached(&pk)
+                        || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+                    if crate::stores::social::content_policy::check_broadcast_spam(
+                        &original, trusted,
+                    )
+                    .is_spam()
+                    {
+                        return;
+                    }
+                }
+                if let Some(accepted) = filter_hydrated_repost_item(&repost, &original, &rules) {
+                    buffer_new_item(accepted, pending, feed_state);
+                }
             }
             None => {
                 crate::feeds::repost_hydration::record_hydration_failure(original_ref);
@@ -377,7 +461,12 @@ async fn fetch_feed_page(
     ctx: &FeedPhaseCtx,
 ) -> Result<FetchedFeed, NostrBlueError> {
     let pubkey = auth_store::get_pubkey().unwrap_or_default();
-    let cache_key = cache_key_for_feed(feed_type, &pubkey);
+    let cache_key = cache_key_for_feed(
+        feed_type,
+        &pubkey,
+        ctx.home_content_types,
+        ctx.open_wot_only,
+    );
     let streamed = Vec::new();
     match feed_type {
         FeedType::Following => {
@@ -449,7 +538,13 @@ async fn fetch_feed_page(
             })
         }
         FeedType::Global => {
-            let page = load_global_feed(None, ctx.cached_cursor, ctx.cached_count).await?;
+            let page = load_global_feed_with_wot(
+                None,
+                ctx.cached_cursor,
+                ctx.cached_count,
+                ctx.open_wot_only,
+            )
+            .await?;
             Ok(FetchedFeed {
                 items: page.items,
                 streamed,
@@ -473,8 +568,54 @@ async fn fetch_feed_page(
                 None,
                 ctx.cached_cursor,
                 ctx.cached_count,
+                ctx.open_wot_only,
             )
             .await?;
+            if !page.added_relays.is_empty() {
+                if ctx.stale.is_stale(ctx.token) {
+                    if let Some(client) = nostr_client::get_client() {
+                        for url in &page.added_relays {
+                            let _ = client.remove_relay(url.as_str()).force().await;
+                        }
+                    }
+                } else {
+                    let mut tracked = ctx.relay_feed_ephemeral_urls;
+                    let mut guard = tracked.write();
+                    for url in page.added_relays {
+                        if !guard.contains(&url) {
+                            guard.push(url);
+                        }
+                    }
+                }
+            }
+            Ok(FetchedFeed {
+                items: page.items,
+                streamed,
+                cache_key,
+                fell_back: false,
+            })
+        }
+        FeedType::Custom(def) => {
+            let page = crate::feeds::planner::fetch_custom_feed_page(def, None, FEED_LIMIT)
+                .await
+                .map_err(NostrBlueError::Other)?;
+            if !page.added_relays.is_empty() {
+                if ctx.stale.is_stale(ctx.token) {
+                    if let Some(client) = nostr_client::get_client() {
+                        for url in &page.added_relays {
+                            let _ = client.remove_relay(url.as_str()).force().await;
+                        }
+                    }
+                } else {
+                    let mut tracked = ctx.relay_feed_ephemeral_urls;
+                    let mut guard = tracked.write();
+                    for url in page.added_relays {
+                        if !guard.contains(&url) {
+                            guard.push(url);
+                        }
+                    }
+                }
+            }
             Ok(FetchedFeed {
                 items: page.items,
                 streamed,
@@ -519,7 +660,11 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
     match fetched {
         Ok(fetched) => {
             let rest = park_newer(ctx, fetched.items);
-            let merged = feed_cache::merge_feed_items(fetched.streamed, rest);
+            let merged = feed_cache::merge_feed_items_ordered(
+                fetched.streamed,
+                rest,
+                current_feed_type.sort_order(),
+            );
             finalize_feed_network_phase(
                 current_feed_type,
                 ctx,
@@ -555,28 +700,46 @@ async fn finalize_feed_network_phase(
     let is_stale = || stale.is_stale(token);
     let FeedPhaseCtx {
         feed_type: mut feed_type_sig,
+        last_loaded_key: mut last_loaded_key_sig,
         feed_state: mut feed_state_sig,
         oldest_timestamp: mut oldest_timestamp_sig,
         ..
     } = *ctx;
 
     if fell_back {
-        log::info!("No contacts, switched to Global feed");
+        log::info!("No contacts, switching in-place to Global feed (no double-fetch)");
+        last_loaded_key_sig.write().feed_type = FeedType::Global;
         feed_type_sig.set(FeedType::Global);
-        cache_key = FeedCacheKey::Global;
+        let pubkey_for_key = auth_store::get_pubkey().unwrap_or_default();
+        cache_key = cache_key_for_feed(
+            &FeedType::Global,
+            &pubkey_for_key,
+            ctx.home_content_types,
+            ctx.open_wot_only,
+        );
     }
+    let sort_order = if fell_back {
+        FeedSortOrder::Chronological
+    } else {
+        current_feed_type.sort_order()
+    };
     let delta_ids: Vec<EventId> = merged.iter().map(|i| i.event().id).collect();
-    let rendered_final =
-        feed_cache::merge_feed_items(rendered_feed_snapshot(ctx.feed_state), merged.clone());
+    let rendered_final = feed_cache::merge_feed_items_ordered(
+        rendered_feed_snapshot(ctx.feed_state),
+        merged.clone(),
+        sort_order,
+    );
     let next = deepest_cursor(*oldest_timestamp_sig.read(), &rendered_final);
     if next != *oldest_timestamp_sig.read() {
         oldest_timestamp_sig.set(next);
     }
-    let with_pending = feed_cache::merge_feed_items(
+    let with_pending = feed_cache::merge_feed_items_ordered(
         rendered_final.clone(),
         ctx.pending_posts.read().clone(),
+        sort_order,
     );
-    prefetch_author_metadata(&with_pending).await;
+    // Paint immediately without blocking on profile metadata fetches — cards
+    // already seed from `PROFILE_CACHE` and update O(1) via `PROFILE_REGISTRY`.
     if is_stale() {
         return;
     }
@@ -585,6 +748,9 @@ async fn finalize_feed_network_phase(
         ctx.feed_reset_generation,
         rendered_final.clone(),
     );
+    spawn(async move {
+        prefetch_author_metadata(&with_pending).await;
+    });
     if !is_stale() {
         let store_fs = ctx.feed_state;
         let store_pending = ctx.pending_posts;
@@ -595,12 +761,9 @@ async fn finalize_feed_network_phase(
             if store_stale.is_stale(store_token) {
                 return;
             }
-            let snapshot = cache_store_snapshot(store_fs, store_pending, merged);
+            let snapshot = cache_store_snapshot(store_fs, store_pending, merged, sort_order);
             if let Err(e) = feed_cache::store_feed_items(&cache_key, &snapshot).await {
                 log::warn!("Failed to store feed to cache: {}", e);
-            }
-            if let Err(e) = feed_cache::run_eviction_if_needed().await {
-                log::warn!("Failed to run cache eviction: {}", e);
             }
         });
     }
@@ -618,12 +781,6 @@ async fn finalize_feed_network_phase(
             enqueue_count_anchors(&mut flush_queue, delta_ids);
             flush_nonce.bump();
         }
-    }
-    if !is_stale() && ctx.is_first_load && matches!(current_feed_type, FeedType::Following) {
-        let items_for_relays = with_pending;
-        spawn(async move {
-            prefetch_author_metadata_with_relays(&items_for_relays).await;
-        });
     }
     let follows_authors = matches!(
         current_feed_type,
@@ -645,27 +802,9 @@ async fn finalize_feed_network_phase(
     }
 }
 
-/// Run the shared network phase and — for cache-painted (stale-cache)
-/// epochs — schedule the one-shot settle pass.
+/// Run the shared network phase (the redundant 15s full re-stream settle pass
+/// has been retired now that the cursored realtime subscription catches
+/// late-connecting relays incrementally).
 pub(super) async fn phase_with_settle(current_feed_type: &FeedType, ctx: &FeedPhaseCtx) {
     run_feed_network_phase(current_feed_type, ctx).await;
-    if ctx.cache_top.is_none() {
-        return;
-    }
-    let settle_type = current_feed_type.clone();
-    let settle_ctx = FeedPhaseCtx {
-        is_first_load: false,
-        ..*ctx
-    };
-    let settle_stale = ctx.stale;
-    let settle_token = ctx.token;
-    crate::platform::spawn::spawn_catch_unwind("feed_settle_pass", async move {
-        crate::platform::timer::sleep_ms(SETTLE_PASS_DELAY_MS).await;
-        if settle_stale.is_stale(settle_token) {
-            log::debug!("Settle pass skipped: epoch superseded");
-            return;
-        }
-        log::info!("Settle pass: re-fetching feed against the warmed relay pool");
-        run_feed_network_phase(&settle_type, &settle_ctx).await;
-    });
 }

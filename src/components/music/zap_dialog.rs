@@ -88,23 +88,6 @@ struct InvoiceResponse {
 pub fn MusicZapDialog() -> Element {
     let open = use_signal(|| true);
     let store = MUSIC_PLAYER.resolve();
-    let show_dialog = *store.show_zap_dialog().read();
-    let track = store.zap_track().cloned();
-    if !show_dialog {
-        return rsx! {};
-    }
-    if track.is_none() {
-        return rsx! {};
-    }
-    let track = track.unwrap();
-    let is_nostr_track = matches!(
-        track.source,
-        TrackSource::Nostr { .. } | TrackSource::NostrPodcast { .. } | TrackSource::Radio { .. }
-    );
-    let is_v4v_track = matches!(
-        track.source,
-        TrackSource::RssPodcast { .. } | TrackSource::RssMusic { .. }
-    );
     let mut amount = use_signal(|| 100u64);
     let mut comment = use_signal(String::new);
     let zap_visibility = use_signal(|| ZapVisibility::Public);
@@ -117,23 +100,57 @@ pub fn MusicZapDialog() -> Element {
     let mut artist_profile = use_signal(|| None::<profiles::Profile>);
     let mut v4v_statuses = use_signal(Vec::<RecipientPaymentStatus>::new);
     let mut v4v_splits = use_signal(Vec::<RecipientSplit>::new);
+    let mut publish_boostagram = use_signal(|| true);
+    let profile_guard = crate::hooks::use_stale_guard();
     let preset_amounts = [21, 100, 500, 1000, 2100];
-    let track_source_for_effect = track.source.clone();
     use_effect(move || {
-        let pubkey_to_fetch = match &track_source_for_effect {
-            TrackSource::Nostr { pubkey, .. } => Some(pubkey.clone()),
-            TrackSource::Radio { pubkey, .. } => Some(pubkey.clone()),
-            TrackSource::NostrPodcast { pubkey, .. } => Some(pubkey.clone()),
+        let show = *store.show_zap_dialog().read();
+        let current_track = store.zap_track().cloned();
+        let token = profile_guard.bump();
+        invoice.set(None);
+        invoice_sats.set(None);
+        error_msg.set(None);
+        is_generating.set(false);
+        artist_profile.set(None);
+        v4v_statuses.set(Vec::new());
+        v4v_splits.set(Vec::new());
+        if !show {
+            return;
+        }
+        let pubkey_to_fetch = current_track.as_ref().and_then(|t| match &t.source {
+            TrackSource::Nostr { pubkey, .. }
+            | TrackSource::Radio { pubkey, .. }
+            | TrackSource::NostrPodcast { pubkey, .. } => Some(pubkey.clone()),
             _ => None,
-        };
+        });
         if let Some(pubkey) = pubkey_to_fetch {
             spawn(async move {
-                if let Ok(profile) = profiles::fetch_profile(pubkey).await {
+                if let Ok(profile) = profiles::fetch_profile(pubkey).await
+                    && !profile_guard.is_stale(token)
+                {
                     artist_profile.set(Some(profile));
                 }
             });
         }
     });
+    let show_dialog = *store.show_zap_dialog().read();
+    let track = store.zap_track().cloned();
+    if !show_dialog {
+        return rsx! {};
+    }
+    let Some(track) = track else {
+        return rsx! {};
+    };
+    let is_radio_track = matches!(track.source, TrackSource::Radio { .. });
+    let is_nostr_track = matches!(
+        track.source,
+        TrackSource::Nostr { .. } | TrackSource::NostrPodcast { .. } | TrackSource::Radio { .. }
+    );
+    let is_v4v_track = matches!(
+        track.source,
+        TrackSource::RssPodcast { .. } | TrackSource::RssMusic { .. }
+    );
+    let track_for_boostagram = track.clone();
     let track_id = track.id.clone();
     let track_title = track.title.clone();
     let track_artist = track.artist.clone();
@@ -146,6 +163,7 @@ pub fn MusicZapDialog() -> Element {
         let track_artist = track_artist.clone();
         let track_source = track_source.clone();
         let track_value_block = track_value_block.clone();
+        let track_for_boostagram = track_for_boostagram.clone();
         let amount_value = *amount.read();
         let comment_value = comment.read().clone();
         let visibility = *zap_visibility.read();
@@ -294,6 +312,15 @@ pub fn MusicZapDialog() -> Element {
                 }
                 Ok(InvoiceResult::V4vDirectPaid) => {
                     log::info!("V4V boost sent successfully");
+                    if *publish_boostagram.peek() && nostr_client::has_signer() {
+                        let t = track_for_boostagram.clone();
+                        let c = comment_value.clone();
+                        spawn(async move {
+                            if let Err(e) = v4v_payment::publish_nip73_boostagram(&t, amount_value, &c).await {
+                                log::warn!("Boostagram note publish failed: {e}");
+                            }
+                        });
+                    }
                     is_generating.set(false);
                 }
                 Err(e) => {
@@ -320,13 +347,23 @@ pub fn MusicZapDialog() -> Element {
                     div { class: "flex items-center justify-between mb-4",
                         div {
                             DialogTitle { class: "text-lg font-semibold flex items-center gap-2",
-                                "Zap Artist"
-                                if is_nostr_track {
+                                if is_radio_track {
+                                    "Zap Station"
+                                } else if is_v4v_track {
+                                    "Send V4V Boost"
+                                } else {
+                                    "Zap Artist"
+                                }
+                                if is_radio_track {
+                                    span { class: "text-xs px-2 py-0.5 rounded-full bg-red-500/15 text-red-500",
+                                        "Live Radio"
+                                    }
+                                } else if is_nostr_track {
                                     span { class: "text-xs px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-400",
                                         "Nostr"
                                     }
                                 } else if is_v4v_track {
-                                    span { class: "text-xs px-2 py-0.5 rounded-full bg-green-500/20 text-green-400",
+                                    span { class: "text-xs px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-500",
                                         "V4V"
                                     }
                                 } else {
@@ -336,7 +373,11 @@ pub fn MusicZapDialog() -> Element {
                                 }
                             }
                             p { class: "text-sm text-muted-foreground",
-                                "{track.title} by {track.artist}"
+                                if is_radio_track {
+                                    "{track.title}"
+                                } else {
+                                    "{track.title} by {track.artist}"
+                                }
                             }
                         }
                         button {
@@ -406,9 +447,78 @@ pub fn MusicZapDialog() -> Element {
                                     oninput: move |evt| comment.set(evt.value()),
                                 }
                             }
+                            if is_v4v_track && nwc_store::is_connected() {
+                                {
+                                    let stream_state = crate::stores::audio::v4v_stream::V4V_STREAM.read().clone();
+                                    rsx! {
+                                        div { class: "space-y-3 pt-1",
+                                            if nostr_client::has_signer() {
+                                                label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none",
+                                                    input {
+                                                        r#type: "checkbox",
+                                                        class: "w-3.5 h-3.5 accent-amber-500",
+                                                        checked: *publish_boostagram.read(),
+                                                        onchange: move |e| publish_boostagram.set(e.checked()),
+                                                    }
+                                                    "Post public Boostagram note (NIP-73)"
+                                                }
+                                            }
+                                            div { class: "p-3 rounded-xl border border-border/70 bg-muted/30 space-y-2",
+                                                div { class: "flex items-center justify-between gap-2",
+                                                    div {
+                                                        div { class: "text-xs font-semibold text-foreground", "Stream sats while listening" }
+                                                        div { class: "text-[11px] text-muted-foreground",
+                                                            "Opt-in only · pauses automatically when muted or paused"
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        role: "switch",
+                                                        aria_checked: "{stream_state.enabled}",
+                                                        class: if stream_state.enabled {
+                                                            "relative w-10 h-5 rounded-full bg-amber-500 transition shrink-0"
+                                                        } else {
+                                                            "relative w-10 h-5 rounded-full bg-muted-foreground/30 transition shrink-0"
+                                                        },
+                                                        onclick: move |_| {
+                                                            crate::stores::audio::v4v_stream::set_enabled(!stream_state.enabled);
+                                                        },
+                                                        span {
+                                                            class: if stream_state.enabled {
+                                                                "absolute top-0.5 left-[22px] w-4 h-4 rounded-full bg-white transition-all"
+                                                            } else {
+                                                                "absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-all"
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                                if stream_state.enabled {
+                                                    div { class: "flex flex-wrap gap-1 pt-1",
+                                                        for rate in crate::stores::audio::v4v_stream::STREAM_RATE_PRESETS {
+                                                            button {
+                                                                key: "rate-{rate}",
+                                                                r#type: "button",
+                                                                class: if stream_state.sats_per_min == rate {
+                                                                    "px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500 text-white transition"
+                                                                } else {
+                                                                    "px-2 py-0.5 rounded-full text-[11px] font-medium bg-background border border-border text-muted-foreground hover:text-foreground transition"
+                                                                },
+                                                                onclick: move |_| crate::stores::audio::v4v_stream::set_sats_per_min(rate),
+                                                                "{rate} sats/m"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             button {
-                                class: "w-full py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors disabled:opacity-50",
-                                disabled: *is_generating.read(),
+                                r#type: "button",
+                                class: "w-full py-2.5 bg-gradient-to-r from-amber-500 to-orange-500 text-white font-semibold rounded-lg hover:from-amber-600 hover:to-orange-600 transition-colors disabled:opacity-50",
+                                disabled: *is_generating.read()
+                                    || v4v_statuses.read().iter().any(|s| matches!(s, RecipientPaymentStatus::Uncertain(_))),
                                 onclick: generate_invoice,
                                 if *is_generating.read() {
                                     if is_v4v_track && nwc_store::is_connected() {
@@ -418,6 +528,8 @@ pub fn MusicZapDialog() -> Element {
                                     }
                                 } else if is_v4v_track && nwc_store::is_connected() {
                                     "Boost {amount} sats"
+                                } else if is_radio_track {
+                                    "Generate Station Zap ({amount} sats)"
                                 } else {
                                     "Generate Invoice for {amount} sats"
                                 }
@@ -439,27 +551,39 @@ pub fn MusicZapDialog() -> Element {
                                                     class: "flex items-center gap-2 p-2 rounded-lg bg-muted/50 text-sm",
                                                     match &status {
                                                         RecipientPaymentStatus::Pending => rsx! {
-                                                            span { class: "w-4 h-4 text-muted-foreground", "○" }
+                                                            span { class: "w-2.5 h-2.5 rounded-full bg-muted-foreground/40 shrink-0" }
                                                         },
                                                         RecipientPaymentStatus::Paying => rsx! {
-                                                            span { class: "w-4 h-4 text-amber-500 animate-spin", "⟳" }
+                                                            crate::components::icons::RotateCwIcon { class: "w-4 h-4 text-amber-500 animate-spin shrink-0".to_string() }
                                                         },
                                                         RecipientPaymentStatus::Success => rsx! {
-                                                            span { class: "w-4 h-4 text-green-500", "✓" }
+                                                            crate::components::icons::CheckCircleIcon { class: "w-4 h-4 text-green-500 shrink-0".to_string() }
                                                         },
-                                                        RecipientPaymentStatus::Failed(_) => rsx! {
-                                                            span { class: "w-4 h-4 text-red-500", "✗" }
+                                                        RecipientPaymentStatus::Uncertain(msg) => rsx! {
+                                                            span { title: "{msg}",
+                                                                crate::components::icons::AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                                                            }
+                                                        },
+                                                        RecipientPaymentStatus::Failed(msg) => rsx! {
+                                                            span { title: "{msg}",
+                                                                crate::components::icons::XMarkAlt3Icon { class: "w-4 h-4 text-red-500 shrink-0".to_string() }
+                                                            }
                                                         },
                                                         RecipientPaymentStatus::Skipped(_) => rsx! {
-                                                            span { class: "w-4 h-4 text-muted-foreground", "—" }
+                                                            span { class: "w-2.5 h-0.5 bg-muted-foreground/50 shrink-0" }
                                                         },
                                                     }
                                                     div { class: "flex-1 min-w-0 truncate", "{name}" }
-                                                    span { class: "text-xs text-muted-foreground",
+                                                    span { class: "text-xs text-muted-foreground tabular-nums",
                                                         "{sats} sats ({pct}%)"
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                    if v4v_statuses.read().iter().any(|s| matches!(s, RecipientPaymentStatus::Uncertain(_))) {
+                                        div { class: "p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-700 dark:text-amber-300",
+                                            "One or more splits timed out with unconfirmed status. Check your wallet activity before sending another boost to avoid duplicate payments."
                                         }
                                     }
                                 }
@@ -479,12 +603,14 @@ pub fn MusicZapDialog() -> Element {
                                 on_failed: move |reason| error_msg.set(Some(reason)),
                             }
                             button {
-                                class: "w-full py-2 bg-muted text-foreground rounded-md hover:bg-muted/80 transition-colors",
+                                r#type: "button",
+                                class: "w-full py-2 bg-muted text-foreground rounded-md hover:bg-muted/80 transition-colors inline-flex items-center justify-center gap-1.5",
                                 onclick: move |e: Event<MouseData>| {
                                     e.stop_propagation();
                                     invoice.set(None);
                                 },
-                                "← Back"
+                                crate::components::icons::ArrowLeftIcon { class: "w-4 h-4" }
+                                "Back"
                             }
                         }
                     }
@@ -750,6 +876,8 @@ async fn execute_v4v_boost_with_status(
         } else {
             Some(comment.to_string())
         },
+        action: Some("boost".to_string()),
+        timestamp_secs: Some(*MUSIC_PLAYER.resolve().current_time().peek() as u64),
     };
     let splits = v4v_payment::calculate_splits(value_block, amount_sats);
     if splits.is_empty() {
@@ -774,11 +902,15 @@ async fn execute_v4v_boost_with_status(
             continue;
         }
         v4v_statuses.write()[idx] = RecipientPaymentStatus::Paying;
-        match v4v_payment::pay_recipient_via_nwc(split, amount_sats, &ctx).await {
-            Ok(()) => {
+        match v4v_payment::pay_recipient_via_nwc_verified(split, amount_sats, &ctx).await {
+            v4v_payment::RecipientPaymentOutcome::Paid => {
                 v4v_statuses.write()[idx] = RecipientPaymentStatus::Success;
             }
-            Err(e) => {
+            v4v_payment::RecipientPaymentOutcome::Uncertain(msg) => {
+                log::warn!("V4V payment uncertain for {}: {}", split.recipient.address, msg);
+                v4v_statuses.write()[idx] = RecipientPaymentStatus::Uncertain(msg);
+            }
+            v4v_payment::RecipientPaymentOutcome::Failed(e) => {
                 log::error!("V4V payment failed for {}: {}", split.recipient.address, e);
                 v4v_statuses.write()[idx] = RecipientPaymentStatus::Failed(e);
             }
@@ -789,15 +921,26 @@ async fn execute_v4v_boost_with_status(
         .iter()
         .filter(|s| matches!(s, RecipientPaymentStatus::Success))
         .count();
+    let uncertain_count = statuses
+        .iter()
+        .filter(|s| matches!(s, RecipientPaymentStatus::Uncertain(_)))
+        .count();
     let total = statuses.len();
-    if success_count == 0 {
+    if success_count == 0 && uncertain_count == 0 {
         return Err("All payment attempts failed".to_string());
+    }
+    if success_count == 0 && uncertain_count > 0 {
+        return Err(
+            "Payment timed out with unconfirmed status — check your wallet before retrying."
+                .to_string(),
+        );
     }
     if success_count < total {
         log::warn!(
-            "V4V boost partially succeeded: {}/{} recipients",
+            "V4V boost partially succeeded: {}/{} recipients ({} uncertain)",
             success_count,
-            total
+            total,
+            uncertain_count
         );
     }
     let _ = total_split;

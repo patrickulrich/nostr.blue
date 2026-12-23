@@ -8,15 +8,14 @@ description = "Headless Nostr Jester/PGN chess engine, game-state reconstructor,
 license = "MIT"
 
 [dependencies]
-chrono = "0.4"
-log = { version = "0.4", features = ["std"] }
-nostr = { version = "0.45.5", default-features = false, features = ["std", "os-rng"] }
+chrono = { workspace = true, default-features = true }
+nostr = { workspace = true, features = ["std", "os-rng"] }
 nostrblue-protocol = { path = "../protocol", features = ["chess"] }
-rand = { version = "0.8", features = ["getrandom"] }
-rschess = { version = "2.0.5", features = ["pgn"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+rand = { workspace = true }
+rschess = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-chrono = { version = "0.4", features = ["wasmbind"] }
-getrandom = { version = "0.2", features = ["js"] }
+chrono = { workspace = true, features = ["wasmbind"] }
+getrandom = { workspace = true, features = ["js"] }

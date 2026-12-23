@@ -487,8 +487,11 @@ const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/publication/asciidoc_content.rs",
     "components/publish_confirm_dialog.rs",
     "components/rich_content/embeds.rs",
-    "components/viewers/calendar_event_viewer.rs",
+    "components/viewers/calendar_event_viewer/details.rs",
+    "components/viewers/podcast_episode_viewer.rs",
     "routes/ai_chat/mod.rs",
+    "routes/music/rss_album.rs",
+    "routes/music/rss_artist.rs",
     "routes/podcast/podcast_rss_detail.rs",
 ];
 
@@ -870,6 +873,20 @@ fn every_rule_fails_on_its_fixture() {
         "only the unsanctioned raw overlay fixture is flagged: {overlays:?}"
     );
 
+    let self_borrows = shown(&same_statement_signal_self_borrows(&root));
+    flagged("self-borrow write", &self_borrows, "other/self_borrow_assign.rs:2");
+    flagged("multiline self-borrow write", &self_borrows, "other/self_borrow_assign.rs:3");
+    flagged("self-borrow set", &self_borrows, "other/self_borrow_assign.rs:5");
+    let paths: BTreeSet<&str> = self_borrows
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/self_borrow_assign.rs"]),
+        "only the self-overlapping signal write fixture is flagged: {self_borrows:?}"
+    );
+
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {
         assert!(
@@ -922,7 +939,6 @@ fn a_bracketed_body_stops_at_its_own_close() {
 const STD_CLOCK_SANCTIONED_FILES: &[&str] = &[
     "crates/platform/src/timestamp.rs",
     "src/stores/nostr_client/fetching/quorum.rs",
-    "src/stores/audio/radio_cache.rs",
 ];
 
 fn spells_std_clock(code: &str) -> Option<&'static str> {
@@ -1037,7 +1053,7 @@ fn no_std_clock_outside_the_sanctioned_sites() {
     assert!(
         unsanctioned.is_empty(),
         "std clock spelled outside the sanctioned sites — it panics on wasm32-unknown-unknown; \
-         use `instant::Instant` (a monotonic clock) or `platform::timestamp` (wall clock):\n{}",
+         use `universal_time::Instant` (a monotonic clock) or `platform::timestamp` (wall clock):\n{}",
         unsanctioned.join("\n")
     );
     let mut seen = BTreeSet::new();
@@ -1061,12 +1077,10 @@ fn no_std_clock_outside_the_sanctioned_sites() {
 // map canvases and immersive fullscreen players belong on the allowlist.
 
 const RAW_OVERLAY_SANCTIONED: &[&str] = &[
-    "components/live/channel_chat.rs",
-    "components/live/chat.rs",
     "components/media/lightbox.rs",
     "components/music/player/player_expanded.rs",
     "components/stories/viewer.rs",
-    "components/viewers/video_viewer.rs",
+    "components/viewers/video_viewer/verts_player.rs",
 ];
 
 fn raw_fixed_inset_overlays(root: &Path) -> Vec<Violation> {
@@ -1109,4 +1123,552 @@ fn no_raw_fixed_inset_overlay() {
             "stale RAW_OVERLAY_SANCTIONED entry: `{entry}` no longer contains `fixed inset-0`"
         );
     }
+}
+
+// ─── rule 10: no same-statement overlapping signal write + borrow ───────
+//
+// In Rust, `*SIG.write() = SIG.peek().saturating_add(1);` or
+// `SIG.set(*SIG.read() + 1);` evaluates the RHS / argument first and keeps its
+// temporary `ReadableRef` alive until the end of the statement — overlapping
+// with `SIG.write()` / `SIG.set()` and panicking at runtime with
+// `AlreadyBorrowed(AlreadyBorrowedError)`. Use `SIG.with_mut(|v| ...)` or bind
+// the read into a separate `let` statement before writing.
+
+/// Replace string literals and line comments with spaces while keeping byte
+/// offsets and newlines identical, so token scans never match text inside
+/// strings or comments.
+fn mask_strings_and_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let code = without_comment(line);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        let mut in_string = false;
+        let mut raw_end: &str = "";
+        while i < bytes.len() {
+            if !raw_end.is_empty() {
+                if code[i..].starts_with(raw_end) {
+                    for _ in 0..raw_end.len() {
+                        out.push(' ');
+                    }
+                    i += raw_end.len();
+                    raw_end = "";
+                } else {
+                    let ch = code[i..].chars().next().unwrap();
+                    out.push(' ');
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if in_string {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push(' ');
+                    let next_len = code[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    out.push(' ');
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_string = false;
+                }
+                let ch = code[i..].chars().next().unwrap();
+                out.push(' ');
+                i += ch.len_utf8();
+                continue;
+            }
+            let ch = code[i..].chars().next().unwrap();
+            let starts_raw = ch == 'r'
+                && code[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| next == '"' || next == '#')
+                && (i == 0
+                    || !code[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|prev| prev.is_alphanumeric() || prev == '_'));
+            if starts_raw {
+                let mut hashes = 0usize;
+                let mut after = &code[i + 1..];
+                while after.starts_with('#') {
+                    hashes += 1;
+                    after = &after[1..];
+                }
+                raw_end = match (hashes, after.starts_with('"')) {
+                    (0, true) => "\"",
+                    (1, true) => "\"#",
+                    (2, true) => "\"##",
+                    _ => "",
+                };
+                if !raw_end.is_empty() {
+                    let prefix_len = 1 + hashes + 1;
+                    for _ in 0..prefix_len {
+                        out.push(' ');
+                    }
+                    i += prefix_len;
+                    continue;
+                }
+            }
+            if ch == '"' {
+                in_string = true;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        // Pad stripped comment tail with spaces so byte offsets match original.
+        for _ in code.len()..line.len() {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn preceding_ident(masked: &str, dot_pos: usize) -> Option<&str> {
+    let bytes = masked.as_bytes();
+    let mut end = dot_pos;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == end || bytes[start].is_ascii_digit() {
+        return None;
+    }
+    Some(&masked[start..end])
+}
+
+fn borrows_same_ident(expr: &str, ident: &str) -> bool {
+    const METHODS: &[&str] = &[
+        ".read(",
+        ".peek(",
+        ".write(",
+        ".with_mut(",
+        ".set(",
+        ".try_read(",
+        ".try_write(",
+        ".try_write_unchecked(",
+    ];
+    let bytes = expr.as_bytes();
+    for (idx, _) in expr.match_indices(ident) {
+        let starts_word = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        if !starts_word {
+            continue;
+        }
+        let after = expr[idx + ident.len()..].trim_start();
+        if METHODS.iter().any(|m| after.starts_with(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Slice from `start` to the end of the RHS expression of an assignment
+/// (stops at `;`, `{`, `}`, unmatched `)` / `]`, or top-level `,`).
+fn assignment_rhs(masked: &str, start: usize) -> &str {
+    let bytes = masked.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b';' | b'{' | b'}' if paren == 0 && bracket == 0 => break,
+            b',' if paren == 0 && bracket == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    &masked[start..i]
+}
+
+fn same_statement_signal_self_borrows(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "overlapping signal write and read/peek on the same signal in one statement panics with AlreadyBorrowed: use `with_mut` or bind the read in a separate `let` statement";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let masked = mask_strings_and_comments(text);
+        let bytes = masked.as_bytes();
+
+        // Case 1: `*SIG.write() = ... SIG.peek()/read()/write() ...`
+        for (dot, _) in masked.match_indices(".write()") {
+            let Some(ident) = preceding_ident(&masked, dot) else {
+                continue;
+            };
+            let mut i = dot + ".write()".len();
+            // Walk past optional `.field` / `[idx]` accessors before `=`.
+            let mut saw_assign = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                    b'.' => {
+                        i += 1;
+                        while i < bytes.len() && is_ident_char(bytes[i]) {
+                            i += 1;
+                        }
+                    }
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'=' =>
+                    {
+                        i += 2;
+                        saw_assign = true;
+                        break;
+                    }
+                    b'=' if i + 1 < bytes.len() && bytes[i + 1] != b'=' && bytes[i + 1] != b'>' => {
+                        i += 1;
+                        saw_assign = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if saw_assign {
+                let rhs = assignment_rhs(&masked, i);
+                if borrows_same_ident(rhs, ident) {
+                    found.push(Violation::new(path, line_of(&masked, dot), REASON));
+                }
+            }
+        }
+
+        // Case 2: `SIG.set(... SIG.peek()/read()/write() ...)`
+        for (dot, _) in masked.match_indices(".set(") {
+            let Some(ident) = preceding_ident(&masked, dot) else {
+                continue;
+            };
+            let open = dot + ".set".len();
+            let args = delimited(&masked, open);
+            if borrows_same_ident(args, ident) {
+                found.push(Violation::new(path, line_of(&masked, dot), REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_same_statement_signal_self_borrow() {
+    assert_eq!(
+        shown(&same_statement_signal_self_borrows(&src_root())),
+        BTreeSet::new(),
+        "overlapping signal write and read/peek in the same statement panics with AlreadyBorrowed"
+    );
+}
+
+// ─── rule 11: no direct `feature = "mobile"` cfgs in Rust source ────────
+//
+// Shared Android code MUST gate on `feature = "mobile_platform"` so both
+// `mobile` (FOSS APK) and `playstore` (Google Play AAB) compile identically.
+// Store-divergent code MUST gate on capability flags (`play_services`,
+// `android_auto`, `cashu`, `mostro`, `direct_digital_payments`,
+// `external_payment_uris`), never on `feature = "mobile"`.
+
+fn direct_mobile_feature_cfgs(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "use `feature = \"mobile_platform\"` (shared Android) or a capability flag (`play_services`, `cashu`, `mostro`, `direct_digital_payments`, `external_payment_uris`) instead of `feature = \"mobile\"`";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            if without_comment(line).contains("feature = \"mobile\"") {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_direct_mobile_feature_cfg() {
+    assert_eq!(
+        shown(&direct_mobile_feature_cfgs(&src_root())),
+        BTreeSet::new(),
+        "shared Android code must gate on `mobile_platform` or capability flags, never `feature = \"mobile\"`"
+    );
+}
+
+// ─── rule 12: Android variant feature & flavor boundary invariants ──────
+//
+// Keep `mobile` (FOSS APK, com.nostr.blue.foss) strictly free of Google Play
+// Services and `playstore` (Play AAB, com.nostr.blue) strictly free of Cashu,
+// Mostro, in-app digital credit top-ups, and crypto URI intents.
+
+#[test]
+fn android_variant_feature_boundaries() {
+    let repo_root = src_root()
+        .parent()
+        .expect("src/ has workspace parent")
+        .to_path_buf();
+    let cargo_toml =
+        std::fs::read_to_string(repo_root.join("Cargo.toml")).expect("read root Cargo.toml");
+
+    // Extract the `[features]` section lines cleanly.
+    let features_section = cargo_toml
+        .split("[features]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("[features] section in Cargo.toml");
+
+    let extract_feature_rhs = |name: &str| -> String {
+        let needle = format!("{name} =");
+        let start = features_section
+            .find(&needle)
+            .unwrap_or_else(|| panic!("feature `{name}` missing in Cargo.toml"));
+        let rest = &features_section[start + needle.len()..];
+        let open = rest.find('[').expect("feature list '['");
+        let close = rest[open..].find(']').expect("feature list ']'");
+        rest[open..=open + close].to_string()
+    };
+
+    let playstore_rhs = extract_feature_rhs("playstore");
+    for forbidden in [
+        "\"full\"",
+        "\"mostro\"",
+        "\"cashu\"",
+        "\"cashu_native\"",
+        "\"direct_digital_payments\"",
+        "\"external_payment_uris\"",
+    ] {
+        assert!(
+            !playstore_rhs.contains(forbidden),
+            "`playstore` feature in Cargo.toml must not enable {forbidden}: {playstore_rhs}"
+        );
+    }
+    for required in ["\"playstore_verticals\"", "\"play_services\"", "\"android_auto\""] {
+        assert!(
+            playstore_rhs.contains(required),
+            "`playstore` feature in Cargo.toml must enable {required}: {playstore_rhs}"
+        );
+    }
+
+    let playstore_verticals_rhs = extract_feature_rhs("playstore_verticals");
+    for forbidden in [
+        "\"mostro\"",
+        "\"cashu\"",
+        "\"direct_digital_payments\"",
+        "\"external_payment_uris\"",
+    ] {
+        assert!(
+            !playstore_verticals_rhs.contains(forbidden),
+            "`playstore_verticals` must not enable {forbidden}"
+        );
+    }
+
+    let mobile_rhs = extract_feature_rhs("mobile");
+    for forbidden in ["\"play_services\"", "\"android_auto\""] {
+        assert!(
+            !mobile_rhs.contains(forbidden),
+            "`mobile` (FOSS APK) feature must not enable {forbidden}: {mobile_rhs}"
+        );
+    }
+    for required in ["\"full\"", "\"cashu\"", "\"cashu_native\""] {
+        assert!(
+            mobile_rhs.contains(required),
+            "`mobile` (FOSS APK) feature must enable {required}: {mobile_rhs}"
+        );
+    }
+
+    // Verify Gradle dependency flavor isolation.
+    let mobile_deps = std::fs::read_to_string(
+        repo_root.join("android/flavors/mobile/gradle-deps.txt"),
+    )
+    .expect("read mobile gradle-deps.txt");
+    for forbidden in ["com.google.android.gms", "credentials-play-services", "googleid"] {
+        assert!(
+            !mobile_deps.contains(forbidden),
+            "android/flavors/mobile/gradle-deps.txt must not pull Play Services dep `{forbidden}`"
+        );
+    }
+
+    // Verify Play Store flavor manifest snippets omit crypto URI schemes.
+    let playstore_queries = repo_root.join("android/flavors/playstore/manifest-queries.xml");
+    if playstore_queries.is_file() {
+        let text = std::fs::read_to_string(&playstore_queries).unwrap();
+        for forbidden in ["cashu", "bitcoin", "lightning", "payto"] {
+            assert!(
+                !text.contains(forbidden),
+                "playstore manifest-queries.xml must not declare `{forbidden}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
+    let root = src_root();
+    let mut violations = Vec::new();
+    for (path, text) in &source(&root) {
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        let is_composer = (path.starts_with("routes/")
+            && (file_name.ends_with("_new.rs")
+                || file_name.starts_with("create_")
+                || file_name == "new.rs"
+                || file_name == "create.rs"
+                || file_name == "new_post.rs"))
+            || matches!(
+                path.as_str(),
+                "components/pin_board_form.rs"
+                    | "components/shop_product_form.rs"
+                    | "components/video_composer_form.rs"
+                    | "components/code/file_form.rs"
+                    | "components/composer/shell.rs"
+                    | "components/composer/primitives.rs"
+                    | "components/composer/media_tray.rs"
+                    | "components/composer/nostr_options.rs"
+            );
+        if !is_composer {
+            continue;
+        }
+        for (idx, line) in text.lines().enumerate() {
+            let code = without_comment(line);
+            for forbidden_class in ["bg-gray-300", "bg-red-100", "bg-yellow-100"] {
+                if code.contains(forbidden_class) {
+                    violations.push(Violation::new(
+                        path,
+                        idx + 1,
+                        "composer uses non-semantic light-palette class (bg-gray-300 / bg-red-100 / bg-yellow-100); use semantic tokens",
+                    ));
+                }
+            }
+            if code.contains("auth_store::get_pubkey().is_some()") {
+                violations.push(Violation::new(
+                    path,
+                    idx + 1,
+                    "composer gates auth on `auth_store::get_pubkey().is_some()`; use ComposerShell's CLIENT_INITIALIZED + HAS_SIGNER gate",
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        shown(&violations),
+        BTreeSet::new(),
+        "composer routes must use theme-semantic tokens and unified HAS_SIGNER gates"
+    );
+}
+
+// ─── rule 13: no GlobalSignal borrow in `if let`/`while let` scrutinee across `.await` ───
+//
+// In Rust (including Edition 2024), temporaries created in an `if let` or
+// `while let` scrutinee (including let-chains) stay alive for the ENTIRE `then`
+// block — even when `.clone()` is called on the `ReadableRef`! Holding a
+// `GLOBAL.read()`/`peek()`/`write()` guard across `.await` panics deterministically
+// with `AlreadyBorrowedError` whenever anything awaited writes the same global.
+
+fn is_screaming_snake_global(ident: &str) -> bool {
+    ident.len() >= 3
+        && ident.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && ident.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn find_scrutinee_block_start(masked: &str, after_kw: usize) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut i = after_kw;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'{' if paren == 0 && bracket == 0 => {
+                // Skip struct pattern / struct literal `{ ... }` only if immediately
+                // preceded by an identifier/path segment (`Foo { .. }`), whereas a
+                // block `{` after a scrutinee expression is our `then` body.
+                let prev_non_ws = masked[..i].trim_end();
+                let is_struct_pat = prev_non_ws
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_uppercase() || c == ':');
+                if !is_struct_pat {
+                    return Some(i);
+                }
+            }
+            b';' if paren == 0 && bracket == 0 => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn global_signal_if_let_scrutinee_borrows_across_await(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "temporaries in `if let` / `while let` scrutinees outlive `.await` in the block and panic with AlreadyBorrowed; bind `let val = GLOBAL.read().clone();` in a separate statement first";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let masked = mask_strings_and_comments(text);
+        let bytes = masked.as_bytes();
+        for kw in ["if let ", "while let "] {
+            for (pos, _) in masked.match_indices(kw) {
+                let starts_word = pos == 0 || !is_ident_char(bytes[pos - 1]);
+                if !starts_word {
+                    continue;
+                }
+                let Some(block_open) = find_scrutinee_block_start(&masked, pos + kw.len()) else {
+                    continue;
+                };
+                let scrutinee = &masked[pos + kw.len()..block_open];
+                let mut borrows_global = false;
+                for method in [".read(", ".peek(", ".write(", ".try_read(", ".try_write("] {
+                    for (m_pos, _) in scrutinee.match_indices(method) {
+                        if let Some(ident) = preceding_ident(scrutinee, m_pos)
+                            && is_screaming_snake_global(ident)
+                        {
+                            borrows_global = true;
+                            break;
+                        }
+                    }
+                    if borrows_global {
+                        break;
+                    }
+                }
+                if !borrows_global {
+                    continue;
+                }
+                let block_body = delimited(&masked, block_open);
+                if block_body.contains(".await") {
+                    found.push(Violation::new(path, line_of(&masked, pos), REASON));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_global_signal_borrow_across_await_in_if_let() {
+    assert_eq!(
+        shown(&global_signal_if_let_scrutinee_borrows_across_await(&src_root())),
+        BTreeSet::new(),
+        "`if let` / `while let` scrutinee borrows a GlobalSignal across `.await` (AlreadyBorrowed panic risk)"
+    );
 }

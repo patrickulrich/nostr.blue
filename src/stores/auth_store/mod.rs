@@ -85,8 +85,16 @@ pub(super) fn write_auth_state(state: AuthState) {
             #[cfg(feature = "mobile_platform")]
             LoginMethod::AndroidSigner => RosterLoginMethod::AndroidSigner,
         };
-        let display_name = crate::stores::profiles::get_profile(pk)
-            .and_then(|m| m.display_name.or(m.name));
+        let profile_meta = crate::stores::profiles::get_profile(pk);
+        let display_name = profile_meta
+            .as_ref()
+            .and_then(crate::stores::profiles::display_name_or_name);
+        let picture = profile_meta
+            .as_ref()
+            .and_then(|m| m.picture.as_ref().filter(|s| !s.trim().is_empty()).cloned());
+        let nip05 = profile_meta
+            .as_ref()
+            .and_then(|m| m.nip05.as_ref().filter(|s| !s.trim().is_empty()).cloned());
         let bunker_uri = (roster_method == RosterLoginMethod::RemoteSigner)
             .then(|| crate::platform::storage::get_string(STORAGE_KEY_BUNKER_URI))
             .flatten();
@@ -97,6 +105,8 @@ pub(super) fn write_auth_state(state: AuthState) {
             pk,
             roster_method,
             display_name,
+            picture,
+            nip05,
             bunker_uri,
             signer_package,
         );
@@ -193,11 +203,13 @@ pub fn is_google_backup_user() -> bool {
 /// Export private key as nsec
 pub fn export_nsec() -> Result<String, String> {
     let keys = get_keys().ok_or("Not logged in with private key")?;
-    keys.secret_key().to_bech32().map_err(|e| e.to_string())
+    let Ok(nsec) = keys.secret_key().to_bech32();
+    Ok(nsec)
 }
 /// Export public key as npub
 pub fn export_npub() -> Result<String, String> {
     let pubkey_hex = get_pubkey().ok_or("Not logged in")?;
     let pubkey = PublicKey::parse(&pubkey_hex).map_err(|e| e.to_string())?;
-    pubkey.to_bech32().map_err(|e| e.to_string())
+    let Ok(npub) = pubkey.to_bech32();
+    Ok(npub)
 }

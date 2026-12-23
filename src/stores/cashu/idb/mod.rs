@@ -78,9 +78,11 @@ use cdk_common::wallet::{
     WalletSaga,
 };
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+use indexed_db_futures::database::Database;
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use indexed_db_futures::prelude::*;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use indexed_db_futures::IdbQuerySource;
+use indexed_db_futures::transaction::TransactionMode;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use schema::*;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
@@ -88,21 +90,17 @@ use serde::{Deserialize, Serialize};
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use std::collections::HashMap;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use std::future::IntoFuture;
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use std::rc::Rc;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use std::str::FromStr;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use wasm_bindgen::JsValue;
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use web_sys::IdbTransactionMode;
 
 /// IndexedDB-backed implementation of WalletDatabase
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 #[derive(Clone, Debug)]
 pub struct IndexedDbDatabase {
-    db: Rc<IdbDatabase>,
+    db: Rc<Database>,
 }
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 unsafe impl Send for IndexedDbDatabase {}
@@ -116,7 +114,7 @@ impl IndexedDbDatabase {
     /// stalls until every connection is closed, so the handle is closed
     /// explicitly before deleting the per-case database.
     pub fn close(&self) {
-        self.db.close();
+        (*self.db).clone().close();
     }
     /// Helper to create a database error from a string
     pub(super) fn make_error(msg: String) -> database::Error {
@@ -167,20 +165,17 @@ impl IndexedDbDatabase {
     /// uniquely-named database per test case so harness fixtures (which use
     /// fixed IDs) can never leak between cases.
     pub async fn new_with_name(name: &str) -> Result<Self, database::Error> {
-        let mut db_req: OpenDbRequest = IdbDatabase::open_u32(name, DB_VERSION)
-            .map_err(|e| Self::make_error(format!("Failed to open database: {:?}", e)))?;
-        db_req.set_on_upgrade_needed(Some(|evt: &IdbVersionChangeEvent| {
-            log::info!("IndexedDB upgrade needed, creating object stores");
-            let db = evt.db();
-            for store in ALL_STORES {
-                if !db.object_store_names().any(|name| name == *store) {
-                    db.create_object_store(store)?;
+        let db = Database::open(name)
+            .with_version(DB_VERSION)
+            .with_on_upgrade_needed(|_evt, db| {
+                log::info!("IndexedDB upgrade needed, creating object stores");
+                for store in ALL_STORES {
+                    if !db.object_store_names().any(|name| name == *store) {
+                        db.create_object_store(store).build()?;
+                    }
                 }
-            }
-            Ok(())
-        }));
-        let db: IdbDatabase = db_req
-            .into_future()
+                Ok(())
+            })
             .await
             .map_err(|e| Self::make_error(format!("Failed to open database: {:?}", e)))?;
         log::info!("IndexedDB initialized successfully");
@@ -193,21 +188,20 @@ impl IndexedDbDatabase {
     {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_key = JsValue::from_str(key);
         let value_opt = store
-            .get(&js_key)
-            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .get::<JsValue, _, _>(key)
             .await
-            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?;
-        if value_opt.is_none() {
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
+        let Some(value) = value_opt else {
             return Ok(None);
-        }
-        let value = value_opt.unwrap();
+        };
         let json_str = value
             .as_string()
             .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
@@ -227,20 +221,25 @@ impl IndexedDbDatabase {
     {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readwrite)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let json_str = serde_json::to_string(value)
             .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-        let js_key = JsValue::from_str(key);
-        let js_value = JsValue::from_str(&json_str);
-        store
-            .put_key_val(&js_key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        drop(
+            store
+                .put(json_str.as_str())
+                .with_key(key)
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?,
+        );
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -248,17 +247,21 @@ impl IndexedDbDatabase {
     pub(super) async fn delete_value(&self, store_name: &str, key: &str) -> Result<(), database::Error> {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readwrite)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_key = JsValue::from_str(key);
-        store
-            .delete(&js_key)
-            .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?;
-        tx.await
-            .into_result()
+        drop(
+            store
+                .delete(key)
+                .build()
+                .map_err(|e| Self::make_error(format!("Delete error: {:?}", e)))?,
+        );
+        tx.commit()
+            .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
     }
@@ -269,18 +272,19 @@ impl IndexedDbDatabase {
     {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_values_array = store
-            .get_all()
-            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?
+        let js_values = store
+            .get_all::<JsValue>()
             .await
-            .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
         let mut results = Vec::new();
-        for js_val in js_values_array.into_iter() {
+        for js_val in js_values.flatten() {
             if !js_val.is_undefined() && !js_val.is_null()
                 && let Some(json_str) = js_val.as_string() {
                     let deserialized: T = serde_json::from_str(&json_str).map_err(|e| {
@@ -301,23 +305,29 @@ impl IndexedDbDatabase {
     {
         let tx = self
             .db
-            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readonly)
+            .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let js_keys_array = store
-            .get_all_keys()
-            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+        let keys_req = store
+            .get_all_keys::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+        let values_req = store
+            .get_all::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+        let js_keys = keys_req
             .await
             .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
-        let js_values_array = store
-            .get_all()
-            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?
+        let js_values = values_req
             .await
             .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
         let mut results = Vec::new();
-        for (key_js, val_js) in js_keys_array.into_iter().zip(js_values_array) {
+        for (key_js, val_js) in js_keys.flatten().zip(js_values.flatten()) {
             if !val_js.is_undefined() && !val_js.is_null()
                 && let (Some(key_str), Some(json_str)) = (key_js.as_string(), val_js.as_string()) {
                     let deserialized: T = serde_json::from_str(&json_str).map_err(|e| {

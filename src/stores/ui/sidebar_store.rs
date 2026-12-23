@@ -9,7 +9,6 @@ use nostr_sdk::prelude::{Filter, FromBech32, Kind};
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use strum::{EnumIter, IntoEnumIterator};
 /// State for NIP-78 data loading operations
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Nip78LoadState {
@@ -41,7 +40,7 @@ impl Nip78LoadState {
 }
 /// All customizable sidebar navigation items
 /// Auth-required items will be filtered at render time when user is logged out
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, EnumIter)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarItem {
     Home,
@@ -86,6 +85,7 @@ pub enum SidebarItem {
     Publications,
     Shop,
     Blossom,
+    Sites,
     #[serde(alias = "bible", alias = "quran")]
     Faith,
     Highlights,
@@ -97,7 +97,289 @@ pub enum SidebarItem {
     #[serde(alias = "deflock")]
     Maps,
 }
+/// Directory category for the frosted All-Apps launcher & mobile drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppDirectoryGroup {
+    MediaAndLive,
+    CommunityAndReading,
+    ToolsMoneyAndLife,
+}
+
+impl AppDirectoryGroup {
+    pub const ALL: &'static [Self] = &[
+        Self::MediaAndLive,
+        Self::CommunityAndReading,
+        Self::ToolsMoneyAndLife,
+    ];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::MediaAndLive => "Media & Live",
+            Self::CommunityAndReading => "Community & Reading",
+            Self::ToolsMoneyAndLife => "Tools, Money & Life",
+        }
+    }
+}
+
 impl SidebarItem {
+    /// Stable wire ID matching `SidebarItem` serde snake_case names.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Explore => "explore",
+            Self::Articles => "articles",
+            Self::Music => "music",
+            Self::Photos => "photos",
+            Self::Videos => "videos",
+            Self::Live => "live",
+            Self::Verts => "verts",
+            Self::Notifications => "notifications",
+            Self::Messages => "messages",
+            Self::Bookmarks => "bookmarks",
+            Self::Profile => "profile",
+            Self::Settings => "settings",
+            Self::VoiceMessages => "voice_messages",
+            Self::Polls => "polls",
+            Self::Workouts => "workouts",
+            Self::WebBookmarks => "web_bookmarks",
+            Self::Podcasts => "podcasts",
+            Self::Radio => "radio",
+            Self::Wallet => "wallet",
+            Self::Mostro => "mostro",
+            Self::Communities => "communities",
+            Self::Topics => "topics",
+            Self::Events => "events",
+            Self::Calendar => "calendar",
+            Self::Recipes => "recipes",
+            Self::PinBoards => "pin_boards",
+            Self::Trending => "trending",
+            Self::Nips => "nips",
+            Self::Badges => "badges",
+            Self::Attestations => "attestations",
+            Self::Citations => "citations",
+            Self::Code => "code",
+            Self::Lists => "lists",
+            Self::Packs => "packs",
+            Self::Chats => "chats",
+            Self::Dvm => "dvm",
+            Self::Wiki => "wiki",
+            Self::Groups => "groups",
+            Self::Publications => "publications",
+            Self::Shop => "shop",
+            Self::Blossom => "blossom",
+            Self::Sites => "sites",
+            Self::Faith => "faith",
+            Self::Highlights => "highlights",
+            Self::AIChat => "ai_chat",
+            Self::Nests => "nests",
+            Self::Weather => "weather",
+            Self::Games => "games",
+            Self::Places => "places",
+            Self::Maps => "maps",
+        }
+    }
+
+    /// Parse a wire ID (including legacy aliases) into a `SidebarItem`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "home" => Some(Self::Home),
+            "explore" => Some(Self::Explore),
+            "articles" => Some(Self::Articles),
+            "music" => Some(Self::Music),
+            "photos" => Some(Self::Photos),
+            "videos" => Some(Self::Videos),
+            "live" => Some(Self::Live),
+            "verts" => Some(Self::Verts),
+            "notifications" => Some(Self::Notifications),
+            "messages" => Some(Self::Messages),
+            "bookmarks" => Some(Self::Bookmarks),
+            "profile" => Some(Self::Profile),
+            "settings" => Some(Self::Settings),
+            "voice_messages" => Some(Self::VoiceMessages),
+            "polls" => Some(Self::Polls),
+            "workouts" => Some(Self::Workouts),
+            "web_bookmarks" => Some(Self::WebBookmarks),
+            "podcasts" => Some(Self::Podcasts),
+            "radio" => Some(Self::Radio),
+            "wallet" => Some(Self::Wallet),
+            "mostro" => Some(Self::Mostro),
+            "communities" => Some(Self::Communities),
+            "topics" => Some(Self::Topics),
+            "events" => Some(Self::Events),
+            "calendar" => Some(Self::Calendar),
+            "recipes" => Some(Self::Recipes),
+            "pin_boards" | "pinboards" => Some(Self::PinBoards),
+            "trending" => Some(Self::Trending),
+            "nips" => Some(Self::Nips),
+            "badges" => Some(Self::Badges),
+            "attestations" => Some(Self::Attestations),
+            "citations" => Some(Self::Citations),
+            "code" => Some(Self::Code),
+            "lists" => Some(Self::Lists),
+            "packs" => Some(Self::Packs),
+            "chats" => Some(Self::Chats),
+            "dvm" => Some(Self::Dvm),
+            "wiki" => Some(Self::Wiki),
+            "groups" => Some(Self::Groups),
+            "publications" => Some(Self::Publications),
+            "shop" => Some(Self::Shop),
+            "blossom" => Some(Self::Blossom),
+            "sites" | "nsite" | "nsites" | "napplets" => Some(Self::Sites),
+            "faith" | "bible" | "quran" => Some(Self::Faith),
+            "highlights" => Some(Self::Highlights),
+            "ai_chat" | "a_i_chat" => Some(Self::AIChat),
+            "nests" => Some(Self::Nests),
+            "weather" => Some(Self::Weather),
+            "games" => Some(Self::Games),
+            "places" => Some(Self::Places),
+            "maps" | "deflock" => Some(Self::Maps),
+            _ => None,
+        }
+    }
+
+    /// Theme-tinted icon accent class for orb badges in Fast Pass & All Apps.
+    pub const fn accent_class(self) -> &'static str {
+        match self {
+            Self::Home | Self::Explore | Self::AIChat | Self::Chats => "text-blue-500",
+            Self::Photos | Self::Shop => "text-pink-500",
+            Self::Verts | Self::Topics => "text-orange-500",
+            Self::Videos => "text-red-500",
+            Self::Live => "text-rose-500",
+            Self::Nests => "text-violet-500",
+            Self::Music => "text-fuchsia-500",
+            Self::Podcasts | Self::Packs | Self::Highlights => "text-purple-500",
+            Self::VoiceMessages | Self::PinBoards | Self::Mostro | Self::Blossom => "text-amber-500",
+            Self::Radio | Self::Workouts => "text-teal-500",
+            Self::Articles | Self::Communities | Self::Groups | Self::Maps | Self::Weather => "text-sky-500",
+            Self::Polls | Self::Wallet => "text-emerald-500",
+            Self::Recipes => "text-lime-600 dark:text-lime-400",
+            Self::Calendar | Self::Events | Self::Places | Self::Sites => "text-cyan-500",
+            Self::Wiki | Self::Publications | Self::Attestations | Self::Faith => "text-indigo-500",
+            Self::Badges | Self::Bookmarks | Self::Lists => "text-yellow-500",
+            Self::Code | Self::Games => "text-slate-600 dark:text-slate-300",
+            Self::Notifications => "text-red-500",
+            Self::Messages => "text-blue-500",
+            _ => "text-foreground",
+        }
+    }
+
+    /// Directory category for the All-Apps launcher & mobile drawer.
+    pub const fn directory_group(self) -> Option<AppDirectoryGroup> {
+        match self {
+            Self::Photos
+            | Self::Verts
+            | Self::Videos
+            | Self::Live
+            | Self::Nests
+            | Self::Music
+            | Self::VoiceMessages
+            | Self::Podcasts
+            | Self::Radio => Some(AppDirectoryGroup::MediaAndLive),
+            Self::Articles
+            | Self::Publications
+            | Self::Polls
+            | Self::Recipes
+            | Self::Calendar
+            | Self::Events
+            | Self::Wiki
+            | Self::PinBoards
+            | Self::Communities
+            | Self::Groups
+            | Self::Topics
+            | Self::Chats
+            | Self::Lists
+            | Self::Packs
+            | Self::Bookmarks
+            | Self::Highlights
+            | Self::Badges
+            | Self::Attestations => Some(AppDirectoryGroup::CommunityAndReading),
+            Self::Explore
+            | Self::Wallet
+            | Self::Mostro
+            | Self::Shop
+            | Self::Code
+            | Self::AIChat
+            | Self::Workouts
+            | Self::Faith
+            | Self::Maps
+            | Self::Places
+            | Self::Weather
+            | Self::Games
+            | Self::Sites
+            | Self::Blossom => Some(AppDirectoryGroup::ToolsMoneyAndLife),
+            Self::Home
+            | Self::Notifications
+            | Self::Messages
+            | Self::Profile
+            | Self::Settings
+            | Self::WebBookmarks
+            | Self::Trending
+            | Self::Nips
+            | Self::Citations
+            | Self::Dvm => None,
+        }
+    }
+
+    /// All sidebar items in canonical declaration order.
+    pub const ALL: &[Self] = &[
+        Self::Home,
+        Self::Explore,
+        Self::Articles,
+        Self::Music,
+        Self::Photos,
+        Self::Videos,
+        Self::Live,
+        Self::Verts,
+        Self::Notifications,
+        Self::Messages,
+        Self::Bookmarks,
+        Self::Profile,
+        Self::Settings,
+        Self::VoiceMessages,
+        Self::Polls,
+        Self::Workouts,
+        Self::WebBookmarks,
+        Self::Podcasts,
+        Self::Radio,
+        Self::Wallet,
+        Self::Mostro,
+        Self::Communities,
+        Self::Topics,
+        Self::Events,
+        Self::Calendar,
+        Self::Recipes,
+        Self::PinBoards,
+        Self::Trending,
+        Self::Nips,
+        Self::Badges,
+        Self::Attestations,
+        Self::Citations,
+        Self::Code,
+        Self::Lists,
+        Self::Packs,
+        Self::Chats,
+        Self::Dvm,
+        Self::Wiki,
+        Self::Groups,
+        Self::Publications,
+        Self::Shop,
+        Self::Blossom,
+        Self::Sites,
+        Self::Faith,
+        Self::Highlights,
+        Self::AIChat,
+        Self::Nests,
+        Self::Weather,
+        Self::Games,
+        Self::Places,
+        Self::Maps,
+    ];
+
+    /// Iterate over every `SidebarItem` variant in declaration order.
+    pub fn iter() -> impl Iterator<Item = Self> {
+        Self::ALL.iter().copied()
+    }
+
     /// Returns true if this item requires authentication
     pub fn requires_auth(&self) -> bool {
         match self {
@@ -134,7 +416,6 @@ impl SidebarItem {
             SidebarItem::Shop => cfg!(feature = "marketplace"),
             SidebarItem::Faith => cfg!(feature = "scripture"),
             SidebarItem::AIChat => cfg!(feature = "ai_chat"),
-            SidebarItem::Games => cfg!(feature = "chess"),
             SidebarItem::Weather => cfg!(feature = "weather"),
             SidebarItem::Places => cfg!(feature = "places"),
             SidebarItem::Podcasts => cfg!(feature = "podcasts"),
@@ -204,6 +485,7 @@ impl SidebarItem {
             SidebarItem::Publications => tr("nav.publications"),
             SidebarItem::Shop => tr("nav.shop"),
             SidebarItem::Blossom => tr("nav.blossom"),
+            SidebarItem::Sites => tr("nav.sites"),
             SidebarItem::Faith => {
                 if dioxus_core::Runtime::try_current().is_some() {
                     use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
@@ -235,7 +517,7 @@ impl SidebarItem {
             SidebarItem::Home => Some(Route::Home {
                 list: String::new(),
             }),
-            SidebarItem::Explore => Some(Route::Explore {}),
+            SidebarItem::Explore => Some(Route::Explore { dvm: None }),
             SidebarItem::Articles => Some(Route::Articles {}),
             SidebarItem::Music => Some(Route::MusicHome {}),
             SidebarItem::Photos => Some(Route::Photos {}),
@@ -293,11 +575,12 @@ impl SidebarItem {
             #[cfg(not(feature = "marketplace"))]
             SidebarItem::Shop => None,
             SidebarItem::Blossom => Some(Route::BlossomPage {}),
+            SidebarItem::Sites => Some(Route::SitesHome {}),
             #[cfg(feature = "scripture")]
             SidebarItem::Faith => Some(Route::FaithHome { tab: None }),
             #[cfg(not(feature = "scripture"))]
             SidebarItem::Faith => None,
-            SidebarItem::Highlights => Some(Route::Highlights {}),
+            SidebarItem::Highlights => Some(Route::Highlights { source: None, tag: None }),
             #[cfg(feature = "ai_chat")]
             SidebarItem::AIChat => Some(Route::AIChat {}),
             #[cfg(not(feature = "ai_chat"))]
@@ -310,10 +593,7 @@ impl SidebarItem {
             SidebarItem::Weather => Some(Route::WeatherHome {}),
             #[cfg(not(feature = "weather"))]
             SidebarItem::Weather => None,
-            #[cfg(feature = "chess")]
             SidebarItem::Games => Some(Route::GamesHub {}),
-            #[cfg(not(feature = "chess"))]
-            SidebarItem::Games => None,
             #[cfg(feature = "places")]
             SidebarItem::Places => Some(Route::PlacesHome {}),
             #[cfg(not(feature = "places"))]
@@ -387,63 +667,250 @@ const APP_DATA_KIND: u16 = 30078;
 const SIDEBAR_D_TAG: &str = "nostr.blue/sidebar";
 /// localStorage key for caching sidebar preferences
 const SIDEBAR_LOCAL_STORAGE_KEY: &str = "nostr_blue_sidebar_prefs";
-/// Default main sidebar slot count (items beyond this go to More menu)
-pub const DEFAULT_MAIN_SIDEBAR_SLOTS: usize = 12;
+/// Default main sidebar slot count for new accounts (pinned core rail).
+pub const DEFAULT_MAIN_SIDEBAR_SLOTS: usize = 8;
 /// Maximum items allowed in main sidebar
 pub const MAX_MAIN_SIDEBAR_SLOTS: usize = 20;
-/// Default sidebar configuration — all variants in a sensible default order
+/// Fast Pass quick-access slot bounds (6 or 8 buttons).
+pub const MIN_FAST_PASS_SLOTS: usize = 6;
+pub const MAX_FAST_PASS_SLOTS: usize = 8;
+pub const DEFAULT_FAST_PASS_SLOTS: usize = 8;
+
+/// Default Fast Pass quick-access IDs (sits below Search, above Media & Live).
+pub fn default_fast_pass_ids() -> Vec<String> {
+    vec![
+        SidebarItem::Photos.id().to_string(),
+        SidebarItem::Verts.id().to_string(),
+        SidebarItem::Articles.id().to_string(),
+        SidebarItem::Music.id().to_string(),
+        SidebarItem::Wallet.id().to_string(),
+        SidebarItem::Nests.id().to_string(),
+        SidebarItem::Recipes.id().to_string(),
+        SidebarItem::AIChat.id().to_string(),
+    ]
+}
+
+fn default_fast_pass_max_slots() -> usize {
+    DEFAULT_FAST_PASS_SLOTS
+}
+
+/// User-customizable Fast Pass quick-access shelf (6 or 8 buttons) shown
+/// directly below Search and above Media & Live in the All-Apps directory and
+/// mobile drawer. Stored as forward-compatible string IDs inside
+/// `UserPrefsBlob` so compile-disabled features survive cross-device saves.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FastPassPreferencesData {
+    #[serde(default = "default_fast_pass_ids")]
+    pub items: Vec<String>,
+    #[serde(default = "default_fast_pass_max_slots")]
+    pub max_slots: usize,
+}
+
+impl Default for FastPassPreferencesData {
+    fn default() -> Self {
+        Self {
+            items: default_fast_pass_ids(),
+            max_slots: DEFAULT_FAST_PASS_SLOTS,
+        }
+    }
+}
+
+/// Resolved Fast Pass quick-access button — either a built-in app or a
+/// user-pinned NIP-5A site / NIP-5D napplet (`"nsite:<kind>:<pubkey>:<d_or_id>"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FastPassEntry {
+    BuiltIn(SidebarItem),
+    Nsite(crate::stores::nsite::PinnedNsite),
+}
+
+impl FastPassEntry {
+    pub fn wire_id(&self) -> String {
+        match self {
+            Self::BuiltIn(item) => item.id().to_string(),
+            Self::Nsite(pinned) => pinned.fast_pass_wire_id(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::BuiltIn(item) => item.label(),
+            Self::Nsite(pinned) => pinned.title.clone(),
+        }
+    }
+}
+
+impl FastPassPreferencesData {
+    /// Normalized slot cap (strictly 6 or 8).
+    pub fn normalized_limit(&self) -> usize {
+        if self.max_slots <= MIN_FAST_PASS_SLOTS {
+            MIN_FAST_PASS_SLOTS
+        } else {
+            MAX_FAST_PASS_SLOTS
+        }
+    }
+
+    /// Resolve visible built-in apps AND pinned NIP-5A/5D sites/napplets up to `max_slots`.
+    pub fn resolved_entries(&self, is_authenticated: bool) -> Vec<FastPassEntry> {
+        let limit = self.normalized_limit();
+        let (faith_active, pinned_sites) = if dioxus_core::Runtime::try_current().is_some() {
+            use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+            let faith = SETTINGS.resolve().faith().read().is_active();
+            let pinned = crate::stores::nsite::NSITE_PREFS.read().pinned_sites.clone();
+            (faith, pinned)
+        } else {
+            (false, Vec::new())
+        };
+        let mut out = Vec::with_capacity(limit);
+        let mut seen_ids = std::collections::HashSet::new();
+        for raw in &self.items {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(addr_key) = raw.strip_prefix("nsite:") {
+                if let Some(pinned) = pinned_sites
+                    .iter()
+                    .find(|p| p.address_key.eq_ignore_ascii_case(addr_key))
+                    && seen_ids.insert(raw.to_ascii_lowercase())
+                {
+                    out.push(FastPassEntry::Nsite(pinned.clone()));
+                }
+                continue;
+            }
+            if let Some(item) = SidebarItem::from_id(raw)
+                && !item.is_hidden()
+                && (!item.requires_auth() || is_authenticated)
+                && (item != SidebarItem::Faith || faith_active)
+                && seen_ids.insert(item.id().to_string())
+            {
+                out.push(FastPassEntry::BuiltIn(item));
+            }
+        }
+        out
+    }
+
+    /// Construct an updated Fast Pass preference from mixed wire IDs (built-in IDs
+    /// and `"nsite:..."` IDs) while preserving compile-disabled / unknown IDs.
+    pub fn from_edited_entries_preserving_unavailable(
+        previous: &Self,
+        edited_wire_ids: &[String],
+        max_slots: usize,
+    ) -> Self {
+        let limit = if max_slots <= MIN_FAST_PASS_SLOTS {
+            MIN_FAST_PASS_SLOTS
+        } else {
+            MAX_FAST_PASS_SLOTS
+        };
+        let mut items: Vec<String> = edited_wire_ids.iter().take(limit).cloned().collect();
+        for raw in &previous.items {
+            if raw.starts_with("nsite:") {
+                continue;
+            }
+            let unavailable = match SidebarItem::from_id(raw) {
+                Some(item) => !item.is_feature_enabled(),
+                None => true,
+            };
+            if unavailable && !items.iter().any(|existing| existing == raw) {
+                items.push(raw.clone());
+            }
+        }
+        Self {
+            items,
+            max_slots: limit,
+        }
+    }
+
+    /// Construct an updated Fast Pass preference while preserving any IDs from
+    /// `previous` that are unknown, pinned `"nsite:..."`, or disabled in this build.
+    pub fn from_edited_preserving_unavailable(
+        previous: &Self,
+        edited: &[SidebarItem],
+        max_slots: usize,
+    ) -> Self {
+        let limit = if max_slots <= MIN_FAST_PASS_SLOTS {
+            MIN_FAST_PASS_SLOTS
+        } else {
+            MAX_FAST_PASS_SLOTS
+        };
+        let mut items: Vec<String> = edited
+            .iter()
+            .take(limit)
+            .map(|item| item.id().to_string())
+            .collect();
+        for raw in &previous.items {
+            let unavailable = match SidebarItem::from_id(raw) {
+                Some(item) => !item.is_feature_enabled(),
+                None => true,
+            };
+            if unavailable && !items.iter().any(|existing| existing == raw) {
+                items.push(raw.clone());
+            }
+        }
+        Self {
+            items,
+            max_slots: limit,
+        }
+    }
+}
+
+/// Default sidebar configuration — rebalanced so essentials (Messages, Photos,
+/// Verts, Articles, Music) live on the pinned primary rail.
 pub fn default_sidebar_items() -> Vec<SidebarItem> {
     vec![
         SidebarItem::Home,
         SidebarItem::Explore,
-        SidebarItem::Music,
-        SidebarItem::Podcasts,
+        SidebarItem::Notifications,
+        SidebarItem::Messages,
         SidebarItem::Photos,
         SidebarItem::Verts,
-        SidebarItem::Events,
-        SidebarItem::AIChat,
-        SidebarItem::PinBoards,
-        SidebarItem::Notifications,
-        SidebarItem::Profile,
-        SidebarItem::Settings,
-        SidebarItem::Packs,
-        SidebarItem::Messages,
         SidebarItem::Articles,
-        SidebarItem::Shop,
-        SidebarItem::Communities,
-        SidebarItem::Groups,
-        SidebarItem::Topics,
-        SidebarItem::Radio,
+        SidebarItem::Music,
+        #[cfg(feature = "cashu")]
+        SidebarItem::Wallet,
         SidebarItem::Videos,
         SidebarItem::Live,
         SidebarItem::Nests,
-        SidebarItem::Games,
-        SidebarItem::Faith,
-        SidebarItem::Mostro,
+        SidebarItem::Podcasts,
+        SidebarItem::Radio,
         SidebarItem::VoiceMessages,
         SidebarItem::Polls,
-        SidebarItem::Workouts,
-        SidebarItem::Chats,
-        SidebarItem::Lists,
         SidebarItem::Recipes,
-        SidebarItem::Wiki,
-        SidebarItem::Bookmarks,
-        #[cfg(feature = "cashu")]
-        SidebarItem::Wallet,
+        SidebarItem::Events,
         SidebarItem::Calendar,
+        SidebarItem::Wiki,
+        SidebarItem::PinBoards,
+        SidebarItem::Communities,
+        SidebarItem::Groups,
+        SidebarItem::Topics,
+        SidebarItem::Chats,
+        SidebarItem::AIChat,
+        SidebarItem::Shop,
+        SidebarItem::Mostro,
+        SidebarItem::Code,
+        SidebarItem::Workouts,
+        SidebarItem::Games,
+        SidebarItem::Sites,
+        SidebarItem::Faith,
+        SidebarItem::Publications,
+        SidebarItem::Bookmarks,
+        SidebarItem::Highlights,
+        SidebarItem::Lists,
+        SidebarItem::Packs,
         SidebarItem::Badges,
         SidebarItem::Attestations,
-        SidebarItem::Code,
-        SidebarItem::Publications,
         SidebarItem::Blossom,
-        SidebarItem::Highlights,
         SidebarItem::Places,
         SidebarItem::Maps,
+        SidebarItem::Weather,
+        SidebarItem::Profile,
+        SidebarItem::Settings,
     ]
 }
 /// Global state for sidebar items
 pub static SIDEBAR_ITEMS: GlobalSignal<Vec<SidebarItem>> = Signal::global(default_sidebar_items);
 pub static SIDEBAR_SLOT_COUNT: GlobalSignal<usize> = Signal::global(|| DEFAULT_MAIN_SIDEBAR_SLOTS);
+/// Global state for the user's customizable Fast Pass quick-access shelf
+pub static FAST_PASS_PREFS: GlobalSignal<FastPassPreferencesData> =
+    Signal::global(FastPassPreferencesData::default);
 /// NIP-78 load state for sidebar preferences
 pub static SIDEBAR_STATE: GlobalSignal<Nip78LoadState> = Signal::global(Nip78LoadState::default);
 pub fn compute_visible_items(
@@ -467,13 +934,6 @@ pub fn compute_visible_items(
         .collect()
 }
 
-pub fn compute_total_pages(visible_count: usize, slot_count: usize) -> usize {
-    if slot_count == 0 {
-        return 1;
-    }
-    visible_count.div_ceil(slot_count).max(1)
-}
-
 pub fn compute_page_items(
     visible: &[SidebarItem],
     slot_count: usize,
@@ -494,8 +954,8 @@ fn load_cached_sidebar() -> Option<SidebarPreferencesData> {
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())
 }
-/// Save sidebar preferences to localStorage
-fn cache_sidebar(data: &SidebarPreferencesData) {
+/// Cache sidebar preferences to legacy localStorage key (called on apply & save).
+pub(crate) fn cache_sidebar(data: &SidebarPreferencesData) {
     if let Ok(json) = serde_json::to_string(data) {
         let _ = storage::set(SIDEBAR_LOCAL_STORAGE_KEY, &json);
     }
@@ -683,7 +1143,8 @@ pub async fn load_sidebar_preferences() {
         }
     }
 }
-/// Save sidebar preferences to Nostr relays (NIP-78)
+/// Save sidebar preferences optimistically to local cache and enqueue
+/// encrypted NIP-78 sync when authenticated (never blocks on relay readiness).
 pub async fn save_sidebar_preferences(
     items: Vec<SidebarItem>,
     items_per_page: usize,
@@ -696,19 +1157,10 @@ pub async fn save_sidebar_preferences(
         }
     }
     log::info!(
-        "Saving {} sidebar items with {} per page to Nostr (NIP-78)...",
+        "Saving {} sidebar items with {} pinned slots...",
         items.len(),
         items_per_page
     );
-    if !auth_store::is_authenticated() {
-        return Err("Not authenticated".to_string());
-    }
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    nostr_client::ensure_relays_ready(&client).await;
     let data = SidebarPreferencesData {
         items_order: items.clone(),
         items_per_page,
@@ -717,10 +1169,61 @@ pub async fn save_sidebar_preferences(
     cache_sidebar(&data);
     *SIDEBAR_ITEMS.write() = items;
     *SIDEBAR_SLOT_COUNT.write() = items_per_page;
+    crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
     // Publish strictly via the encrypted unified NIP-78 preferences blob
     // (no plaintext kind-30078 dual-publish).
-    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+    if auth_store::is_authenticated() {
+        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+    }
     Ok(())
+}
+
+/// Save Fast Pass quick-access preferences optimistically and sync via NIP-78.
+pub async fn save_fast_pass_preferences(prefs: FastPassPreferencesData) {
+    *FAST_PASS_PREFS.write() = prefs;
+    crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
+    if auth_store::is_authenticated() {
+        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+    }
+}
+
+/// 1-tap pin a NIP-5A site or NIP-5D napplet into BOTH `NSITE_PREFS.pinned_sites`
+/// (shown in Desktop Sidebar / Tablet Compact Rail / `/sites` Pinned) AND the
+/// user's `Fast Pass` quick-access shelf.
+pub async fn pin_nsite_to_fast_pass(manifest: &nostrblue_protocol::nsite::NsiteManifest) {
+    let pinned = crate::stores::nsite::pin_site(manifest).await;
+    let wire_id = pinned.fast_pass_wire_id();
+    let mut fp = FAST_PASS_PREFS.peek().clone();
+    if !fp.items.iter().any(|x| x.eq_ignore_ascii_case(&wire_id)) {
+        let limit = fp.normalized_limit();
+        if fp.items.len() < limit {
+            fp.items.push(wire_id);
+        } else if let Some(last_builtin_idx) = fp
+            .items
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, id)| !id.starts_with("nsite:"))
+            .map(|(i, _)| i)
+        {
+            fp.items[last_builtin_idx] = wire_id;
+        } else {
+            fp.items.insert(0, wire_id);
+        }
+        save_fast_pass_preferences(fp).await;
+    }
+}
+
+/// Unpin a NIP-5A/5D site from BOTH `NSITE_PREFS.pinned_sites` and `FAST_PASS_PREFS`.
+pub async fn unpin_nsite_from_fast_pass(address_key: &str) {
+    crate::stores::nsite::unpin_site(address_key).await;
+    let wire_id = format!("nsite:{address_key}");
+    let mut fp = FAST_PASS_PREFS.peek().clone();
+    let before = fp.items.len();
+    fp.items.retain(|x| !x.eq_ignore_ascii_case(&wire_id));
+    if fp.items.len() != before {
+        save_fast_pass_preferences(fp).await;
+    }
 }
 
 #[cfg(test)]
@@ -752,5 +1255,70 @@ mod tests {
         {
             assert_eq!(faith_count, 0);
         }
+    }
+
+    #[test]
+    fn sidebar_item_all_is_exhaustive_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for item in SidebarItem::iter() {
+            assert!(seen.insert(item), "duplicate SidebarItem in ALL: {item:?}");
+            // Exhaustive match without wildcard guarantees adding a new variant
+            // fails to compile unless it is also added to `SidebarItem::ALL`.
+            match item {
+                SidebarItem::Home
+                | SidebarItem::Explore
+                | SidebarItem::Articles
+                | SidebarItem::Music
+                | SidebarItem::Photos
+                | SidebarItem::Videos
+                | SidebarItem::Live
+                | SidebarItem::Verts
+                | SidebarItem::Notifications
+                | SidebarItem::Messages
+                | SidebarItem::Bookmarks
+                | SidebarItem::Profile
+                | SidebarItem::Settings
+                | SidebarItem::VoiceMessages
+                | SidebarItem::Polls
+                | SidebarItem::Workouts
+                | SidebarItem::WebBookmarks
+                | SidebarItem::Podcasts
+                | SidebarItem::Radio
+                | SidebarItem::Wallet
+                | SidebarItem::Mostro
+                | SidebarItem::Communities
+                | SidebarItem::Topics
+                | SidebarItem::Events
+                | SidebarItem::Calendar
+                | SidebarItem::Recipes
+                | SidebarItem::PinBoards
+                | SidebarItem::Trending
+                | SidebarItem::Nips
+                | SidebarItem::Badges
+                | SidebarItem::Attestations
+                | SidebarItem::Citations
+                | SidebarItem::Code
+                | SidebarItem::Lists
+                | SidebarItem::Packs
+                | SidebarItem::Chats
+                | SidebarItem::Dvm
+                | SidebarItem::Wiki
+                | SidebarItem::Groups
+                | SidebarItem::Publications
+                | SidebarItem::Shop
+                | SidebarItem::Blossom
+                | SidebarItem::Sites
+                | SidebarItem::Faith
+                | SidebarItem::Highlights
+                | SidebarItem::AIChat
+                | SidebarItem::Nests
+                | SidebarItem::Weather
+                | SidebarItem::Games
+                | SidebarItem::Places
+                | SidebarItem::Maps => {}
+            }
+        }
+        assert_eq!(seen.len(), SidebarItem::ALL.len());
+        assert_eq!(SidebarItem::ALL.len(), 51);
     }
 }

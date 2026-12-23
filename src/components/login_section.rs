@@ -808,9 +808,23 @@ pub fn AuthSignInCard(
                 }
                 if *show_terms_detail.read() {
                     div { class: "mt-2 pl-6 space-y-1.5 text-[11px] text-muted-foreground border-t border-border/60 pt-2",
-                        p { "• Decentralized network: nostr.blue connects directly to independent Nostr relays. You control mute lists, blocks, and content reporting at all times." }
-                        p { "• Self-custodial financial tools: Cashu ecash wallets, Lightning zaps, and Mostro P2P trades run directly between you and your chosen mints/nodes. nostr.blue never holds funds or keys." }
-                        p { "• Back up your keys: losing your Nostr key or 12-word Funds Recovery Phrase permanently loses access to associated funds." }
+                        p { "• Decentralized network: nostr.blue connects directly to independent Nostr relays and Blossom media servers. You control mute lists, blocks, and content reporting at all times." }
+                        {
+                            #[cfg(any(feature = "cashu", feature = "mostro"))]
+                            {
+                                rsx! {
+                                    p { "• Self-custodial financial tools: Cashu ecash wallets, Lightning zaps, and Mostro P2P trades run directly between you and your chosen mints/nodes. nostr.blue never holds funds or keys." }
+                                    p { "• Back up your keys: losing your Nostr key or 12-word Funds Recovery Phrase permanently loses access to associated funds." }
+                                }
+                            }
+                            #[cfg(not(any(feature = "cashu", feature = "mostro")))]
+                            {
+                                rsx! {
+                                    p { "• External wallet connections: Nostr Wallet Connect (NIP-47) and Lightning QR payments communicate directly with your own wallet. nostr.blue never holds funds or custodial keys." }
+                                    p { "• Back up your Nostr private key (nsec): nostr.blue cannot recover lost private keys." }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1180,7 +1194,11 @@ pub fn AuthSignInCard(
             } else if *auth_tab.read() == "signup" {
                 div { class: "space-y-3",
                     p { class: "text-xs text-muted-foreground",
-                        "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll also set up a 12-word Funds Recovery Phrase next."
+                        if cfg!(any(feature = "cashu", feature = "mostro")) {
+                            "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll also set up a 12-word Funds Recovery Phrase next."
+                        } else {
+                            "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll pick relays, Blossom media storage, and follow packs next."
+                        }
                     }
                     if let Some(nsec_backup) = created_nsec_backup.read().as_ref() {
                         div { class: "p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-2",
@@ -1436,7 +1454,11 @@ pub fn AuthSignInCard(
                             r#type: "button",
                             class: "text-xs font-medium text-primary hover:underline",
                             onclick: move |_| open_welcome.call(()),
-                            "Need guided setup (Funds Key & Follow Packs)? Open /welcome →"
+                            if cfg!(any(feature = "cashu", feature = "mostro")) {
+                                "Need guided setup (Funds Key, Blossom & Follow Packs)? Open /welcome →"
+                            } else {
+                                "Need guided setup (Blossom, Relays & Follow Packs)? Open /welcome →"
+                            }
                         }
                     }
                 }

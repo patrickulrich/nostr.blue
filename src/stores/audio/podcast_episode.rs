@@ -52,15 +52,15 @@ pub struct DisplayEpisode {
     pub soundbites: Vec<Soundbite>,
     /// Episode-level persons/guests
     pub persons: Vec<Person>,
+    /// Episode location (`podcast:location`)
+    pub location: Option<String>,
+    /// Alternate enclosures (`podcast:alternateEnclosure`)
+    pub alternate_enclosures: Vec<crate::services::podcast_rss::AlternateEnclosure>,
     /// Whether this is a live streaming episode
     pub is_live: bool,
 }
 
 impl DisplayEpisode {
-    fn rss_episode_track_id(feed_key: &str, episode_guid: &str) -> String {
-        format!("rss-podcast:{feed_key}:{episode_guid}")
-    }
-
     /// Create from Nostr podcast episode
     pub fn from_nostr_episode(
         episode: &PodcastEpisode,
@@ -100,6 +100,8 @@ impl DisplayEpisode {
             transcripts: episode.transcripts.clone(),
             soundbites: episode.soundbites.clone(),
             persons: Vec::new(),
+            location: None,
+            alternate_enclosures: Vec::new(),
             is_live: false,
         }
     }
@@ -112,7 +114,11 @@ impl DisplayEpisode {
             .and_then(|d| parse_rfc2822_to_timestamp(d))
             .unwrap_or(0);
         Self {
-            id: Self::rss_episode_track_id(&podcast.feed_url, &episode.guid),
+            id: crate::stores::downloads::identity::canonical_rss_podcast_id(
+                &podcast.feed_url,
+                None,
+                &episode.guid,
+            ),
             title: episode.title.clone(),
             description: episode.description.clone(),
             image: episode.image.clone(),
@@ -136,6 +142,8 @@ impl DisplayEpisode {
             transcripts: episode.transcripts.clone(),
             soundbites: episode.soundbites.clone(),
             persons: episode.persons.clone(),
+            location: episode.location.clone(),
+            alternate_enclosures: episode.alternate_enclosures.clone(),
             is_live: false,
         }
     }
@@ -151,7 +159,7 @@ impl DisplayEpisode {
                 .map(|dt| dt.format("%b %d, %Y").to_string())
                 .unwrap_or_else(|| "Unknown date".to_string())
         });
-        let transcripts: Vec<TranscriptRef> = episode
+        let mut transcripts: Vec<TranscriptRef> = episode
             .transcripts
             .iter()
             .filter_map(|t| {
@@ -162,12 +170,23 @@ impl DisplayEpisode {
                         .transcript_type
                         .clone()
                         .unwrap_or_else(|| "text/plain".to_string()),
-                    language: None,
-                    rel: None,
+                    language: t.language.clone(),
+                    rel: t.rel.clone(),
                 })
             })
             .collect();
-        let soundbites: Vec<Soundbite> = episode
+        if transcripts.is_empty()
+            && let Some(ref url) = episode.transcript_url
+            && !url.is_empty()
+        {
+            transcripts.push(TranscriptRef {
+                url: url.clone(),
+                transcript_type: "text/plain".to_string(),
+                language: None,
+                rel: None,
+            });
+        }
+        let mut soundbites: Vec<Soundbite> = episode
             .soundbites
             .iter()
             .filter_map(|s| {
@@ -178,8 +197,46 @@ impl DisplayEpisode {
                 })
             })
             .collect();
+        if soundbites.is_empty()
+            && let Some(ref sb) = episode.soundbite
+            && let (Some(start_time), Some(duration)) = (sb.start_time, sb.duration)
+        {
+            soundbites.push(Soundbite {
+                start_time,
+                duration,
+                title: sb.title.clone(),
+            });
+        }
+        let persons: Vec<Person> = episode
+            .persons
+            .iter()
+            .filter_map(|p| {
+                let name = p.name.as_deref()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(Person {
+                    name: name.to_string(),
+                    role: p.role.clone(),
+                    group: p.group.clone(),
+                    img: p.img.clone(),
+                    href: p.href.clone(),
+                })
+            })
+            .collect();
+        let has_transcript = !transcripts.is_empty();
+        let ep_guid = episode
+            .guid
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| episode.id.to_string());
         Self {
-            id: Self::rss_episode_track_id(&feed.id.to_string(), &episode.id.to_string()),
+            id: crate::stores::downloads::identity::canonical_rss_podcast_id(
+                &feed.url,
+                Some(feed.id),
+                &ep_guid,
+            ),
             title: episode.title.clone(),
             description: episode.description.clone(),
             image: episode.get_image().map(|s| s.to_string()),
@@ -190,13 +247,13 @@ impl DisplayEpisode {
             season: episode.season,
             episode_number: episode.episode,
             chapters_url: episode.chapters_url.clone(),
-            has_transcript: !episode.transcripts.is_empty(),
+            has_transcript,
             podcast_title: feed.title.clone(),
             podcast_image: feed.get_image().map(|s| s.to_string()),
             source: TrackSource::RssPodcast {
                 feed_url: feed.url.clone(),
                 podcast_id: Some(feed.id),
-                episode_guid: episode.id.to_string(),
+                episode_guid: ep_guid,
                 podcast_title: feed.title.clone(),
             },
             value: episode.value.as_ref().or(feed.value.as_ref()).map(|v| {
@@ -231,7 +288,9 @@ impl DisplayEpisode {
             }),
             transcripts,
             soundbites,
-            persons: Vec::new(),
+            persons,
+            location: None,
+            alternate_enclosures: Vec::new(),
             is_live: false,
         }
     }
@@ -262,13 +321,15 @@ impl DisplayEpisode {
             media_url: self.audio_url.clone(),
             album_art_url: self.image.clone().or(self.podcast_image.clone()),
             msat_total: None,
-            created_at: None,
+            created_at: (self.created_at > 0).then_some(self.created_at),
             source: self.source.clone(),
             is_podcast: true,
             is_live_stream: self.is_live,
             value_block: self.value.clone(),
             chapters_url: self.chapters_url.clone(),
-            transcripts: Vec::new(),
+            transcripts: self.transcripts.clone(),
+            description: self.description.clone(),
+            alternate_enclosures: self.alternate_enclosures.clone(),
         }
     }
 }

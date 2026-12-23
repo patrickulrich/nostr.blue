@@ -243,6 +243,94 @@ pub async fn fetch_events_quorum_multi(
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     use crate::stores::notification_dispatcher::SubFrameStream;
 
+    // Multi-author filters bypass `nostr-sdk 0.45.4`'s `GossipRelayResolver`
+    // (whose `HashMap::extend` overwrites `BTreeSet<PublicKey>` on relay
+    // collisions) by planning explicit per-relay `Manual` outbox targets via
+    // `coverage::plan_and_connect_outbox_relays`.
+    let has_multi_author = filters
+        .iter()
+        .any(|f| f.authors.as_ref().is_some_and(|a| a.len() > 1));
+    if has_multi_author {
+        let mut all_authors: std::collections::BTreeSet<PublicKey> =
+            std::collections::BTreeSet::new();
+        for f in &filters {
+            if let Some(ref authors) = f.authors
+                && authors.len() > 1
+            {
+                all_authors.extend(authors.iter().copied());
+            }
+        }
+        let author_vec: Vec<PublicKey> = all_authors.into_iter().collect();
+        let plan = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+            client,
+            &author_vec,
+            false,
+        )
+        .await;
+
+        let read_relays_map = client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+            .await;
+        let connected_read: Vec<RelayUrl> = read_relays_map
+            .iter()
+            .filter(|(_, r)| r.status().is_connected())
+            .map(|(u, _)| u.clone())
+            .collect();
+        let fallback_read: Vec<RelayUrl> = if !connected_read.is_empty() {
+            connected_read
+        } else {
+            read_relays_map.into_keys().collect()
+        };
+
+        let mut by_relay: std::collections::BTreeMap<RelayUrl, Vec<Filter>> =
+            std::collections::BTreeMap::new();
+        for f in filters {
+            if let Some(ref authors) = f.authors
+                && authors.len() > 1
+            {
+                let mut covered: std::collections::HashSet<PublicKey> =
+                    std::collections::HashSet::new();
+                for (url, assigned) in &plan.relay_authors {
+                    let subset: Vec<PublicKey> = assigned
+                        .iter()
+                        .copied()
+                        .filter(|pk| authors.contains(pk))
+                        .collect();
+                    if !subset.is_empty() {
+                        covered.extend(subset.iter().copied());
+                        let mut rf = f.clone();
+                        rf.authors = Some(subset.into_iter().collect());
+                        by_relay.entry(url.clone()).or_default().push(rf);
+                    }
+                }
+                let uncovered: Vec<PublicKey> = authors
+                    .iter()
+                    .copied()
+                    .filter(|pk| !covered.contains(pk))
+                    .collect();
+                if !uncovered.is_empty() {
+                    for url in &fallback_read {
+                        let mut rf = f.clone();
+                        rf.authors = Some(uncovered.iter().copied().collect());
+                        by_relay.entry(url.clone()).or_default().push(rf);
+                    }
+                }
+            } else {
+                for url in &fallback_read {
+                    by_relay.entry(url.clone()).or_default().push(f.clone());
+                }
+            }
+        }
+
+        let targets: Vec<(RelayUrl, Vec<Filter>)> = by_relay.into_iter().collect();
+        if !targets.is_empty() {
+            return fetch_events_quorum_targeted(client, targets, timeout, max_events, min_collect)
+                .await;
+        }
+        return Ok(Vec::new());
+    }
+
     // Pre-generate the subscription ID and attach the frame stream BEFORE
     // issuing the REQ so fast relays answering in the same tick are never missed.
     let sub_id = SubscriptionId::generate();
@@ -292,6 +380,133 @@ pub async fn fetch_events_quorum_multi(
             .map_err(|e| format!("subscribe: {e}"))?
     };
     collect_events_quorum(client, sub_id, frames, sub_output.success.len(), timeout, max_events, min_collect).await
+}
+
+/// Fast-path lookup for a single immutable event by `EventId` across explicit
+/// target relays: returns `Some(event)` on the very first verified match
+/// (`event.id == event_id`), immediately cancelling slower relays via CLOSE,
+/// and exits cleanly on quorum/all-answered EOSE/CLOSED when none of the target
+/// relays hold the event.
+pub async fn fetch_single_event_by_id_from_relays(
+    client: &Client,
+    event_id: EventId,
+    targets: Vec<(RelayUrl, Vec<Filter>)>,
+    timeout: Duration,
+) -> std::result::Result<Option<nostr::event::Event>, String> {
+    use crate::stores::notification_dispatcher::{SubFrame, SubFrameStream};
+
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let candidate_urls: Vec<RelayUrl> = targets.iter().map(|(u, _)| u.clone()).collect();
+    let allowed: std::collections::HashSet<RelayUrl> =
+        crate::stores::relay::refusal::filter_available_relays(candidate_urls)
+            .into_iter()
+            .collect();
+    let filtered_targets: Vec<(RelayUrl, Vec<Filter>)> = targets
+        .into_iter()
+        .filter(|(u, _)| allowed.is_empty() || allowed.contains(u))
+        .collect();
+    if filtered_targets.is_empty() {
+        return Ok(None);
+    }
+
+    let sub_id = SubscriptionId::generate();
+    let mut frames = SubFrameStream::open(client, sub_id.clone());
+    let sub_output = client
+        .subscribe(filtered_targets)
+        .with_id(sub_id.clone())
+        .await
+        .map_err(|e| format!("subscribe: {e}"))?;
+    let mut guard = UnsubscribeOnDrop::new(client, sub_id.clone());
+    let target = sub_output.success.len();
+    if !quorum_reachable(target, 0) {
+        let _ = client.unsubscribe(&sub_id).await;
+        guard.disarm();
+        return Ok(None);
+    }
+
+    let threshold = super::super::eose::fetch_quorum_threshold(target);
+    let start = now_ms();
+    let mut found: Option<nostr::event::Event> = None;
+    let mut answered_relays: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut deferred_auth_relays: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let deadline = crate::platform::timer::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut collect_elapsed = false;
+    let collect_timer =
+        crate::platform::timer::sleep(std::time::Duration::from_secs(MIN_COLLECT_SECS));
+    tokio::pin!(collect_timer);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            _ = &mut collect_timer, if !collect_elapsed => {
+                collect_elapsed = true;
+                if quorum_break(
+                    answered_relays.len(),
+                    target,
+                    threshold,
+                    true,
+                    false,
+                    now_ms().saturating_sub(start).max(MIN_COLLECT_SECS * 1_000),
+                ) {
+                    break;
+                }
+            }
+            recv = frames.next_frame() => {
+                match recv {
+                    Some(SubFrame::Event(event)) => {
+                        if event.id == event_id {
+                            found = Some((*event).clone());
+                            break;
+                        }
+                    }
+                    Some(SubFrame::Eose(relay_url)) => {
+                        if answered_relays.insert(relay_url.to_string())
+                            && quorum_break(
+                                answered_relays.len(),
+                                target,
+                                threshold,
+                                true,
+                                false,
+                                now_ms().saturating_sub(start),
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    Some(SubFrame::Closed { relay_url, message }) => {
+                        crate::stores::relay::refusal::record_learned_hint_from_message(
+                            &relay_url, &message,
+                        );
+                        if !should_defer_closed_for_auth(
+                            &relay_url,
+                            &message,
+                            &mut deferred_auth_relays,
+                        ) && closed_completes_relay(&relay_url, &mut answered_relays)
+                            && quorum_break(
+                                answered_relays.len(),
+                                target,
+                                threshold,
+                                true,
+                                false,
+                                now_ms().saturating_sub(start),
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    Some(SubFrame::Shutdown) | None => break,
+                }
+            }
+        }
+    }
+
+    let _ = client.unsubscribe(&sub_id).await;
+    guard.disarm();
+    Ok(found)
 }
 
 async fn collect_events_quorum(
@@ -582,7 +797,7 @@ pub(super) async fn collect_newest_with_quorum(
         std::collections::HashSet::new();
     let threshold = newest_quorum_threshold(reached);
     let min_quorum = threshold.max(NEWEST_MIN_EOSE_RELAYS);
-    let started = instant::Instant::now();
+    let started = universal_time::Instant::now();
 
     let deadline = crate::platform::timer::sleep(timeout);
     tokio::pin!(deadline);
@@ -661,7 +876,7 @@ pub(super) async fn collect_newest_with_quorum(
     Ok(best)
 }
 
-/// Millisecond clock for fetch windows. `instant::Instant` panics on
+/// Millisecond clock for fetch windows. `universal_time::Instant` panics on
 /// non-wasm32 targets when its wasm-bindgen backend is compiled in (unit
 /// tests run the `web` feature on a host), so use std on native and the JS
 /// clock on wasm (every wasm32 build of this crate has the `web` feature).

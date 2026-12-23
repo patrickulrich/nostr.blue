@@ -8,7 +8,8 @@ use crate::platform::{storage, timestamp};
 use crate::stores::content::draft_store;
 use crate::stores::nostr_client::publish_note_tracked;
 use crate::stores::ui::notices::{self, UserNotice};
-use crate::stores::{auth_store, feed_cache};
+use crate::feeds::cache as feed_cache;
+use crate::stores::auth_store;
 use crate::utils::repost::FeedItem;
 use dioxus::prelude::ReadableExt;
 use serde::{Deserialize, Serialize};
@@ -161,7 +162,7 @@ pub async fn publish_due_scheduled_posts() {
             Ok(result) => {
                 if auth_store::session_current(session_gen) {
                     if let Some(ev) = result.event {
-                        feed_cache::push_optimistic_feed_item(FeedItem::OriginalPost(ev));
+                        feed_cache::push_optimistic_feed_item(FeedItem::original(ev));
                     }
                     let _ = draft_store::delete_draft(&draft_d_tag(&post.id)).await;
                 }

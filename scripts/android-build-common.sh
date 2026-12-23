@@ -242,6 +242,126 @@ cleanup() {
     fi
 }
 
+backup_dioxus_config() {
+    if [ -z "${DIOXUS_CONFIG_BACKUP:-}" ]; then
+        DIOXUS_CONFIG_BACKUP="${DIOXUS_CONFIG}.bak"
+        cp "$DIOXUS_CONFIG" "$DIOXUS_CONFIG_BACKUP"
+    fi
+}
+
+stage_android_flavor() {
+    local flavor_dir="$PROJECT_ROOT/android/flavors/$ANDROID_FLAVOR"
+    if [ ! -d "$flavor_dir" ]; then
+        echo "ERROR: Android flavor directory not found: $flavor_dir" >&2
+        exit 1
+    fi
+    local gradle_deps_file="$flavor_dir/gradle-deps.txt"
+    require_file "$gradle_deps_file" "Flavor Gradle dependencies file not found"
+
+    FLAVOR_STAGE_DIR="$PROJECT_ROOT/target/android-flavor-stage/$ANDROID_FLAVOR"
+    mkdir -p "$FLAVOR_STAGE_DIR"
+    STAGED_MANIFEST="$FLAVOR_STAGE_DIR/AndroidManifest.xml"
+    STAGED_MAIN_ACTIVITY="$FLAVOR_STAGE_DIR/MainActivity.kt"
+
+    python3 - "$PROJECT_ROOT/android/AndroidManifest.xml" "$flavor_dir" "$STAGED_MANIFEST" <<'PY'
+from pathlib import Path
+import sys
+
+base_path = Path(sys.argv[1])
+flavor_dir = Path(sys.argv[2])
+out_path = Path(sys.argv[3])
+
+text = base_path.read_text(encoding="utf-8")
+replacements = {
+    "<!-- FLAVOR_QUERIES -->": flavor_dir / "manifest-queries.xml",
+    "<!-- FLAVOR_ACTIVITY_INTENT_FILTERS -->": flavor_dir / "manifest-activity-filters.xml",
+    "<!-- FLAVOR_APPLICATION_METADATA -->": flavor_dir / "manifest-app-metadata.xml",
+}
+for marker, snippet_path in replacements.items():
+    if marker not in text:
+        raise SystemExit(f"missing manifest merge marker {marker} in {base_path}")
+    snippet = snippet_path.read_text(encoding="utf-8").rstrip("\n") if snippet_path.is_file() else ""
+    text = text.replace(marker, snippet)
+
+out_path.write_text(text, encoding="utf-8")
+PY
+
+    python3 - "$PROJECT_ROOT/android/MainActivity.kt" "$APP_ID" "$STAGED_MAIN_ACTIVITY" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+src_path = Path(sys.argv[1])
+app_id = sys.argv[2]
+out_path = Path(sys.argv[3])
+
+content = src_path.read_text(encoding="utf-8")
+content, r_count = re.subn(
+    r'^import [A-Za-z0-9_.]+\.R$',
+    f'import {app_id}.R',
+    content,
+    count=1,
+    flags=re.MULTILINE,
+)
+if r_count != 1:
+    raise SystemExit(f"failed to patch R import in {src_path}")
+content, bc_count = re.subn(
+    r'^typealias BuildConfig = [A-Za-z0-9_.]+\.BuildConfig$',
+    f'typealias BuildConfig = {app_id}.BuildConfig',
+    content,
+    count=1,
+    flags=re.MULTILINE,
+)
+if bc_count != 1:
+    raise SystemExit(f"failed to patch BuildConfig alias in {src_path}")
+out_path.write_text(content, encoding="utf-8")
+PY
+
+    backup_dioxus_config
+    python3 - "$DIOXUS_CONFIG" "$APP_ID" "target/android-flavor-stage/$ANDROID_FLAVOR/AndroidManifest.xml" "target/android-flavor-stage/$ANDROID_FLAVOR/MainActivity.kt" "$gradle_deps_file" <<'PY'
+from pathlib import Path
+import json
+import re
+import sys
+
+config_path = Path(sys.argv[1])
+app_id = sys.argv[2]
+manifest_rel = sys.argv[3]
+activity_rel = sys.argv[4]
+deps_path = Path(sys.argv[5])
+
+deps = [
+    line.strip()
+    for line in deps_path.read_text(encoding="utf-8").splitlines()
+    if line.strip() and not line.strip().startswith("#")
+]
+
+text = config_path.read_text(encoding="utf-8")
+
+def replace_in_section(toml_text: str, section: str, key: str, value_expr: str) -> str:
+    pattern = re.compile(rf'(^\[{re.escape(section)}\]\n)(.*?)(?=^\[|\Z)', re.MULTILINE | re.DOTALL)
+    m = pattern.search(toml_text)
+    if not m:
+        raise SystemExit(f"missing [{section}] section in {config_path}")
+    body = m.group(2)
+    key_re = re.compile(rf'^{re.escape(key)}\s*=\s*(?:\[.*?\]|[^\n]*)', re.MULTILINE | re.DOTALL)
+    new_body, count = key_re.subn(f'{key} = {value_expr}', body, count=1)
+    if count != 1:
+        raise SystemExit(f"missing {key} in [{section}] of {config_path}")
+    return toml_text[:m.start(2)] + new_body + toml_text[m.end(2):]
+
+deps_toml = "[\n" + "".join(f"    {json.dumps(d)},\n" for d in deps) + "]"
+text = replace_in_section(text, "application", "android_manifest", json.dumps(manifest_rel))
+text = replace_in_section(text, "application", "android_main_activity", json.dumps(activity_rel))
+text = replace_in_section(text, "bundle", "identifier", json.dumps(app_id))
+text = replace_in_section(text, "android", "identifier", json.dumps(app_id))
+text = replace_in_section(text, "android", "gradle_dependencies", deps_toml)
+
+config_path.write_text(text, encoding="utf-8")
+PY
+    echo "Staged Android flavor '$ANDROID_FLAVOR' (appId=$APP_ID, deps=$(grep -cvE '^\s*(#|$)' "$gradle_deps_file"))"
+}
+
 configure_release_signing() {
     require_env ANDROID_KEYSTORE_FILE
     if [ ! -f "$ANDROID_KEYSTORE_FILE" ] || [ ! -r "$ANDROID_KEYSTORE_FILE" ]; then
@@ -252,8 +372,7 @@ configure_release_signing() {
     require_env ANDROID_KEY_ALIAS
     require_env ANDROID_KEY_PASSWORD
 
-    DIOXUS_CONFIG_BACKUP="${DIOXUS_CONFIG}.bak"
-    cp "$DIOXUS_CONFIG" "$DIOXUS_CONFIG_BACKUP"
+    backup_dioxus_config
 
     python3 - "$DIOXUS_CONFIG" <<'PY'
 from pathlib import Path
@@ -345,15 +464,26 @@ configure_outputs() {
             esac
             ;;
         aab)
-            if [ "$ANDROID_GRADLE_VARIANT" != "release" ]; then
-                echo "ERROR: ANDROID_GRADLE_VARIANT must be release for Android App Bundles" >&2
-                exit 1
-            fi
-            ANDROID_ARTIFACT_NAME="${ANDROID_ARTIFACT_NAME:-nostrblue-release}"
-            FINAL_GRADLE_TASK="bundleRelease"
-            ARTIFACT_SRC_REL="app/build/outputs/bundle/release/app-release.aab"
-            ARTIFACT_DST="$PROJECT_ROOT/${ANDROID_ARTIFACT_NAME}.aab"
-            ARTIFACT_LABEL="AAB"
+            case "$ANDROID_GRADLE_VARIANT" in
+                debug)
+                    ANDROID_ARTIFACT_NAME="${ANDROID_ARTIFACT_NAME:-nostrblue-debug}"
+                    FINAL_GRADLE_TASK="bundleDebug"
+                    ARTIFACT_SRC_REL="app/build/outputs/bundle/debug/app-debug.aab"
+                    ARTIFACT_DST="$PROJECT_ROOT/${ANDROID_ARTIFACT_NAME}.aab"
+                    ARTIFACT_LABEL="AAB"
+                    ;;
+                release)
+                    ANDROID_ARTIFACT_NAME="${ANDROID_ARTIFACT_NAME:-nostrblue-release}"
+                    FINAL_GRADLE_TASK="bundleRelease"
+                    ARTIFACT_SRC_REL="app/build/outputs/bundle/release/app-release.aab"
+                    ARTIFACT_DST="$PROJECT_ROOT/${ANDROID_ARTIFACT_NAME}.aab"
+                    ARTIFACT_LABEL="AAB"
+                    ;;
+                *)
+                    echo "ERROR: Unsupported ANDROID_GRADLE_VARIANT: $ANDROID_GRADLE_VARIANT (expected debug or release)" >&2
+                    exit 1
+                    ;;
+            esac
             ;;
         *)
             echo "ERROR: Unsupported ANDROID_PACKAGE_FORMAT: $ANDROID_PACKAGE_FORMAT (expected apk or aab)" >&2
@@ -488,8 +618,31 @@ esac
 DX_ANDROID="$PROJECT_ROOT/target/dx/nostrblue/$DX_BUILD_PROFILE/android/app"
 ANDROID_RES_SRC="$PROJECT_ROOT/android/res"
 ANDROID_KOTLIN_SRC="$PROJECT_ROOT/android/kotlin"
+if [ -z "${ANDROID_FLAVOR:-}" ]; then
+    if [ "$ANDROID_PACKAGE_FORMAT" = "aab" ] || [[ "${ANDROID_FEATURES:-}" == *"playstore"* ]]; then
+        ANDROID_FLAVOR="playstore"
+    else
+        ANDROID_FLAVOR="mobile"
+    fi
+fi
+case "$ANDROID_FLAVOR" in
+    mobile|playstore) ;;
+    *)
+        echo "ERROR: Unsupported ANDROID_FLAVOR: $ANDROID_FLAVOR (expected mobile or playstore)" >&2
+        exit 1
+        ;;
+esac
+ANDROID_FLAVOR_DIR="$PROJECT_ROOT/android/flavors/$ANDROID_FLAVOR"
+ANDROID_FLAVOR_RES_SRC="$ANDROID_FLAVOR_DIR/res"
+ANDROID_FLAVOR_KOTLIN_SRC="$ANDROID_FLAVOR_DIR/kotlin"
 DIOXUS_CONFIG="$PROJECT_ROOT/Dioxus.toml"
-APP_ID="com.nostr.blue"
+if [ -n "${ANDROID_APP_ID:-}" ]; then
+    APP_ID="$ANDROID_APP_ID"
+elif [ "$ANDROID_FLAVOR" = "playstore" ]; then
+    APP_ID="com.nostr.blue"
+else
+    APP_ID="com.nostr.blue.foss"
+fi
 CARGO_VERSION="$(version_field version)"
 ANDROID_VERSION_CODE="$(version_code_from_semver "$CARGO_VERSION")"
 ANDROID_MIN_SDK="$(dioxus_config_field android min_sdk)"
@@ -540,7 +693,21 @@ cat >"$AGP_INIT_SCRIPT" <<'KTS'
 beforeProject {
     buildscript {
         configurations.all {
-            resolutionStrategy.force("com.android.tools.build:gradle:8.9.1")
+            resolutionStrategy.force(
+                "com.android.tools.build:gradle:8.9.1",
+                "org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.20",
+            )
+        }
+    }
+}
+afterProject {
+    tasks.configureEach {
+        if (name.startsWith("compile") && name.endsWith("Kotlin")) {
+            try {
+                val compilerOptions = this.javaClass.getMethod("getCompilerOptions").invoke(this)
+                val freeArgs = compilerOptions.javaClass.getMethod("getFreeCompilerArgs").invoke(compilerOptions)
+                freeArgs.javaClass.getMethod("add", Any::class.java).invoke(freeArgs, "-Xskip-metadata-version-check")
+            } catch (_: Exception) {}
         }
     }
 }
@@ -561,6 +728,7 @@ require_file "$ANDROID_KOTLIN_SRC/dev/dioxus/main/NativeAudioBridge.kt" "Native 
 
 echo "=== nostr.blue Android Build ==="
 echo "Project: $PROJECT_ROOT"
+echo "Flavor: $ANDROID_FLAVOR (appId=$APP_ID)"
 echo "Package format: $ANDROID_PACKAGE_FORMAT"
 echo "NDK: $ANDROID_NDK_HOME"
 echo "Version: $CARGO_VERSION ($ANDROID_VERSION_CODE)"
@@ -570,6 +738,8 @@ echo "Rust profile: $DX_BUILD_PROFILE"
 echo "Cargo features: ${ANDROID_FEATURES:-mobile}"
 echo "Gradle home: $GRADLE_USER_HOME"
 echo "Android resources: $ANDROID_RES_SRC"
+
+stage_android_flavor
 
 if [ "$ANDROID_GRADLE_VARIANT" = "release" ]; then
     configure_release_signing
@@ -605,9 +775,12 @@ else
     echo "ERROR: Failed to pre-copy file_paths.xml into $DX_ANDROID/app/src/main/res/xml/" >&2
     exit 1
 fi
-if [ -f "$PROJECT_ROOT/android/res/xml/automotive_app_desc.xml" ]; then
-    cp "$PROJECT_ROOT/android/res/xml/automotive_app_desc.xml" "$DX_ANDROID/app/src/main/res/xml/"
-    echo "Pre-copied automotive_app_desc.xml"
+# Clean stale flavor-only XML resources before copying active flavor resources
+# so switching between playstore -> mobile never leaves Android Auto metadata behind.
+rm -f "$DX_ANDROID/app/src/main/res/xml/automotive_app_desc.xml"
+if [ -d "$ANDROID_FLAVOR_RES_SRC" ]; then
+    copy_overlay_dir "$ANDROID_FLAVOR_RES_SRC" "$DX_ANDROID/app/src/main/res"
+    echo "Pre-copied flavor resources from $ANDROID_FLAVOR_RES_SRC"
 fi
 if [ -f "$PROJECT_ROOT/android/res/xml/data_extraction_rules.xml" ]; then
     cp "$PROJECT_ROOT/android/res/xml/data_extraction_rules.xml" "$DX_ANDROID/app/src/main/res/xml/"
@@ -634,12 +807,24 @@ for drawable in "$PROJECT_ROOT/android/res/drawable/"*.png; do
 done
 write_android_local_properties
 
-echo "Pre-copying Kotlin sources (so dx build / Gradle can see them)"
+echo "Pre-copying Kotlin sources (base + flavor '$ANDROID_FLAVOR')"
 kotlin_out="$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main"
 mkdir -p "$kotlin_out"
+# Clean stale flavor-owned Kotlin files before overlaying the active flavor.
+rm -f \
+    "$kotlin_out/CloudAuthBridge.kt" \
+    "$kotlin_out/AutoMediaBridge.kt" \
+    "$kotlin_out/BrowseCache.kt" \
+    "$kotlin_out/MediaBrowseTree.kt" \
+    "$kotlin_out/WavlakeClient.kt"
 copy_overlay_dir \
     "$ANDROID_KOTLIN_SRC/dev/dioxus/main" \
     "$kotlin_out"
+if [ -d "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" ]; then
+    copy_overlay_dir \
+        "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" \
+        "$kotlin_out"
+fi
 
 build_dx_android
 
@@ -678,6 +863,15 @@ import sys
 path = Path(sys.argv[1])
 app_id = sys.argv[2]
 content = path.read_text()
+content, r_count = re.subn(
+    r'^import [A-Za-z0-9_.]+\.R$',
+    f'import {app_id}.R',
+    content,
+    count=1,
+    flags=re.MULTILINE,
+)
+if r_count != 1:
+    raise SystemExit(f"failed to patch R import in {path}")
 content, count = re.subn(
     r'typealias BuildConfig = [A-Za-z0-9_.]+\.BuildConfig',
     f'typealias BuildConfig = {app_id}.BuildConfig',
@@ -784,6 +978,7 @@ fi
 
 echo ""
 echo "--- Step 4: Overlay Android resources ---"
+rm -f "$DX_ANDROID/app/src/main/res/xml/automotive_app_desc.xml"
 if [ -d "$ANDROID_RES_SRC" ]; then
     copy_overlay_dir \
         "$ANDROID_RES_SRC" \
@@ -792,13 +987,30 @@ if [ -d "$ANDROID_RES_SRC" ]; then
 else
     echo "WARNING: $ANDROID_RES_SRC not found, skipping Android resource overlay"
 fi
+if [ -d "$ANDROID_FLAVOR_RES_SRC" ]; then
+    copy_overlay_dir \
+        "$ANDROID_FLAVOR_RES_SRC" \
+        "$DX_ANDROID/app/src/main/res"
+    echo "Copied flavor Android resources from $ANDROID_FLAVOR_RES_SRC"
+fi
 
 echo ""
 echo "--- Step 4c: Copy Android Kotlin sources ---"
+rm -f \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/CloudAuthBridge.kt" \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/AutoMediaBridge.kt" \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/BrowseCache.kt" \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/MediaBrowseTree.kt" \
+    "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main/WavlakeClient.kt"
 copy_overlay_dir \
     "$ANDROID_KOTLIN_SRC/dev/dioxus/main" \
     "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main"
-echo "Copied native Android Kotlin sources"
+if [ -d "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" ]; then
+    copy_overlay_dir \
+        "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" \
+        "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main"
+fi
+echo "Copied native Android Kotlin sources (base + flavor '$ANDROID_FLAVOR')"
 
 echo ""
 echo "--- Step 4d: Verify Android resource overrides ---"

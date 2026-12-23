@@ -112,16 +112,49 @@ pub fn ViewerLoading(what: String) -> Element {
 
 /// What a viewer shows when what it views could not be fetched.
 #[component]
-pub fn ViewerError(message: String, back_to: Route, back_label: String) -> Element {
+pub fn ViewerError(
+    message: String,
+    #[props(into)] back_to: Option<Route>,
+    back_label: String,
+    #[props(default)] on_retry: Option<Callback<()>>,
+) -> Element {
+    let nav = use_navigator();
     rsx! {
         div { class: "text-center py-12 px-4",
             div { class: "text-6xl mb-4", "\u{26A0}\u{FE0F}" }
             h3 { class: "text-xl font-semibold mb-2", "Error" }
             p { class: "text-muted-foreground mb-4", "{message}" }
-            Link {
-                to: back_to,
-                class: "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                "{back_label}"
+            div { class: "flex items-center justify-center gap-3",
+                if let Some(retry) = on_retry {
+                    button {
+                        r#type: "button",
+                        class: "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                        onclick: move |_| retry.call(()),
+                        "Try Again"
+                    }
+                }
+                if let Some(route) = back_to {
+                    Link {
+                        to: route,
+                        class: if on_retry.is_some() {
+                            "inline-block px-6 py-2 border border-border rounded-lg hover:bg-accent transition"
+                        } else {
+                            "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition"
+                        },
+                        if back_label.is_empty() { "Go Back" } else { "{back_label}" }
+                    }
+                } else {
+                    button {
+                        r#type: "button",
+                        class: if on_retry.is_some() {
+                            "inline-block px-6 py-2 border border-border rounded-lg hover:bg-accent transition"
+                        } else {
+                            "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition"
+                        },
+                        onclick: move |_| nav.go_back(),
+                        if back_label.is_empty() { "Go Back" } else { "{back_label}" }
+                    }
+                }
             }
         }
     }
@@ -140,28 +173,46 @@ fn capitalized(what: &str) -> String {
 /// What a viewer shows when there is nothing at the address it was sent
 /// to.
 #[component]
-pub fn ViewerNotFound(what: String, picture: String, back_to: Route, back_label: String) -> Element {
+pub fn ViewerNotFound(
+    what: String,
+    picture: String,
+    #[props(into)] back_to: Option<Route>,
+    back_label: String,
+) -> Element {
+    let nav = use_navigator();
     rsx! {
         div { class: "text-center py-12 px-4",
-            div { class: "text-6xl mb-4", "{picture}" }
+            if !picture.is_empty() {
+                div { class: "text-6xl mb-4", "{picture}" }
+            }
             h3 { class: "text-xl font-semibold mb-2", "{what} not found" }
-            Link {
-                to: back_to,
-                class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                "{back_label}"
+            if let Some(route) = back_to {
+                Link {
+                    to: route,
+                    class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                    if back_label.is_empty() { "Go Back" } else { "{back_label}" }
+                }
+            } else {
+                button {
+                    r#type: "button",
+                    class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                    onclick: move |_| nav.go_back(),
+                    if back_label.is_empty() { "Go Back" } else { "{back_label}" }
+                }
             }
         }
     }
 }
 
 /// A viewer page. The bar along the top; under it, once the client is
-/// ready, what the page views — or, in its place, the spinner while it is
-/// on its way, the error when it could not be fetched, and a line saying
-/// it was not found when the relays returned nothing.
+/// ready, what the page views — or, in its place, a custom skeleton / spinner
+/// while it is on its way, the error (with optional Retry) when it could not
+/// be fetched, and a line saying it was not found when the relays returned nothing.
 #[derive(Props, Clone, PartialEq)]
 pub struct ViewerShellProps {
-    /// Where the way back leads.
-    pub back_to: Route,
+    /// Where the way back leads (`None` navigates back in history).
+    #[props(into, default)]
+    pub back_to: Option<Route>,
     /// What the way back says; the chevron alone when it is empty.
     #[props(default)]
     pub back_label: String,
@@ -171,12 +222,18 @@ pub struct ViewerShellProps {
     /// A picture before the title.
     #[props(default)]
     pub title_icon: Option<Element>,
+    /// Optional inline badge placed immediately after the title.
+    #[props(default)]
+    pub title_badge: Option<Element>,
     /// Optional subtitle shown beneath the title.
     #[props(default)]
     pub subtitle: Option<Element>,
     /// Optional right-aligned header actions.
     #[props(default)]
     pub actions: Option<Element>,
+    /// Sticky stacking class for the header (defaults to `"z-20"`).
+    #[props(default = "z-20")]
+    pub z_index: &'static str,
     /// Tailwind max-width utility class for the content container.
     #[props(default = "max-w-2xl")]
     pub max_width: &'static str,
@@ -186,6 +243,12 @@ pub struct ViewerShellProps {
     /// The picture above "{What} not found".
     #[props(default = "\u{2753}".to_string())]
     pub not_found_picture: String,
+    /// Optional custom loading skeleton rendered instead of the default spinner.
+    #[props(default)]
+    pub loading_skeleton: Option<Element>,
+    /// Optional retry handler displayed on the error state.
+    #[props(default)]
+    pub on_retry: Option<Callback<()>>,
     /// Whether what the page views is still on its way.
     pub loading: ReadSignal<bool>,
     /// Why what the page views could not be fetched.
@@ -201,23 +264,30 @@ pub fn ViewerShell(props: ViewerShellProps) -> Element {
     rsx! {
         div { class: "min-h-screen",
             ViewerHeader {
-                back_to: Some(props.back_to.clone()),
+                back_to: props.back_to.clone(),
                 back_label: props.back_label.clone(),
                 title: props.title.clone(),
                 title_icon: props.title_icon,
+                title_badge: props.title_badge,
                 subtitle: props.subtitle,
                 actions: props.actions,
+                z_index: props.z_index,
             }
             div { class: "{props.max_width} mx-auto",
                 if !*nostr_client::CLIENT_INITIALIZED.read() {
                     ClientInitializing {}
                 } else if loading {
-                    ViewerLoading { what: props.what.clone() }
+                    if let Some(skeleton) = props.loading_skeleton {
+                        {skeleton}
+                    } else {
+                        ViewerLoading { what: props.what.clone() }
+                    }
                 } else if let Some(message) = error.as_ref() {
                     ViewerError {
                         message: message.clone(),
                         back_to: props.back_to.clone(),
                         back_label: props.back_label.clone(),
+                        on_retry: props.on_retry,
                     }
                 } else if let Some(content) = props.content {
                     crate::components::PanelErrorBoundary { label: "content",

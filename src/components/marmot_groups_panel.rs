@@ -1,20 +1,23 @@
 //! Marmot / MLS (RFC 9420) encrypted group chat UI components.
 
+use crate::components::calendar::CalendarEventEmbedCard;
 use crate::components::chat_message_text::{
     aggregate_reaction_counts, ChatMessageText, QUICK_REACTIONS,
 };
 use crate::components::modal::ModalSize;
 use crate::components::{CardErrorBoundary, Modal};
 use crate::hooks::{compute_chat_tail_window, use_file_picker, FilePicked, FileSpec};
+use crate::stores::calendar_store::{self, CalendarEvent, CalendarRsvp};
 use crate::stores::social::marmot_store;
 use crate::stores::{auth_store, profiles};
-use crate::utils::{time, truncate_pubkey};
+use crate::utils::{calendar_time, time, truncate_pubkey};
 use dioxus::prelude::*;
 use nostrblue_marmot::marmot::{
     DecryptedMarmotMessage, GroupLifecycle, MarmotGroupSummary, KIND_INNER_CHAT_RUMOR,
     KIND_INNER_DELETE, KIND_INNER_EDIT, KIND_INNER_REACTION,
 };
 use nostrblue_marmot::marmot_media::{parse_imeta_tags, MarmotMediaAttachment};
+use nostrblue_protocol::nip52::{fold_mls_calendar_events, MlsRawAppEvent};
 use std::collections::{HashMap, HashSet};
 
 const MARMOT_ATTACHMENT_SPEC: FileSpec = FileSpec {
@@ -22,7 +25,7 @@ const MARMOT_ATTACHMENT_SPEC: FileSpec = FileSpec {
     max_bytes: nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct RenderedMlsMessage {
     original: DecryptedMarmotMessage,
     effective_content: String,
@@ -30,6 +33,7 @@ struct RenderedMlsMessage {
     is_deleted: bool,
     reply_to_id: Option<String>,
     reactions: Vec<(String, String)>,
+    calendar_event: Option<(CalendarEvent, Vec<CalendarRsvp>)>,
 }
 
 fn first_e_tag(tags: &[Vec<String>]) -> Option<String> {
@@ -45,7 +49,15 @@ fn first_e_tag(tags: &[Vec<String>]) -> Option<String> {
 ///
 /// Enforces sender authorship on both edits and deletes so no other member can
 /// spoof an edit or delete of someone else's message.
+#[cfg(test)]
 fn build_mls_timeline(messages: &[DecryptedMarmotMessage]) -> Vec<RenderedMlsMessage> {
+    build_mls_timeline_for_group(messages, None)
+}
+
+fn build_mls_timeline_for_group(
+    messages: &[DecryptedMarmotMessage],
+    group_name: Option<&str>,
+) -> Vec<RenderedMlsMessage> {
     let mut reactions_by_target: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut edits_by_target: HashMap<String, Vec<&DecryptedMarmotMessage>> = HashMap::new();
     let mut deletes_by_target: HashMap<String, HashSet<String>> = HashMap::new();
@@ -116,9 +128,53 @@ fn build_mls_timeline(messages: &[DecryptedMarmotMessage]) -> Vec<RenderedMlsMes
             is_deleted,
             reply_to_id,
             reactions,
+            calendar_event: None,
         });
     }
 
+    // Fold NIP-52 calendar events (31922/31923), RSVPs (31925), and author
+    // cancellations (kind 5) inside this MLS group so the latest revision
+    // renders inline as an interactive event card without spamming RSVP bubbles.
+    if let Some(first_msg) = messages.first() {
+        let mls_gid = first_msg.mls_group_id_hex.as_str();
+        let raw_app: Vec<MlsRawAppEvent> = messages
+            .iter()
+            .map(|m| MlsRawAppEvent {
+                event_id: m.event_id.clone(),
+                sender_pubkey_hex: m.sender_pubkey_hex.clone(),
+                kind: m.kind,
+                tags: m.tags.clone(),
+                content: m.content.clone(),
+                created_at: m.created_at,
+            })
+            .collect();
+        let folded = fold_mls_calendar_events(mls_gid, group_name.unwrap_or(""), &raw_app);
+        for item in folded {
+            let synth = DecryptedMarmotMessage {
+                event_id: format!("mls-cal-{}-{}", item.event.d_tag, item.event.event_id),
+                outer_event_id: item.event.event_id.clone(),
+                mls_group_id_hex: mls_gid.to_string(),
+                nostr_group_id_hex: first_msg.nostr_group_id_hex.clone(),
+                sender_pubkey_hex: item.event.pubkey.clone(),
+                kind: item.event.kind,
+                tags: Vec::new(),
+                content: item.event.title.clone(),
+                created_at: item.event.created_at,
+                epoch: first_msg.epoch,
+            };
+            timeline.push(RenderedMlsMessage {
+                original: synth,
+                effective_content: item.event.title.clone(),
+                is_edited: false,
+                is_deleted: false,
+                reply_to_id: None,
+                reactions: Vec::new(),
+                calendar_event: Some((item.event, item.rsvps)),
+            });
+        }
+    }
+
+    timeline.sort_by_key(|m| (m.original.created_at, m.original.event_id.clone()));
     timeline
 }
 
@@ -434,15 +490,19 @@ pub fn MarmotGroupChatView(
         .cloned();
 
     let gid_for_timeline = mls_group_id_hex.clone();
-    let timeline_memo = use_memo(use_reactive(&gid_for_timeline, move |gid| {
-        let raw_messages = marmot_store::get_group_messages_tracked(&gid);
-        let timeline = build_mls_timeline(&raw_messages);
-        let content_lookup: HashMap<String, String> = timeline
-            .iter()
-            .map(|m| (m.original.event_id.clone(), m.effective_content.clone()))
-            .collect();
-        (timeline, content_lookup)
-    }));
+    let gname_for_timeline = group.as_ref().map(|g| g.name.clone());
+    let timeline_memo = use_memo(use_reactive(
+        (&gid_for_timeline, &gname_for_timeline),
+        move |(gid, gname)| {
+            let raw_messages = marmot_store::get_group_messages_tracked(&gid);
+            let timeline = build_mls_timeline_for_group(&raw_messages, gname.as_deref());
+            let content_lookup: HashMap<String, String> = timeline
+                .iter()
+                .map(|m| (m.original.event_id.clone(), m.effective_content.clone()))
+                .collect();
+            (timeline, content_lookup)
+        },
+    ));
     let msg_count = timeline_memo.read().0.len();
     let cid_for_scroll = container_id.read().clone();
     use_effect(use_reactive(&msg_count, move |count| {
@@ -647,8 +707,45 @@ pub fn MarmotGroupChatView(
                             let gid_for_react = mls_group_id_hex.clone();
                             let gid_for_edit = mls_group_id_hex.clone();
                             let gid_for_delete = mls_group_id_hex.clone();
+                            let gid_for_cal_cancel = mls_group_id_hex.clone();
                             let reply_source = item.effective_content.clone();
                             let edit_source = item.effective_content.clone();
+                            if let Some((ref cal_ev, ref cal_rsvps)) = item.calendar_event {
+                                let cal_coord = cal_ev.coordinate.clone();
+                                let cal_ev_id = cal_ev.event_id.clone();
+                                let cal_gid = gid_for_cal_cancel.clone();
+                                rsx! {
+                                    div {
+                                        key: "{msg_id}",
+                                        class: "nb-virtual-item flex flex-col gap-1 {align}",
+                                        div { class: "w-full max-w-md",
+                                            CardErrorBoundary {
+                                                CalendarEventEmbedCard {
+                                                    event: cal_ev.clone(),
+                                                    compact: false,
+                                                    show_rsvp_row: !is_disbanded,
+                                                    show_save: false,
+                                                    mls_rsvps: Some(cal_rsvps.clone()),
+                                                    on_mls_cancel: Some(EventHandler::new(move |_| {
+                                                        let gid = cal_gid.clone();
+                                                        let coord = cal_coord.clone();
+                                                        let ev_id = cal_ev_id.clone();
+                                                        spawn(async move {
+                                                            if let Err(err) = calendar_store::cancel_marmot_calendar_event(
+                                                                &gid, &ev_id, &coord,
+                                                            )
+                                                            .await
+                                                            {
+                                                                feedback.set(Some(format!("Cancel event failed: {err}")));
+                                                            }
+                                                        });
+                                                    })),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
                             rsx! {
                                 div {
                                     key: "{msg_id}",
@@ -908,6 +1005,7 @@ pub fn MarmotGroupChatView(
                                     }
                                 }
                             }
+                            }
                         }
                     }
                 }
@@ -997,9 +1095,11 @@ fn MarmotChatComposer(
     let mut draft = use_signal(String::new);
     let mut sending = use_signal(|| false);
     let uploading_media = use_signal(|| false);
+    let mut show_schedule_modal = use_signal(|| false);
     let media_picker = use_file_picker();
     let gid_for_send = mls_group_id_hex.clone();
     let gid_for_media = mls_group_id_hex.clone();
+    let gid_for_schedule = mls_group_id_hex.clone();
 
     let on_media_picked = {
         let gid = gid_for_media.clone();
@@ -1115,6 +1215,15 @@ fn MarmotChatComposer(
                     crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
                 }
             }
+            button {
+                r#type: "button",
+                class: "p-2 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
+                disabled: is_disbanded || *sending.read() || *uploading_media.read(),
+                title: "Schedule encrypted group event (NIP-52 over MLS)",
+                aria_label: "Schedule encrypted group event",
+                onclick: move |_| show_schedule_modal.set(true),
+                crate::components::icons::CalendarDaysIcon { class: "w-4 h-4".to_string() }
+            }
             input {
                 r#type: "text",
                 placeholder: if is_disbanded {
@@ -1134,6 +1243,201 @@ fn MarmotChatComposer(
                 class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
                 disabled: is_disbanded || *sending.read() || *uploading_media.read() || draft.read().trim().is_empty(),
                 "Send"
+            }
+        }
+        if *show_schedule_modal.read() && !is_disbanded {
+            MarmotScheduleEventModal {
+                mls_group_id_hex: gid_for_schedule.clone(),
+                on_close: move |_| show_schedule_modal.set(false),
+                on_error: move |msg: String| feedback.set(Some(msg)),
+            }
+        }
+    }
+}
+
+/// Compact modal to schedule a private end-to-end encrypted NIP-52 calendar
+/// event directly inside an MLS group (never touches public relays).
+#[component]
+fn MarmotScheduleEventModal(
+    mls_group_id_hex: String,
+    on_close: EventHandler<()>,
+    on_error: EventHandler<String>,
+) -> Element {
+    let default_date = calendar_time::today_local_date(crate::platform::timestamp::now_secs());
+    let mut title = use_signal(String::new);
+    let mut is_all_day = use_signal(|| false);
+    let mut start_date = use_signal(move || default_date);
+    let mut start_time = use_signal(|| "18:00".to_string());
+    let mut end_time = use_signal(|| "19:00".to_string());
+    let mut location = use_signal(String::new);
+    let mut notes = use_signal(String::new);
+    let mut submitting = use_signal(|| false);
+    let mut form_err = use_signal(|| None::<String>);
+
+    let modal_open = use_signal(|| true);
+
+    rsx! {
+        Modal {
+            open: modal_open,
+            title: "Schedule Private Group Event".to_string(),
+            size: ModalSize::Md,
+            on_close: move |_| on_close.call(()),
+            div { class: "space-y-3",
+                p { class: "text-xs text-muted-foreground",
+                    "Encrypted inside this MLS group only. Never published to public relays."
+                }
+                if let Some(ref err) = *form_err.read() {
+                    div { class: "p-2.5 rounded-lg bg-destructive/10 text-destructive text-xs",
+                        "{err}"
+                    }
+                }
+                div { class: "space-y-1",
+                    label { class: "text-xs font-medium text-foreground", "Event title *" }
+                    input {
+                        r#type: "text",
+                        class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                        placeholder: "Dinner, group call, meetup...",
+                        value: "{title}",
+                        oninput: move |e| title.set(e.value()),
+                    }
+                }
+                label { class: "flex items-center gap-2 text-xs text-foreground cursor-pointer",
+                    input {
+                        r#type: "checkbox",
+                        checked: *is_all_day.read(),
+                        onchange: move |e| is_all_day.set(e.checked()),
+                    }
+                    "All-day event"
+                }
+                div { class: "grid grid-cols-1 sm:grid-cols-3 gap-2",
+                    div { class: "space-y-1",
+                        label { class: "text-xs font-medium text-foreground", "Date" }
+                        input {
+                            r#type: "date",
+                            class: "w-full px-2.5 py-1.5 text-sm rounded-lg border border-border bg-background",
+                            value: "{start_date}",
+                            oninput: move |e| start_date.set(e.value()),
+                        }
+                    }
+                    if !*is_all_day.read() {
+                        div { class: "space-y-1",
+                            label { class: "text-xs font-medium text-foreground", "Start" }
+                            input {
+                                r#type: "time",
+                                class: "w-full px-2.5 py-1.5 text-sm rounded-lg border border-border bg-background",
+                                value: "{start_time}",
+                                oninput: move |e| start_time.set(e.value()),
+                            }
+                        }
+                        div { class: "space-y-1",
+                            label { class: "text-xs font-medium text-foreground", "End" }
+                            input {
+                                r#type: "time",
+                                class: "w-full px-2.5 py-1.5 text-sm rounded-lg border border-border bg-background",
+                                value: "{end_time}",
+                                oninput: move |e| end_time.set(e.value()),
+                            }
+                        }
+                    }
+                }
+                div { class: "space-y-1",
+                    label { class: "text-xs font-medium text-foreground", "Location or link (optional)" }
+                    input {
+                        r#type: "text",
+                        class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                        placeholder: "Address, venue, or video call URL",
+                        value: "{location}",
+                        oninput: move |e| location.set(e.value()),
+                    }
+                }
+                div { class: "space-y-1",
+                    label { class: "text-xs font-medium text-foreground", "Details (optional)" }
+                    textarea {
+                        rows: "2",
+                        class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                        placeholder: "Agenda or notes for the group...",
+                        value: "{notes}",
+                        oninput: move |e| notes.set(e.value()),
+                    }
+                }
+                div { class: "flex justify-end gap-2 pt-2",
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-2 text-sm rounded-lg border border-border hover:bg-accent transition",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 text-sm rounded-lg bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                        disabled: *submitting.read() || title.read().trim().is_empty(),
+                        onclick: move |_| {
+                            let ev_title = title.read().trim().to_string();
+                            let date_str = start_date.read().trim().to_string();
+                            if ev_title.is_empty() || date_str.is_empty() {
+                                form_err.set(Some("Title and date are required".to_string()));
+                                return;
+                            }
+                            let all_day = *is_all_day.read();
+                            let st = start_time.read().trim().to_string();
+                            let et = end_time.read().trim().to_string();
+                            let loc = location.read().trim().to_string();
+                            let desc = notes.read().trim().to_string();
+                            let gid = mls_group_id_hex.clone();
+                            let local_tz = calendar_time::local_iana_timezone();
+
+                            let (kind, start_val, end_val, tz_opt) = if all_day {
+                                (
+                                    nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT,
+                                    date_str,
+                                    None,
+                                    None,
+                                )
+                            } else {
+                                let Some(s_ts) = calendar_time::wall_clock_to_timestamp(&date_str, &st, local_tz) else {
+                                    form_err.set(Some("Invalid start date/time".to_string()));
+                                    return;
+                                };
+                                let e_ts = calendar_time::wall_clock_to_timestamp(&date_str, &et, local_tz)
+                                    .filter(|&ts| ts > s_ts)
+                                    .unwrap_or(s_ts + 3600);
+                                (
+                                    nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT,
+                                    s_ts.to_string(),
+                                    Some(e_ts.to_string()),
+                                    local_tz,
+                                )
+                            };
+
+                            form_err.set(None);
+                            submitting.set(true);
+                            let loc_opt = (!loc.is_empty()).then_some(loc);
+                            spawn(async move {
+                                match calendar_store::publish_marmot_calendar_event(
+                                    &gid,
+                                    kind,
+                                    None,
+                                    &ev_title,
+                                    &start_val,
+                                    end_val.as_deref(),
+                                    tz_opt,
+                                    loc_opt.as_deref(),
+                                    &desc,
+                                )
+                                .await
+                                {
+                                    Ok(_) => on_close.call(()),
+                                    Err(err) => {
+                                        on_error.call(format!("Failed to schedule event: {err}"));
+                                        form_err.set(Some(err));
+                                    }
+                                }
+                                submitting.set(false);
+                            });
+                        },
+                        if *submitting.read() { "Scheduling…" } else { "Schedule Event" }
+                    }
+                }
             }
         }
     }

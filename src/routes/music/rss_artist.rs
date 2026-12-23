@@ -14,11 +14,15 @@ enum RssArtistState {
 
 #[component]
 pub fn MusicRssArtist(artist: String) -> Element {
+    let mut artist_sig = use_signal(|| artist.clone());
+    if *artist_sig.read() != artist {
+        artist_sig.set(artist.clone());
+    }
     let artist_name = artist.clone();
     let artist_data = use_resource(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = nostr_client::has_signer();
-        let query = artist.clone();
+        let query = artist_sig.read().clone();
         async move {
             if !client_initialized {
                 return RssArtistState::Initializing;
@@ -108,7 +112,10 @@ pub fn MusicRssArtist(artist: String) -> Element {
                                             }
                                         }
                                         if let Some(desc) = filtered_feeds.first().and_then(|f| f.description.as_ref()) {
-                                            p { class: "text-sm text-muted-foreground line-clamp-3", "{desc}" }
+                                            div {
+                                                class: "text-sm text-muted-foreground line-clamp-3 nb-article-prose",
+                                                dangerous_inner_html: nostrblue_protocol::parsing::markdown::sanitize_html(desc),
+                                            }
                                         }
                                     }
                                 }

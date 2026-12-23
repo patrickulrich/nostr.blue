@@ -15,7 +15,7 @@
 #![cfg(all(test, target_arch = "wasm32", feature = "web", not(feature = "native")))]
 
 use cdk_common::database::wallet::test;
-use indexed_db_futures::prelude::*;
+use indexed_db_futures::database::Database;
 use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::stores::indexeddb_database::IndexedDbDatabase;
@@ -32,7 +32,7 @@ async fn fresh_db(tag: &str) -> (IndexedDbDatabase, String) {
 /// here never fails a case (unique names make leftovers inert).
 async fn cleanup(db: IndexedDbDatabase, name: &str) {
     db.close();
-    if let Ok(req) = IdbDatabase::delete_by_name(name) {
+    if let Ok(req) = Database::delete_by_name(name) {
         let _ = req.await;
     }
 }

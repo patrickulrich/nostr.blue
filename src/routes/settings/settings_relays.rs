@@ -1,40 +1,69 @@
-//! Relay Settings Page
+//! Relay Management Settings Page (`/settings/relays`).
 //!
-//! Dedicated relay management page with 12 sections:
-//! 1. General Relays (NIP-65 kind 10002)
-//! 2. DM Inbox Relays (NIP-17 kind 10050)
-//! 3. Search Relays (NIP-51 kind 10007)
-//! 4. Blocked Relays (NIP-51 kind 10006)
-//! 5. Indexer Relays (kind 10086, NIP-51 private list)
-//! 6. Private Outbox Relays (kind 10013, NIP-51 private list)
-//! 7. Favorite / Feed Relays (kind 10012, NIP-51 private list)
-//! 8. Proxy Relays (kind 10087, NIP-51 private list)
-//! 9. Trusted Relays (kind 10089, NIP-51 private list)
-//! 10. Local Relays (web: browser storage; native: config directory)
-//! 11. Broadcast Relays (kind 10088 NIP-51 private list ∪ local storage)
-//! 12. Connected Relays (read-only live stats)
+//! Organizes all 12 relay lists + NIP-42 Relay Auth persistence into 6 crisp tabs
+//! inside [`SettingsShell`]:
+//! 1. **Core (NIP-65 & DM)**: General Relays (kind 10002) + DM Inbox Relays (kind 10050)
+//! 2. **Discovery & Search**: Search (10007), Indexer (10086, private), Favorite/Feed (10012)
+//! 3. **Private & Outbox**: Private Outbox (10013), Proxy (10087), Trusted (10089), Broadcast (10088 + local)
+//! 4. **Blocked & Local**: Blocked Relays (10006) + Local Relays (device-only)
+//! 5. **NIP-42 Auth**: Persisted per-relay AUTH allow/deny decisions (`auth_coordinator`)
+//! 6. **Live Pool**: Read-only live connection health, bandwidth, and success rates
 //!
-//! Education & enrichment (issue #359): each section header carries a
-//! plain-language explainer ([`crate::routes::settings::relay_explainers`]),
-//! relay rows are enriched with cached NIP-11 name/icon/paid data
-//! (`stores::relay::nip11_info`), and the add-relay inputs offer
-//! autocomplete suggestions (`components::relay_url_input`).
-use crate::components::{RelayDisplayName, RelayUrlInput};
+//! Unsaved changes surface a sticky bottom action bar (`Discard` / `Publish Relay Lists`)
+//! while preserving the pristine `RelayEditSnapshot` guard against background overwrites.
+
+use super::catalog::SettingsCategory;
+use super::shell::SettingsShell;
+use crate::components::icons::{
+    AlertTriangleIcon, CheckCircleIcon, GlobeIcon, LockIcon, MailIcon, RadioIcon, RefreshIcon,
+    SearchIcon, ShieldIcon, TrashIcon, XCircleIcon, XIcon,
+};
+use crate::components::{
+    RelayDisplayName, RelayUrlInput, SettingsSectionCard, SettingsStatusPill, SettingsTone,
+};
 use crate::routes::settings::relay_explainers::{section_hint, RelaySectionKind, SectionExplainer};
 use crate::routes::Route;
+use crate::stores::relay::auth_coordinator::{self, PersistedAuthDecision};
 use crate::stores::{auth_store, nostr_client, relay};
 use crate::utils::format_bytes;
 use crate::utils::relay::{build_known_relay_set, normalize_known_relay_url};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
-/// Pristine snapshot of the local relay edit signals, captured once at
-/// mount. Local ≠ snapshot means the user has unpublished edits, and the
-/// background global→local reconciliation effect must not run — it would
-/// silently revert them when a NIP-65 re-fetch or a publish from another
-/// surface mutates the global signals. The snapshot is refreshed after a
-/// successful publish (and after the immediately-persisted local/broadcast
-/// removals), at which point reconciliation safely resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayTab {
+    Core,
+    Discovery,
+    Private,
+    BlockedLocal,
+    Auth,
+    LivePool,
+}
+
+impl RelayTab {
+    const ALL: [Self; 6] = [
+        Self::Core,
+        Self::Discovery,
+        Self::Private,
+        Self::BlockedLocal,
+        Self::Auth,
+        Self::LivePool,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Core => "Core (NIP-65 & DM)",
+            Self::Discovery => "Discovery & Search",
+            Self::Private => "Private & Outbox",
+            Self::BlockedLocal => "Blocked & Local",
+            Self::Auth => "NIP-42 Auth",
+            Self::LivePool => "Live Pool",
+        }
+    }
+}
+
+/// Pristine snapshot of the local relay edit signals, captured once at mount
+/// and refreshed after publish or immediate local/broadcast persists.
 #[derive(Default, Clone, PartialEq)]
 struct RelayEditSnapshot {
     general: Vec<relay::RelayConfig>,
@@ -50,9 +79,75 @@ struct RelayEditSnapshot {
     trusted: Vec<String>,
 }
 
+fn status_dot_class(status: &str) -> &'static str {
+    match status {
+        "Connected" => "w-2 h-2 rounded-full bg-emerald-500 shrink-0",
+        "Connecting" | "Pending" => "w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0",
+        "Sleeping" | "Initialized" => "w-2 h-2 rounded-full bg-sky-500/70 shrink-0",
+        "Disconnected" | "Terminated" | "Banned" | "Shutdown" => {
+            "w-2 h-2 rounded-full bg-destructive/75 shrink-0"
+        }
+        _ => "w-2 h-2 rounded-full bg-muted-foreground/45 shrink-0",
+    }
+}
+
+fn status_text_class(status: &str) -> &'static str {
+    match status {
+        "Connected" => "text-emerald-600 dark:text-emerald-400 font-medium",
+        "Connecting" | "Pending" => "text-amber-600 dark:text-amber-400 font-medium",
+        "Sleeping" | "Initialized" => "text-sky-600 dark:text-sky-400 font-medium",
+        "Disconnected" | "Terminated" | "Banned" | "Shutdown" => "text-destructive/90 font-medium",
+        _ => "text-muted-foreground",
+    }
+}
+
+#[component]
+fn RelayStatusLine(
+    stats: Option<relay::RelayDisplayInfo>,
+    #[props(default = false)] show_success_rate: bool,
+) -> Element {
+    match stats {
+        Some(info) => {
+            let status = info.status_str();
+            let tooltip = match status {
+                "Sleeping" => "In relay pool — sleeping while idle and wakes automatically on the next request",
+                "Connected" => "Actively connected in relay pool",
+                "Connecting" | "Pending" => "Establishing WebSocket connection",
+                _ => "Current relay pool status",
+            };
+            rsx! {
+                div { class: "flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums flex-wrap",
+                    span {
+                        class: "inline-flex items-center gap-1.5 {status_text_class(status)}",
+                        title: "{tooltip}",
+                        span { class: "{status_dot_class(status)}" }
+                        "{status}"
+                    }
+                    span { "In {format_bytes(info.bytes_received)}" }
+                    span { "Out {format_bytes(info.bytes_sent)}" }
+                    if show_success_rate && info.connection_attempts > 0 {
+                        span { "{info.success_rate as u8}% ok" }
+                    }
+                }
+            }
+        }
+        None => rsx! {
+            div { class: "flex items-center gap-1.5 text-[11px] text-muted-foreground/80",
+                title: "This relay is saved in your list and connects on demand when needed (or after publishing edits)",
+                span { class: "w-2 h-2 rounded-full bg-muted-foreground/35 shrink-0" }
+                span { "Idle · Not in active pool" }
+            }
+        },
+    }
+}
+
 #[component]
 pub fn SettingsRelays() -> Element {
     let auth = auth_store::AUTH_STATE.read();
+    let mut active_tab = use_signal(|| RelayTab::Core);
+    let mut auth_decisions_tick = use_signal(|| 0u32);
+    let mut pool_refresh_tick = use_signal(|| 0u32);
+
     let mut general_relays = use_signal(|| {
         relay::USER_RELAY_METADATA
             .peek()
@@ -98,10 +193,9 @@ pub fn SettingsRelays() -> Element {
     let favorite_error = use_signal(|| None::<String>);
     let proxy_error = use_signal(|| None::<String>);
     let trusted_error = use_signal(|| None::<String>);
-    let mut save_status = use_signal(|| None::<String>);
+    let mut save_status = use_signal(|| None::<(bool, String)>);
     let mut publishing = use_signal(|| false);
-    // Captured after the local signals initialize: their mount-time values
-    // (seeded from the globals) are the pristine baseline.
+
     let mut baseline = use_hook(|| {
         Signal::new(RelayEditSnapshot {
             general: general_relays.peek().clone(),
@@ -117,9 +211,8 @@ pub fn SettingsRelays() -> Element {
             trusted: trusted_relays.peek().clone(),
         })
     });
-    let has_unpublished_edits = move || {
-        // peek: no subscription — this only runs inside the reconciliation
-        // effect, which is driven by the global signal reads below.
+
+    let has_unpublished_edits_peek = move || {
         let b = baseline.peek();
         *general_relays.peek() != b.general
             || *dm_relays.peek() != b.dm
@@ -133,10 +226,20 @@ pub fn SettingsRelays() -> Element {
             || *proxy_relays.peek() != b.proxy
             || *trusted_relays.peek() != b.trusted
     };
-    // NIP-11 enrichment: fetch documents for every listed relay.
-    // Idempotent — cached/negative-cached/in-flight URLs are skipped in
-    // the store, so repeated runs are cheap no-ops. Safe to run even while
-    // the user has unpublished edits (read-only per-URL docs).
+
+    let is_dirty = {
+        let b = baseline.read();
+        *general_relays.read() != b.general
+            || *dm_relays.read() != b.dm
+            || *search_relays.read() != b.search
+            || *blocked_relays.read() != b.blocked
+            || *indexer_relays.read() != b.indexer
+            || *outbox_relays.read() != b.outbox
+            || *favorite_relays.read() != b.favorite
+            || *proxy_relays.read() != b.proxy
+            || *trusted_relays.read() != b.trusted
+    };
+
     let refresh_nip11_docs = move || {
         let mut row_urls: Vec<String> = Vec::new();
         row_urls.extend(general_relays.read().iter().map(|r| r.url.clone()));
@@ -152,10 +255,9 @@ pub fn SettingsRelays() -> Element {
         row_urls.extend(trusted_relays.read().iter().cloned());
         relay::nip11_info::ensure_nip11_for(row_urls);
     };
+
     use_effect(move || {
-        // Never reconcile global→local while the user has unpublished
-        // edits — a background global refresh would silently revert them.
-        if has_unpublished_edits() {
+        if has_unpublished_edits_peek() {
             refresh_nip11_docs();
             return;
         }
@@ -167,63 +269,24 @@ pub fn SettingsRelays() -> Element {
                 dm_relays.set(metadata.dm_relays.clone());
             }
         }
-        {
-            let v = relay::SEARCH_RELAYS.read();
-            if *search_relays.peek() != *v {
-                search_relays.set(v.clone());
-            }
+        macro_rules! sync_list {
+            ($global:expr, $local:expr) => {
+                let v = $global.read();
+                if *$local.peek() != *v {
+                    $local.set(v.clone());
+                }
+            };
         }
-        {
-            let v = relay::BLOCKED_RELAYS.read();
-            if *blocked_relays.peek() != *v {
-                blocked_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::LOCAL_RELAYS.read();
-            if *local_relays.peek() != *v {
-                local_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::BROADCAST_RELAYS.read();
-            if *broadcast_relays.peek() != *v {
-                broadcast_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::INDEXER_RELAYS.read();
-            if *indexer_relays.peek() != *v {
-                indexer_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::OUTBOX_RELAYS.read();
-            if *outbox_relays.peek() != *v {
-                outbox_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::FAVORITE_RELAYS.read();
-            if *favorite_relays.peek() != *v {
-                favorite_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::PROXY_RELAYS.read();
-            if *proxy_relays.peek() != *v {
-                proxy_relays.set(v.clone());
-            }
-        }
-        {
-            let v = relay::TRUSTED_RELAYS.read();
-            if *trusted_relays.peek() != *v {
-                trusted_relays.set(v.clone());
-            }
-        }
-        // The locals now mirror the globals — record them as the pristine
-        // baseline so a subsequent user edit (and only an edit) is
-        // detectable.
+        sync_list!(relay::SEARCH_RELAYS, search_relays);
+        sync_list!(relay::BLOCKED_RELAYS, blocked_relays);
+        sync_list!(relay::LOCAL_RELAYS, local_relays);
+        sync_list!(relay::BROADCAST_RELAYS, broadcast_relays);
+        sync_list!(relay::INDEXER_RELAYS, indexer_relays);
+        sync_list!(relay::OUTBOX_RELAYS, outbox_relays);
+        sync_list!(relay::FAVORITE_RELAYS, favorite_relays);
+        sync_list!(relay::PROXY_RELAYS, proxy_relays);
+        sync_list!(relay::TRUSTED_RELAYS, trusted_relays);
+
         baseline.set(RelayEditSnapshot {
             general: general_relays.peek().clone(),
             dm: dm_relays.peek().clone(),
@@ -239,8 +302,15 @@ pub fn SettingsRelays() -> Element {
         });
         refresh_nip11_docs();
     });
+
     let connection_info = use_resource(move || async move {
         let _initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let _user_relays = *relay::USER_RELAYS_APPLIED.read();
+        let _meta_ts = relay::USER_RELAY_METADATA
+            .read()
+            .as_ref()
+            .map(|m| (m.updated_at, m.dm_relays_updated_at));
+        let _tick = *pool_refresh_tick.read();
         nostr_client::get_relay_display_info().await
     });
     let stats_map = use_memo(move || {
@@ -250,14 +320,16 @@ pub fn SettingsRelays() -> Element {
             .map(|infos| {
                 infos
                     .iter()
-                    .map(|info| (info.url.clone(), info.clone()))
+                    .map(|info| (normalize_known_relay_url(&info.url), info.clone()))
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default()
     });
-    // Autocomplete: seed suggestions from pool stats + coverage + curated
-    // defaults once the pool info resolves, then kick off the one-shot
-    // NIP-66 background fetch that merges RTT data.
+    let lookup_stats = move |url: &str| {
+        let norm = normalize_known_relay_url(url);
+        stats_map.read().get(&norm).cloned()
+    };
+
     let mut suggestions_seeded = use_signal(|| false);
     use_effect(move || {
         if *suggestions_seeded.read() {
@@ -269,6 +341,7 @@ pub fn SettingsRelays() -> Element {
             relay::suggestions::spawn_nip66_suggestions_fetch();
         }
     });
+
     let relay_detail_route = |url: &str| Route::RelayDetail {
         relay_id: crate::utils::relay::encode_relay_route_id(url),
     };
@@ -279,6 +352,7 @@ pub fn SettingsRelays() -> Element {
                 .read()
                 .contains(&normalize_known_relay_url(url))
     };
+
     let mut remove_general_relay = move |index: usize| {
         let mut relays = general_relays.write();
         if index < relays.len() {
@@ -321,7 +395,6 @@ pub fn SettingsRelays() -> Element {
             relays.remove(index);
             relay::save_local_relays(&relays);
             *relay::LOCAL_RELAYS.write() = relays.clone();
-            // Persisted immediately — treat as the new pristine local state.
             baseline.with_mut(|b| b.local = relays.clone());
         }
     };
@@ -333,7 +406,6 @@ pub fn SettingsRelays() -> Element {
                 Ok(()) => {
                     broadcast_relays.set(relays.clone());
                     *relay::BROADCAST_RELAYS.write() = relays.clone();
-                    // Persisted immediately — new pristine broadcast state.
                     baseline.with_mut(|b| b.broadcast = relays.clone());
                     broadcast_error.set(None);
                 }
@@ -371,6 +443,21 @@ pub fn SettingsRelays() -> Element {
             relays.remove(index);
         }
     };
+
+    let discard_changes = move |_| {
+        let b = baseline.peek().clone();
+        general_relays.set(b.general);
+        dm_relays.set(b.dm);
+        search_relays.set(b.search);
+        blocked_relays.set(b.blocked);
+        indexer_relays.set(b.indexer);
+        outbox_relays.set(b.outbox);
+        favorite_relays.set(b.favorite);
+        proxy_relays.set(b.proxy);
+        trusted_relays.set(b.trusted);
+        save_status.set(None);
+    };
+
     let publish_relay_lists = move |_| {
         if *publishing.read() {
             return;
@@ -387,63 +474,65 @@ pub fn SettingsRelays() -> Element {
         let trusted = trusted_relays.read().clone();
         let broadcast = broadcast_relays.read().clone();
         spawn(async move {
-            save_status.set(Some("Publishing...".to_string()));
+            save_status.set(Some((true, "Publishing relay lists...".to_string())));
             let client = match nostr_client::get_client() {
                 Some(c) => c,
                 None => {
-                    save_status.set(Some("Client not initialized".to_string()));
+                    save_status.set(Some((false, "Client not initialized".to_string())));
                     publishing.set(false);
                     return;
                 }
             };
             if let Err(e) = relay::publish_relay_list(general.clone(), client.clone()).await {
-                save_status.set(Some(format!("Failed to publish general relays: {}", e)));
+                save_status.set(Some((false, format!("Failed to publish general relays: {e}"))));
                 publishing.set(false);
                 return;
             }
             if let Err(e) = relay::publish_dm_relay_list(dm.clone(), client.clone()).await {
-                save_status.set(Some(format!("Failed to publish DM relays: {}", e)));
+                save_status.set(Some((false, format!("Failed to publish DM relays: {e}"))));
                 publishing.set(false);
                 return;
             }
             if let Err(e) = relay::publish_search_relays(search.clone(), client.clone()).await {
-                save_status.set(Some(format!("Failed to publish search relays: {}", e)));
+                save_status.set(Some((false, format!("Failed to publish search relays: {e}"))));
                 publishing.set(false);
                 return;
             }
             if let Err(e) = relay::publish_blocked_relays(blocked.clone(), client.clone()).await {
-                save_status.set(Some(format!("Failed to publish blocked relays: {}", e)));
+                save_status.set(Some((false, format!("Failed to publish blocked relays: {e}"))));
                 publishing.set(false);
                 return;
             }
             if !indexer.is_empty()
-                && let Err(e) = relay::publish_indexer_relays(indexer.clone(), client.clone()).await {
-                    log::warn!("Failed to publish indexer relays: {}", e);
-                }
+                && let Err(e) = relay::publish_indexer_relays(indexer.clone(), client.clone()).await
+            {
+                log::warn!("Failed to publish indexer relays: {}", e);
+            }
             if !outbox.is_empty()
-                && let Err(e) = relay::publish_outbox_relays(outbox.clone(), client.clone()).await {
-                    log::warn!("Failed to publish outbox relays: {}", e);
-                }
-            if let Err(e) = relay::publish_favorite_relays(favorites.clone(), client.clone()).await {
+                && let Err(e) = relay::publish_outbox_relays(outbox.clone(), client.clone()).await
+            {
+                log::warn!("Failed to publish outbox relays: {}", e);
+            }
+            if let Err(e) = relay::publish_favorite_relays(favorites.clone(), client.clone()).await
+            {
                 log::warn!("Failed to publish favorite relays: {}", e);
             }
             if !proxy.is_empty()
-                && let Err(e) = relay::publish_proxy_relays(proxy.clone(), client.clone()).await {
-                    log::warn!("Failed to publish proxy relays: {}", e);
-                }
+                && let Err(e) = relay::publish_proxy_relays(proxy.clone(), client.clone()).await
+            {
+                log::warn!("Failed to publish proxy relays: {}", e);
+            }
             if !trusted.is_empty()
-                && let Err(e) = relay::publish_trusted_relays(trusted.clone(), client.clone()).await {
-                    log::warn!("Failed to publish trusted relays: {}", e);
-                }
+                && let Err(e) = relay::publish_trusted_relays(trusted.clone(), client.clone()).await
+            {
+                log::warn!("Failed to publish trusted relays: {}", e);
+            }
             if !broadcast.is_empty()
-                && let Err(e) = relay::publish_broadcast_relays(broadcast.clone(), client.clone()).await {
-                    log::warn!("Failed to publish broadcast relays: {}", e);
-                }
-            // v3 panic fix: scope the write guard. It used to live until the
-            // end of this block — across reconcile_indexer_pool().await,
-            // invalidate_search_relay_cache().await and the 3s status sleep —
-            // so a concurrent USER_RELAY_METADATA write (nip65 apply / live
-            // relay-list handler) would panic with AlreadyBorrowed.
+                && let Err(e) =
+                    relay::publish_broadcast_relays(broadcast.clone(), client.clone()).await
+            {
+                log::warn!("Failed to publish broadcast relays: {}", e);
+            }
             {
                 let mut metadata = relay::USER_RELAY_METADATA.write();
                 let now_secs = crate::platform::timestamp::now_secs();
@@ -464,21 +553,14 @@ pub fn SettingsRelays() -> Element {
             *relay::PROXY_RELAYS.write() = proxy;
             *relay::TRUSTED_RELAYS.write() = trusted;
             relay::persistence::persist_public_relay_lists();
-            // The just-published broadcast set is the new Nostr portion of
-            // the broadcast mirror (the signal also unions the local list).
             if let Ok(pk) = nostr_client::get_cached_pubkey() {
-                relay::persistence::persist_list_mirror(&pk, "broadcast", &relay::BROADCAST_RELAYS.read());
+                relay::persistence::persist_list_mirror(
+                    &pk,
+                    "broadcast",
+                    &relay::BROADCAST_RELAYS.read(),
+                );
             }
-            // The just-published indexer list is authoritative: add custom
-            // indexers to the pool and retire stale defaults.
             relay::nip65::reconcile_indexer_pool(client.clone()).await;
-            // The published values are the new pristine baseline —
-            // reconciliation may resume without reverting the just-published
-            // state. (The global writes above consumed the locals' clones, so
-            // re-read from the local signals, which still hold them.)
-            // local/broadcast are intentionally absent: both persist
-            // immediately through their own removal handlers, which refresh
-            // their baseline fields inline — they are never "unpublished".
             baseline.with_mut(|b| {
                 b.general = general_relays.read().clone();
                 b.dm = dm_relays.read().clone();
@@ -491,124 +573,193 @@ pub fn SettingsRelays() -> Element {
                 b.trusted = trusted_relays.read().clone();
             });
             crate::services::search_relays::invalidate_search_relay_cache().await;
-            save_status.set(Some("Relay lists published successfully!".to_string()));
+            let next_tick = *pool_refresh_tick.peek() + 1;
+            pool_refresh_tick.set(next_tick);
+            save_status.set(Some((true, "Relay lists published to Nostr".to_string())));
             crate::platform::timer::sleep_ms(3000).await;
             save_status.set(None);
             publishing.set(false);
         });
     };
+
+    let _auth_tick = *auth_decisions_tick.read();
+    let persisted_auth = auth_coordinator::list_persisted_decisions();
+    let connected_count = connection_info
+        .read()
+        .as_ref()
+        .map(|list| list.iter().filter(|r| r.status_str() == "Connected").count())
+        .unwrap_or(0);
+
+    let cur_tab = *active_tab.read();
+
     rsx! {
-        div { class: "max-w-2xl mx-auto px-4 py-6 space-y-6",
-            div { class: "mb-6",
-                Link {
-                    to: Route::Settings {},
-                    class: "text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-2 mb-4",
-                    span { "← Back to Settings" }
-                }
-                h1 { class: "text-2xl font-bold text-gray-900 dark:text-white", "Relay Management" }
-                p { class: "text-sm text-gray-600 dark:text-gray-400 mt-2",
-                    "Configure which relays to use for different purposes. Changes are published to Nostr when you click the publish button."
-                }
+        SettingsShell {
+            active_category: SettingsCategory::RelaysPrivacy,
+            page_title: "Relay Management".to_string(),
+            page_subtitle: Some("NIP-65 outbox/inbox, DM relays, NIP-42 auth rules, and live pool".to_string()),
+            wide_content: true,
+            header_right: Some(rsx! {
                 Link {
                     to: Route::RelayExplorer {},
-                    class: "inline-flex items-center gap-2 mt-3 px-4 py-2 bg-primary text-white rounded-lg hover:opacity-80 transition text-sm",
-                    "Explore Relays"
+                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500/12 hover:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-xs font-semibold transition",
+                    GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Explore"
                 }
-            }
-            if !auth.is_authenticated {
-                div { class: "bg-yellow-100 dark:bg-yellow-900 border border-yellow-300 dark:border-yellow-700 rounded-lg p-4 text-center",
-                    p { class: "text-yellow-800 dark:text-yellow-200",
-                        "Please log in to manage your relay settings."
+            }),
+
+            // Sub-navigation switch between Relays & Privacy
+            div { class: "flex items-center justify-between gap-3 flex-wrap",
+                div { class: "inline-flex p-1 rounded-xl bg-muted/60 border border-border/60 gap-1",
+                    Link {
+                        to: Route::SettingsRelays {},
+                        class: "px-3.5 py-1.5 rounded-lg bg-background text-foreground shadow-2xs text-xs font-semibold transition",
+                        "Relay Management"
+                    }
+                    Link {
+                        to: Route::SettingsPrivacy {},
+                        class: "px-3.5 py-1.5 rounded-lg text-muted-foreground hover:text-foreground text-xs font-medium transition",
+                        "Privacy & Network"
+                    }
+                }
+                if auth.is_authenticated {
+                    button {
+                        r#type: "button",
+                        disabled: *publishing.read(),
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
+                        onclick: publish_relay_lists,
+                        RefreshIcon {
+                            class: if *publishing.read() {
+                                "w-3.5 h-3.5 animate-spin".to_string()
+                            } else {
+                                "w-3.5 h-3.5".to_string()
+                            },
+                        }
+                        if *publishing.read() { "Publishing..." } else { "Publish Relay Lists" }
                     }
                 }
             }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "General Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::General)}"
-                            }
-                        }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10002"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    relay::reset_general_relays_to_default();
-                                    general_relays.set(relay::default_relays());
-                                },
-                                "Reset"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
+
+            // 6-Tab Relay Workbench Bar
+            div { class: "overflow-x-auto scrollbar-hide -mx-1 px-1",
+                div { class: "inline-flex items-center gap-1.5 min-w-max border-b border-border/70 pb-2",
+                    for tab in RelayTab::ALL {
+                        {
+                            let is_active = cur_tab == tab;
+                            let count_hint: Option<usize> = match tab {
+                                RelayTab::Core => Some(general_relays.read().len() + dm_relays.read().len()),
+                                RelayTab::Discovery => Some(search_relays.read().len() + indexer_relays.read().len() + favorite_relays.read().len()),
+                                RelayTab::Private => Some(outbox_relays.read().len() + proxy_relays.read().len() + trusted_relays.read().len() + broadcast_relays.read().len()),
+                                RelayTab::BlockedLocal => Some(blocked_relays.read().len() + local_relays.read().len()),
+                                RelayTab::Auth => Some(persisted_auth.len()),
+                                RelayTab::LivePool => Some(connected_count),
+                            };
+                            let btn_cls = if is_active {
+                                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400 border border-blue-500/25 text-xs font-semibold transition cursor-pointer"
+                            } else {
+                                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-muted/50 text-muted-foreground hover:text-foreground hover:bg-accent border border-transparent text-xs font-medium transition cursor-pointer"
+                            };
+                            rsx! {
+                                button {
+                                    key: "{tab.label()}",
+                                    r#type: "button",
+                                    class: "{btn_cls}",
+                                    onclick: move |_| active_tab.set(tab),
+                                    span { "{tab.label()}" }
+                                    if let Some(c) = count_hint {
+                                        if c > 0 {
+                                            span { class: "px-1.5 py-0.2 rounded-full bg-background/80 text-[10px] tabular-nums",
+                                                "{c}"
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                }
+            }
+
+            if !auth.is_authenticated && !matches!(cur_tab, RelayTab::Auth | RelayTab::LivePool) {
+                div { class: "rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-center text-sm text-amber-800 dark:text-amber-200",
+                    "Sign in to customize and publish your Nostr relay lists. You can inspect NIP-42 Auth rules and the Live Pool without signing in."
+                }
+            }
+
+            // ── TAB 1: Core (NIP-65 General & NIP-17 DM Inbox) ──
+            if cur_tab == RelayTab::Core && auth.is_authenticated {
+                SettingsSectionCard {
+                    title: "General Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::General).to_string()),
+                    protocol_tag: Some("NIP-65 · kind 10002".to_string()),
+                    icon: Some(rsx! { RadioIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Cyan,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| {
+                                relay::reset_general_relays_to_default();
+                                general_relays.set(relay::default_relays());
+                            },
+                            "Reset defaults"
+                        }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::General }
-                    div { class: "space-y-2 mb-4",
-                        for (index , relay_config) in general_relays.read().iter().enumerate() {
+                    div { class: "space-y-2",
+                        for (index, relay_config) in general_relays.read().iter().enumerate() {
                             {
                                 let url = relay_config.url.clone();
-                                let stats = stats_map.read().get(&url).cloned();
+                                let stats = lookup_stats(&url);
                                 rsx! {
-                                    div { key: "{url}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
+                                    div {
+                                        key: "{url}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
                                                 if can_open_relay_detail(&url) {
                                                     Link {
                                                         to: relay_detail_route(&url),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
                                                         RelayDisplayName { url: url.clone() }
                                                     }
                                                 } else {
                                                     RelayDisplayName { url: url.clone() }
                                                 }
                                             }
-                                            div { class: "flex items-center gap-2",
+                                            div { class: "flex items-center gap-1.5 shrink-0",
                                                 button {
-                                                    class: if relay_config.read { "px-2 py-1 bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200 rounded text-xs font-medium" } else { "px-2 py-1 bg-gray-200 text-gray-600 dark:bg-gray-600 dark:text-gray-400 rounded text-xs font-medium" },
+                                                    r#type: "button",
+                                                    title: "Toggle Read (Inbox)",
+                                                    class: if relay_config.read {
+                                                        "px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-xs font-semibold cursor-pointer"
+                                                    } else {
+                                                        "px-2 py-1 rounded-lg bg-muted text-muted-foreground border border-transparent text-xs font-medium cursor-pointer"
+                                                    },
                                                     onclick: move |_| toggle_relay_read(index),
                                                     "R"
                                                 }
                                                 button {
-                                                    class: if relay_config.write { "px-2 py-1 bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 rounded text-xs font-medium" } else { "px-2 py-1 bg-gray-200 text-gray-600 dark:bg-gray-600 dark:text-gray-400 rounded text-xs font-medium" },
+                                                    r#type: "button",
+                                                    title: "Toggle Write (Outbox)",
+                                                    class: if relay_config.write {
+                                                        "px-2 py-1 rounded-lg bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 text-xs font-semibold cursor-pointer"
+                                                    } else {
+                                                        "px-2 py-1 rounded-lg bg-muted text-muted-foreground border border-transparent text-xs font-medium cursor-pointer"
+                                                    },
                                                     onclick: move |_| toggle_relay_write(index),
                                                     "W"
                                                 }
                                                 button {
-                                                    class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
+                                                    r#type: "button",
+                                                    aria_label: "Remove relay",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                     onclick: move |_| remove_general_relay(index),
-                                                    "✕"
+                                                    XIcon { class: "w-3.5 h-3.5".to_string() }
                                                 }
                                             }
                                         }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                                span { "↓ {format_bytes(info.bytes_received)}" }
-                                                span { "↑ {format_bytes(info.bytes_sent)}" }
-                                                if info.connection_attempts > 0 {
-                                                    span { class: if info.success_rate > 80.0 { "text-green-600 dark:text-green-400" } else { "text-yellow-600 dark:text-yellow-400" },
-                                                        "{info.success_rate as u8}%"
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        RelayStatusLine { stats, show_success_rate: true }
                                     }
                                 }
                             }
@@ -629,52 +780,42 @@ pub fn SettingsRelays() -> Element {
                         },
                     }
                 }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "DM Inbox Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::DmInbox)}"
-                            }
+
+                SettingsSectionCard {
+                    title: "DM Inbox Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::DmInbox).to_string()),
+                    protocol_tag: Some("NIP-17 · kind 10050".to_string()),
+                    icon: Some(rsx! { MailIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Primary,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| {
+                                relay::reset_dm_relays_to_default();
+                                dm_relays.set(relay::default_dm_relays());
+                            },
+                            "Reset defaults"
                         }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10050"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    relay::reset_dm_relays_to_default();
-                                    dm_relays.set(relay::default_dm_relays());
-                                },
-                                "Reset"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::DmInbox }
-                    div { class: "space-y-2 mb-4",
-                        for (index , url) in dm_relays.read().iter().enumerate() {
+                    div { class: "space-y-2",
+                        for (index, url) in dm_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
-                                let stats = stats_map.read().get(&url_clone).cloned();
+                                let stats = lookup_stats(&url_clone);
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "📨" }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                MailIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
                                                 if can_open_relay_detail(&url_clone) {
                                                     Link {
                                                         to: relay_detail_route(&url_clone),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
                                                         RelayDisplayName { url: url_clone.clone() }
                                                     }
                                                 } else {
@@ -682,25 +823,14 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                             }
                                             button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
+                                                r#type: "button",
+                                                aria_label: "Remove DM relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                 onclick: move |_| remove_dm_relay(index),
-                                                "✕"
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                                span { "↓ {format_bytes(info.bytes_received)}" }
-                                                span { "↑ {format_bytes(info.bytes_sent)}" }
-                                            }
-                                        }
+                                        RelayStatusLine { stats }
                                     }
                                 }
                             }
@@ -718,35 +848,24 @@ pub fn SettingsRelays() -> Element {
                     }
                 }
             }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Search Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Search)}"
-                            }
+
+            // ── TAB 2: Discovery & Search (Search 10007, Indexer 10086, Favorite 10012) ──
+            if cur_tab == RelayTab::Discovery && auth.is_authenticated {
+                SettingsSectionCard {
+                    title: "Search Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Search).to_string()),
+                    protocol_tag: Some("NIP-51 · kind 10007".to_string()),
+                    icon: Some(rsx! { SearchIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Primary,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| search_relays.set(relay::default_search_relays()),
+                            "Reset defaults"
                         }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10007"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    search_relays.set(relay::default_search_relays());
-                                },
-                                "Reset"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::Search }
                     {
                         let brainstorm_norm = normalize_known_relay_url(
@@ -758,17 +877,18 @@ pub fn SettingsRelays() -> Element {
                             .any(|u| normalize_known_relay_url(u) == brainstorm_norm);
                         rsx! {
                             if !has_brainstorm {
-                                div { class: "mb-4 p-3 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 flex items-center justify-between gap-3",
+                                div { class: "p-3.5 rounded-xl border border-blue-500/25 bg-blue-500/[0.06] flex items-center justify-between gap-3",
                                     div { class: "min-w-0",
-                                        div { class: "text-xs font-semibold text-blue-900 dark:text-blue-200",
+                                        div { class: "text-xs font-semibold text-foreground",
                                             "Recommended: Brainstorm Web-of-Trust Search"
                                         }
-                                        p { class: "text-xs text-blue-800/80 dark:text-blue-300/80 mt-0.5",
-                                            "Ranks NIP-50 search results through GrapeRank Web of Trust to filter spam (wss://search.brainstorm.world)."
+                                        p { class: "text-xs text-muted-foreground mt-0.5",
+                                            "Ranks NIP-50 search results through GrapeRank Web of Trust (wss://search.brainstorm.world)."
                                         }
                                     }
                                     button {
-                                        class: "shrink-0 px-3 py-1.5 rounded-md text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition",
+                                        r#type: "button",
+                                        class: "shrink-0 px-3 py-1.5 rounded-xl text-xs font-semibold bg-blue-500 hover:bg-blue-600 text-white transition cursor-pointer",
                                         onclick: move |_| {
                                             let url = "wss://search.brainstorm.world".to_string();
                                             let norm = normalize_known_relay_url(&url);
@@ -785,20 +905,22 @@ pub fn SettingsRelays() -> Element {
                             }
                         }
                     }
-                    div { class: "space-y-2 mb-4",
-                        for (index , url) in search_relays.read().iter().enumerate() {
+                    div { class: "space-y-2",
+                        for (index, url) in search_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
-                                let stats = stats_map.read().get(&url_clone).cloned();
+                                let stats = lookup_stats(&url_clone);
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "🔍" }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                SearchIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
                                                 if can_open_relay_detail(&url_clone) {
                                                     Link {
                                                         to: relay_detail_route(&url_clone),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
                                                         RelayDisplayName { url: url_clone.clone() }
                                                     }
                                                 } else {
@@ -806,25 +928,14 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                             }
                                             button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
+                                                r#type: "button",
+                                                aria_label: "Remove search relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                 onclick: move |_| remove_search_relay(index),
-                                                "✕"
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                                span { "↓ {format_bytes(info.bytes_received)}" }
-                                                span { "↑ {format_bytes(info.bytes_sent)}" }
-                                            }
-                                        }
+                                        RelayStatusLine { stats }
                                     }
                                 }
                             }
@@ -841,121 +952,39 @@ pub fn SettingsRelays() -> Element {
                         },
                     }
                 }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Blocked Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Blocked)}"
-                            }
+
+                SettingsSectionCard {
+                    title: "Indexer Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Indexer).to_string()),
+                    protocol_tag: Some("kind 10086 · Private".to_string()),
+                    icon: Some(rsx! { RadioIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Amber,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| indexer_relays.set(relay::default_indexer_relays()),
+                            "Reset defaults"
                         }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10006"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| blocked_relays.write().clear(),
-                                "Clear all"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
-                    SectionExplainer { kind: RelaySectionKind::Blocked }
-                    div { class: "space-y-2 mb-4",
-                        if blocked_relays.read().is_empty() {
-                            div { class: "text-center py-4 text-gray-500 dark:text-gray-400 text-sm",
-                                "No blocked relays"
-                            }
-                        }
-                        for (index , url) in blocked_relays.read().iter().enumerate() {
-                            {
-                                let url_clone = url.clone();
-                                rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "🚫" }
-                                                RelayDisplayName { url: url_clone.clone() }
-                                            }
-                                            button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
-                                                onclick: move |_| remove_blocked_relay(index),
-                                                "✕"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    RelayUrlInput {
-                        text: new_blocked_relay,
-                        error: blocked_error,
-                        existing: blocked_relays.read().clone(),
-                        placeholder: "wss://spam-relay.example.com",
-                        on_add: move |url: String| {
-                            blocked_relays.write().push(url.clone());
-                            relay::nip11_info::ensure_nip11_for(vec![url]);
-                        },
-                    }
-                }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Indexer Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Indexer)}"
-                            }
-                        }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10086"
-                            }
-                            span { class: "px-2 py-1 bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300 rounded text-xs",
-                                "private"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    indexer_relays.set(relay::default_indexer_relays());
-                                },
-                                "Reset"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::Indexer }
-                    div { class: "space-y-2 mb-4",
-                        for (index , url) in indexer_relays.read().iter().enumerate() {
+                    div { class: "space-y-2",
+                        for (index, url) in indexer_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
-                                let stats = stats_map.read().get(&url_clone).cloned();
+                                let stats = lookup_stats(&url_clone);
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "📡" }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                RadioIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
                                                 if can_open_relay_detail(&url_clone) {
                                                     Link {
                                                         to: relay_detail_route(&url_clone),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
                                                         RelayDisplayName { url: url_clone.clone() }
                                                     }
                                                 } else {
@@ -963,23 +992,14 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                             }
                                             button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
+                                                r#type: "button",
+                                                aria_label: "Remove indexer relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                 onclick: move |_| remove_indexer_relay(index),
-                                                "✕"
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                            }
-                                        }
+                                        RelayStatusLine { stats }
                                     }
                                 }
                             }
@@ -996,118 +1016,39 @@ pub fn SettingsRelays() -> Element {
                         },
                     }
                 }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Private Outbox Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::PrivateOutbox)}"
-                            }
+
+                SettingsSectionCard {
+                    title: "Favorite / Feed Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::FavoriteFeed).to_string()),
+                    protocol_tag: Some("kind 10012".to_string()),
+                    icon: Some(rsx! { GlobeIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Emerald,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| favorite_relays.set(relay::default_favorite_relays()),
+                            "Reset defaults"
                         }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10013"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| outbox_relays.write().clear(),
-                                "Clear all"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
-                    SectionExplainer { kind: RelaySectionKind::PrivateOutbox }
-                    div { class: "space-y-2 mb-4",
-                        if outbox_relays.read().is_empty() {
-                            div { class: "text-center py-4 text-gray-500 dark:text-gray-400 text-sm",
-                                "No outbox relays configured"
-                            }
-                        }
-                        for (index , url) in outbox_relays.read().iter().enumerate() {
-                            {
-                                let url_clone = url.clone();
-                                rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "📤" }
-                                                RelayDisplayName { url: url_clone.clone() }
-                                            }
-                                            button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
-                                                onclick: move |_| remove_outbox_relay(index),
-                                                "✕"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    RelayUrlInput {
-                        text: new_outbox_relay,
-                        error: outbox_error,
-                        existing: outbox_relays.read().clone(),
-                        placeholder: "wss://relay.example.com",
-                        on_add: move |url: String| {
-                            outbox_relays.write().push(url.clone());
-                            relay::nip11_info::ensure_nip11_for(vec![url]);
-                        },
-                    }
-                }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Favorite / Feed Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::FavoriteFeed)}"
-                            }
-                        }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10012"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    favorite_relays.set(relay::default_favorite_relays());
-                                },
-                                "Reset"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::FavoriteFeed }
-                    div { class: "space-y-2 mb-4",
-                        for (index , url) in favorite_relays.read().iter().enumerate() {
+                    div { class: "space-y-2",
+                        for (index, url) in favorite_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
-                                let stats = stats_map.read().get(&url_clone).cloned();
+                                let stats = lookup_stats(&url_clone);
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "⭐" }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                GlobeIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
                                                 if can_open_relay_detail(&url_clone) {
                                                     Link {
                                                         to: relay_detail_route(&url_clone),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
                                                         RelayDisplayName { url: url_clone.clone() }
                                                     }
                                                 } else {
@@ -1115,23 +1056,14 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                             }
                                             button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
+                                                r#type: "button",
+                                                aria_label: "Remove favorite relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                 onclick: move |_| remove_favorite_relay(index),
-                                                "✕"
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                            }
-                                        }
+                                        RelayStatusLine { stats }
                                     }
                                 }
                             }
@@ -1149,58 +1081,101 @@ pub fn SettingsRelays() -> Element {
                     }
                 }
             }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Proxy Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Proxy)}"
-                            }
+
+            // ── TAB 3: Private & Outbox (Outbox 10013, Proxy 10087, Trusted 10089, Broadcast 10088) ──
+            if cur_tab == RelayTab::Private && auth.is_authenticated {
+                SettingsSectionCard {
+                    title: "Private Outbox Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::PrivateOutbox).to_string()),
+                    protocol_tag: Some("kind 10013 · Private".to_string()),
+                    icon: Some(rsx! { LockIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Violet,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| outbox_relays.write().clear(),
+                            "Clear all"
                         }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10087"
-                            }
-                            span { class: "px-2 py-1 bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300 rounded text-xs",
-                                "private"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| proxy_relays.write().clear(),
-                                "Clear all"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
+                    }),
+
+                    SectionExplainer { kind: RelaySectionKind::PrivateOutbox }
+                    div { class: "space-y-2",
+                        if outbox_relays.read().is_empty() {
+                            p { class: "text-center py-4 text-xs text-muted-foreground", "No private outbox relays configured" }
                         }
-                    }
-                    SectionExplainer { kind: RelaySectionKind::Proxy }
-                    div { class: "space-y-2 mb-4",
-                        if proxy_relays.read().is_empty() {
-                            div { class: "text-center py-4 text-gray-500 dark:text-gray-400 text-sm",
-                                "No proxy relays configured"
-                            }
-                        }
-                        for (index , url) in proxy_relays.read().iter().enumerate() {
+                        for (index, url) in outbox_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "🔄" }
-                                                RelayDisplayName { url: url_clone.clone() }
-                                            }
-                                            button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
-                                                onclick: move |_| remove_proxy_relay(index),
-                                                "✕"
-                                            }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
+                                        div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                            LockIcon { class: "w-4 h-4 text-violet-500 shrink-0".to_string() }
+                                            RelayDisplayName { url: url_clone }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Remove outbox relay",
+                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                            onclick: move |_| remove_outbox_relay(index),
+                                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelayUrlInput {
+                        text: new_outbox_relay,
+                        error: outbox_error,
+                        existing: outbox_relays.read().clone(),
+                        placeholder: "wss://relay.example.com",
+                        on_add: move |url: String| {
+                            outbox_relays.write().push(url.clone());
+                            relay::nip11_info::ensure_nip11_for(vec![url]);
+                        },
+                    }
+                }
+
+                SettingsSectionCard {
+                    title: "Proxy Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Proxy).to_string()),
+                    protocol_tag: Some("kind 10087 · Private".to_string()),
+                    icon: Some(rsx! { ShieldIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Amber,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| proxy_relays.write().clear(),
+                            "Clear all"
+                        }
+                    }),
+
+                    SectionExplainer { kind: RelaySectionKind::Proxy }
+                    div { class: "space-y-2",
+                        if proxy_relays.read().is_empty() {
+                            p { class: "text-center py-4 text-xs text-muted-foreground", "No proxy relays configured" }
+                        }
+                        for (index, url) in proxy_relays.read().iter().enumerate() {
+                            {
+                                let url_clone = url.clone();
+                                rsx! {
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
+                                        div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                            ShieldIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                                            RelayDisplayName { url: url_clone }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Remove proxy relay",
+                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                            onclick: move |_| remove_proxy_relay(index),
+                                            XIcon { class: "w-3.5 h-3.5".to_string() }
                                         }
                                     }
                                 }
@@ -1218,59 +1193,44 @@ pub fn SettingsRelays() -> Element {
                         },
                     }
                 }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Trusted Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Trusted)}"
-                            }
+
+                SettingsSectionCard {
+                    title: "Trusted Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Trusted).to_string()),
+                    protocol_tag: Some("kind 10089 · Private".to_string()),
+                    icon: Some(rsx! { ShieldIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Emerald,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| trusted_relays.write().clear(),
+                            "Clear all"
                         }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                                "kind 10089"
-                            }
-                            span { class: "px-2 py-1 bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300 rounded text-xs",
-                                "private"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| trusted_relays.write().clear(),
-                                "Clear all"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::Trusted }
-                    div { class: "space-y-2 mb-4",
+                    div { class: "space-y-2",
                         if trusted_relays.read().is_empty() {
-                            div { class: "text-center py-4 text-gray-500 dark:text-gray-400 text-sm",
-                                "No trusted relays configured"
-                            }
+                            p { class: "text-center py-4 text-xs text-muted-foreground", "No trusted relays configured" }
                         }
-                        for (index , url) in trusted_relays.read().iter().enumerate() {
+                        for (index, url) in trusted_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "🔒" }
-                                                RelayDisplayName { url: url_clone.clone() }
-                                            }
-                                            button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
-                                                onclick: move |_| remove_trusted_relay(index),
-                                                "✕"
-                                            }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
+                                        div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                            LockIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                                            RelayDisplayName { url: url_clone }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Remove trusted relay",
+                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                            onclick: move |_| remove_trusted_relay(index),
+                                            XIcon { class: "w-3.5 h-3.5".to_string() }
                                         }
                                     }
                                 }
@@ -1288,162 +1248,52 @@ pub fn SettingsRelays() -> Element {
                         },
                     }
                 }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Local Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Local)}"
-                            }
-                        }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-purple-100 dark:bg-purple-900 text-purple-600 dark:text-purple-300 rounded text-xs",
-                                "local only"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    relay::save_local_relays(&Vec::new());
-                                    local_relays.set(Vec::new());
-                                    *relay::LOCAL_RELAYS.write() = Vec::new();
-                                },
-                                "Clear all"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
-                    SectionExplainer { kind: RelaySectionKind::Local }
-                    div { class: "space-y-2 mb-4",
-                        if local_relays.read().is_empty() {
-                            div { class: "text-center py-4 text-gray-500 dark:text-gray-400 text-sm",
-                                "No local relays configured"
-                            }
-                        }
-                        for (index , url) in local_relays.read().iter().enumerate() {
-                            {
-                                let url_clone = url.clone();
-                                let stats = stats_map.read().get(&url_clone).cloned();
-                                rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "🏠" }
-                                                if can_open_relay_detail(&url_clone) {
-                                                    Link {
-                                                        to: relay_detail_route(&url_clone),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
-                                                        RelayDisplayName { url: url_clone.clone() }
-                                                    }
-                                                } else {
-                                                    RelayDisplayName { url: url_clone.clone() }
-                                                }
-                                            }
-                                            button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
-                                                onclick: move |_| remove_local_relay(index),
-                                                "✕"
-                                            }
-                                        }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                                span { "↓ {format_bytes(info.bytes_received)}" }
-                                                span { "↑ {format_bytes(info.bytes_sent)}" }
-                                            }
-                                        }
+
+                SettingsSectionCard {
+                    title: "Broadcast Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Broadcast).to_string()),
+                    protocol_tag: Some("kind 10088 + local".to_string()),
+                    icon: Some(rsx! { RadioIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Primary,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| {
+                                match relay::save_broadcast_relays(&Vec::new()) {
+                                    Ok(()) => {
+                                        broadcast_relays.set(Vec::new());
+                                        *relay::BROADCAST_RELAYS.write() = Vec::new();
+                                        baseline.with_mut(|b| b.broadcast.clear());
+                                        broadcast_error.set(None);
                                     }
+                                    Err(e) => broadcast_error.set(Some(e)),
                                 }
-                            }
+                            },
+                            "Clear all"
                         }
-                    }
-                    RelayUrlInput {
-                        text: new_local_relay,
-                        error: local_error,
-                        existing: local_relays.read().clone(),
-                        placeholder: "ws://localhost:7777 or ws://192.168.1.100:4869",
-                        allow_insecure: true,
-                        on_add: move |url: String| {
-                            let mut relays = local_relays.read().clone();
-                            relays.push(url.clone());
-                            relay::save_local_relays(&relays);
-                            local_relays.set(relays.clone());
-                            *relay::LOCAL_RELAYS.write() = relays;
-                            relay::nip11_info::ensure_nip11_for(vec![url]);
-                        },
-                    }
-                }
-            }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    div { class: "flex items-center justify-between mb-4",
-                        div {
-                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                                "Broadcast Relays"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                "{section_hint(RelaySectionKind::Broadcast)}"
-                            }
-                        }
-                        div { class: "flex items-center gap-2",
-                            span { class: "px-2 py-1 bg-purple-100 dark:bg-purple-900 text-purple-600 dark:text-purple-300 rounded text-xs",
-                                "kind 10088 + local"
-                            }
-                            button {
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400",
-                                onclick: move |_| {
-                                    match relay::save_broadcast_relays(&Vec::new()) {
-                                        Ok(()) => {
-                                            broadcast_relays.set(Vec::new());
-                                            *relay::BROADCAST_RELAYS.write() = Vec::new();
-                                            broadcast_error.set(None);
-                                        }
-                                        Err(e) => broadcast_error.set(Some(e)),
-                                    }
-                                },
-                                "Clear all"
-                            }
-                            Link {
-                                to: Route::RelayExplorer {},
-                                class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                                "Find more relays"
-                            }
-                        }
-                    }
+                    }),
+
                     SectionExplainer { kind: RelaySectionKind::Broadcast }
-                    div { class: "space-y-2 mb-4",
+                    div { class: "space-y-2",
                         if broadcast_relays.read().is_empty() {
-                            div { class: "text-center py-4 text-gray-500 dark:text-gray-400 text-sm",
-                                "No broadcast relays configured"
-                            }
+                            p { class: "text-center py-4 text-xs text-muted-foreground", "No broadcast relays configured" }
                         }
-                        for (index , url) in broadcast_relays.read().iter().enumerate() {
+                        for (index, url) in broadcast_relays.read().iter().enumerate() {
                             {
                                 let url_clone = url.clone();
-                                let stats = stats_map.read().get(&url_clone).cloned();
+                                let stats = lookup_stats(&url_clone);
                                 rsx! {
-                                    div { key: "{url_clone}", class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                        div { class: "flex items-center justify-between",
-                                            div { class: "flex items-center gap-1 min-w-0",
-                                                span { "📡" }
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                RadioIcon { class: "w-4 h-4 text-blue-500 shrink-0".to_string() }
                                                 if can_open_relay_detail(&url_clone) {
                                                     Link {
                                                         to: relay_detail_route(&url_clone),
-                                                        class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
                                                         RelayDisplayName { url: url_clone.clone() }
                                                     }
                                                 } else {
@@ -1451,25 +1301,14 @@ pub fn SettingsRelays() -> Element {
                                                 }
                                             }
                                             button {
-                                                class: "px-2 py-1 bg-red-100 hover:bg-red-200 dark:bg-red-900 dark:hover:bg-red-800 text-red-800 dark:text-red-200 rounded text-xs transition",
+                                                r#type: "button",
+                                                aria_label: "Remove broadcast relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                                                 onclick: move |_| remove_broadcast_relay(index),
-                                                "✕"
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
-                                        if let Some(info) = stats {
-                                            div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                                span {
-                                                    class: match info.status_str() {
-                                                        "Connected" => "text-green-600 dark:text-green-400",
-                                                        "Connecting" | "Pending" => "text-yellow-600 dark:text-yellow-400",
-                                                        _ => "text-gray-500 dark:text-gray-400",
-                                                    },
-                                                    "● {info.status_str()}"
-                                                }
-                                                span { "↓ {format_bytes(info.bytes_received)}" }
-                                                span { "↑ {format_bytes(info.bytes_sent)}" }
-                                            }
-                                        }
+                                        RelayStatusLine { stats }
                                     }
                                 }
                             }
@@ -1487,7 +1326,8 @@ pub fn SettingsRelays() -> Element {
                             match relay::save_broadcast_relays(&relays) {
                                 Ok(()) => {
                                     broadcast_relays.set(relays.clone());
-                                    *relay::BROADCAST_RELAYS.write() = relays;
+                                    *relay::BROADCAST_RELAYS.write() = relays.clone();
+                                    baseline.with_mut(|b| b.broadcast = relays);
                                     broadcast_error.set(None);
                                 }
                                 Err(e) => broadcast_error.set(Some(e)),
@@ -1497,102 +1337,354 @@ pub fn SettingsRelays() -> Element {
                     }
                 }
             }
-            div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                div { class: "flex items-center justify-between mb-4",
-                    div {
-                        h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
-                            "Connected Relays"
+
+            // ── TAB 4: Blocked & Local (Blocked 10006, Local device-only) ──
+            if cur_tab == RelayTab::BlockedLocal && auth.is_authenticated {
+                SettingsSectionCard {
+                    title: "Blocked Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Blocked).to_string()),
+                    protocol_tag: Some("NIP-51 · kind 10006".to_string()),
+                    icon: Some(rsx! { XCircleIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Destructive,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| blocked_relays.write().clear(),
+                            "Clear all"
                         }
-                        p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                            "{section_hint(RelaySectionKind::Connected)}"
+                    }),
+
+                    SectionExplainer { kind: RelaySectionKind::Blocked }
+                    div { class: "space-y-2",
+                        if blocked_relays.read().is_empty() {
+                            p { class: "text-center py-4 text-xs text-muted-foreground", "No blocked relays" }
                         }
-                    }
-                    div { class: "flex items-center gap-2",
-                        span { class: "px-2 py-1 bg-muted text-muted-foreground rounded text-xs",
-                            "read-only"
-                        }
-                        Link {
-                            to: Route::RelayExplorer {},
-                            class: "text-xs text-blue-600 hover:underline dark:text-blue-400 whitespace-nowrap",
-                            "Find more relays"
-                        }
-                    }
-                }
-                SectionExplainer { kind: RelaySectionKind::Connected }
-                match &*connection_info.read() {
-                    Some(relays) if !relays.is_empty() => rsx! {
-                        div { class: "space-y-2",
-                            for relay_info in relays.iter() {
-                                div {
-                                    key: "{relay_info.url}",
-                                    class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                                    div { class: "flex items-center justify-between",
-                                        div { class: "flex items-center gap-3",
-                                            span {
-                                                class: match relay_info.status_str() {
-                                                    "Connected" => "w-3 h-3 rounded-full bg-green-500",
-                                                    "Connecting" | "Pending" => "w-3 h-3 rounded-full bg-yellow-500 animate-pulse",
-                                                    _ => "w-3 h-3 rounded-full bg-gray-400",
-                                                },
-                                            }
-                                            if can_open_relay_detail(&relay_info.url) {
-                                                Link {
-                                                    to: relay_detail_route(&relay_info.url),
-                                                    class: "text-sm text-gray-900 dark:text-white hover:underline break-all min-w-0",
-                                                    RelayDisplayName { url: relay_info.url.clone() }
-                                                }
-                                            } else {
-                                                RelayDisplayName { url: relay_info.url.clone() }
-                                            }
+                        for (index, url) in blocked_relays.read().iter().enumerate() {
+                            {
+                                let url_clone = url.clone();
+                                rsx! {
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 flex items-center justify-between gap-2",
+                                        div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                            XCircleIcon { class: "w-4 h-4 text-destructive shrink-0".to_string() }
+                                            RelayDisplayName { url: url_clone }
                                         }
-                                        div { class: "flex items-center gap-2 text-xs",
-                                            if relay_info.has_read {
-                                                span { class: "text-green-600 dark:text-green-400", "R" }
-                                            }
-                                            if relay_info.has_write {
-                                                span { class: "text-blue-600 dark:text-blue-400", "W" }
-                                            }
-                                            if relay_info.is_gossip {
-                                                span { class: "text-purple-600 dark:text-purple-400", "G" }
-                                            }
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Remove blocked relay",
+                                            class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                            onclick: move |_| remove_blocked_relay(index),
+                                            XIcon { class: "w-3.5 h-3.5".to_string() }
                                         }
                                     }
-                                    div { class: "flex items-center gap-4 mt-2 text-xs text-gray-500 dark:text-gray-400",
-                                        span { "{relay_info.status_str()}" }
-                                        span { "↓ {format_bytes(relay_info.bytes_received)}" }
-                                        span { "↑ {format_bytes(relay_info.bytes_sent)}" }
-                                        if relay_info.connection_attempts > 0 {
-                                            span { class: if relay_info.success_rate > 80.0 { "text-green-600 dark:text-green-400" } else if relay_info.success_rate > 50.0 { "text-yellow-600 dark:text-yellow-400" } else { "text-red-600 dark:text-red-400" },
-                                                "{relay_info.success_rate as u8}%"
+                                }
+                            }
+                        }
+                    }
+                    RelayUrlInput {
+                        text: new_blocked_relay,
+                        error: blocked_error,
+                        existing: blocked_relays.read().clone(),
+                        placeholder: "wss://spam-relay.example.com",
+                        on_add: move |url: String| {
+                            blocked_relays.write().push(url.clone());
+                            relay::nip11_info::ensure_nip11_for(vec![url]);
+                        },
+                    }
+                }
+
+                SettingsSectionCard {
+                    title: "Local Relays".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Local).to_string()),
+                    protocol_tag: Some("On-device only".to_string()),
+                    icon: Some(rsx! { GlobeIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Violet,
+                    header_action: Some(rsx! {
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer",
+                            onclick: move |_| {
+                                relay::save_local_relays(&Vec::new());
+                                local_relays.set(Vec::new());
+                                *relay::LOCAL_RELAYS.write() = Vec::new();
+                                baseline.with_mut(|b| b.local.clear());
+                            },
+                            "Clear all"
+                        }
+                    }),
+
+                    SectionExplainer { kind: RelaySectionKind::Local }
+                    div { class: "space-y-2",
+                        if local_relays.read().is_empty() {
+                            p { class: "text-center py-4 text-xs text-muted-foreground", "No local relays configured" }
+                        }
+                        for (index, url) in local_relays.read().iter().enumerate() {
+                            {
+                                let url_clone = url.clone();
+                                let stats = lookup_stats(&url_clone);
+                                rsx! {
+                                    div {
+                                        key: "{url_clone}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2 min-w-0 flex-1",
+                                                GlobeIcon { class: "w-4 h-4 text-violet-500 shrink-0".to_string() }
+                                                if can_open_relay_detail(&url_clone) {
+                                                    Link {
+                                                        to: relay_detail_route(&url_clone),
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
+                                                        RelayDisplayName { url: url_clone.clone() }
+                                                    }
+                                                } else {
+                                                    RelayDisplayName { url: url_clone.clone() }
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Remove local relay",
+                                                class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                onclick: move |_| remove_local_relay(index),
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                            }
+                                        }
+                                        RelayStatusLine { stats }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelayUrlInput {
+                        text: new_local_relay,
+                        error: local_error,
+                        existing: local_relays.read().clone(),
+                        placeholder: "ws://localhost:7777 or ws://192.168.1.100:4869",
+                        allow_insecure: true,
+                        on_add: move |url: String| {
+                            let mut relays = local_relays.read().clone();
+                            relays.push(url.clone());
+                            relay::save_local_relays(&relays);
+                            local_relays.set(relays.clone());
+                            *relay::LOCAL_RELAYS.write() = relays.clone();
+                            baseline.with_mut(|b| b.local = relays);
+                            relay::nip11_info::ensure_nip11_for(vec![url]);
+                        },
+                    }
+                }
+            }
+
+            // ── TAB 5: NIP-42 Relay Authentication Decisions (NEW) ──
+            if cur_tab == RelayTab::Auth {
+                SettingsSectionCard {
+                    title: "NIP-42 Relay Authentication Rules".to_string(),
+                    description: Some("Manage saved per-relay authentication permissions created when relays request a NIP-42 signed AUTH challenge. Revoking a rule returns that relay to prompt-on-demand.".to_string()),
+                    protocol_tag: Some("NIP-42 · Kind 22242".to_string()),
+                    icon: Some(rsx! { ShieldIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Primary,
+                    header_action: (!persisted_auth.is_empty()).then(|| rsx! {
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-destructive/30 bg-destructive/10 hover:bg-destructive/15 text-destructive text-xs font-semibold transition cursor-pointer",
+                            onclick: move |_| {
+                                auth_coordinator::clear_all_persisted_decisions();
+                                let next = *auth_decisions_tick.peek() + 1;
+                                auth_decisions_tick.set(next);
+                            },
+                            TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Clear All"
+                        }
+                    }),
+
+                    if persisted_auth.is_empty() {
+                        div { class: "py-10 text-center space-y-2",
+                            div { class: "w-11 h-11 mx-auto rounded-2xl bg-muted flex items-center justify-center text-muted-foreground",
+                                ShieldIcon { class: "w-5 h-5".to_string() }
+                            }
+                            h3 { class: "text-sm font-semibold text-foreground", "No saved NIP-42 rules" }
+                            p { class: "text-xs text-muted-foreground max-w-sm mx-auto",
+                                "When a relay requests NIP-42 authentication and you choose \"Always allow\" or \"Always deny\", your decision will appear here for easy review or revocation."
+                            }
+                        }
+                    } else {
+                        div { class: "divide-y divide-border/60 rounded-xl border border-border/60 overflow-hidden",
+                            for (relay_key, decision) in persisted_auth {
+                                {
+                                    let is_always = decision == PersistedAuthDecision::Always;
+                                    let rk_toggle = relay_key.clone();
+                                    let rk_revoke = relay_key.clone();
+                                    rsx! {
+                                        div {
+                                            key: "auth-{relay_key}",
+                                            class: "p-3.5 bg-background flex items-center justify-between gap-3 flex-wrap",
+                                            div { class: "min-w-0 flex-1 space-y-0.5",
+                                                div { class: "text-sm font-medium text-foreground break-all",
+                                                    RelayDisplayName { url: relay_key.clone() }
+                                                }
+                                                div { class: "text-[11px] font-mono text-muted-foreground truncate",
+                                                    "{relay_key}"
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-2 shrink-0",
+                                                SettingsStatusPill {
+                                                    label: if is_always { "Always allow".to_string() } else { "Always deny".to_string() },
+                                                    tone: if is_always { SettingsTone::Emerald } else { SettingsTone::Destructive },
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        let flipped = if is_always {
+                                                            PersistedAuthDecision::Never
+                                                        } else {
+                                                            PersistedAuthDecision::Always
+                                                        };
+                                                        auth_coordinator::set_persisted_decision(&rk_toggle, flipped);
+                                                        let next = *auth_decisions_tick.peek() + 1;
+                                                        auth_decisions_tick.set(next);
+                                                    },
+                                                    if is_always { "Switch to Deny" } else { "Switch to Allow" }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    title: "Revoke rule (ask next time)",
+                                                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        auth_coordinator::clear_persisted_decision(&rk_revoke);
+                                                        let next = *auth_decisions_tick.peek() + 1;
+                                                        auth_decisions_tick.set(next);
+                                                    },
+                                                    TrashIcon { class: "w-3.5 h-3.5".to_string() }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                    },
-                    Some(_) => rsx! {
-                        div { class: "text-center py-8 text-gray-500 dark:text-gray-400", "No relays connected" }
-                    },
-                    None => rsx! {
-                        div { class: "text-center py-8 text-gray-500 dark:text-gray-400", "Loading..." }
-                    },
+                    }
                 }
             }
-            if auth.is_authenticated {
-                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                    button {
-                        class: "w-full px-6 py-3 bg-green-600 hover:bg-green-700 text-white rounded-lg font-medium transition text-lg",
-                        onclick: publish_relay_lists,
-                        "📤 Publish Relay Lists to Nostr"
+
+            // ── TAB 6: Live Pool (Read-only live connections & telemetry) ──
+            if cur_tab == RelayTab::LivePool {
+                SettingsSectionCard {
+                    title: "Live Relay Pool".to_string(),
+                    description: Some(section_hint(RelaySectionKind::Connected).to_string()),
+                    protocol_tag: Some("Read-only".to_string()),
+                    icon: Some(rsx! { RadioIcon { class: "w-5 h-5".to_string() } }),
+                    tone: SettingsTone::Emerald,
+                    header_action: Some(rsx! {
+                        div { class: "flex items-center gap-2",
+                            SettingsStatusPill {
+                                label: format!("{connected_count} connected"),
+                                tone: if connected_count > 0 { SettingsTone::Emerald } else { SettingsTone::Neutral },
+                            }
+                            button {
+                                r#type: "button",
+                                title: "Refresh live relay pool status",
+                                class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                onclick: move |_| {
+                                    let next_tick = *pool_refresh_tick.peek() + 1;
+                                    pool_refresh_tick.set(next_tick);
+                                },
+                                RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Refresh"
+                            }
+                        }
+                    }),
+
+                    SectionExplainer { kind: RelaySectionKind::Connected }
+                    match &*connection_info.read() {
+                        Some(relays) if !relays.is_empty() => rsx! {
+                            div { class: "space-y-2",
+                                for relay_info in relays.iter() {
+                                    div {
+                                        key: "{relay_info.url}",
+                                        class: "p-3 rounded-xl bg-muted/35 border border-border/60 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            div { class: "flex items-center gap-2.5 min-w-0 flex-1",
+                                                span { class: "{status_dot_class(relay_info.status_str())}" }
+                                                if can_open_relay_detail(&relay_info.url) {
+                                                    Link {
+                                                        to: relay_detail_route(&relay_info.url),
+                                                        class: "text-sm text-foreground hover:underline break-all min-w-0",
+                                                        RelayDisplayName { url: relay_info.url.clone() }
+                                                    }
+                                                } else {
+                                                    RelayDisplayName { url: relay_info.url.clone() }
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-1 text-[11px] font-semibold shrink-0",
+                                                if relay_info.has_read {
+                                                    span { class: "px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-700 dark:text-emerald-300", "R" }
+                                                }
+                                                if relay_info.has_write {
+                                                    span { class: "px-1.5 py-0.5 rounded-md bg-blue-500/12 text-blue-700 dark:text-blue-300", "W" }
+                                                }
+                                                if relay_info.is_gossip {
+                                                    span { class: "px-1.5 py-0.5 rounded-md bg-violet-500/12 text-violet-700 dark:text-violet-300", "G" }
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex items-center gap-3 text-[11px] text-muted-foreground tabular-nums flex-wrap",
+                                            span { class: "{status_text_class(relay_info.status_str())}", "{relay_info.status_str()}" }
+                                            span { "In {format_bytes(relay_info.bytes_received)}" }
+                                            span { "Out {format_bytes(relay_info.bytes_sent)}" }
+                                            if relay_info.connection_attempts > 0 {
+                                                span { "{relay_info.success_rate as u8}% success" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        Some(_) => rsx! {
+                            div { class: "py-8 text-center text-xs text-muted-foreground", "No relays currently connected" }
+                        },
+                        None => rsx! {
+                            div { class: "py-8 text-center text-xs text-muted-foreground", "Loading relay pool..." }
+                        },
                     }
-                    if let Some(status) = save_status.read().as_ref() {
-                        div { class: "mt-3 p-3 bg-blue-100 dark:bg-blue-900 text-blue-800 dark:text-blue-200 rounded text-sm text-center",
-                            "{status}"
+                }
+            }
+
+            // Sticky Bottom Unsaved-Changes & Publish Status Bar
+            if auth.is_authenticated && (is_dirty || save_status.read().is_some()) {
+                div { class: "sticky bottom-4 z-10 rounded-2xl border border-border bg-card/95 backdrop-blur-md shadow-lg px-4 py-3 flex items-center justify-between gap-3 flex-wrap",
+                    div { class: "flex items-center gap-2 text-xs min-w-0",
+                        if let Some((ok, ref msg)) = *save_status.read() {
+                            if ok {
+                                CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                                span { class: "font-medium text-emerald-700 dark:text-emerald-300", "{msg}" }
+                            } else {
+                                AlertTriangleIcon { class: "w-4 h-4 text-destructive shrink-0".to_string() }
+                                span { class: "font-medium text-destructive", "{msg}" }
+                            }
+                        } else {
+                            AlertTriangleIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                            span { class: "font-medium text-foreground",
+                                "You have unpublished relay list edits"
+                            }
                         }
                     }
-                    p { class: "text-xs text-gray-500 dark:text-gray-400 mt-3 text-center",
-                        "Publishes General, DM, Search, Blocked, Indexer, Outbox, Favorites, Proxy, Trusted, and Broadcast relay lists. Local relays are stored locally on this device."
+                    if is_dirty {
+                        div { class: "flex items-center gap-2 shrink-0",
+                            button {
+                                r#type: "button",
+                                disabled: *publishing.read(),
+                                class: "px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                                onclick: discard_changes,
+                                "Discard"
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *publishing.read(),
+                                class: "px-3.5 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                                onclick: publish_relay_lists,
+                                if *publishing.read() { "Publishing..." } else { "Publish Relay Lists" }
+                            }
+                        }
                     }
                 }
             }

@@ -32,10 +32,42 @@ use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
 
 const NOTES_CAP: usize = 5_000;
+const ADDRESSABLES_CAP: usize = 2_048;
 const DELETED_EVENTS_CAP: usize = 4_096;
 const VANISHED_AUTHORS_CAP: usize = 1_024;
 const MAX_DELETERS_PER_EVENT: usize = 16;
 const INGEST_QUEUE_CAP: usize = 2_048;
+const CONTROL_INGEST_QUEUE_CAP: usize = 2_048;
+
+/// Canonical coordinate key for replaceable (kind 0, 3, 10000..20000) and
+/// parameterized replaceable / addressable (kind 30000..40000) events.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CoordinateKey {
+    pub kind: u16,
+    pub pubkey: PublicKey,
+    pub identifier: String,
+}
+
+impl CoordinateKey {
+    pub fn new(kind: u16, pubkey: PublicKey, identifier: impl Into<String>) -> Self {
+        Self {
+            kind,
+            pubkey,
+            identifier: identifier.into(),
+        }
+    }
+
+    pub fn from_event(event: &Event) -> Option<Self> {
+        if event.kind.is_addressable() {
+            let identifier = event.tags.identifier().unwrap_or_default().to_string();
+            Some(Self::new(event.kind.as_u16(), event.pubkey, identifier))
+        } else if event.kind.is_replaceable() {
+            Some(Self::new(event.kind.as_u16(), event.pubkey, String::new()))
+        } else {
+            None
+        }
+    }
+}
 
 /// Immutable cached event entity with O(1) identity equality by event ID.
 #[derive(Clone, Debug)]
@@ -63,6 +95,11 @@ impl Eq for NoteEntity {}
 pub static NOTES: GlobalEntityStore<EventId, Rc<NoteEntity>> =
     Global::new(|| EntityMap::new(NOTES_CAP));
 
+/// Canonical reactive entity table for replaceable and addressable events
+/// keyed by [`CoordinateKey`], preserving newest-wins NIP-01 tie-breaking.
+pub static ADDRESSABLES: GlobalEntityStore<CoordinateKey, Rc<NoteEntity>> =
+    Global::new(|| EntityMap::new(ADDRESSABLES_CAP));
+
 /// Author-verified live NIP-09 deletion tombstones: maps target [`EventId`] to
 /// the set of authors who published a `kind: 5` referencing it. Readers check
 /// whether the target event's own `pubkey` is in this set so a third party can
@@ -77,8 +114,21 @@ pub static VANISHED_AUTHORS: GlobalEntityStore<PublicKey, u64> =
 
 type IngestQueue = Mutex<VecDeque<(Event, Option<String>)>>;
 
+/// High-priority control queue for deletions (kind 5), vanish requests
+/// (kind 62), metadata (kind 0), and NIP-65 relay lists (kind 10002) so bulk
+/// backfill bursts can never evict safety/metadata updates.
+static CONTROL_INGEST_QUEUE: LazyLock<IngestQueue> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(64)));
+
 static INGEST_QUEUE: LazyLock<IngestQueue> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(256)));
+
+fn is_control_event_kind(kind: Kind) -> bool {
+    kind == Kind::EventDeletion
+        || kind.as_u16() == 62
+        || kind == Kind::Metadata
+        || kind == Kind::RelayList
+}
 
 /// Wakes the single Dioxus-runtime drainer task whenever off-runtime events
 /// are queued via [`enqueue_ingested_event`].
@@ -97,7 +147,15 @@ pub fn enqueue_ingested_event(event: Event) {
 /// relay hints, and eager kind-10002 coverage on the Dioxus runtime without
 /// running a separate `client.notifications()` subscriber.
 pub fn enqueue_ingested_event_from_relay(event: Event, relay_url: Option<String>) {
-    {
+    if is_control_event_kind(event.kind) {
+        let mut q = CONTROL_INGEST_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if q.len() >= CONTROL_INGEST_QUEUE_CAP {
+            q.pop_front();
+        }
+        q.push_back((event, relay_url));
+    } else {
         let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= INGEST_QUEUE_CAP {
             q.pop_front();
@@ -109,18 +167,25 @@ pub fn enqueue_ingested_event_from_relay(event: Event, relay_url: Option<String>
 
 /// Drain queued events into the reactive entity stores and coverage provenance
 /// map up to a time/count slice budget so large backfill bursts yield back to
-/// the UI frame loop instead of blocking input/painting.
+/// the UI frame loop instead of blocking input/painting. Control events
+/// (deletions, vanishes, metadata, relay lists) always drain ahead of bulk.
 ///
 /// Returns `(drained_count, has_more_remaining)`.
 pub fn drain_ingested_events_budgeted(max_events: usize, max_ms: u64) -> (usize, bool) {
-    let started = instant::Instant::now();
+    let started = universal_time::Instant::now();
     let cap = max_events.max(1);
     let mut drained = 0usize;
     loop {
         let next_item = {
+            let mut cq = CONTROL_INGEST_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cq.pop_front()
+        }
+        .or_else(|| {
             let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             q.pop_front()
-        };
+        });
         let Some((event, relay_url)) = next_item else {
             return (drained, false);
         };
@@ -130,10 +195,14 @@ pub fn drain_ingested_events_budgeted(max_events: usize, max_ms: u64) -> (usize,
         ingest_event(&event);
         drained += 1;
         if drained >= cap || (max_ms > 0 && started.elapsed().as_millis() as u64 >= max_ms) {
-            let has_more = !INGEST_QUEUE
+            let has_more = !CONTROL_INGEST_QUEUE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
+                .is_empty()
+                || !INGEST_QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
             return (drained, has_more);
         }
     }
@@ -143,10 +212,16 @@ pub fn drain_ingested_events_budgeted(max_events: usize, max_ms: u64) -> (usize,
 /// provenance map. Must be called on the Dioxus runtime thread.
 #[allow(dead_code)]
 pub fn drain_ingested_events() -> usize {
-    let drained: Vec<(Event, Option<String>)> = {
-        let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.drain(..).collect()
+    let mut drained: Vec<(Event, Option<String>)> = {
+        let mut cq = CONTROL_INGEST_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cq.drain(..).collect()
     };
+    {
+        let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        drained.extend(q.drain(..));
+    }
     let count = drained.len();
     for (event, relay_url) in &drained {
         if let Some(url) = relay_url {
@@ -183,10 +258,12 @@ pub fn ingest_event(event: &Event) {
         return;
     }
 
-    // NIP-09: propagate author-verified deletions across NOTES, DELETED_EVENTS,
-    // and feed_cache so deleted posts disappear without waiting for a reload.
+    // NIP-09: propagate author-verified deletions across NOTES, ADDRESSABLES,
+    // DELETED_EVENTS, and optimistic feed inserts so deleted posts disappear
+    // without waiting for a reload.
     if event.kind == Kind::EventDeletion {
         let notes_store = NOTES.resolve();
+        let addr_store = ADDRESSABLES.resolve();
         let mut deleted_ids: Vec<EventId> = Vec::new();
         for tag in event.tags.iter() {
             match tag.kind() {
@@ -202,11 +279,17 @@ pub fn ingest_event(event: &Event) {
                         }
                         record_deletion_tombstone(target_id, event.pubkey);
                         deleted_ids.push(target_id);
-                        if existing
-                            .as_ref()
-                            .is_some_and(|e| e.event.pubkey == event.pubkey)
+                        if let Some(ref existing_entity) = existing
+                            && existing_entity.event.pubkey == event.pubkey
                         {
                             notes_store.remove_entry(&target_id);
+                            if let Some(coord_key) = CoordinateKey::from_event(&existing_entity.event)
+                                && addr_store
+                                    .peek_entry(&coord_key)
+                                    .is_some_and(|e| e.event.id == target_id)
+                            {
+                                addr_store.remove_entry(&coord_key);
+                            }
                         }
                     }
                 }
@@ -229,6 +312,17 @@ pub fn ingest_event(event: &Event) {
                             }
                             !is_match
                         });
+                        let coord_key = CoordinateKey::new(
+                            coord.kind.as_u16(),
+                            coord.public_key,
+                            coord.identifier.clone(),
+                        );
+                        if let Some(existing_addr) = addr_store.peek_entry(&coord_key)
+                            && existing_addr.event.created_at <= event.created_at
+                        {
+                            matched_ids.push(existing_addr.event.id);
+                            addr_store.remove_entry(&coord_key);
+                        }
                         for old_id in matched_ids {
                             record_deletion_tombstone(old_id, event.pubkey);
                             deleted_ids.push(old_id);
@@ -239,28 +333,14 @@ pub fn ingest_event(event: &Event) {
             }
         }
         if !deleted_ids.is_empty() {
-            crate::stores::feed_cache::purge_deleted_optimistic(&deleted_ids, &event.pubkey);
-            #[cfg(feature = "web")]
-            {
-                let author = event.pubkey;
-                crate::platform::spawn::spawn_forever_catch_unwind(
-                    "feed_cache_purge_deleted",
-                    async move {
-                        crate::stores::feed_cache::purge_deleted_events_for_author_db(
-                            deleted_ids,
-                            author,
-                        )
-                        .await;
-                    },
-                );
-            }
+            crate::feeds::cache::purge_deleted_optimistic(&deleted_ids, &event.pubkey);
         }
         return;
     }
 
     // NIP-62: global Request to Vanish (`["relay", "ALL_RELAYS"]`) records an
-    // O(1) reactive watermark and purges the author's cached notes, profile,
-    // and feed cache entries.
+    // O(1) reactive watermark and purges the author's cached notes,
+    // addressables, profile, and optimistic inserts.
     if event.kind.as_u16() == 62 {
         if nostr::nips::nip62::is_valid_vanish_request_for_relay(event.tags.as_slice(), None) {
             let author = event.pubkey;
@@ -278,17 +358,13 @@ pub fn ingest_event(event: &Event) {
                     && v.event.kind.as_u16() != 62
                     && v.event.created_at <= vanished_at)
             });
+            ADDRESSABLES.resolve().retain_entries(|k, v| {
+                !(k.pubkey == author
+                    && v.event.kind.as_u16() != 62
+                    && v.event.created_at <= vanished_at)
+            });
             crate::stores::profiles::evict_profile(&author.to_hex());
-            crate::stores::feed_cache::purge_author_optimistic(&author, vanished_secs);
-            #[cfg(feature = "web")]
-            {
-                crate::platform::spawn::spawn_forever_catch_unwind(
-                    "feed_cache_purge_vanished",
-                    async move {
-                        crate::stores::feed_cache::purge_author_db(author, vanished_secs).await;
-                    },
-                );
-            }
+            crate::feeds::cache::purge_author_optimistic(&author, vanished_secs);
         }
         return;
     }
@@ -302,7 +378,22 @@ pub fn ingest_event(event: &Event) {
     }
 
     let entity = Rc::new(NoteEntity::new(event.clone()));
-    NOTES.resolve().insert_entry(event.id, entity);
+    NOTES.resolve().insert_entry(event.id, Rc::clone(&entity));
+
+    if let Some(coord_key) = CoordinateKey::from_event(event) {
+        let addr_store = ADDRESSABLES.resolve();
+        let should_replace = match addr_store.peek_entry(&coord_key) {
+            None => true,
+            Some(existing) => {
+                event.created_at > existing.event.created_at
+                    || (event.created_at == existing.event.created_at
+                        && event.id < existing.event.id)
+            }
+        };
+        if should_replace {
+            addr_store.insert_entry(coord_key, entity);
+        }
+    }
 
     if event.kind == Kind::Metadata {
         crate::stores::profiles::upsert_profile_from_event(event);
@@ -323,6 +414,33 @@ pub fn get_note(id: &EventId) -> Option<Rc<NoteEntity>> {
 pub fn peek_note(id: &EventId) -> Option<Rc<NoteEntity>> {
     dioxus_core::Runtime::try_current()?;
     NOTES.resolve().peek_entry(id)
+}
+
+/// O(1) reactive tracked lookup of a replaceable/addressable event by
+/// [`CoordinateKey`].
+#[allow(dead_code)]
+pub fn get_addressable(key: &CoordinateKey) -> Option<Rc<NoteEntity>> {
+    dioxus_core::Runtime::try_current()?;
+    ADDRESSABLES.resolve().get_tracked(key)
+}
+
+/// Untracked O(1) lookup of a replaceable/addressable event by
+/// [`CoordinateKey`].
+#[allow(dead_code)]
+pub fn peek_addressable(key: &CoordinateKey) -> Option<Rc<NoteEntity>> {
+    dioxus_core::Runtime::try_current()?;
+    ADDRESSABLES.resolve().peek_entry(key)
+}
+
+/// Warm [`NOTES`] and [`ADDRESSABLES`] from local SDK DB query results when
+/// running on the Dioxus runtime thread (no-op off-runtime).
+pub fn warm_events_from_db(events: &[Event]) {
+    if events.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    for event in events {
+        ingest_event(event);
+    }
 }
 
 /// Untracked O(1) check whether `author` has issued a verified `kind: 5`
@@ -405,15 +523,20 @@ pub fn trim_notes_cache(keep_cap: usize) -> usize {
     NOTES.resolve().trim_lru(keep_cap)
 }
 
-/// Clear all cached event entities, tombstones, and pending ingestion queue
+/// Clear all cached event entities, tombstones, and pending ingestion queues
 /// (called on account logout/reset).
 pub fn clear_event_cache() {
+    CONTROL_INGEST_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     INGEST_QUEUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     if dioxus_core::Runtime::try_current().is_some() {
         NOTES.resolve().clear_entries();
+        ADDRESSABLES.resolve().clear_entries();
         DELETED_EVENTS.resolve().clear_entries();
         VANISHED_AUTHORS.resolve().clear_entries();
     }
@@ -428,6 +551,9 @@ mod tests {
 
     #[test]
     fn enqueue_ingested_event_caps_queue_length() {
+        let _lock = crate::stores::profiles::PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         clear_event_cache();
         let keys = Keys::generate();
         for i in 0..(INGEST_QUEUE_CAP + 25) {
@@ -562,6 +688,82 @@ mod tests {
             assert!(peek_note(&ids[0]).is_none());
             assert!(peek_note(&ids[4]).is_some());
 
+            clear_event_cache();
+        });
+    }
+
+    #[test]
+    fn control_queue_survives_bulk_flood_and_drains_first() {
+        let _profile_lock = crate::stores::profiles::PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            clear_event_cache();
+            let keys = Keys::generate();
+            let meta = EventBuilder::new(Kind::Metadata, r#"{"name":"Priority"}"#)
+                .finalize(&keys)
+                .unwrap();
+            enqueue_ingested_event(meta.clone());
+            // Flood bulk queue beyond its cap — control event must survive and drain first.
+            for i in 0..(INGEST_QUEUE_CAP + 50) {
+                let note = EventBuilder::new(Kind::TextNote, format!("bulk-{i}"))
+                    .finalize(&keys)
+                    .unwrap();
+                enqueue_ingested_event(note);
+            }
+            let (drained, has_more) = drain_ingested_events_budgeted(1, 0);
+            assert_eq!(drained, 1);
+            assert!(has_more);
+            assert!(
+                peek_note(&meta.id).is_some(),
+                "control event must drain ahead of bulk queue"
+            );
+            clear_event_cache();
+        });
+    }
+
+    #[test]
+    fn addressables_keep_newest_and_honor_deletions() {
+        let _profile_lock = crate::stores::profiles::PROFILE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            clear_event_cache();
+            let alice = Keys::generate();
+            let now = crate::platform::timestamp::now_secs();
+            let v1 = EventBuilder::new(Kind::LongFormTextNote, "v1")
+                .tag(Tag::identifier("post-1"))
+                .custom_created_at(Timestamp::from(now.saturating_sub(20)))
+                .finalize(&alice)
+                .unwrap();
+            let v2 = EventBuilder::new(Kind::LongFormTextNote, "v2")
+                .tag(Tag::identifier("post-1"))
+                .custom_created_at(Timestamp::from(now.saturating_sub(10)))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&v2);
+            // Older edition arriving later must NOT overwrite newer edition.
+            ingest_event(&v1);
+            let key = CoordinateKey::new(30023, alice.public_key(), "post-1");
+            assert_eq!(peek_addressable(&key).unwrap().event.id, v2.id);
+
+            // Author-verified NIP-09 `a`-tag deletion purges ADDRESSABLES.
+            let del = EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::custom(
+                    "a",
+                    [format!("30023:{}:post-1", alice.public_key().to_hex())],
+                ))
+                .custom_created_at(Timestamp::from(now))
+                .finalize(&alice)
+                .unwrap();
+            ingest_event(&del);
+            assert!(peek_addressable(&key).is_none());
             clear_event_cache();
         });
     }

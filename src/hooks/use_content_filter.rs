@@ -14,6 +14,7 @@ pub enum HiddenReason {
     BlockedUser,
     MutedPost,
     MutedWord,
+    SubscribedMuteSet,
 }
 
 impl HiddenReason {
@@ -25,6 +26,7 @@ impl HiddenReason {
             HiddenReason::BlockedUser => "Post from blocked user",
             HiddenReason::MutedPost => "Muted post",
             HiddenReason::MutedWord => "Contains muted word",
+            HiddenReason::SubscribedMuteSet => "Hidden by subscribed Mute Set",
         }
     }
 
@@ -138,16 +140,19 @@ pub fn use_content_filter_with_reposter(
         || cached_muted_words.is_none();
 
     // Hydrate `MUTE_LIST_CACHE` inside an effect (never inside `use_memo` render)
-    // subscribing to auth, client, signer, relay readiness, and invalidation.
+    // ONLY when the caller did not supply cached mute/block lists. Avoiding
+    // those 5 global signal reads when `need_global_initial == false` prevents
+    // hundreds of redundant per-card reactive subscriptions on Home & Profile.
     use_effect(move || {
+        if !need_global_initial {
+            return;
+        }
         let _auth = crate::stores::auth_store::AUTH_STATE.read();
         let _client_ready = *nostr_client::CLIENT_INITIALIZED.read();
         let _has_signer = *nostr_client::HAS_SIGNER.read();
         let _user_relays = *crate::stores::relay::USER_RELAYS_APPLIED.read();
         let _inv_tok = *nostr_client::MUTE_BLOCK_INVALIDATE.read();
-        if need_global_initial {
-            nostr_client::ensure_mute_list_hydrated();
-        }
+        nostr_client::ensure_mute_list_hydrated();
     });
 
     // Compute hidden reason synchronously on frame 1 inside `use_memo` so
@@ -217,6 +222,7 @@ pub fn use_content_filter_with_reposter(
         let blocked = is_pk_blocked(&author_pubkey)
             || reposter_pubkey.as_deref().is_some_and(is_pk_blocked);
 
+        let _mute_set_ver = *crate::stores::social::lists_store::MUTE_SET_INDEX_VERSION.read();
         let word_filtered = if author_pubkey == my_pubkey_for_filter {
             false
         } else if let Some(ref words_set) = cached_muted_words {
@@ -231,7 +237,16 @@ pub fn use_content_filter_with_reposter(
             false
         };
 
-        hidden_reason(is_deleted, is_vanished, blocked, muted, word_filtered)
+        if let Some(base) = hidden_reason(is_deleted, is_vanished, blocked, muted, word_filtered) {
+            return Some(base);
+        }
+        if author_pubkey != my_pubkey_for_filter
+            && crate::stores::social::lists_store::match_subscribed_mute_word(&content, &hashtags)
+                .is_some()
+        {
+            return Some(HiddenReason::SubscribedMuteSet);
+        }
+        None
     }));
     let show_hidden_anyway = use_signal(|| false);
     ContentFilter {

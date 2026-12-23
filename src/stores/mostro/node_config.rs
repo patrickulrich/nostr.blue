@@ -25,7 +25,7 @@ use std::result::Result;
 use crate::platform::storage;
 use crate::stores::auth_store;
 use crate::stores::nostr_client;
-use crate::stores::publish_queue::{self, types::QueueEventType};
+use crate::stores::publish_queue::types::QueueEventType;
 
 /// NIP-78 d-tag for the node config event.
 pub const NODE_CONFIG_D_TAG: &str = "nostr.blue/p2p/node";
@@ -96,21 +96,72 @@ pub struct MostroNodeConfig {
     pub bond_slash_on_waiting_timeout: Option<bool>,
     #[serde(default)]
     pub bond_slash_node_share_pct: Option<f64>,
-    /// Phase 2 (transport v2): Mostro protocol version advertised by the
-    /// daemon in its kind-38385 `protocol_version` tag (singular). `1` =
-    /// NIP-59 gift-wrap, `2` = NIP-44 direct. Defaults to `1` for older
-    /// daemons that don't emit the tag. Drives transport selection in
-    /// `transport_from_config`.
+    /// Mostro protocol version advertised by the daemon in its kind-38385
+    /// `protocol_version` tag (`1` = legacy NIP-59 gift-wrap, `2` = NIP-44 direct).
+    /// Defaults to `2` for `mostro-core 0.18+`.
     #[serde(default = "default_protocol_version")]
     pub protocol_version: u8,
-    /// Phase 2 (transport v2): stiffer PoW difficulty the daemon may require
-    /// for first-contact messages (NewOrder / TakeBuy / TakeSell) on a v2
-    /// transport. Read from the kind-38385 `pow_first_contact` tag. The daemon
-    /// does NOT currently advertise this tag (operator-only config), so this
-    /// is `None` in practice today and falls back to `pow`. Parsed
-    /// defensively for forward-compatibility.
+    /// Stiffer PoW difficulty the daemon requires for first-contact messages
+    /// outside the active-trade cache (`pow_first_contact` kind-38385 tag).
     #[serde(default)]
     pub pow_first_contact: Option<u8>,
+    /// Daemon `maintenance_mode` flag (when true, new orders & takes are paused).
+    #[serde(default)]
+    pub maintenance_mode: bool,
+    /// Escrow mode advertised by daemon (`"lightning"` or `"cashu"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_mode: Option<String>,
+    /// Primary Cashu mint URL (legacy single-value alias; kept synced with `cashu_mint_urls[0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_mint_url: Option<String>,
+    /// All accepted Cashu mint URLs advertised via multi-value `cashu_mint_url` tag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cashu_mint_urls: Vec<String>,
+    /// Cashu escrow seller-recovery locktime floor in days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_escrow_locktime_days: Option<u64>,
+    /// Escrow hold-invoice deadline safety margin in Bitcoin blocks (`escrow_deadline_margin_blocks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escrow_deadline_margin_blocks: Option<u64>,
+    /// Whether the daemon has anti-triangulation payer history enabled (`payer_history_enabled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_history_enabled: Option<bool>,
+    /// Whether the daemon requires buyers to declare payer details before `FiatSent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_declaration_required: Option<bool>,
+    /// Minimum trades threshold for "Established" payer history tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_history_experienced_min_trades: Option<u32>,
+    /// Minimum account age (days) threshold for "Established" payer history tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer_history_experienced_min_days: Option<u32>,
+    /// Portable reputation issuer pubkey advertised when export is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reputation_issuer: Option<String>,
+    /// True when the daemon advertises the `reputation_import_issuers` tag (even if empty).
+    #[serde(default)]
+    pub reputation_import_enabled: bool,
+    /// Trusted external reputation issuer pubkeys accepted for import.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reputation_import_issuers: Vec<String>,
+    /// Order expiration window in hours (from kind 38385 `expiration_hours`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_hours: Option<u64>,
+    /// Max orders returned per `Action::Orders` batch (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_orders_per_response: Option<u64>,
+    /// Serbero automated dispute assistant pubkey (if enabled on the daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serbero: Option<String>,
+    /// Lightning networks supported by the daemon's LND node (`mainnet`, `signet`, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lnd_networks: Vec<String>,
+    /// Timestamp (`created_at`) of the last applied kind-38385 info event.
+    #[serde(default)]
+    pub info_updated_at: u64,
+    /// Timestamp (`created_at`) of the last applied kind-10002 NIP-65 relay event.
+    #[serde(default)]
+    pub nip65_updated_at: u64,
 }
 
 fn default_bond_claim_window() -> u32 {
@@ -118,7 +169,7 @@ fn default_bond_claim_window() -> u32 {
 }
 
 fn default_protocol_version() -> u8 {
-    1
+    2
 }
 
 /// Parsed daemon capabilities from a kind 38385 info event.
@@ -127,7 +178,7 @@ fn default_protocol_version() -> u8 {
 /// `bond_slash_node_share_pct`, `lnd_uris` (daemon-published tag name),
 /// the non-spec `lnd_node_alias`/`lnd_node_pubkey` which are kept for
 /// backward compat).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MostroNodeInfo {
     pub mostro_version: Option<String>,
     pub max_order_amount: Option<u64>,
@@ -141,48 +192,166 @@ pub struct MostroNodeInfo {
     pub bond_enabled: bool,
     pub bond_amount_pct: Option<f64>,
     pub bond_base_amount_sats: Option<u64>,
-    /// Phase 6.1 (M13): `"take"`, `"make"`, or `"both"`. Controls when the
-    /// daemon requires anti-abuse bonds. Was missing entirely.
+    /// `"take"`, `"make"`, or `"both"`. Controls when the daemon requires anti-abuse bonds.
     pub bond_apply_to: Option<String>,
-    /// Phase 6.1 (M13): whether the daemon slashes bonds on waiting-state
-    /// timeout (in addition to dispute slashes). Was missing.
+    /// Whether the daemon slashes bonds on waiting-state timeout.
     pub bond_slash_on_waiting_timeout: Option<bool>,
-    /// Phase 6.1 (M13): fraction of a slashed bond that the node keeps
-    /// (vs. the winning counterparty). Was missing.
+    /// Fraction of a slashed bond that the node keeps (vs. the winning counterparty).
     pub bond_slash_node_share_pct: Option<f64>,
     pub bond_payout_claim_window_days: u32,
     pub hold_invoice_expiration_window: Option<u64>,
     pub hold_invoice_cltv_delta: Option<u64>,
     pub invoice_expiration_window: Option<u64>,
-    /// Phase 2 (transport v2): Mostro protocol version (singular
-    /// `protocol_version` kind-38385 tag). `1` = gift-wrap, `2` = NIP-44
-    /// direct. Defaults to `1` when the daemon omits the tag.
+    /// Mostro protocol version (`protocol_version` kind-38385 tag). `1` = legacy gift-wrap, `2` = NIP-44 direct.
     pub protocol_version: u8,
-    /// Phase 2 (transport v2): stiffer PoW required for first-contact v2
-    /// messages. Forward-compat only — the daemon doesn't advertise this tag
-    /// yet, so this is `None` today.
+    /// Stiffer PoW required for first-contact v2 messages (`pow_first_contact` tag).
     pub pow_first_contact: Option<u8>,
-    /// Phase 6.1 (M13): spec-conformant LND node URI (comma-joined pubkeys
-    /// or URIs). Replaces the non-spec `lnd_node_alias`/`lnd_node_pubkey`.
+    /// Spec-conformant LND node URI (comma-joined pubkeys or URIs).
     pub lnd_uris: Option<String>,
     /// Legacy non-spec field kept for backward compat with older daemons.
     pub lnd_node_alias: Option<String>,
     /// Legacy non-spec field kept for backward compat with older daemons.
     pub lnd_node_pubkey: Option<String>,
-    /// Phase 10.1: push notification server URL (from kind 38385
-    /// `push_server_url` tag). When present, the client registers push
-    /// tokens with this endpoint to receive notifications while offline.
+    /// Push notification server URL (`push_server_url` tag).
     pub push_server_url: Option<String>,
+    /// `mostro 0.20.5`: maintenance mode (draining escrow; no new orders or takes).
+    pub maintenance_mode: bool,
+    /// `mostro 0.20.5`: `"lightning"` or `"cashu"`.
+    pub escrow_mode: Option<String>,
+    /// `mostro 0.20.5`: first accepted Cashu mint URL (alias for `cashu_mint_urls.first()`).
+    pub cashu_mint_url: Option<String>,
+    /// `mostro 0.20.5`: all accepted Cashu mint URLs from multi-value `cashu_mint_url` tag.
+    pub cashu_mint_urls: Vec<String>,
+    /// `mostro 0.20.5`: Cashu escrow locktime in days.
+    pub cashu_escrow_locktime_days: Option<u64>,
+    /// `mostro 0.20.5`: escrow deadline safety margin in blocks.
+    pub escrow_deadline_margin_blocks: Option<u64>,
+    /// `mostro 0.20.5`: whether payer history tracking is enabled on this daemon.
+    pub payer_history_enabled: Option<bool>,
+    /// `mostro 0.20.5`: whether buyer payer declaration is required before `FiatSent`.
+    pub payer_declaration_required: Option<bool>,
+    /// `mostro 0.20.5`: min trades threshold for established payer tier.
+    pub payer_history_experienced_min_trades: Option<u32>,
+    /// `mostro 0.20.5`: min age (days) threshold for established payer tier.
+    pub payer_history_experienced_min_days: Option<u32>,
+    /// `mostro 0.20.5`: Serbero automated dispute assistant pubkey.
+    pub serbero: Option<String>,
+    /// `mostro 0.20.5`: portable reputation issuer pubkey.
+    pub reputation_issuer: Option<String>,
+    /// `mostro 0.20.5`: true whenever `reputation_import_issuers` tag is advertised.
+    pub reputation_import_enabled: bool,
+    /// `mostro 0.20.5`: trusted external reputation issuer pubkeys.
+    pub reputation_import_issuers: Vec<String>,
+    /// `mostro 0.20.5`: LND daemon version string.
+    pub lnd_version: Option<String>,
+    /// `mostro 0.20.5`: LND commit hash.
+    pub lnd_commit_hash: Option<String>,
+    /// `mostro 0.20.5`: LND chains (e.g. `bitcoin`).
+    pub lnd_chains: Vec<String>,
+    /// `mostro 0.20.5`: LND networks (e.g. `mainnet`, `signet`, `testnet`, `regtest`).
+    pub lnd_networks: Vec<String>,
+    /// `mostro 0.20.5`: optional instance name from `y[2]`.
+    pub instance_name: Option<String>,
+}
+
+impl Default for MostroNodeInfo {
+    fn default() -> Self {
+        Self {
+            mostro_version: None,
+            max_order_amount: None,
+            min_order_amount: None,
+            expiration_hours: None,
+            expiration_seconds: None,
+            fiat_currencies_accepted: Vec::new(),
+            max_orders_per_response: None,
+            fee: None,
+            pow: 0,
+            bond_enabled: false,
+            bond_amount_pct: None,
+            bond_base_amount_sats: None,
+            bond_apply_to: None,
+            bond_slash_on_waiting_timeout: None,
+            bond_slash_node_share_pct: None,
+            bond_payout_claim_window_days: default_bond_claim_window(),
+            hold_invoice_expiration_window: None,
+            hold_invoice_cltv_delta: None,
+            invoice_expiration_window: None,
+            protocol_version: default_protocol_version(),
+            pow_first_contact: None,
+            lnd_uris: None,
+            lnd_node_alias: None,
+            lnd_node_pubkey: None,
+            push_server_url: None,
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            serbero: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            lnd_version: None,
+            lnd_commit_hash: None,
+            lnd_chains: Vec::new(),
+            lnd_networks: Vec::new(),
+            instance_name: None,
+        }
+    }
+}
+
+/// Extract all non-empty string values from a potentially multi-element Nostr tag
+/// (`["tag", v1, v2, ...]`), also splitting any comma-separated elements for backward compat.
+fn parse_multi_value_tag(tag: &Tag) -> Vec<String> {
+    let slice = tag.as_slice();
+    if slice.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in &slice[1..] {
+        for part in item.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
 }
 
 impl MostroNodeInfo {
+    /// True if this daemon advertises legacy protocol v1 (incompatible with `mostro-core 0.18`).
+    pub fn is_legacy_v1(&self) -> bool {
+        self.protocol_version == 1
+    }
+
     pub fn from_event(event: &NostrEvent) -> Option<Self> {
         if event.kind.as_u16() != 38385 {
             return None;
         }
-        // Phase 6.3: validate required platform tags. Reject events from
-        // non-Mostro apps that happen to use kind 38385. The `y` tag's
-        // first value must be "mostro"; the `z` tag must be "info".
+        // MOSTRO-075: authenticate event signature and ensure the parameterized
+        // replaceable `d` tag matches the signing daemon pubkey.
+        if event.verify().is_err() {
+            log::debug!("Rejecting kind-38385 event {}: invalid signature", event.id);
+            return None;
+        }
+        let author_hex = event.pubkey.to_hex();
+        let d_tag = event.tags.identifier();
+        if d_tag.as_deref() != Some(author_hex.as_str()) {
+            log::debug!(
+                "Rejecting kind-38385 event {}: d-tag {:?} != author {}",
+                event.id,
+                d_tag,
+                author_hex
+            );
+            return None;
+        }
+        // Validate required platform tags: `y[1] == "mostro"` and `z[1] == "info"`.
         let has_y = event.tags.iter().any(|t| {
             t.kind() == "y"
                 && t.as_slice().get(1).map(|s| s.as_str()) == Some("mostro")
@@ -200,12 +369,42 @@ impl MostroNodeInfo {
         }
 
         let mut info = MostroNodeInfo::default();
+        if let Some(y_tag) = event.tags.iter().find(|t| t.kind() == "y") {
+            info.instance_name = y_tag
+                .as_slice()
+                .get(2)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
         for tag in event.tags.iter() {
+            let kind = tag.kind();
+            // Multi-value tags (which may legitimately have 0 values, e.g.
+            // `["reputation_import_issuers"]` when import is enabled with an
+            // empty trust list) MUST be inspected before the `tag.content()` check.
+            if kind == "reputation_import_issuers" {
+                info.reputation_import_enabled = true;
+                let keys = parse_multi_value_tag(tag);
+                for k in keys {
+                    if !info.reputation_import_issuers.iter().any(|e| e == &k) {
+                        info.reputation_import_issuers.push(k);
+                    }
+                }
+                continue;
+            } else if kind == "cashu_mint_url" {
+                let urls = parse_multi_value_tag(tag);
+                for u in urls {
+                    if !info.cashu_mint_urls.iter().any(|e| e == &u) {
+                        info.cashu_mint_urls.push(u);
+                    }
+                }
+                info.cashu_mint_url = info.cashu_mint_urls.first().cloned();
+                continue;
+            }
+
             let val = match tag.content() {
                 Some(v) => v.to_string(),
                 None => continue,
             };
-            let kind = tag.kind();
             if kind == "mostro_version" {
                 info.mostro_version = Some(val);
             } else if kind == "max_order_amount" {
@@ -217,7 +416,7 @@ impl MostroNodeInfo {
             } else if kind == "expiration_seconds" {
                 info.expiration_seconds = val.parse().ok();
             } else if kind == "fiat_currencies_accepted" {
-                info.fiat_currencies_accepted = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                info.fiat_currencies_accepted = parse_multi_value_tag(tag);
             } else if kind == "max_orders_per_response" {
                 info.max_orders_per_response = val.parse().ok();
             } else if kind == "fee" {
@@ -225,27 +424,31 @@ impl MostroNodeInfo {
             } else if kind == "pow" {
                 info.pow = val.parse().unwrap_or(0);
             } else if kind == "protocol_version" {
-                // Phase 2 (transport v2): singular tag, value "1" or "2".
-                // Unknown/missing defaults to 1 (gift-wrap) — safe for older
-                // daemons that don't emit the tag.
-                info.protocol_version = val.parse::<u8>().unwrap_or(1);
+                info.protocol_version = val.parse::<u8>().unwrap_or(2);
             } else if kind == "pow_first_contact" {
-                // Forward-compat: daemon doesn't advertise this yet (operator
-                // config only), but parse it defensively so we're ready.
                 info.pow_first_contact = val.parse::<u8>().ok();
             } else if kind == "bond_enabled" {
-                info.bond_enabled = val == "true" || val == "1";
+                info.bond_enabled = matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                );
             } else if kind == "bond_amount_pct" {
                 info.bond_amount_pct = val.parse().ok();
             } else if kind == "bond_base_amount_sats" {
                 info.bond_base_amount_sats = val.parse().ok();
             } else if kind == "bond_payout_claim_window_days" {
-                info.bond_payout_claim_window_days = val.parse().unwrap_or(30);
+                if let Ok(days) = val.parse::<u32>()
+                    && days > 0
+                {
+                    info.bond_payout_claim_window_days = days;
+                }
             } else if kind == "bond_apply_to" {
-                // Phase 6.1 (M13): "take" | "make" | "both"
                 info.bond_apply_to = Some(val);
             } else if kind == "bond_slash_on_waiting_timeout" {
-                info.bond_slash_on_waiting_timeout = Some(val == "true" || val == "1");
+                info.bond_slash_on_waiting_timeout = Some(matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                ));
             } else if kind == "bond_slash_node_share_pct" {
                 info.bond_slash_node_share_pct = val.parse().ok();
             } else if kind == "hold_invoice_expiration_window" {
@@ -254,19 +457,51 @@ impl MostroNodeInfo {
                 info.hold_invoice_cltv_delta = val.parse().ok();
             } else if kind == "invoice_expiration_window" {
                 info.invoice_expiration_window = val.parse().ok();
-            } else if kind == "lnd_uris"
-                || kind == "lnd_node_uri"
-            {
-                // Phase 6.1 (M13): spec-conformant field (`lnd_uris`).
-                // Backward-compat: also parse legacy `lnd_node_uri` tag name.
+            } else if kind == "lnd_uris" || kind == "lnd_node_uri" {
                 info.lnd_uris = Some(val);
             } else if kind == "lnd_node_alias" {
                 info.lnd_node_alias = Some(val);
             } else if kind == "lnd_node_pubkey" {
                 info.lnd_node_pubkey = Some(val);
             } else if kind == "push_server_url" {
-                // Phase 10.1: push notification server endpoint.
                 info.push_server_url = Some(val);
+            } else if kind == "maintenance_mode" {
+                info.maintenance_mode = matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                );
+            } else if kind == "escrow_mode" {
+                info.escrow_mode = Some(val);
+            } else if kind == "cashu_escrow_locktime_days" {
+                info.cashu_escrow_locktime_days = val.parse().ok();
+            } else if kind == "escrow_deadline_margin_blocks" {
+                info.escrow_deadline_margin_blocks = val.parse().ok();
+            } else if kind == "payer_history_enabled" {
+                info.payer_history_enabled = Some(matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                ));
+            } else if kind == "payer_declaration_required" {
+                info.payer_declaration_required = Some(matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                ));
+            } else if kind == "payer_history_experienced_min_trades" {
+                info.payer_history_experienced_min_trades = val.parse().ok();
+            } else if kind == "payer_history_experienced_min_days" {
+                info.payer_history_experienced_min_days = val.parse().ok();
+            } else if kind == "serbero" {
+                info.serbero = Some(val);
+            } else if kind == "reputation_issuer" {
+                info.reputation_issuer = Some(val);
+            } else if kind == "lnd_version" {
+                info.lnd_version = Some(val);
+            } else if kind == "lnd_commit_hash" {
+                info.lnd_commit_hash = Some(val);
+            } else if kind == "lnd_chains" {
+                info.lnd_chains = parse_multi_value_tag(tag);
+            } else if kind == "lnd_networks" {
+                info.lnd_networks = parse_multi_value_tag(tag);
             }
         }
         Some(info)
@@ -280,14 +515,17 @@ impl MostroNodeConfig {
         if relays.is_empty() {
             return Err("node config must include at least one relay".to_string());
         }
+        let normalized_pk = super::helpers::parse_node_pubkey(pubkey.trim())
+            .map(|pk| pk.to_hex())
+            .map_err(|e| format!("Invalid daemon pubkey: {e}"))?;
         Ok(Self {
             version: NODE_CONFIG_VERSION,
-            pubkey,
+            pubkey: normalized_pk,
             relays,
             label,
             updated_at: crate::platform::timestamp::now_secs(),
             pow: 0,
-            bond_payout_claim_window_days: 30,
+            bond_payout_claim_window_days: default_bond_claim_window(),
             fee: None,
             min_order_amount: None,
             max_order_amount: None,
@@ -302,21 +540,41 @@ impl MostroNodeConfig {
             bond_apply_to: None,
             bond_slash_on_waiting_timeout: None,
             bond_slash_node_share_pct: None,
-            protocol_version: 1,
+            protocol_version: 2,
             pow_first_contact: None,
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            expiration_hours: None,
+            max_orders_per_response: None,
+            serbero: None,
+            lnd_networks: Vec::new(),
+            info_updated_at: 0,
+            nip65_updated_at: 0,
         })
     }
 
-    /// Phase 6.2 (M14): copy all fields from a `MostroNodeInfo` into this
-    /// config. Used by `update_pow_from_event` and `switch_to_daemon` to
-    /// ensure the persisted config carries the full daemon capabilities.
     pub fn apply_info(&mut self, info: &MostroNodeInfo) {
         self.pow = info.pow;
-        self.bond_payout_claim_window_days = info.bond_payout_claim_window_days;
+        if info.bond_payout_claim_window_days > 0 {
+            self.bond_payout_claim_window_days = info.bond_payout_claim_window_days;
+        }
         self.fee = info.fee;
         self.min_order_amount = info.min_order_amount;
         self.max_order_amount = info.max_order_amount;
         self.expiration_seconds = info.expiration_seconds;
+        self.expiration_hours = info.expiration_hours;
+        self.max_orders_per_response = info.max_orders_per_response;
         self.fiat_currencies_accepted = info.fiat_currencies_accepted.clone();
         self.hold_invoice_expiration_window = info.hold_invoice_expiration_window;
         self.hold_invoice_cltv_delta = info.hold_invoice_cltv_delta;
@@ -327,34 +585,134 @@ impl MostroNodeConfig {
         self.bond_apply_to = info.bond_apply_to.clone();
         self.bond_slash_on_waiting_timeout = info.bond_slash_on_waiting_timeout;
         self.bond_slash_node_share_pct = info.bond_slash_node_share_pct;
-        self.protocol_version = info.protocol_version;
+        if info.protocol_version > 0 {
+            self.protocol_version = info.protocol_version;
+        }
         self.pow_first_contact = info.pow_first_contact;
+        self.maintenance_mode = info.maintenance_mode;
+        self.escrow_mode = info.escrow_mode.clone();
+        self.cashu_mint_urls = info.cashu_mint_urls.clone();
+        self.cashu_mint_url = info
+            .cashu_mint_urls
+            .first()
+            .cloned()
+            .or_else(|| info.cashu_mint_url.clone());
+        self.cashu_escrow_locktime_days = info.cashu_escrow_locktime_days;
+        self.escrow_deadline_margin_blocks = info.escrow_deadline_margin_blocks;
+        self.payer_history_enabled = info.payer_history_enabled;
+        self.payer_declaration_required = info.payer_declaration_required;
+        self.payer_history_experienced_min_trades = info.payer_history_experienced_min_trades;
+        self.payer_history_experienced_min_days = info.payer_history_experienced_min_days;
+        self.reputation_issuer = info.reputation_issuer.clone();
+        self.reputation_import_enabled = info.reputation_import_enabled;
+        self.reputation_import_issuers = info.reputation_import_issuers.clone();
+        self.serbero = info.serbero.clone();
+        self.lnd_networks = info.lnd_networks.clone();
     }
 
-    /// Phase 2 (transport v2): resolve the wire transport from the daemon's
-    /// advertised protocol version, using the resolution rule shared with
-    /// other Mostro clients: `Some(2)` → NIP-44 direct, anything else
-    /// (missing, `1`, or unknown) → gift-wrap. Safe-default to v1 keeps
-    /// older daemons reachable.
+    /// Preserve cached kind-38385 capabilities when editing relays/label for the
+    /// *same* daemon pubkey in Settings.
+    pub fn copy_capabilities_from(&mut self, prev: &MostroNodeConfig) {
+        self.pow = prev.pow;
+        self.bond_payout_claim_window_days = prev.bond_payout_claim_window_days;
+        self.fee = prev.fee;
+        self.min_order_amount = prev.min_order_amount;
+        self.max_order_amount = prev.max_order_amount;
+        self.expiration_seconds = prev.expiration_seconds;
+        self.expiration_hours = prev.expiration_hours;
+        self.max_orders_per_response = prev.max_orders_per_response;
+        self.fiat_currencies_accepted = prev.fiat_currencies_accepted.clone();
+        self.hold_invoice_expiration_window = prev.hold_invoice_expiration_window;
+        self.hold_invoice_cltv_delta = prev.hold_invoice_cltv_delta;
+        self.invoice_expiration_window = prev.invoice_expiration_window;
+        self.bond_enabled = prev.bond_enabled;
+        self.bond_amount_pct = prev.bond_amount_pct;
+        self.bond_base_amount_sats = prev.bond_base_amount_sats;
+        self.bond_apply_to = prev.bond_apply_to.clone();
+        self.bond_slash_on_waiting_timeout = prev.bond_slash_on_waiting_timeout;
+        self.bond_slash_node_share_pct = prev.bond_slash_node_share_pct;
+        self.protocol_version = prev.protocol_version;
+        self.pow_first_contact = prev.pow_first_contact;
+        self.maintenance_mode = prev.maintenance_mode;
+        self.escrow_mode = prev.escrow_mode.clone();
+        self.cashu_mint_url = prev.cashu_mint_url.clone();
+        self.cashu_mint_urls = prev.cashu_mint_urls.clone();
+        self.cashu_escrow_locktime_days = prev.cashu_escrow_locktime_days;
+        self.escrow_deadline_margin_blocks = prev.escrow_deadline_margin_blocks;
+        self.payer_history_enabled = prev.payer_history_enabled;
+        self.payer_declaration_required = prev.payer_declaration_required;
+        self.payer_history_experienced_min_trades = prev.payer_history_experienced_min_trades;
+        self.payer_history_experienced_min_days = prev.payer_history_experienced_min_days;
+        self.reputation_issuer = prev.reputation_issuer.clone();
+        self.reputation_import_enabled = prev.reputation_import_enabled;
+        self.reputation_import_issuers = prev.reputation_import_issuers.clone();
+        self.serbero = prev.serbero.clone();
+        self.lnd_networks = prev.lnd_networks.clone();
+        self.info_updated_at = prev.info_updated_at;
+        self.nip65_updated_at = prev.nip65_updated_at;
+    }
+
+    /// True if this daemon advertises legacy protocol v1 (removed in `mostro-core 0.18`).
+    pub fn is_legacy_v1(&self) -> bool {
+        self.protocol_version == 1
+    }
+
+    /// True if this daemon uses Cashu 2-of-3 escrow instead of Lightning hold invoices.
+    pub fn is_cashu_escrow(&self) -> bool {
+        self.escrow_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("cashu"))
+    }
+
+    /// Safe BOLT-11 expiry duration (in seconds) for buyer payout invoices so
+    /// the invoice always clears `mostro`'s `expires_at >= now + invoice_expiration_window`
+    /// check even after relay latency.
+    pub fn safe_invoice_expiry_secs(&self) -> u64 {
+        self.invoice_expiration_window
+            .unwrap_or(3600)
+            .saturating_add(3600)
+            .max(7200)
+    }
+
+    /// All configured Cashu mint URLs (falls back to legacy single `cashu_mint_url`).
+    pub fn all_cashu_mint_urls(&self) -> Vec<String> {
+        if !self.cashu_mint_urls.is_empty() {
+            return self.cashu_mint_urls.clone();
+        }
+        self.cashu_mint_url.iter().cloned().collect()
+    }
+
+    /// Resolve the wire transport (`mostro-core 0.18` speaks protocol v2 NIP-44 direct).
     pub fn transport(&self) -> Transport {
         transport_from_protocol_version(self.protocol_version)
     }
 
-    /// Phase 2 (transport v2): effective PoW difficulty for an outbound
-    /// action. On a v2 transport, first-contact actions (`NewOrder`,
-    /// `TakeBuy`, `TakeSell`) use `max(pow, pow_first_contact)` — matching
-    /// the daemon's spam-gate lanes (mostro `spam_gate.rs`).
-    /// `pow_first_contact` is operator-only config today and not advertised
-    /// in the info event, so this falls back to `pow` in practice; parsed
-    /// defensively for forward-compat.
+    /// Effective NIP-13 PoW difficulty for an outbound Mostro action.
+    ///
+    /// Mirrors the daemon's v2 spam-gate first-contact lane: every action that
+    /// may arrive from a sender not currently in the active-trade cache mines
+    /// `max(pow, pow_first_contact)` so the daemon never silently drops it.
     pub fn effective_pow_for_action(&self, action: &Action) -> u8 {
-        if self.protocol_version >= 2
-            && matches!(
-                action,
-                Action::NewOrder | Action::TakeBuy | Action::TakeSell
-            )
-        {
-            self.pow_first_contact.unwrap_or(self.pow)
+        if matches!(
+            action,
+            Action::NewOrder
+                | Action::TakeBuy
+                | Action::TakeSell
+                | Action::RestoreSession
+                | Action::LastTradeIndex
+                | Action::Orders
+                | Action::UserInfo
+                | Action::AddBondInvoice
+                | Action::RateUser
+                | Action::AdminTakeDispute
+                | Action::AdminOrderInfo
+                | Action::AdminAddSolver
+                | Action::TradePubkey
+                | Action::ExportReputation
+                | Action::ImportReputation
+                | Action::DeclarePayer
+        ) {
+            self.pow.max(self.pow_first_contact.unwrap_or(self.pow))
         } else {
             self.pow
         }
@@ -362,7 +720,7 @@ impl MostroNodeConfig {
 }
 
 /// Map an advertised `protocol_version` tag value to a [`Transport`].
-/// `mostro-core 0.17.5` (protocol v2) uses NIP-44 direct (`kind: 14`) exclusively.
+/// `mostro-core 0.18` (protocol v2) uses NIP-44 direct (`kind: 14`) exclusively.
 pub fn transport_from_protocol_version(_protocol_version: u8) -> Transport {
     Transport::Nip44Direct
 }
@@ -410,14 +768,29 @@ pub fn init_from_cache() {
 }
 
 
-/// Extract the `pow` tag and `bond_payout_claim_window_days` from a kind 38385
-/// daemon info event and update the current node config in memory + cache.
+/// Authenticate and apply a kind-38385 daemon info event to the current node
+/// config + `MOSTRO_NODE_INFO`.
 ///
-/// Phase 6.2 (M14): now copies ALL fields from the info event into the
-/// persisted config (was only `pow` + `bond_payout_claim_window_days`).
-/// This ensures the config survives restarts with full daemon capabilities.
+/// Security: verifies `event.pubkey` matches the configured daemon pubkey and
+/// rejects older revisions (`event.created_at < cfg.info_updated_at`) so a
+/// spoofed or stale relay event cannot alter PoW, fees, or capabilities.
 pub fn update_pow_from_event(event: &NostrEvent) {
     if event.kind.as_u16() != 38385 {
+        return;
+    }
+    let event_ts = event.created_at.as_secs();
+    let expected_pk = MOSTRO_NODE_CONFIG
+        .read()
+        .as_ref()
+        .and_then(|c| super::helpers::parse_node_pubkey(&c.pubkey).ok());
+    let Some(expected_pk) = expected_pk else {
+        return;
+    };
+    if event.pubkey != expected_pk {
+        log::debug!(
+            "Ignoring kind-38385 info event from non-active daemon {}",
+            event.pubkey
+        );
         return;
     }
     let info = match MostroNodeInfo::from_event(event) {
@@ -426,7 +799,11 @@ pub fn update_pow_from_event(event: &NostrEvent) {
     };
 
     if let Some(ref mut cfg) = *MOSTRO_NODE_CONFIG.write() {
+        if event_ts < cfg.info_updated_at {
+            return;
+        }
         cfg.apply_info(&info);
+        cfg.info_updated_at = event_ts;
         let _ = write_cache(cfg);
     }
 
@@ -436,55 +813,20 @@ pub fn update_pow_from_event(event: &NostrEvent) {
 /// Global signal holding the last-seen kind 38385 node info.
 pub static MOSTRO_NODE_INFO: GlobalSignal<Option<MostroNodeInfo>> = Signal::global(|| None);
 
-/// Persist a new config: write to NIP-78, update local cache and global signal.
-///
-/// Phase 1.2 (C4): the config JSON is NIP-44-encrypted to self (using the
-/// Mostro identity key) before publishing, so that the user's choice of
-/// Mostro daemon is not visible on public relays. When Mostro keys are
-/// absent (e.g. user selected a daemon before generating/importing trade
-/// keys), the config is persisted locally only — the relay publish is
-/// deferred until keys become available (see
-/// `auth_store::run_post_login_init` which calls `save_config` again after
-/// `mostro::init()` succeeds).
+/// Persist a new node config locally and enqueue a debounced save of the
+/// unified encrypted `MostroPrefsBlob` (`nostr.blue/p2p`).
 pub async fn save_config(cfg: MostroNodeConfig) -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
 
-    // Always update local cache + signal first — this is the source of
-    // truth for the UI, and survives even when relay publish can't run.
     write_cache(&cfg)?;
     let _ = storage::delete(CLEARED_SENTINEL_KEY);
-    *MOSTRO_NODE_CONFIG.write() = Some(cfg.clone());
+    *MOSTRO_NODE_CONFIG.write() = Some(cfg);
 
-    // If Mostro keys are unavailable, skip the encrypted relay publish.
-    // The config is still saved locally; when keys become available the
-    // caller should invoke `save_config` again (or `publish_pending`).
-    let builder = match crate::stores::private_app_data::build_encrypted_event_builder(
-        NODE_CONFIG_D_TAG,
-        &cfg,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            log::debug!(
-                "Skipping encrypted node-config publish (no Mostro keys yet?): {e}"
-            );
-            return Ok(());
-        }
-    };
-
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign node config: {e}"))?;
-
-    publish_queue::enqueue_and_await(
-        event,
-        QueueEventType::Other("p2p_node_config".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await
-    .map_err(|e| format!("Failed to publish node config: {e}"))?;
+    if super::keys::try_get().is_some() {
+        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+    }
 
     Ok(())
 }
@@ -502,7 +844,7 @@ pub fn try_get() -> Option<MostroNodeConfig> {
 pub fn validate_against_node_limits(
     fiat_code: &str,
     sats_amount: Option<i64>,
-    _fiat_amount: Option<f64>,
+    fiat_amount: Option<f64>,
     user_role: &str,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -510,6 +852,32 @@ pub fn validate_against_node_limits(
         Some(c) => c,
         None => return warnings,
     };
+
+    if cfg.is_legacy_v1() {
+        warnings.push(
+            "This daemon only advertises legacy protocol v1 (NIP-59), which is incompatible with protocol v2 clients."
+                .to_string(),
+        );
+    }
+
+    if cfg.maintenance_mode {
+        warnings.push(
+            "This daemon is currently in maintenance mode and is not accepting new orders or takes."
+                .to_string(),
+        );
+    }
+
+    if cfg.is_cashu_escrow() {
+        let mints = cfg.all_cashu_mint_urls();
+        let mint_note = if mints.is_empty() {
+            "any Cashu mint".to_string()
+        } else {
+            mints.join(", ")
+        };
+        warnings.push(format!(
+            "This daemon uses Cashu 2-of-3 escrow ({mint_note}). Verify Cashu escrow trading is enabled on the daemon before locking funds."
+        ));
+    }
 
     // Currency check.
     if !cfg.fiat_currencies_accepted.is_empty()
@@ -524,22 +892,32 @@ pub fn validate_against_node_limits(
         ));
     }
 
-    // Sats amount range check (only for fixed-price orders where amount > 0).
-    if let Some(sats) = sats_amount
-        && sats > 0 {
-            if let Some(min) = cfg.min_order_amount
-                && (sats as u64) < min {
-                    warnings.push(format!(
-                        "Sats amount {sats} is below this daemon's minimum ({min})"
-                    ));
-                }
-            if let Some(max) = cfg.max_order_amount
-                && (sats as u64) > max {
-                    warnings.push(format!(
-                        "Sats amount {sats} exceeds this daemon's maximum ({max})"
-                    ));
-                }
+    // Sats amount range check (fixed-price orders OR market-price orders estimated from fiat).
+    let effective_sats: Option<i64> = match sats_amount {
+        Some(s) if s > 0 => Some(s),
+        _ => fiat_amount
+            .filter(|f| *f > 0.0 && f.is_finite())
+            .and_then(|f| crate::services::btc_price::fiat_to_sats(f, fiat_code))
+            .map(|s| s.min(i64::MAX as u64) as i64),
+    };
+    if let Some(sats) = effective_sats
+        && sats > 0
+    {
+        if let Some(min) = cfg.min_order_amount
+            && (sats as u64) < min
+        {
+            warnings.push(format!(
+                "Order amount (~{sats} sats) is below this daemon's minimum ({min} sats)"
+            ));
         }
+        if let Some(max) = cfg.max_order_amount
+            && (sats as u64) > max
+        {
+            warnings.push(format!(
+                "Order amount (~{sats} sats) exceeds this daemon's maximum ({max} sats)"
+            ));
+        }
+    }
 
     // Bond warning: if bonds are enabled and apply_to matches the user's
     // role, warn about the bond cost AND the slash policy. Phase 3a
@@ -556,12 +934,12 @@ pub fn validate_against_node_limits(
                 _ => false,
             };
             if needs_bond {
-                // Bond cost: pct of order + base sats floor (bond = max).
+                // Bond cost: `bond_amount_pct` is a unitless fraction (0.01 = 1%).
                 let cost_str = match (cfg.bond_amount_pct, cfg.bond_base_amount_sats) {
                     (Some(pct), Some(base)) => {
-                        format!("{pct}% of order (min {base} sats)")
+                        format!("{:.2}% of order (min {base} sats)", pct * 100.0)
                     }
-                    (Some(pct), None) => format!("{pct}% of order"),
+                    (Some(pct), None) => format!("{:.2}% of order", pct * 100.0),
                     (None, Some(base)) => format!("{base} sats"),
                     (None, None) => "configurable".to_string(),
                 };
@@ -616,55 +994,72 @@ pub async fn sync_relays_from_nip65() -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let filter = Filter::new().author(pk).kind(Kind::Custom(10002)).limit(1);
+
+    // Query both the daemon's own relays (GOSSIP-only in pool) AND discovery/
+    // indexer relays so NIP-65 updates are never missed.
+    let mut target_urls: Vec<nostr::types::RelayUrl> = super::client::daemon_relay_urls();
+    for idx_url in crate::stores::relay::nip65::get_indexer_relay_urls() {
+        if let Ok(parsed) = nostr::types::RelayUrl::parse(&idx_url)
+            && !target_urls.contains(&parsed)
+        {
+            target_urls.push(parsed);
+        }
+    }
+    let fetch_target = if target_urls.is_empty() {
+        nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        let targets: Vec<_> = target_urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        nostr_client::FetchTarget::Targeted(targets)
+    };
+
     let events = nostr_client::fetch_with_client(
         &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
+        fetch_target,
         nostr_client::FetchProfile::Ui,
     )
     .await
-        .map_err(|e| format!("NIP-65 fetch failed: {e}"))?;
-    let event = match events.iter().max_by_key(|e| e.created_at) {
-        Some(e) => e,
-        None => return Ok(()),
+    .map_err(|e| format!("NIP-65 fetch failed: {e}"))?;
+    let Some(event) = events
+        .iter()
+        .filter(|e| e.pubkey == pk)
+        .max_by_key(|e| e.created_at)
+    else {
+        return Ok(());
     };
-    let mut new_relays: Vec<String> = event.tags.iter()
-        .filter_map(|t| {
-            if t.kind() == "r" {
-                t.content().map(|s| s.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-    if new_relays.is_empty() {
-        return Ok(());
-    }
-    new_relays.sort();
-    let mut old_relays = cfg.relays.clone();
-    old_relays.sort();
-    if new_relays == old_relays {
-        return Ok(());
-    }
-    log::info!("Syncing {} relays from daemon NIP-65 (had {})", new_relays.len(), old_relays.len());
-    let mut updated = cfg.clone();
-    updated.relays = new_relays;
-    updated.updated_at = crate::platform::timestamp::now_secs();
-    write_cache(&updated)?;
-    *MOSTRO_NODE_CONFIG.write() = Some(updated);
-    Ok(())
+    update_relays_from_nip65_event(event)
 }
 
 /// Update the cached node config's relay list from a kind 10002 (NIP-65)
-/// event received via subscription. Unlike `sync_relays_from_nip65` which
-/// does a one-shot fetch, this accepts a pre-fetched event.
+/// event received via subscription or fetch.
 ///
-/// Compares sorted relay lists and updates cache + signal only when changed.
+/// Security: authenticates `event.pubkey` against the configured daemon and
+/// rejects older `created_at` events so spoofed/stale NIP-65 events cannot
+/// redirect daemon traffic to attacker relays.
 pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> {
     if event.kind.as_u16() != 10002 {
         return Ok(());
     }
+    if event.verify().is_err() {
+        log::warn!("Ignoring kind-10002 NIP-65 relay list with invalid signature");
+        return Ok(());
+    }
     let mut cfg = try_get().ok_or("Node not configured")?;
-    let mut new_relays: Vec<String> = event
+    let expected_pk = super::helpers::parse_node_pubkey(&cfg.pubkey)?;
+    if event.pubkey != expected_pk {
+        log::debug!(
+            "Ignoring kind-10002 relay list from non-active daemon {}",
+            event.pubkey
+        );
+        return Ok(());
+    }
+    let event_ts = event.created_at.as_secs();
+    if event_ts < cfg.nip65_updated_at {
+        return Ok(());
+    }
+    let raw_relays: Vec<String> = event
         .tags
         .iter()
         .filter_map(|t| {
@@ -675,13 +1070,24 @@ pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> 
             }
         })
         .collect();
-    if new_relays.is_empty() {
+    if raw_relays.is_empty() {
         return Ok(());
     }
+    let mut new_relays = match super::discovery::validate_daemon_relays(&raw_relays) {
+        Ok(valid) => valid,
+        Err(e) => {
+            log::warn!("Ignoring invalid NIP-65 daemon relay list: {e}");
+            return Ok(());
+        }
+    };
     new_relays.sort();
+    new_relays.dedup();
     let mut old_relays = cfg.relays.clone();
     old_relays.sort();
     if new_relays == old_relays {
+        cfg.nip65_updated_at = event_ts;
+        let _ = write_cache(&cfg);
+        *MOSTRO_NODE_CONFIG.write() = Some(cfg);
         return Ok(());
     }
     log::info!(
@@ -690,6 +1096,7 @@ pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> 
         old_relays.len()
     );
     cfg.relays = new_relays;
+    cfg.nip65_updated_at = event_ts;
     cfg.updated_at = crate::platform::timestamp::now_secs();
     write_cache(&cfg)?;
     *MOSTRO_NODE_CONFIG.write() = Some(cfg);
@@ -777,6 +1184,25 @@ mod tests {
             bond_slash_node_share_pct: Some(0.5),
             protocol_version: 2,
             pow_first_contact: Some(16),
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            expiration_hours: None,
+            max_orders_per_response: None,
+            serbero: None,
+            lnd_networks: Vec::new(),
+            info_updated_at: 0,
+            nip65_updated_at: 0,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: MostroNodeConfig = serde_json::from_str(&json).unwrap();
@@ -830,8 +1256,377 @@ mod tests {
             bond_slash_node_share_pct: None,
             protocol_version: 1,
             pow_first_contact: None,
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            expiration_hours: None,
+            max_orders_per_response: None,
+            serbero: None,
+            lnd_networks: Vec::new(),
+            info_updated_at: 0,
+            nip65_updated_at: 0,
         };
         assert_eq!(cfg.version, NODE_CONFIG_VERSION);
         assert!(!cfg.relays.is_empty());
+    }
+
+    #[test]
+    fn test_effective_pow_covers_restore_and_user_info() {
+        let cfg = MostroNodeConfig {
+            version: NODE_CONFIG_VERSION,
+            pubkey: "00".repeat(32),
+            relays: vec!["wss://relay.example.com".to_string()],
+            label: None,
+            updated_at: 1_700_000_000,
+            pow: 4,
+            bond_payout_claim_window_days: 30,
+            fee: None,
+            min_order_amount: None,
+            max_order_amount: None,
+            expiration_seconds: None,
+            fiat_currencies_accepted: Vec::new(),
+            hold_invoice_expiration_window: None,
+            hold_invoice_cltv_delta: None,
+            invoice_expiration_window: None,
+            bond_enabled: false,
+            bond_amount_pct: Some(0.01),
+            bond_base_amount_sats: None,
+            bond_apply_to: None,
+            bond_slash_on_waiting_timeout: None,
+            bond_slash_node_share_pct: None,
+            protocol_version: 2,
+            pow_first_contact: Some(12),
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            expiration_hours: None,
+            max_orders_per_response: None,
+            serbero: None,
+            lnd_networks: Vec::new(),
+            info_updated_at: 0,
+            nip65_updated_at: 0,
+        };
+        use mostro_core::prelude::Action;
+        assert_eq!(cfg.effective_pow_for_action(&Action::NewOrder), 12);
+        assert_eq!(cfg.effective_pow_for_action(&Action::RestoreSession), 12);
+        assert_eq!(cfg.effective_pow_for_action(&Action::LastTradeIndex), 12);
+        assert_eq!(cfg.effective_pow_for_action(&Action::Orders), 12);
+        assert_eq!(cfg.effective_pow_for_action(&Action::UserInfo), 12);
+        assert_eq!(cfg.effective_pow_for_action(&Action::FiatSent), 4);
+        assert_eq!(format!("{:.1}%", cfg.bond_amount_pct.unwrap() * 100.0), "1.0%");
+    }
+
+    #[test]
+    fn test_update_pow_rejects_foreign_author_and_stale_timestamp() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+
+        let daemon = nostr::key::Keys::generate();
+        let attacker = nostr::key::Keys::generate();
+        let cfg = MostroNodeConfig {
+            version: NODE_CONFIG_VERSION,
+            pubkey: daemon.public_key().to_hex(),
+            relays: vec!["wss://relay.example.com".to_string()],
+            label: None,
+            updated_at: 100,
+            pow: 2,
+            bond_payout_claim_window_days: 30,
+            fee: None,
+            min_order_amount: None,
+            max_order_amount: None,
+            expiration_seconds: None,
+            fiat_currencies_accepted: Vec::new(),
+            hold_invoice_expiration_window: None,
+            hold_invoice_cltv_delta: None,
+            invoice_expiration_window: None,
+            bond_enabled: false,
+            bond_amount_pct: None,
+            bond_base_amount_sats: None,
+            bond_apply_to: None,
+            bond_slash_on_waiting_timeout: None,
+            bond_slash_node_share_pct: None,
+            protocol_version: 2,
+            pow_first_contact: None,
+            maintenance_mode: false,
+            escrow_mode: None,
+            cashu_mint_url: None,
+            cashu_mint_urls: Vec::new(),
+            cashu_escrow_locktime_days: None,
+            escrow_deadline_margin_blocks: None,
+            payer_history_enabled: None,
+            payer_declaration_required: None,
+            payer_history_experienced_min_trades: None,
+            payer_history_experienced_min_days: None,
+            reputation_issuer: None,
+            reputation_import_enabled: false,
+            reputation_import_issuers: Vec::new(),
+            expiration_hours: None,
+            max_orders_per_response: None,
+            serbero: None,
+            lnd_networks: Vec::new(),
+            info_updated_at: 200,
+            nip65_updated_at: 0,
+        };
+        *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+
+        use nostr::prelude::*;
+        // Foreign author event with newer timestamp must be ignored.
+        let forged = EventBuilder::new(Kind::Custom(38385), "")
+            .custom_created_at(Timestamp::from(500))
+            .tag(Tag::parse(["d", &attacker.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["pow", "20"]).unwrap())
+            .finalize(&attacker)
+            .unwrap();
+        update_pow_from_event(&forged);
+        assert_eq!(MOSTRO_NODE_CONFIG.read().as_ref().unwrap().pow, 2);
+
+        // Stale event from real daemon (created_at 150 < 200) must be ignored.
+        let stale = EventBuilder::new(Kind::Custom(38385), "")
+            .custom_created_at(Timestamp::from(150))
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["pow", "16"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        update_pow_from_event(&stale);
+        assert_eq!(MOSTRO_NODE_CONFIG.read().as_ref().unwrap().pow, 2);
+
+        // Newer event from real daemon (created_at 300 > 200) must apply.
+        let fresh = EventBuilder::new(Kind::Custom(38385), "")
+            .custom_created_at(Timestamp::from(300))
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["pow", "8"]).unwrap())
+            .tag(Tag::parse(["maintenance_mode", "true"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        update_pow_from_event(&fresh);
+        let updated = MOSTRO_NODE_CONFIG.read().clone().unwrap();
+        assert_eq!(updated.pow, 8);
+        assert!(updated.maintenance_mode);
+        assert_eq!(updated.info_updated_at, 300);
+
+        *MOSTRO_NODE_CONFIG.write() = None;
+    }
+
+    #[test]
+    fn test_effective_pow_for_action_covers_all_first_contact_actions() {
+        let mut cfg = MostroNodeConfig::new(
+            "aa".repeat(32),
+            vec!["wss://relay.example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        cfg.pow = 2;
+        cfg.pow_first_contact = Some(10);
+
+        let first_contact_actions = [
+            Action::NewOrder,
+            Action::TakeSell,
+            Action::TakeBuy,
+            Action::RestoreSession,
+            Action::LastTradeIndex,
+            Action::Orders,
+            Action::UserInfo,
+            Action::AddBondInvoice,
+            Action::RateUser,
+            Action::AdminTakeDispute,
+            Action::AdminOrderInfo,
+            Action::AdminAddSolver,
+            Action::TradePubkey,
+            Action::ExportReputation,
+            Action::ImportReputation,
+            Action::DeclarePayer,
+        ];
+        for action in &first_contact_actions {
+            assert_eq!(
+                cfg.effective_pow_for_action(action),
+                10,
+                "expected pow_first_contact for {action:?}"
+            );
+        }
+
+        let in_flight_actions = [
+            Action::AddInvoice,
+            Action::FiatSent,
+            Action::Release,
+            Action::Cancel,
+            Action::Dispute,
+            Action::AddCashuEscrow,
+        ];
+        for action in &in_flight_actions {
+            assert_eq!(
+                cfg.effective_pow_for_action(action),
+                2,
+                "expected base pow for in-flight {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_node_info_from_event_rejects_mismatched_d_tag_and_parses_v20_5_tags() {
+        use nostr::prelude::*;
+        let daemon = Keys::generate();
+        let other = Keys::generate();
+
+        // MOSTRO-075: d-tag mismatch must be rejected even with a valid signature.
+        let spoofed_d = EventBuilder::new(Kind::Custom(38385), "")
+            .tag(Tag::parse(["d", &other.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        assert!(
+            MostroNodeInfo::from_event(&spoofed_d).is_none(),
+            "kind-38385 with d != author must be rejected"
+        );
+
+        let issuer_a = "11".repeat(32);
+        let issuer_b = "22".repeat(32);
+        let valid = EventBuilder::new(Kind::Custom(38385), "")
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["protocol_version", "2"]).unwrap())
+            .tag(Tag::parse(["escrow_mode", "cashu"]).unwrap())
+            .tag(
+                Tag::parse([
+                    "cashu_mint_url",
+                    "https://mint-a.example",
+                    "https://mint-b.example",
+                ])
+                .unwrap(),
+            )
+            .tag(Tag::parse(["cashu_escrow_locktime_days", "14"]).unwrap())
+            .tag(Tag::parse(["reputation_issuer", &issuer_a]).unwrap())
+            .tag(Tag::parse(["reputation_import_enabled", "true"]).unwrap())
+            .tag(Tag::parse(["reputation_import_issuers", &issuer_a, &issuer_b]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+
+        let info = MostroNodeInfo::from_event(&valid).expect("valid kind-38385 must parse");
+        assert!(!info.is_legacy_v1());
+        assert_eq!(
+            info.cashu_mint_url.as_deref(),
+            Some("https://mint-a.example")
+        );
+        assert_eq!(
+            info.cashu_mint_urls,
+            vec![
+                "https://mint-a.example".to_string(),
+                "https://mint-b.example".to_string()
+            ]
+        );
+        assert_eq!(info.cashu_escrow_locktime_days, Some(14));
+        assert_eq!(info.reputation_issuer.as_deref(), Some(issuer_a.as_str()));
+        assert!(info.reputation_import_enabled);
+        assert_eq!(info.reputation_import_issuers, vec![issuer_a, issuer_b]);
+
+        let mut cfg = MostroNodeConfig::new(
+            daemon.public_key().to_hex(),
+            vec!["wss://relay.example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        cfg.apply_info(&info);
+        assert!(cfg.is_cashu_escrow());
+        assert_eq!(cfg.all_cashu_mint_urls().len(), 2);
+    }
+
+    #[test]
+    fn test_safe_invoice_expiry_and_legacy_v1_guards() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+
+        let mut cfg = MostroNodeConfig::new(
+            "aa".repeat(32),
+            vec!["wss://relay.example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.safe_invoice_expiry_secs(), 7200);
+        cfg.invoice_expiration_window = Some(3600);
+        assert_eq!(cfg.safe_invoice_expiry_secs(), 7200);
+        cfg.invoice_expiration_window = Some(10_800);
+        assert_eq!(cfg.safe_invoice_expiry_secs(), 14_400);
+
+        cfg.protocol_version = 1;
+        assert!(cfg.is_legacy_v1());
+        *MOSTRO_NODE_CONFIG.write() = Some(cfg.clone());
+        assert!(!validate_against_node_limits("USD", Some(50_000), None, "maker").is_empty());
+
+        cfg.protocol_version = 2;
+        cfg.maintenance_mode = true;
+        *MOSTRO_NODE_CONFIG.write() = Some(cfg.clone());
+        assert!(!validate_against_node_limits("USD", Some(50_000), None, "maker").is_empty());
+
+        cfg.maintenance_mode = false;
+        cfg.min_order_amount = Some(10_000);
+        cfg.max_order_amount = Some(500_000);
+        *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+        assert!(!validate_against_node_limits("USD", Some(5_000), None, "maker").is_empty());
+        assert!(validate_against_node_limits("USD", Some(50_000), None, "maker").is_empty());
+
+        *MOSTRO_NODE_CONFIG.write() = None;
+    }
+
+    #[test]
+    fn test_kind_38385_parses_payer_policy_and_escrow_margin_tags() {
+        let daemon = nostr::key::Keys::generate();
+        let ev = EventBuilder::new(Kind::Custom(38385), "")
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["payer_history_enabled", "true"]).unwrap())
+            .tag(Tag::parse(["payer_declaration_required", "true"]).unwrap())
+            .tag(Tag::parse(["payer_history_experienced_min_trades", "5"]).unwrap())
+            .tag(Tag::parse(["payer_history_experienced_min_days", "30"]).unwrap())
+            .tag(Tag::parse(["escrow_deadline_margin_blocks", "12"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+
+        let info = MostroNodeInfo::from_event(&ev).expect("valid kind-38385");
+        assert_eq!(info.payer_history_enabled, Some(true));
+        assert_eq!(info.payer_declaration_required, Some(true));
+        assert_eq!(info.payer_history_experienced_min_trades, Some(5));
+        assert_eq!(info.payer_history_experienced_min_days, Some(30));
+        assert_eq!(info.escrow_deadline_margin_blocks, Some(12));
+
+        let mut cfg = MostroNodeConfig::new(
+            daemon.public_key().to_hex(),
+            vec!["wss://relay.example.com".to_string()],
+            None,
+        )
+        .unwrap();
+        cfg.apply_info(&info);
+        assert_eq!(cfg.payer_history_enabled, Some(true));
+        assert_eq!(cfg.payer_declaration_required, Some(true));
+        assert_eq!(cfg.payer_history_experienced_min_trades, Some(5));
+        assert_eq!(cfg.payer_history_experienced_min_days, Some(30));
+        assert_eq!(cfg.escrow_deadline_margin_blocks, Some(12));
     }
 }

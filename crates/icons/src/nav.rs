@@ -1077,3 +1077,46 @@ pub fn MapPinIcon(props: IconProps) -> Element {
         }
     }
 }
+
+/// Up arrow icon (parent directory / jump to top)
+#[component]
+pub fn ArrowUpIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            line { x1: "12", y1: "19", x2: "12", y2: "5" }
+            polyline { points: "5 12 12 5 19 12" }
+        }
+    }
+}
+
+/// Right chevron icon (disclosure / collapse toggle)
+#[component]
+pub fn ChevronRightIcon(props: IconProps) -> Element {
+    rsx! {
+        svg {
+            class: "{props.class}",
+            "aria-hidden": "true",
+            xmlns: "http://www.w3.org/2000/svg",
+            width: "24",
+            height: "24",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "2",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            polyline { points: "9 18 15 12 9 6" }
+        }
+    }
+}

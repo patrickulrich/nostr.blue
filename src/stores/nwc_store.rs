@@ -445,7 +445,84 @@ pub async fn pay_invoice(invoice: String) -> std::result::Result<PayInvoiceRespo
         }
     }
 }
+/// Pay a keysend payment via NWC using a pre-generated 32-byte preimage and
+/// SHA-256 payment hash so ambiguous timeouts/errors can be verified via
+/// `lookup_invoice(None, Some(payment_hash))` before declaring failure.
+pub async fn pay_keysend_verified(
+    pubkey: String,
+    amount_msats: u64,
+    tlv_records: Vec<KeysendTLVRecord>,
+) -> NwcPayOutcome {
+    use rand::RngCore;
+    use sha2::{Digest, Sha256};
+
+    let Some(client) = NWC_CLIENT.read().clone() else {
+        return NwcPayOutcome::Failed("NWC not connected".to_string());
+    };
+
+    let mut preimage_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut preimage_bytes);
+    let preimage_hex = hex::encode(preimage_bytes);
+    let payment_hash_hex = hex::encode(Sha256::digest(preimage_bytes));
+
+    let request = PayKeysendRequest {
+        id: None,
+        amount: amount_msats,
+        pubkey,
+        preimage: Some(preimage_hex),
+        tlv_records,
+    };
+
+    match client.pay_keysend(request).await {
+        Ok(response) => {
+            spawn_balance_refresh();
+            NwcPayOutcome::Paid {
+                preimage: non_empty_preimage(&Some(response.preimage)),
+                fees_paid: response.fees_paid,
+            }
+        }
+        Err(err) => {
+            let ambiguous_transport = is_ambiguous_nwc_error_kind(err.kind());
+            let err_msg = format_nwc_error(err);
+            log::warn!(
+                "NWC pay_keysend returned error (ambiguous_transport={ambiguous_transport}): {err_msg}; checking lookup_invoice by payment_hash"
+            );
+            match lookup_invoice(None, Some(payment_hash_hex)).await {
+                Ok(status) => match classify_lookup_status(&status) {
+                    Some(outcome @ NwcPayOutcome::Paid { .. }) => {
+                        log::info!("NWC lookup_invoice confirmed keysend payment settled");
+                        spawn_balance_refresh();
+                        outcome
+                    }
+                    Some(NwcPayOutcome::Ambiguous(msg)) => NwcPayOutcome::Ambiguous(msg),
+                    Some(NwcPayOutcome::Failed(_)) => NwcPayOutcome::Failed(err_msg),
+                    None => {
+                        if ambiguous_transport {
+                            NwcPayOutcome::Ambiguous(format!(
+                                "Keysend response timed out and settlement could not be confirmed ({err_msg}). Check your wallet before retrying."
+                            ))
+                        } else {
+                            NwcPayOutcome::Failed(err_msg)
+                        }
+                    }
+                },
+                Err(lookup_err) => {
+                    log::debug!("NWC lookup_invoice after keysend error also failed: {lookup_err}");
+                    if ambiguous_transport {
+                        NwcPayOutcome::Ambiguous(format!(
+                            "Keysend response timed out and settlement could not be confirmed ({err_msg}). Check your wallet before retrying."
+                        ))
+                    } else {
+                        NwcPayOutcome::Failed(err_msg)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Pay a keysend payment to a Lightning node
+#[allow(dead_code)]
 pub async fn pay_keysend(
     pubkey: String,
     amount_msats: u64,
@@ -513,7 +590,7 @@ pub async fn lookup_invoice(
 }
 
 /// Generate a Lightning invoice via NWC
-#[cfg_attr(not(any(feature = "mostro", feature = "marketplace")), allow(dead_code))]
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn make_invoice(
     amount_msats: u64,
     description: Option<String>,

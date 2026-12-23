@@ -22,15 +22,15 @@ pub async fn fetch_pin_content_type(pin: &Pin) -> PinContentType {
                     .identifier(&coord.identifier)
                     .limit(1);
                 if let Ok(events) =
-                    nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
+                    nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await
                     && let Some(event) = events.first() {
-                        if event
-                            .tags
-                            .hashtags()
-                            .any(|tag| tag == crate::utils::recipe::RECIPE_TAG_PREFIX)
-                        {
-                            return PinContentType::Recipe;
-                        }
+                    if event.tags.hashtags().any(|tag| {
+                        let lower = tag.to_ascii_lowercase();
+                        lower == crate::utils::recipe::RECIPE_TAG_PREFIX
+                            || lower == crate::utils::recipe::RECIPE_TAG_PREFIX_ALT
+                    }) {
+                        return PinContentType::Recipe;
+                    }
                         return PinContentType::Article;
                     }
             }
@@ -86,7 +86,7 @@ pub async fn fetch_pin_metadata(pin: &Pin) -> PinMetadata {
                     .identifier(&coord.identifier)
                     .limit(1);
                 if let Ok(events) =
-                    nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
+                    nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await
                     && let Some(event) = events.first() {
                         return extract_event_metadata(event, coord.kind.as_u16());
                     }
@@ -97,7 +97,7 @@ pub async fn fetch_pin_metadata(pin: &Pin) -> PinMetadata {
             if let Ok(event_id) = EventId::from_hex(id) {
                 let filter = Filter::new().id(event_id).limit(1);
                 if let Ok(events) =
-                    nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5)).await
+                    nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await
                     && let Some(event) = events.first() {
                         return extract_event_metadata(event, event.kind.as_u16());
                     }
@@ -194,7 +194,7 @@ pub async fn fetch_cookbooks(limit: usize) -> std::result::Result<Vec<Pinboard>,
         .hashtag("cookbook")
         .limit(limit);
     let current_user = crate::stores::auth_store::get_pubkey();
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let mut cookbooks: Vec<Pinboard> = events
         .iter()
         .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
@@ -214,7 +214,7 @@ pub async fn fetch_user_cookbooks() -> std::result::Result<Vec<Pinboard>, String
         .kind(Kind::Custom(KIND_PINBOARD))
         .author(pubkey)
         .hashtag("cookbook");
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
     let mut cookbooks: Vec<Pinboard> = events
         .iter()
         .filter_map(|e| parse_pinboard_event(e, Some(&current_user)))
@@ -250,7 +250,7 @@ pub async fn fetch_pinboard_by_naddr(naddr: &str) -> std::result::Result<Option<
 /// Fetch pins for a board
 pub async fn fetch_pins_for_board(board_a_tag: &str) -> std::result::Result<Vec<Pin>, String> {
     let filter = pins_for_board_filter(board_a_tag, 500);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
     pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_pins(&pins);
@@ -265,7 +265,7 @@ pub async fn fetch_owner_pins_for_board(
 ) -> std::result::Result<Vec<Pin>, String> {
     let pk = PublicKey::parse(owner_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = pins_by_author_for_board_filter(pk, board_a_tag, 500);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
     pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_pins(&pins);
@@ -307,7 +307,7 @@ pub async fn fetch_pins_for_board_filtered(
         }
         filter = filter.authors(pks);
     }
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
     pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_pins(&pins);
@@ -347,7 +347,7 @@ pub async fn fetch_pinboards_by_author(
     let pk = PublicKey::parse(pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = pinboards_by_author_filter(pk, limit);
     let current_user = crate::stores::auth_store::get_pubkey();
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let boards: Vec<Pinboard> = events
         .iter()
         .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
@@ -363,17 +363,180 @@ pub async fn fetch_my_pinboards() -> std::result::Result<Vec<Pinboard>, String> 
     fetch_pinboards_by_author(&pubkey, 100).await
 }
 
-/// Fetch all pins by the current user
+/// Fetch all pins by the current user and populate the O(1) `USER_PINS_BY_TARGET` store.
 pub async fn fetch_my_pins() -> std::result::Result<Vec<Pin>, String> {
     let pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pk = PublicKey::parse(&pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = pins_by_author_filter(pk, 500);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await?;
-    let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
+    // Deduplicate addressable pins by d_tag keeping newest `(created_at, Reverse(id))`.
+    let mut newest_by_d: std::collections::HashMap<String, Pin> = std::collections::HashMap::new();
+    let mut legacy_pins: Vec<Pin> = Vec::new();
+    for ev in &events {
+        if let Some(pin) = parse_pin_event(ev) {
+            if pin.d_tag.is_empty() {
+                legacy_pins.push(pin);
+            } else {
+                let replace = newest_by_d
+                    .get(&pin.d_tag)
+                    .map(|cur| (cur.created_at, &cur.event_id) < (pin.created_at, &pin.event_id))
+                    .unwrap_or(true);
+                if replace {
+                    newest_by_d.insert(pin.d_tag.clone(), pin);
+                }
+            }
+        }
+    }
+    let mut pins: Vec<Pin> = newest_by_d.into_values().chain(legacy_pins).collect();
     pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     cache_pins(&pins);
+    if dioxus_core::Runtime::try_current().is_some() {
+        for pin in &pins {
+            let key = if pin.d_tag.is_empty() {
+                pin.reference.d_tag_value()
+            } else {
+                pin.d_tag.clone()
+            };
+            USER_PINS_BY_TARGET
+                .resolve()
+                .insert_entry(key, pin.board_addresses.clone());
+        }
+        *USER_PINS_HYDRATED.write() = true;
+    }
     log::info!("Fetched {} pins for current user", pins.len());
     Ok(pins)
+}
+
+/// Hydrate `USER_PINS_BY_TARGET` once per signed-in session (O(1) saved-state checks).
+pub async fn hydrate_user_pins_if_needed() {
+    if !*nostr_client::CLIENT_INITIALIZED.peek()
+        || !*nostr_client::HAS_SIGNER.peek()
+        || *USER_PINS_HYDRATED.peek()
+    {
+        return;
+    }
+    if let Err(e) = fetch_my_pins().await {
+        log::debug!("hydrate_user_pins_if_needed skipped: {e}");
+    }
+}
+
+/// Fetch pinboards tagged for a specific Design Guide §15 domain preset (Cookbooks, Trip Boards, Moodboards, etc.).
+pub async fn fetch_pinboards_by_domain(
+    domain: BoardDomainId,
+    limit: usize,
+) -> std::result::Result<Vec<Pinboard>, String> {
+    let preset = preset_for(domain);
+    if preset.canonical_tag.is_empty() {
+        return fetch_pinboards(limit).await;
+    }
+    let filter = pinboards_by_hashtag_filter(preset.canonical_tag, limit);
+    let current_user = crate::stores::auth_store::get_pubkey();
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(12)).await?;
+    let mut boards: Vec<Pinboard> = events
+        .iter()
+        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
+        .collect();
+    boards.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    cache_pinboards(&boards);
+    Ok(boards)
+}
+
+/// Fetch pinboards authored by a list of pubkeys (powers Following tab).
+pub async fn fetch_pinboards_by_authors(
+    pubkeys: &[String],
+    limit: usize,
+) -> std::result::Result<Vec<Pinboard>, String> {
+    let pks: Vec<PublicKey> = pubkeys
+        .iter()
+        .filter_map(|pk| PublicKey::parse(pk).ok())
+        .collect();
+    if pks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_PINBOARD))
+        .authors(pks)
+        .limit(limit);
+    let current_user = crate::stores::auth_store::get_pubkey();
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
+    let mut boards: Vec<Pinboard> = events
+        .iter()
+        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
+        .collect();
+    boards.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    cache_pinboards(&boards);
+    Ok(boards)
+}
+
+/// Reverse `#d` lookup on `kind 39067` to discover other boards pinning the same target
+/// ("Also pinned on N boards" in PinDetailModal).
+pub async fn fetch_boards_for_target(
+    d_tag: &str,
+    limit: usize,
+) -> std::result::Result<Vec<Pinboard>, String> {
+    if d_tag.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_PIN))
+        .identifier(d_tag)
+        .limit(limit);
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(8)).await?;
+    let mut board_coords: Vec<String> = Vec::new();
+    for ev in &events {
+        if let Some(pin) = parse_pin_event(ev) {
+            for addr in pin.board_addresses {
+                if addr.starts_with("30067:") && !board_coords.contains(&addr) {
+                    board_coords.push(addr);
+                }
+            }
+        }
+    }
+    let mut boards = Vec::new();
+    for coord_str in board_coords.into_iter().take(12) {
+        if let Some(cached) = get_cached_pinboard(&coord_str) {
+            boards.push(cached);
+            continue;
+        }
+        if let Ok(coord) = Coordinate::parse(&coord_str)
+            && let Ok(naddr) = coord.to_bech32()
+            && let Ok(Some(board)) = fetch_pinboard_by_naddr(&naddr).await
+        {
+            boards.push(board);
+        }
+    }
+    Ok(boards)
+}
+
+/// NIP-50 search for pinboards combined with local cache matches.
+pub async fn search_pinboards_remote(
+    query: &str,
+    limit: usize,
+) -> std::result::Result<Vec<Pinboard>, String> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut results = search_pinboards_local(trimmed);
+    let mut seen: std::collections::HashSet<String> =
+        results.iter().map(|b| b.a_tag.clone()).collect();
+    let filter = Filter::new()
+        .kind(Kind::Custom(KIND_PINBOARD))
+        .search(trimmed)
+        .limit(limit);
+    let current_user = crate::stores::auth_store::get_pubkey();
+    if let Ok(events) = nostr_client::fetch_events_from_relays(filter, Duration::from_secs(6)).await {
+        for ev in &events {
+            if let Some(board) = parse_pinboard_event(ev, current_user.as_deref())
+                && seen.insert(board.a_tag.clone())
+            {
+                cache_pinboard(board.clone());
+                results.push(board);
+            }
+        }
+    }
+    results.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    Ok(results)
 }
 
 /// Search pinboards by title/description (local cache search)

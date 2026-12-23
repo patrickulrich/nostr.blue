@@ -282,6 +282,31 @@ async fn run_radio_fetch(
                 &mut oldest_timestamp,
                 &mut has_more,
             );
+            #[cfg(feature = "android_auto")]
+            if !fetched_stations.is_empty() && !in_search_mode {
+                let cache_auto_key = if in_favorites_mode {
+                    Some("radio_favorites")
+                } else if genre == FEATURED_TAB || genre == "all" {
+                    Some("radio_featured")
+                } else {
+                    None
+                };
+                if let Some(auto_key) = cache_auto_key {
+                    let auto_tracks: Vec<crate::stores::music_player::MusicTrack> = fetched_stations
+                        .iter()
+                        .take(50)
+                        .cloned()
+                        .map(crate::stores::music_player::MusicTrack::from)
+                        .collect();
+                    if let Ok(json) = serde_json::to_string(&auto_tracks) {
+                        std::mem::drop(tokio::task::spawn_blocking(move || {
+                            let _ = crate::platform::android_media::save_browse_cache(
+                                auto_key, &json,
+                            );
+                        }));
+                    }
+                }
+            }
             if !fetched_stations.is_empty() || in_favorites_mode || in_search_mode {
                 radio_cache::store(&cache_key, fetched_stations, favorites_snapshot);
             }
@@ -327,6 +352,7 @@ pub fn RadioHome() -> Element {
     let feed_reset_generation = use_stale_guard();
     let mut selected_country = use_signal(String::new);
     let mut selected_language = use_signal(String::new);
+    let mut https_only = use_signal(|| false);
 
     // Phase 3 discovery state (Featured Collections + Signal Charts + NIP-45 COUNT)
     let mut featured_lists = use_signal(Vec::<FeaturedStationList>::new);
@@ -475,7 +501,13 @@ pub fn RadioHome() -> Element {
         }
         let generation = fetch_gen.bump();
         let in_favorites_mode = !in_search_mode && genre.as_str() == FAVORITES_GENRE;
-        let favorites_signer_ready = in_favorites_mode && *nostr_client::HAS_SIGNER.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let is_read_only = matches!(
+            auth_store::AUTH_STATE.read().login_method,
+            Some(auth_store::LoginMethod::ReadOnly)
+        );
+        let favorites_ready =
+            in_favorites_mode && (has_signer || (is_read_only && auth_store::get_pubkey().is_some()));
         feed_reset_generation.bump();
         error.set(None);
         loading_more.set(false);
@@ -483,8 +515,10 @@ pub fn RadioHome() -> Element {
         selected_country.set(String::new());
         selected_language.set(String::new());
 
-        if in_favorites_mode && !favorites_signer_ready {
-            is_loading.set(true);
+        if in_favorites_mode && !favorites_ready {
+            // Only show loading spinner while an authenticated signing session is still
+            // attaching its signer; unauthenticated sessions stop immediately.
+            is_loading.set(auth_store::is_authenticated() && !is_read_only);
             oldest_timestamp.set(None);
             has_more.set(false);
             return;
@@ -680,60 +714,60 @@ pub fn RadioHome() -> Element {
         is_searching.set(false);
     };
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-30 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3",
-                    div { class: "flex items-center justify-between",
-                        div { class: "flex items-center gap-3",
-                            div { class: "w-10 h-10 rounded-full bg-red-500/10 flex items-center justify-center",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            div { class: "sticky top-0 z-30 nb-audio-header border-b border-border",
+                div { class: "max-w-6xl mx-auto px-4 py-3 space-y-2.5",
+                    div { class: "flex items-center justify-between gap-3",
+                        div { class: "flex items-center gap-3 min-w-0",
+                            div { class: "w-10 h-10 rounded-full nb-orb-surface flex items-center justify-center shrink-0",
                                 icons::RadioIcon { class: "w-5 h-5 text-red-500" }
                             }
-                            div {
-                                h1 { class: "text-xl font-bold", "Internet Radio" }
-                                p { class: "text-xs text-muted-foreground",
+                            div { class: "min-w-0",
+                                h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight truncate",
+                                    "Live Radio"
+                                }
+                                p { class: "text-xs text-muted-foreground truncate",
                                     if let Some(count) = *total_station_count.read() {
-                                        "{format_with_commas(count)} live stations on the Nostr network"
+                                        "{format_with_commas(count)} live stations on Nostr"
                                     } else {
-                                        "Live streaming stations from the Nostr network"
+                                        "Live streaming stations across the Nostr network"
                                     }
                                 }
                             }
                         }
-                        if is_logged_in {
+                        div { class: "flex items-center gap-1.5 shrink-0",
                             Link {
-                                to: Route::RadioStationNew { edit_naddr: None },
-                                class: "flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                icons::PlusIcon { class: "w-4 h-4" }
-                                "Add Station"
+                                to: Route::MusicHome {},
+                                class: "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/80 text-muted-foreground hover:text-foreground hover:bg-accent transition inline-flex items-center gap-1.5",
+                                icons::MusicIcon { class: "w-3.5 h-3.5 text-blue-500" }
+                                span { class: "hidden sm:inline", "Music" }
                             }
                         }
                     }
-                }
-                div { class: "px-4 py-2",
                     form { class: "flex gap-2", onsubmit: on_search_submit,
                         div { class: "relative flex-1",
                             input {
                                 r#type: "text",
-                                placeholder: "Search stations (NIP-50)...",
-                                class: "w-full px-4 py-2 pl-10 bg-muted border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "Search live radio stations...",
+                                class: "w-full px-4 py-2 pl-9 pr-9 bg-muted/60 border border-border rounded-full text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
                                 value: "{search_input}",
                                 oninput: move |e| search_input.set(e.value()),
                             }
-                            icons::SearchIcon { class: "w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" }
-                        }
-                        if *is_searching.read() {
-                            button {
-                                r#type: "button",
-                                class: "px-3 py-2 bg-muted hover:bg-muted/80 rounded-lg transition flex items-center gap-1",
-                                onclick: clear_search,
-                                icons::XIcon { class: "w-4 h-4" }
-                                "Clear"
+                            icons::SearchIcon { class: "w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" }
+                            if !search_input.read().is_empty() || *is_searching.read() {
+                                button {
+                                    r#type: "button",
+                                    class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground rounded-full transition",
+                                    title: "Clear search",
+                                    onclick: clear_search,
+                                    icons::XMarkAlt3Icon { class: "w-3.5 h-3.5".to_string() }
+                                }
                             }
                         }
                     }
                 }
                 if *is_searching.read() {
-                    div { class: "px-4 pb-3",
+                    div { class: "max-w-6xl mx-auto px-4 pb-3",
                         div { class: "flex items-center gap-2 text-sm text-muted-foreground",
                             span { "Searching for: " }
                             span { class: "font-medium text-foreground", "{search_query}" }
@@ -748,24 +782,41 @@ pub fn RadioHome() -> Element {
                         }
                     }
                 } else {
-                    div { class: "px-4 pb-3 overflow-x-auto scrollbar-hide",
+                    div { class: "max-w-6xl mx-auto px-4 pb-3 overflow-x-auto scrollbar-hide",
                         div { class: "flex gap-2",
                             button {
-                                class: if *selected_genre.read() == FEATURED_TAB { "px-3 py-1.5 rounded-full text-sm font-medium bg-primary text-primary-foreground whitespace-nowrap transition" } else { "px-3 py-1.5 rounded-full text-sm font-medium bg-muted hover:bg-muted/80 whitespace-nowrap transition" },
+                                r#type: "button",
+                                class: if *selected_genre.read() == FEATURED_TAB {
+                                    "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-blue-500 text-white whitespace-nowrap transition inline-flex items-center gap-1.5"
+                                } else {
+                                    "px-3.5 py-1.5 rounded-full text-xs font-medium bg-muted hover:bg-accent text-muted-foreground whitespace-nowrap transition inline-flex items-center gap-1.5"
+                                },
                                 onclick: move |_| selected_genre.set(FEATURED_TAB.to_string()),
-                                "★ Featured"
+                                icons::StarIcon { class: "w-3.5 h-3.5" }
+                                "Featured"
                             }
                             if is_logged_in {
                                 button {
-                                    class: if *selected_genre.read() == FAVORITES_GENRE { "px-3 py-1.5 rounded-full text-sm font-medium bg-primary text-primary-foreground whitespace-nowrap transition" } else { "px-3 py-1.5 rounded-full text-sm font-medium bg-muted hover:bg-muted/80 whitespace-nowrap transition" },
+                                    r#type: "button",
+                                    class: if *selected_genre.read() == FAVORITES_GENRE {
+                                        "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-blue-500 text-white whitespace-nowrap transition inline-flex items-center gap-1.5"
+                                    } else {
+                                        "px-3.5 py-1.5 rounded-full text-xs font-medium bg-muted hover:bg-accent text-muted-foreground whitespace-nowrap transition inline-flex items-center gap-1.5"
+                                    },
                                     onclick: move |_| selected_genre.set(FAVORITES_GENRE.to_string()),
-                                    "♥ Favorites"
+                                    icons::HeartIcon { class: "w-3.5 h-3.5", filled: *selected_genre.read() == FAVORITES_GENRE }
+                                    "Favorites"
                                 }
                             }
                             for genre in GENRES.iter() {
                                 button {
                                     key: "{genre}",
-                                    class: if *selected_genre.read() == *genre { "px-3 py-1.5 rounded-full text-sm font-medium bg-primary text-primary-foreground whitespace-nowrap transition" } else { "px-3 py-1.5 rounded-full text-sm font-medium bg-muted hover:bg-muted/80 whitespace-nowrap transition" },
+                                    r#type: "button",
+                                    class: if *selected_genre.read() == *genre {
+                                        "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-blue-500 text-white whitespace-nowrap transition capitalize"
+                                    } else {
+                                        "px-3.5 py-1.5 rounded-full text-xs font-medium bg-muted hover:bg-accent text-muted-foreground whitespace-nowrap transition capitalize"
+                                    },
                                     onclick: {
                                         let g = genre.to_string();
                                         move |_| selected_genre.set(g.clone())
@@ -777,7 +828,7 @@ pub fn RadioHome() -> Element {
                     }
                 }
             }
-            div { class: "p-4",
+            div { class: "max-w-6xl mx-auto p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()
                     || (!*is_searching.read()
                         && *selected_genre.read() == FEATURED_TAB
@@ -812,12 +863,31 @@ pub fn RadioHome() -> Element {
                                     }
                                 }
                                 if let Some(active_chart) = ranking_charts.read().get(*active_chart_idx.read()) {
-                                    div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",
-                                        for (station , _entry) in active_chart.stations.iter() {
-                                            RadioCard {
-                                                key: "chart-{active_chart.metric}-{station.coordinate}",
-                                                station: station.clone(),
-                                                compact: true,
+                                    {
+                                        let chart_queue = std::sync::Arc::new(
+                                            active_chart.stations.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
+                                        );
+                                        rsx! {
+                                            div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",
+                                                for (idx , (station , entry)) in active_chart.stations.iter().enumerate() {
+                                                    {
+                                                        let live_label = match (&entry.artist, &entry.title) {
+                                                            (Some(a), Some(t)) if !a.is_empty() && !t.is_empty() => Some(format!("{a} — {t}")),
+                                                            (_, Some(t)) if !t.is_empty() => Some(t.clone()),
+                                                            _ => entry.label.clone().filter(|l| !l.is_empty()),
+                                                        };
+                                                        rsx! {
+                                                            RadioCard {
+                                                                key: "chart-{active_chart.metric}-{station.coordinate}",
+                                                                station: station.clone(),
+                                                                compact: true,
+                                                                queue: Some(chart_queue.clone()),
+                                                                rank: Some((idx + 1) as u32),
+                                                                live_track_label: live_label,
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -825,21 +895,27 @@ pub fn RadioHome() -> Element {
                             }
                         }
                         for list in featured_lists.read().iter() {
-                            div { key: "{list.coordinate}", class: "space-y-3",
-                                div {
-                                    h2 { class: "text-lg font-bold", "{list.name}" }
-                                    if let Some(ref desc) = list.description
-                                        && !desc.trim().is_empty()
-                                    {
-                                        p { class: "text-xs text-muted-foreground", "{desc}" }
-                                    }
-                                }
-                                div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",
-                                    for station in list.stations.iter() {
-                                        RadioCard {
-                                            key: "featured-{list.d_tag}-{station.coordinate}",
-                                            station: station.clone(),
-                                            compact: true,
+                            {
+                                let list_queue = std::sync::Arc::new(list.stations.clone());
+                                rsx! {
+                                    div { key: "{list.coordinate}", class: "space-y-3",
+                                        div {
+                                            h2 { class: "text-lg font-bold nb-font-editorial", "{list.name}" }
+                                            if let Some(ref desc) = list.description
+                                                && !desc.trim().is_empty()
+                                            {
+                                                p { class: "text-xs text-muted-foreground", "{desc}" }
+                                            }
+                                        }
+                                        div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",
+                                            for station in list.stations.iter() {
+                                                RadioCard {
+                                                    key: "featured-{list.d_tag}-{station.coordinate}",
+                                                    station: station.clone(),
+                                                    compact: true,
+                                                    queue: Some(list_queue.clone()),
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -905,6 +981,7 @@ pub fn RadioHome() -> Element {
                         langs.sort();
                         let country_filter = selected_country.read().clone();
                         let lang_filter = selected_language.read().clone();
+                        let require_https = *https_only.read();
                         let filtered_stations: Vec<RadioStationData> = all_loaded
                             .into_iter()
                             .filter(|s| {
@@ -912,51 +989,98 @@ pub fn RadioHome() -> Element {
                                     || s.country_code.as_deref() == Some(country_filter.as_str()))
                                     && (lang_filter.is_empty()
                                         || s.languages.iter().any(|l| l == &lang_filter))
+                                    && (!require_https
+                                        || s.streams.iter().any(|st| st.url.starts_with("https://")))
                             })
                             .collect();
-                        let has_filters = !country_filter.is_empty() || !lang_filter.is_empty();
+                        let browse_queue = std::sync::Arc::new(filtered_stations.clone());
+                        let has_filters = !country_filter.is_empty() || !lang_filter.is_empty() || require_https;
+                        let fav_lists = if *selected_genre.read() == FAVORITES_GENRE {
+                            crate::stores::audio::radio_favorites::RADIO_FAVORITES.read().lists.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        let active_fav_coord = crate::stores::audio::radio_favorites::RADIO_FAVORITES
+                            .read()
+                            .list_coordinate
+                            .clone();
                         rsx! {
                             div {
-                                if !countries.is_empty() || !langs.is_empty() {
+                                if fav_lists.len() > 1 {
                                     div { class: "flex flex-wrap items-center gap-2 mb-4",
-                                        if !countries.is_empty() {
-                                            select {
-                                                class: "px-2.5 py-1.5 bg-muted border border-border rounded-lg text-xs focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                                value: "{country_filter}",
-                                                onchange: move |e| selected_country.set(e.value()),
-                                                option { value: "", "All Countries" }
-                                                for cc in countries.iter() {
-                                                    option { key: "cc-{cc}", value: "{cc}", "{cc}" }
+                                        span { class: "text-xs text-muted-foreground font-medium", "Active heart list:" }
+                                        for list in fav_lists.iter() {
+                                            {
+                                                let coord = list.coordinate.clone();
+                                                let active = active_fav_coord.as_deref() == Some(coord.as_str());
+                                                rsx! {
+                                                    button {
+                                                        key: "{coord}",
+                                                        r#type: "button",
+                                                        class: if active {
+                                                            "px-3 py-1 rounded-full text-xs font-semibold bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30 transition"
+                                                        } else {
+                                                            "px-3 py-1 rounded-full text-xs font-medium bg-muted text-muted-foreground hover:text-foreground transition"
+                                                        },
+                                                        onclick: move |_| {
+                                                            crate::stores::audio::radio_favorites::set_active_list(&coord);
+                                                        },
+                                                        "{list.name} ({list.stations.len()})"
+                                                    }
                                                 }
                                             }
                                         }
-                                        if !langs.is_empty() {
-                                            select {
-                                                class: "px-2.5 py-1.5 bg-muted border border-border rounded-lg text-xs focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                                value: "{lang_filter}",
-                                                onchange: move |e| selected_language.set(e.value()),
-                                                option { value: "", "All Languages" }
-                                                for lang in langs.iter() {
-                                                    option { key: "lang-{lang}", value: "{lang}", "{lang}" }
-                                                }
+                                    }
+                                }
+                                div { class: "flex flex-wrap items-center gap-2 mb-4",
+                                    if !countries.is_empty() {
+                                        select {
+                                            class: "px-2.5 py-1.5 bg-muted border border-border rounded-lg text-xs focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                            value: "{country_filter}",
+                                            onchange: move |e| selected_country.set(e.value()),
+                                            option { value: "", "All Countries" }
+                                            for cc in countries.iter() {
+                                                option { key: "cc-{cc}", value: "{cc}", "{cc}" }
                                             }
                                         }
-                                        if has_filters {
-                                            button {
-                                                r#type: "button",
-                                                class: "px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground transition",
-                                                onclick: move |_| {
-                                                    selected_country.set(String::new());
-                                                    selected_language.set(String::new());
-                                                },
-                                                "Clear filters"
+                                    }
+                                    if !langs.is_empty() {
+                                        select {
+                                            class: "px-2.5 py-1.5 bg-muted border border-border rounded-lg text-xs focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                            value: "{lang_filter}",
+                                            onchange: move |e| selected_language.set(e.value()),
+                                            option { value: "", "All Languages" }
+                                            for lang in langs.iter() {
+                                                option { key: "lang-{lang}", value: "{lang}", "{lang}" }
                                             }
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: if require_https {
+                                            "px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30 transition"
+                                        } else {
+                                            "px-3 py-1.5 rounded-lg text-xs font-medium bg-muted text-muted-foreground hover:text-foreground transition"
+                                        },
+                                        onclick: move |_| https_only.toggle(),
+                                        "HTTPS only"
+                                    }
+                                    if has_filters {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground transition",
+                                            onclick: move |_| {
+                                                selected_country.set(String::new());
+                                                selected_language.set(String::new());
+                                                https_only.set(false);
+                                            },
+                                            "Clear filters"
                                         }
                                     }
                                 }
                                 if filtered_stations.is_empty() {
                                     div { class: "py-10 text-center text-sm text-muted-foreground",
-                                        "No loaded stations match the selected country/language filter."
+                                        "No loaded stations match the selected filters."
                                     }
                                 } else {
                                     div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",
@@ -965,6 +1089,7 @@ pub fn RadioHome() -> Element {
                                                 key: "{station.coordinate}",
                                                 station: station.clone(),
                                                 compact: true,
+                                                queue: Some(browse_queue.clone()),
                                             }
                                         }
                                     }

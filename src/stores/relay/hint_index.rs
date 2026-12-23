@@ -136,6 +136,40 @@ pub fn ingest_event(event: &Event, origin_relay: Option<&RelayUrl>) {
     }
 }
 
+/// Record external relay hints for an event ID (e.g. from a NIP-19 `nevent1`).
+pub fn record_event_hints(event_id: &EventId, urls: &[String]) {
+    let normalized: Vec<String> = urls
+        .iter()
+        .filter_map(|u| normalize_hint_url(u))
+        .collect();
+    if normalized.is_empty() {
+        return;
+    }
+    let mut guard = HINT_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    let key = event_id.to_bytes();
+    for url in normalized {
+        HintIndexInner::push_url(&mut guard.event_hints, key, url);
+    }
+}
+
+/// Record external relay hints for an addressable coordinate (e.g. from a NIP-19 `naddr1`).
+pub fn record_coordinate_hints(coord: &str, urls: &[String]) {
+    if coord.is_empty() {
+        return;
+    }
+    let normalized: Vec<String> = urls
+        .iter()
+        .filter_map(|u| normalize_hint_url(u))
+        .collect();
+    if normalized.is_empty() {
+        return;
+    }
+    let mut guard = HINT_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    for url in normalized {
+        HintIndexInner::push_url(&mut guard.coord_hints, coord.to_string(), url);
+    }
+}
+
 /// Relay URLs known for an event ID (`seen_on` first, then `e`/`q` hints).
 pub fn hints_for_event(event_id: &EventId) -> Vec<String> {
     hints_for_event_bytes(&event_id.to_bytes())

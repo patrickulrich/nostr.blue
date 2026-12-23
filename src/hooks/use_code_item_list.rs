@@ -81,24 +81,29 @@ where
     let load = use_stale_guard();
     let retry = use_stale_guard();
 
-    // Owned for the dependency: it is compared with the last one on every render.
+    // Reset user filters ONLY when switching to a different repository (not on reload).
     let naddr = naddr.to_string();
+    let mut last_naddr = use_signal(|| naddr.clone());
     use_effect(use_reactive(&naddr, move |naddr| {
         let initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *nostr_client::USER_RELAYS_APPLIED.read();
         retry.track();
         let stamp = load.bump();
-        items.set(Vec::new());
-        selected_labels.set(Vec::new());
-        status.set(StatusFilter::Open);
-        search.set(String::new());
+        let switched_repo = *last_naddr.peek() != naddr;
+        if switched_repo {
+            last_naddr.set(naddr.clone());
+            items.set(Vec::new());
+            selected_labels.set(Vec::new());
+            status.set(StatusFilter::Open);
+            search.set(String::new());
+        }
         error.set(None);
-        if !initialized {
-            // The first page is still on its way: the effect runs again
-            // when the client is up.
+        if !initialized || (has_signer && !user_relays_applied) {
+            loading.set(true);
             return;
         }
         loading.set(true);
-        // A copy for the task: the effect keeps the fetcher for the next run.
         let fetch = fetch.clone();
         spawn(async move {
             let result = fetch(naddr).await;
@@ -257,47 +262,57 @@ where
 
     let pubkey = auth_store::AUTH_STATE.read().pubkey.clone().unwrap_or_default();
     let initialized = *nostr_client::CLIENT_INITIALIZED.read();
-    use_effect(use_reactive((&pubkey, &initialized), move |(pubkey, initialized)| {
-        let stamp = load.bump();
-        created.set(Vec::new());
-        assigned.set(Vec::new());
-        label.set(None);
-        error.set(None);
-        if !initialized || pubkey.is_empty() {
-            loading.set(false);
-            return;
-        }
-        loading.set(true);
-        // Copies for the task: the effect keeps the fetchers for the next run.
-        let fetch_created = fetch_created.clone();
-        let fetch_assigned = fetch_assigned.clone();
-        spawn(async move {
-            let fetched = match PublicKey::from_hex(&pubkey) {
-                Ok(public_key) => {
-                    let (own, assigned_to) =
-                        futures::join!(fetch_created(public_key, 100), fetch_assigned(public_key, 100));
-                    (own, assigned_to)
-                }
-                Err(e) => (Err(format!("Invalid public key: {e}")), Ok(Vec::new())),
-            };
-            if load.is_stale(stamp) {
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let user_relays_applied = *nostr_client::USER_RELAYS_APPLIED.read();
+    use_effect(use_reactive(
+        (&pubkey, &initialized, &has_signer, &user_relays_applied),
+        move |(pubkey, initialized, has_signer, user_relays_applied)| {
+            let stamp = load.bump();
+            created.set(Vec::new());
+            assigned.set(Vec::new());
+            label.set(None);
+            error.set(None);
+            if pubkey.is_empty() {
+                loading.set(false);
                 return;
             }
-            let mut errors = Vec::new();
-            match fetched.0 {
-                Ok(items) => created.set(items),
-                Err(e) => errors.push(format!("Created: {}", e)),
+            if !initialized || (has_signer && !user_relays_applied) {
+                loading.set(true);
+                return;
             }
-            match fetched.1 {
-                Ok(items) => assigned.set(items),
-                Err(e) => errors.push(format!("Assigned: {}", e)),
-            }
-            if !errors.is_empty() {
-                error.set(Some(errors.join("; ")));
-            }
-            loading.set(false);
-        });
-    }));
+            loading.set(true);
+            let fetch_created = fetch_created.clone();
+            let fetch_assigned = fetch_assigned.clone();
+            spawn(async move {
+                let fetched = match PublicKey::from_hex(&pubkey) {
+                    Ok(public_key) => {
+                        let (own, assigned_to) = futures::join!(
+                            fetch_created(public_key, 100),
+                            fetch_assigned(public_key, 100)
+                        );
+                        (own, assigned_to)
+                    }
+                    Err(e) => (Err(format!("Invalid public key: {e}")), Ok(Vec::new())),
+                };
+                if load.is_stale(stamp) {
+                    return;
+                }
+                let mut errors = Vec::new();
+                match fetched.0 {
+                    Ok(items) => created.set(items),
+                    Err(e) => errors.push(format!("Created: {e}")),
+                }
+                match fetched.1 {
+                    Ok(items) => assigned.set(items),
+                    Err(e) => errors.push(format!("Assigned: {e}")),
+                }
+                if !errors.is_empty() {
+                    error.set(Some(errors.join("; ")));
+                }
+                loading.set(false);
+            });
+        },
+    ));
 
     let shown = use_memo(move || -> Vec<T> {
         match *tab.read() {

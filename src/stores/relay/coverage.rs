@@ -95,6 +95,7 @@ pub struct UserRelayEntry {
 }
 
 impl UserRelayEntry {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_unmarked_urls(urls: Vec<String>) -> Self {
         let mut normalized = Vec::with_capacity(urls.len());
         for url in urls {
@@ -651,20 +652,52 @@ fn fallback_relays_for(pubkey: &str) -> Vec<String> {
     }
 }
 
+/// Merge supplementary relay hints (`nprofile` / `p`-tag hints) behind
+/// authoritative NIP-65 relays without duplicating canonical URLs and capped
+/// at 3 extra hints so hint lists never bloat ephemeral relay connections.
+pub fn append_supplementary_hints(pubkey: &str, mut urls: Vec<String>) -> Vec<String> {
+    let hints: Vec<String> = RELAY_COVERAGE
+        .peek()
+        .hints
+        .get(pubkey)
+        .cloned()
+        .unwrap_or_default();
+    if hints.is_empty() {
+        return urls;
+    }
+    let mut seen: std::collections::HashSet<String> =
+        urls.iter().map(|u| canonical_relay_url(u)).collect();
+    let mut added = 0usize;
+    for hint in hints {
+        if added >= 3 {
+            break;
+        }
+        let canon = canonical_relay_url(&hint);
+        if is_connectable_relay_url(&canon) && seen.insert(canon.clone()) {
+            urls.push(canon);
+            added += 1;
+        }
+    }
+    urls
+}
+
 /// Three-tier relay resolver.
 ///
 /// 1. In-memory cache → instant
 /// 2. SDK database `relay_list()` → instant, persistent
 /// 3. Network fetch → slow, populates both tiers
 ///
-/// Falls back to event provenance + p-tag hints when no NIP-65 data exists.
+/// Supplementary hints (such as `nprofile` relay hints) merge behind resolved
+/// NIP-65 relays instead of shadowing them. Falls back to event provenance +
+/// hints when no NIP-65 data exists.
 pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<String> {
     {
         let coverage = RELAY_COVERAGE.peek();
         if let Some(entry) = coverage.user_relays.get(pubkey) {
             let matched = entry.for_purpose(purpose);
             if !matched.is_empty() {
-                return matched;
+                drop(coverage);
+                return append_supplementary_hints(pubkey, matched);
             }
         }
     }
@@ -698,7 +731,7 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
                             dioxus::prelude::spawn(async move {
                                 let _ = refresh_10002_from_network(&pk_bg).await;
                             });
-                            return urls;
+                            return append_supplementary_hints(pubkey, urls);
                         }
                     }
                 }
@@ -706,7 +739,7 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
         }
 
     match fetch_10002_from_network(pubkey, purpose).await {
-        Some(urls) => urls,
+        Some(urls) => append_supplementary_hints(pubkey, urls),
         None => fallback_relays_for(pubkey),
     }
 }
@@ -814,6 +847,7 @@ fn record_user_relay_entry(pubkey: &str, entry: UserRelayEntry) {
 }
 
 /// Record unmarked relay URLs for a pubkey (e.g. from nprofile hints).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn record_user_relays(pubkey: &str, relay_urls: &[String]) {
     if relay_urls.is_empty() {
         return;
@@ -846,23 +880,34 @@ pub fn get_known_user_relays(pubkey: &str) -> Option<Vec<String>> {
     })
 }
 
-/// Get the best relay URLs for fetching a given user's events (write/outbox relays).
+/// Get the best relay URLs for fetching a given user's events (write/outbox relays),
+/// merging any supplementary hints (`nprofile` / `p`-tag hints) behind NIP-65 relays.
 /// Falls back to the current user's own read relays, then defaults.
 pub fn get_relays_for_pubkey(pubkey: &str) -> Vec<String> {
-    let coverage = RELAY_COVERAGE.peek();
-    if let Some(entry) = coverage.user_relays.get(pubkey) {
-        let outbox = entry.for_purpose(RelayPurpose::Write);
-        if !outbox.is_empty() {
-            return outbox;
+    let base = {
+        let coverage = RELAY_COVERAGE.peek();
+        if let Some(entry) = coverage.user_relays.get(pubkey) {
+            let outbox = entry.for_purpose(RelayPurpose::Write);
+            if !outbox.is_empty() {
+                Some(outbox)
+            } else {
+                let all = entry.all_urls();
+                if !all.is_empty() {
+                    Some(all)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
         }
-        let all = entry.all_urls();
-        if !all.is_empty() {
-            return all;
-        }
+    };
+    if let Some(urls) = base {
+        return append_supplementary_hints(pubkey, urls);
     }
 
     let metadata = USER_RELAY_METADATA.peek();
-    match metadata.as_ref() {
+    let fallback = match metadata.as_ref() {
         Some(m) => m
             .relays
             .iter()
@@ -873,7 +918,8 @@ pub fn get_relays_for_pubkey(pubkey: &str) -> Vec<String> {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-    }
+    };
+    append_supplementary_hints(pubkey, fallback)
 }
 
 /// Rank relay URLs by followed-author coverage from the live
@@ -1111,7 +1157,16 @@ pub fn record_provenance(pubkey: &str, relay_url: &str) {
     }
 }
 
-/// Record a relay hint from a p-tag (index 2) for a pubkey.
+/// Record multiple supplementary relay hints (e.g. from `nprofile1…` or
+/// `nevent1…` TLVs) into the hint tier so they merge with NIP-65 kind-`10002`
+/// relays rather than shadowing Tier-1 `user_relays`.
+pub fn record_relay_hints(pubkey: &str, relay_urls: &[String]) {
+    for url in relay_urls {
+        record_relay_hint(pubkey, url);
+    }
+}
+
+/// Record a relay hint from a p-tag (index 2) or NIP-19 TLV for a pubkey.
 pub fn record_relay_hint(pubkey: &str, relay_url: &str) {
     let url = relay_url.trim();
     if !url.starts_with("wss://") && !url.starts_with("ws://") {
@@ -2370,6 +2425,16 @@ mod bound_tests {
                 RELAY_COVERAGE.peek().user_relays.get(&pk),
                 Some(&nip65_entry)
             );
+            // Recording supplementary hints via `record_relay_hints` must NOT shadow
+            // `user_relays` and must merge behind NIP-65 relays in `get_relays_for_pubkey`.
+            record_relay_hints(&pk, &["wss://hint-extra.example.com".to_string()]);
+            assert_eq!(
+                RELAY_COVERAGE.peek().user_relays.get(&pk),
+                Some(&nip65_entry)
+            );
+            let merged = get_relays_for_pubkey(&pk);
+            assert_eq!(merged[0], "wss://nip65-write.example.com");
+            assert!(merged.contains(&"wss://hint-extra.example.com".to_string()));
             clear_coverage();
         });
     }

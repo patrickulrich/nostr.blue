@@ -28,11 +28,20 @@ pub fn SshKeyManager() -> Element {
     let mut deleting_id = use_signal(|| None::<String>);
     let mut confirm_delete = use_signal(|| None::<String>);
     let fetch_gen = use_stale_guard();
+    let mutation_gen = use_stale_guard();
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
 
-    // Fetch keys on mount and when auth changes
+    // Fetch keys once client + user relays are ready and when auth changes
     use_effect(move || {
         let _auth = auth_store::AUTH_STATE.read();
+        let initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+        let signer_ready = *crate::stores::nostr_client::HAS_SIGNER.read();
+        let relays_ready = *crate::stores::nostr_client::USER_RELAYS_APPLIED.read();
         if let Some(pubkey_hex) = auth_store::get_pubkey() {
+            if !initialized || (signer_ready && !relays_ready) {
+                loading.set(true);
+                return;
+            }
             keys.set(Vec::new());
             error.set(None);
             loading.set(true);
@@ -43,6 +52,7 @@ pub fn SshKeyManager() -> Element {
             deleting_id.set(None);
             adding.set(false);
             let current_gen = fetch_gen.bump();
+            mutation_gen.bump();
             spawn(async move {
                 match PublicKey::from_hex(&pubkey_hex) {
                     Ok(pk) => match ssh_keys::fetch_ssh_keys(&pk).await {
@@ -129,39 +139,40 @@ pub fn SshKeyManager() -> Element {
         adding.set(true);
         error.set(None);
         let captured_pubkey = auth_store::get_pubkey();
-        let current_gen = fetch_gen.bump();
+        let current_gen = mutation_gen.bump();
         spawn(async move {
             match ssh_keys::publish_ssh_key(title.trim(), &trimmed).await {
                 Ok(_) => {
                     if auth_store::get_pubkey() != captured_pubkey
-                        || fetch_gen.current() != current_gen
+                        || mutation_gen.current() != current_gen
                     {
                         adding.set(false);
                         return;
                     }
                     // Refresh the key list
                     if let Some(pubkey_hex) = auth_store::get_pubkey()
-                        && let Ok(pk) = PublicKey::from_hex(&pubkey_hex) {
-                            match ssh_keys::fetch_ssh_keys(&pk).await {
-                                Ok(k) => {
-                                    if auth_store::get_pubkey() != captured_pubkey
-                                        || fetch_gen.current() != current_gen
-                                    {
-                                        adding.set(false);
-                                        return;
-                                    }
-                                    keys.set(k);
+                        && let Ok(pk) = PublicKey::from_hex(&pubkey_hex)
+                    {
+                        match ssh_keys::fetch_ssh_keys(&pk).await {
+                            Ok(k) => {
+                                if auth_store::get_pubkey() != captured_pubkey
+                                    || mutation_gen.current() != current_gen
+                                {
+                                    adding.set(false);
+                                    return;
                                 }
-                                Err(e) => log::warn!("SSH key added but list refresh failed: {e}"),
+                                keys.set(k);
                             }
+                            Err(e) => log::warn!("SSH key added but list refresh failed: {e}"),
                         }
+                    }
                     new_title.set(String::new());
                     new_key.set(String::new());
                     show_add_form.set(false);
                 }
                 Err(e) => {
                     if auth_store::get_pubkey() != captured_pubkey
-                        || fetch_gen.current() != current_gen
+                        || mutation_gen.current() != current_gen
                     {
                         adding.set(false);
                         return;
@@ -169,7 +180,7 @@ pub fn SshKeyManager() -> Element {
                     error.set(Some(e));
                 }
             }
-            if fetch_gen.current() == current_gen {
+            if mutation_gen.current() == current_gen {
                 adding.set(false);
             }
         });
@@ -182,13 +193,13 @@ pub fn SshKeyManager() -> Element {
         deleting_id.set(Some(eid_hex.clone()));
         error.set(None);
         let captured_pubkey = auth_store::get_pubkey();
-        let current_gen = fetch_gen.bump();
+        let current_gen = mutation_gen.bump();
         spawn(async move {
             match EventId::from_hex(&eid_hex) {
                 Ok(eid) => match ssh_keys::delete_ssh_key(eid).await {
                     Ok(()) => {
                         if auth_store::get_pubkey() != captured_pubkey
-                            || fetch_gen.current() != current_gen
+                            || mutation_gen.current() != current_gen
                         {
                             deleting_id.set(None);
                             return;
@@ -198,7 +209,7 @@ pub fn SshKeyManager() -> Element {
                     }
                     Err(e) => {
                         if auth_store::get_pubkey() != captured_pubkey
-                            || fetch_gen.current() != current_gen
+                            || mutation_gen.current() != current_gen
                         {
                             deleting_id.set(None);
                             return;
@@ -207,12 +218,12 @@ pub fn SshKeyManager() -> Element {
                     }
                 },
                 Err(e) => {
-                    if fetch_gen.current() == current_gen {
-                        error.set(Some(format!("Invalid event ID: {}", e)));
+                    if mutation_gen.current() == current_gen {
+                        error.set(Some(format!("Invalid event ID: {e}")));
                     }
                 }
             }
-            if fetch_gen.current() == current_gen {
+            if mutation_gen.current() == current_gen {
                 deleting_id.set(None);
             }
         });
@@ -226,8 +237,9 @@ pub fn SshKeyManager() -> Element {
                     crate::components::icons::KeyIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     h2 { class: "text-lg font-semibold text-foreground", "SSH Keys" }
                 }
-                if !*show_add_form.read() {
+                if !*show_add_form.read() && has_signer {
                     button {
+                        r#type: "button",
                         class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
                         onclick: move |_| show_add_form.set(true),
                         "New SSH Key"

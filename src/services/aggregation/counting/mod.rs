@@ -36,6 +36,7 @@ pub use zap_verify::{
     prime_zap_recipient_pubkeys, resolve_coordinate_zap_recipients,
     verified_zap_for_coordinate_map, verified_zap_for_coordinate_recipients,
     verified_zap_for_profile, verified_zap_for_recipients, verified_zap_sent_by, verified_zap_to,
+    verified_zap_with_comment_for_coordinate,
 };
 
 pub(super) const MAX_RELAY_LIMIT: usize = 5_000;

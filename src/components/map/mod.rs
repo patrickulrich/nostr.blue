@@ -68,15 +68,15 @@ pub fn MapCanvas(
 }
 
 #[component]
-#[allow(dead_code)]
-pub fn MiniMap(point: Point, label: String) -> Element {
+pub fn MiniMap(point: Point, label: String, #[props(default)] query: Option<MapQuery>) -> Element {
+    let query = query.unwrap_or_else(|| MapQuery::pin(point, label));
     let handle = use_hook(MapHandle::default);
     rsx! {
         div { class: "relative h-44 overflow-hidden rounded-2xl",
             MapCanvas {
                 handle,
                 center: point,
-                zoom: 15,
+                zoom: query.z.unwrap_or(15),
                 interactive: false,
                 on_event: move |e| {
                     if matches!(e, MapJsEvent::Ready { .. }) {
@@ -86,9 +86,7 @@ pub fn MiniMap(point: Point, label: String) -> Element {
             }
             Link {
                 class: "absolute top-2 left-2 bg-background rounded-xl px-3 py-2 shadow",
-                to: Route::Maps {
-                    query: MapQuery::pin(point, label),
-                },
+                to: Route::Maps { query },
                 "Open in Maps"
             }
         }
@@ -132,15 +130,15 @@ pub fn BasemapSelector() -> Element {
         .read()
         .basemap
         .clone();
+    let packs = crate::stores::downloads::maps::MAP_PACKS.read().clone();
     let custom = matches!(style, BasemapStyle::Custom(_));
-    let selected = if custom {
-        "custom".to_string()
-    } else {
-        serde_json::to_value(style)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_string()
+    let selected = match &style {
+        BasemapStyle::Custom(_) => "custom".to_string(),
+        BasemapStyle::OfflinePack(id) => format!("offline:{id}"),
+        other => serde_json::to_value(other)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "auto".to_string()),
     };
     rsx! {
         select {
@@ -148,7 +146,13 @@ pub fn BasemapSelector() -> Element {
             aria_label: "Basemap",
             value: selected,
             onchange: move |e| {
-                if let Ok(style) = serde_json::from_value::<BasemapStyle>(e.value().into()) {
+                let raw = e.value();
+                if let Some(pack_id) = raw.strip_prefix("offline:") {
+                    let id = pack_id.to_string();
+                    spawn(async move {
+                        let _ = crate::stores::downloads::maps::use_pack_as_basemap(id).await;
+                    });
+                } else if let Ok(style) = serde_json::from_value::<BasemapStyle>(raw.into()) {
                     spawn(settings_store::update_maps(move |m| m.basemap = style));
                 }
             },
@@ -166,6 +170,17 @@ pub fn BasemapSelector() -> Element {
             }
             if custom {
                 option { value: "custom", "Custom" }
+            }
+            if !packs.is_empty() {
+                optgroup { label: "Offline Packs",
+                    for pack in packs {
+                        option {
+                            key: "offline-{pack.id}",
+                            value: "offline:{pack.id}",
+                            "Offline: {pack.name}"
+                        }
+                    }
+                }
             }
         }
     }
@@ -268,52 +283,72 @@ pub fn MapPreferences() -> Element {
                     }
                 }
             }
-            button {
-                class: ACTION,
-                onclick: move |_| {
-                    let mut d = draft();
-                    d.basemap = if custom().trim().is_empty() {
-                        match &settings_store::SETTINGS.peek().maps.basemap {
-                            BasemapStyle::Custom(_) => BasemapStyle::Auto,
-                            s => s.clone(),
+            div { class: "flex items-center gap-3 flex-wrap",
+                button {
+                    class: ACTION,
+                    onclick: move |_| {
+                        let mut d = draft();
+                        let custom_trimmed = custom().trim().to_string();
+                        d.routing_url = d.routing_url.trim().to_string();
+                        d.btcmap_url = d.btcmap_url.trim().to_string();
+                        d.deflock_url = d.deflock_url.trim().to_string();
+                        d.radar_url = d.radar_url.trim().to_string();
+                        d.basemap = if custom_trimmed.is_empty() {
+                            match &settings_store::SETTINGS.peek().maps.basemap {
+                                BasemapStyle::Custom(_) => BasemapStyle::Auto,
+                                s => s.clone(),
+                            }
+                        } else {
+                            BasemapStyle::Custom(custom_trimmed.clone())
+                        };
+                        for (url, forbid_query) in [
+                            (custom_trimmed.as_str(), false),
+                            (d.routing_url.as_str(), true),
+                            (d.btcmap_url.as_str(), true),
+                            (d.deflock_url.as_str(), false),
+                            (d.radar_url.as_str(), true),
+                        ] {
+                            if !url.is_empty() {
+                                match crate::platform::http::validate_outbound_url(url, false) {
+                                    Ok(parsed)
+                                        if forbid_query
+                                            && (parsed.query().is_some()
+                                                || parsed.fragment().is_some()) =>
+                                    {
+                                        notice.set("Enter a server base URL without query or fragment.".into());
+                                        return;
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        notice.set(err);
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        BasemapStyle::Custom(custom().trim().into())
-                    };
-                    for url in [
-                        custom(),
-                        d.routing_url.clone(),
-                        d.btcmap_url.clone(),
-                        d.deflock_url.clone(),
-                        d.radar_url.clone(),
-                    ] {
-                        if !url.is_empty()
-                            && let Err(err) = crate::platform::http::validate_outbound_url(
-                                &url,
-                                false,
-                            )
-                        {
-                            notice.set(err);
-                            return;
-                        }
-                    }
-                    spawn(async move {
-                        settings_store::update_maps(move |m| {
-                                m.basemap = d.basemap;
-                                m.routing_url = d.routing_url;
-                                m.btcmap_url = d.btcmap_url;
-                                m.radar_url = d.radar_url;
-                                m.deflock_url = d.deflock_url;
-                                m.routing = d.routing;
-                                m.profile = d.profile;
-                            })
-                            .await;
-                        notice.set("Saved".into());
-                    });
-                },
-                "Save map settings"
+                        spawn(async move {
+                            settings_store::update_maps(move |m| {
+                                    m.basemap = d.basemap;
+                                    m.routing_url = d.routing_url;
+                                    m.btcmap_url = d.btcmap_url;
+                                    m.radar_url = d.radar_url;
+                                    m.deflock_url = d.deflock_url;
+                                    m.routing = d.routing;
+                                    m.profile = d.profile;
+                                })
+                                .await;
+                            notice.set("Saved".into());
+                        });
+                    },
+                    "Save map settings"
+                }
+                Link {
+                    to: Route::SettingsDownloads {},
+                    class: "text-sm text-primary hover:underline",
+                    "Manage offline maps →"
+                }
+                span { class: "text-sm", "{notice}" }
             }
-            span { class: "text-sm", "{notice}" }
         }
     }
 }

@@ -1,12 +1,12 @@
 use crate::hooks::use_stale_guard::StaleGuard;
 use crate::routes::home::feed_epoch::buffer_live_event;
-use crate::routes::home::feed_loaders::feed_kinds;
+use crate::routes::home::feed_loaders::{current_home_content_types, feed_kinds};
 use crate::routes::home::types::FeedType;
-use crate::stores::subscription_manager::{on_event, spawn_stream_listener, stale_check, sub_filter};
+use crate::stores::subscription_manager::{on_event, stale_check};
 use crate::stores::{auth_store, nostr_client, subscription_manager};
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
+use nostr_sdk::prelude::{Filter, PublicKey, Timestamp};
 use std::rc::Rc;
 
 /// Clamp for live-subscription `since` values (global + follows paths).
@@ -14,7 +14,7 @@ const GLOBAL_LIVE_SINCE_CLAMP_SECS: u64 = 600;
 
 /// Realtime `since` fallback for the "feed not Loaded yet" case.
 pub(super) fn realtime_since_floor() -> Timestamp {
-    let now_secs = Timestamp::now().as_secs();
+    let now_secs = crate::platform::timestamp::now_secs();
     let floor = crate::stores::eose_tracker::EoseTracker::get_min_since()
         .map(|secs| secs.max(now_secs.saturating_sub(GLOBAL_LIVE_SINCE_CLAMP_SECS)))
         .unwrap_or(now_secs);
@@ -32,24 +32,97 @@ fn home_cursor_holder(feed_type: &FeedType) -> String {
         FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
             format!("home:relay:{}", feed_type.relay_urls().join(","))
         }
+        FeedType::Custom(def) => format!("home:custom:{}", def.id),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_home_realtime_session(
     current_feed_type: FeedType,
+    open_wot_only: bool,
     since_timestamp: Timestamp,
     rt_stale: StaleGuard,
     rt_token: u64,
     pending_posts: Signal<Vec<FeedItem>>,
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
-    mut subscription_ids: Signal<Vec<nostr::message::SubscriptionId>>,
     mut realtime_guards: Signal<Vec<subscription_manager::SpawnedSubscription>>,
     mut relay_feed_sub_id: Signal<Option<nostr::message::SubscriptionId>>,
     mut relay_feed_ephemeral_urls: Signal<Vec<String>>,
 ) {
     crate::platform::spawn::spawn_catch_unwind("home_feed", async move {
         let holder_id = home_cursor_holder(&current_feed_type);
+        let dynamic_rules =
+            current_feed_type.dynamic_rules_with_wot(current_home_content_types(), open_wot_only);
+        if let FeedType::Custom(ref def) = current_feed_type {
+            let client = match nostr_client::get_client() {
+                Some(c) => c,
+                None => return,
+            };
+            let (targets, added_relays) = crate::feeds::planner::build_custom_feed_live_targets(
+                &client,
+                def,
+                &holder_id,
+                since_timestamp,
+            )
+            .await;
+            if rt_stale.is_stale(rt_token) {
+                for url in &added_relays {
+                    let _ = client.remove_relay(url.as_str()).force().await;
+                }
+                return;
+            }
+            if targets.is_empty() {
+                for url in &added_relays {
+                    let _ = client.remove_relay(url.as_str()).force().await;
+                }
+                return;
+            }
+            let pending = pending_posts;
+            let fstate = feed_state;
+            let stale_guard = rt_stale;
+            let stale_token = rt_token;
+            let rules_for_cb = dynamic_rules.clone();
+            match subscription_manager::spawn_subscription_with_holder(
+                client.clone(),
+                subscription_manager::SubTarget::Targeted(targets),
+                None,
+                holder_id.clone(),
+                stale_check(move || stale_guard.is_stale(stale_token)),
+                on_event(move |event: &nostr::event::Event| {
+                    buffer_live_event(
+                        event,
+                        &rules_for_cb,
+                        pending,
+                        fstate,
+                        stale_guard,
+                        stale_token,
+                    )
+                }),
+            )
+            .await
+            {
+                Ok(sub) => {
+                    if rt_stale.is_stale(rt_token) {
+                        sub.shutdown().await;
+                        for url in &added_relays {
+                            let _ = client.remove_relay(url.as_str()).force().await;
+                        }
+                        return;
+                    }
+                    relay_feed_ephemeral_urls
+                        .write()
+                        .extend(added_relays.iter().cloned());
+                    realtime_guards.write().push(sub);
+                }
+                Err(e) => {
+                    log::error!("Failed to subscribe custom feed '{}': {}", def.name, e);
+                    for url in &added_relays {
+                        let _ = client.remove_relay(url.as_str()).force().await;
+                    }
+                }
+            }
+            return;
+        }
         if current_feed_type.is_relay_feed() {
             let urls = current_feed_type.relay_urls();
             let client = match nostr_client::get_client() {
@@ -103,27 +176,23 @@ pub(super) fn spawn_home_realtime_session(
             let fstate = feed_state;
             let stale_guard = rt_stale;
             let stale_token = rt_token;
-            match subscription_manager::spawn_subscription(
+            let rules_for_cb = dynamic_rules.clone();
+            match subscription_manager::spawn_subscription_with_holder(
                 client.clone(),
                 subscription_manager::SubTarget::Targeted(sub_targets),
                 None,
-                #[allow(clippy::arc_with_non_send_sync)]
-                std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
-                    stale_guard.is_stale(stale_token)
-                }))),
-                #[allow(clippy::arc_with_non_send_sync)]
-                std::sync::Arc::new(std::sync::Mutex::new(Box::new(
-                    move |event: &nostr::event::Event| {
-                        buffer_live_event(
-                            event,
-                            crate::feeds::classify::FeedRules::BROADCAST,
-                            pending,
-                            fstate,
-                            stale_guard,
-                            stale_token,
-                        )
-                    },
-                ))),
+                holder_id.clone(),
+                stale_check(move || stale_guard.is_stale(stale_token)),
+                on_event(move |event: &nostr::event::Event| {
+                    buffer_live_event(
+                        event,
+                        &rules_for_cb,
+                        pending,
+                        fstate,
+                        stale_guard,
+                        stale_token,
+                    )
+                }),
             )
             .await
             {
@@ -143,15 +212,10 @@ pub(super) fn spawn_home_realtime_session(
                         "Relay feed real-time subscription: {:?}",
                         sub.sub_id()
                     );
-                    crate::stores::subscription_coordinator::register_subscription_holder(
-                        sub.sub_id(),
-                        holder_id.clone(),
-                    );
                     relay_feed_sub_id.set(Some(sub.sub_id().clone()));
                     relay_feed_ephemeral_urls
                         .write()
                         .extend(newly_added.iter().cloned());
-                    subscription_ids.write().push(sub.sub_id().clone());
                     realtime_guards.write().push(sub);
                 }
                 Err(e) => {
@@ -169,7 +233,7 @@ pub(super) fn spawn_home_realtime_session(
                 Some(c) => c,
                 None => return,
             };
-            let now_secs = Timestamp::now().as_secs();
+            let now_secs = crate::platform::timestamp::now_secs();
             let holder_since =
                 crate::stores::subscription_coordinator::holder_since_for_read_relays(
                     &holder_id, &client,
@@ -189,27 +253,23 @@ pub(super) fn spawn_home_realtime_session(
             let fstate = feed_state;
             let stale_guard = rt_stale;
             let stale_token = rt_token;
-            match subscription_manager::spawn_subscription(
+            let rules_for_cb = dynamic_rules.clone();
+            match subscription_manager::spawn_subscription_with_holder(
                 client.clone(),
                 subscription_manager::SubTarget::Auto(filter),
                 None,
-                #[allow(clippy::arc_with_non_send_sync)]
-                std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
-                    stale_guard.is_stale(stale_token)
-                }))),
-                #[allow(clippy::arc_with_non_send_sync)]
-                std::sync::Arc::new(std::sync::Mutex::new(Box::new(
-                    move |event: &nostr::event::Event| {
-                        buffer_live_event(
-                            event,
-                            crate::feeds::classify::FeedRules::BROADCAST,
-                            pending,
-                            fstate,
-                            stale_guard,
-                            stale_token,
-                        )
-                    },
-                ))),
+                holder_id.clone(),
+                stale_check(move || stale_guard.is_stale(stale_token)),
+                on_event(move |event: &nostr::event::Event| {
+                    buffer_live_event(
+                        event,
+                        &rules_for_cb,
+                        pending,
+                        fstate,
+                        stale_guard,
+                        stale_token,
+                    )
+                }),
             )
             .await
             {
@@ -226,11 +286,6 @@ pub(super) fn spawn_home_realtime_session(
                         "Global feed real-time subscription: {:?}",
                         sub.sub_id()
                     );
-                    crate::stores::subscription_coordinator::register_subscription_holder(
-                        sub.sub_id(),
-                        holder_id.clone(),
-                    );
-                    subscription_ids.write().push(sub.sub_id().clone());
                     realtime_guards.write().push(sub);
                 }
                 Err(e) => {
@@ -302,7 +357,7 @@ pub(super) fn spawn_home_realtime_session(
         #[cfg(feature = "native")]
         if !rt_stale.is_stale(rt_token) {
             let ndb_filter = Filter::new()
-                .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
+                .kinds(feed_kinds())
                 .authors(authors.clone())
                 .since(since_timestamp)
                 .limit(0);
@@ -320,27 +375,8 @@ pub(super) fn spawn_home_realtime_session(
             }
         }
 
-        let ftype = current_feed_type.clone();
-        spawn_stream_listener(
-            client.clone(),
-            stale_check(move || rt_stale.is_stale(rt_token)),
-            sub_filter(move |sub_id: &nostr::message::SubscriptionId| {
-                subscription_ids.read().contains(sub_id)
-            }),
-            on_event(move |event: &nostr::event::Event| {
-                buffer_live_event(
-                    event,
-                    ftype.feed_rules(),
-                    pending_posts,
-                    feed_state,
-                    rt_stale,
-                    rt_token,
-                )
-            }),
-        );
-
-        // A1 + A3: Drive Home realtime with the reactive outbox planner and
-        // true per-relay EOSE cursors via `SubTarget::Targeted`, bypassing the
+        // Drive Home realtime with the reactive outbox planner and true
+        // per-relay EOSE cursors via `SubTarget::Targeted`, bypassing the
         // SDK's gossip `HashMap::extend` overwrite bug and avoiding global
         // cursor collapse across newly-connected relays.
         let plan = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
@@ -352,6 +388,8 @@ pub(super) fn spawn_home_realtime_session(
         if rt_stale.is_stale(rt_token) {
             return;
         }
+        // Cursored live filters omit `.limit(0)` so relays actually replay
+        // posts missed between the recorded EOSE cursor and now.
         let per_relay_base: Vec<(nostr::types::url::RelayUrl, Filter)> = if !plan.relay_authors.is_empty() {
             plan.relay_authors
                 .into_iter()
@@ -359,9 +397,8 @@ pub(super) fn spawn_home_realtime_session(
                     (
                         url,
                         Filter::new()
-                            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
-                            .authors(assigned)
-                            .limit(0),
+                            .kinds(feed_kinds())
+                            .authors(assigned),
                     )
                 })
                 .collect()
@@ -375,9 +412,8 @@ pub(super) fn spawn_home_realtime_session(
                     (
                         url,
                         Filter::new()
-                            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
-                            .authors(authors.clone())
-                            .limit(0),
+                            .kinds(feed_kinds())
+                            .authors(authors.clone()),
                     )
                 })
                 .collect()
@@ -400,29 +436,37 @@ pub(super) fn spawn_home_realtime_session(
             targets.len(),
             authors.len()
         );
-        match crate::stores::subscription_manager::subscribe_target(
-            &client,
-            crate::stores::subscription_manager::SubTarget::Targeted(targets),
+        let rules_for_cb = dynamic_rules;
+        match subscription_manager::spawn_subscription_with_holder(
+            client.clone(),
+            subscription_manager::SubTarget::Targeted(targets),
             None,
+            holder_id.clone(),
+            stale_check(move || rt_stale.is_stale(rt_token)),
+            on_event(move |event: &nostr::event::Event| {
+                buffer_live_event(
+                    event,
+                    &rules_for_cb,
+                    pending_posts,
+                    feed_state,
+                    rt_stale,
+                    rt_token,
+                )
+            }),
         )
         .await
         {
-            Ok(output) => {
-                let subscription_id = output.value;
+            Ok(sub) => {
                 if rt_stale.is_stale(rt_token) {
                     log::debug!(
                         "home_follows: stale after targeted subscribe; closing {:?}",
-                        subscription_id
+                        sub.sub_id()
                     );
-                    let _ = client.unsubscribe(&subscription_id).await;
+                    sub.shutdown().await;
                     return;
                 }
-                log::info!("Home realtime subscribed: {:?}", subscription_id);
-                crate::stores::subscription_coordinator::register_subscription_holder(
-                    &subscription_id,
-                    holder_id.clone(),
-                );
-                subscription_ids.write().push(subscription_id);
+                log::info!("Home realtime subscribed: {:?}", sub.sub_id());
+                realtime_guards.write().push(sub);
             }
             Err(e) => {
                 log::error!("Failed to subscribe Home realtime: {}", e);

@@ -35,11 +35,6 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
     filter: Filter,
     timeout: Duration,
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
-    crate::stores::relay::wait_for_user_relays(
-        Duration::from_millis(500),
-        "fetch_events_aggregated_outbox",
-    )
-    .await;
     ensure_relays_ready(client).await;
     let filter_authors = filter.authors.clone();
 
@@ -84,12 +79,23 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
                     .filter(|pk| !covered_authors.contains(pk))
                     .collect();
                 if !targets.is_empty() {
-                    let targeted_res = client.fetch_events(targets).timeout(timeout).await;
+                    let targeted_res = fetch_events_quorum_targeted(
+                        client,
+                        targets,
+                        timeout,
+                        10_000,
+                        Duration::ZERO,
+                    )
+                    .await;
                     ephemeral.cleanup().await;
                     let mut merged: std::collections::HashMap<EventId, nostr::event::Event> =
                         std::collections::HashMap::new();
                     if let Ok(events) = targeted_res {
-                        for e in events {
+                        let validated = super::super::facade::validate_against_filters(
+                            std::slice::from_ref(&filter),
+                            events,
+                        );
+                        for e in validated {
                             if authors.contains(&e.pubkey) {
                                 merged.insert(e.id, e);
                             }
@@ -121,19 +127,27 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
             }
         }
 
-    let events = client
-        .fetch_events(filter)
-        .timeout(timeout)
-        .await
-        .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let events = fetch_events_quorum_multi(
+        client,
+        vec![filter.clone()],
+        timeout,
+        10_000,
+        Duration::ZERO,
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch events: {}", e))?;
+    let validated = super::super::facade::validate_against_filters(
+        std::slice::from_ref(&filter),
+        events,
+    );
     let filtered_events: Vec<nostr::event::Event> = if let Some(ref authors) = filter_authors {
         let author_set: std::collections::HashSet<_> = authors.iter().collect();
-        events
+        validated
             .into_iter()
             .filter(|e| author_set.contains(&e.pubkey))
             .collect()
     } else {
-        events.into_iter().collect()
+        validated
     };
     Ok(filtered_events)
 }
@@ -298,12 +312,14 @@ pub(super) async fn fetch_events_from_connected_relays_inner(
         .into_iter()
         .map(|u| (u, vec![filter.clone()]))
         .collect();
-    let events = client
-        .fetch_events(targets)
-        .timeout(timeout)
+    let events = fetch_events_quorum_targeted(client, targets, timeout, 10_000, Duration::ZERO)
         .await
         .map_err(|e| format!("Failed to fetch events: {}", e))?;
-    let result: Vec<nostr::event::Event> = events
+    let validated = super::super::facade::validate_against_filters(
+        std::slice::from_ref(&filter),
+        events,
+    );
+    let result: Vec<nostr::event::Event> = validated
         .into_iter()
         .filter(|event| {
             if let Some(ref authors) = author_set {
@@ -449,12 +465,13 @@ pub async fn fetch_events_from_author_coverage_relays_with_client(
         .into_iter()
         .map(|u| (u, vec![filter.clone()]))
         .collect();
-    let events = client
-        .fetch_events(targets)
-        .timeout(timeout)
+    let events = fetch_events_quorum_targeted(client, targets, timeout, 10_000, Duration::ZERO)
         .await
         .map_err(|e| format!("Failed to fetch events: {}", e))?;
-    let result: Vec<nostr::event::Event> = events.into_iter().collect();
+    let result = super::super::facade::validate_against_filters(
+        std::slice::from_ref(&filter),
+        events,
+    );
     log::info!(
         "Count backfill targeted fetch completed: {} events",
         result.len()
@@ -583,7 +600,7 @@ pub async fn fetch_page_per_relay(
                 // vs the real ~60s), and could outlast the 30s load_more
                 // watchdog (releasing `pagination_loading` while the fetch
                 // is still in flight → two concurrent load_mores).
-                let page_started = instant::Instant::now();
+                let page_started = universal_time::Instant::now();
                 let mut stream = {
                     // StreamEvents implements IntoFuture (not Future), so
                     // materialize the boxed future for select.

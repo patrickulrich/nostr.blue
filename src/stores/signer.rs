@@ -45,7 +45,21 @@ where
     async fn get_public_key(&self) -> Result<PublicKey, String> {
         self.get_public_key_async().await.map_err(|e| e.to_string())
     }
-    async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event, String> {
+    async fn sign_event(&self, mut unsigned: UnsignedEvent) -> Result<Event, String> {
+        // NIP-OA: automatically attach a verified, non-expired owner-to-agent `["auth", ...]`
+        // tag onto NIP-42 relay authentication (`kind 22242`) events before signing.
+        if unsigned.kind == nostr::event::Kind::Authentication
+            && !unsigned.tags.iter().any(|t| t.kind() == "auth")
+            && let Some(auth_tag) =
+                crate::stores::social::agent_attestation_store::current_valid_auth_tag_for_signer(
+                    &unsigned.pubkey.to_hex(),
+                    unsigned.created_at.as_secs(),
+                    unsigned.kind.as_u16(),
+                )
+        {
+            unsigned.tags.push(auth_tag);
+            unsigned.id = None;
+        }
         self.sign_event_async(unsigned).await.map_err(|e| e.to_string())
     }
     async fn nip44_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String> {
@@ -423,7 +437,7 @@ pub fn get_signer() -> Option<SignerType> {
     CURRENT_SIGNER.read().clone()
 }
 /// Check if a signer is currently set
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn has_signer() -> bool {
     CURRENT_SIGNER.read().is_some()
 }

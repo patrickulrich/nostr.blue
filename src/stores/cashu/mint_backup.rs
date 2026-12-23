@@ -71,7 +71,7 @@ pub fn derive_backup_keys(seed: &[u8; 64]) -> Result<Keys, String> {
     let mut combined = Vec::with_capacity(seed.len() + DOMAIN_SEPARATOR.len());
     combined.extend_from_slice(seed);
     combined.extend_from_slice(DOMAIN_SEPARATOR);
-    let private_key_bytes = bitcoin_hashes_1::sha256::Hash::hash(&combined).to_byte_array();
+    let private_key_bytes = bitcoin_hashes::sha256::Hash::hash(&combined).to_byte_array();
     let secret_key =
         nostr::key::SecretKey::from_slice(&private_key_bytes).map_err(|e| e.to_string())?;
     Ok(Keys::new(secret_key))

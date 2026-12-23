@@ -1,20 +1,27 @@
 //! Music Library — a NIP-51 kind-30003 bookmark set (d-tag "music-library")
-//! holding tracks the user has saved. Mirrors `podcast_subscription.rs`.
+//! holding tracks the user has saved.
+//!
+//! Every change is applied as a verified delta on the newest relay version via
+//! `replaceable_publish::publish_verified_replaceable`, never a blind overwrite
+//! from local memory — preserving saves made on other devices and foreign tags.
 //!
 //! Supports all track sources: Nostr tracks/episodes/radio are stored as `a`
-//! tags (coordinates); Wavlake/RSS tracks are stored as NIP-73 `i` tags.
-//! Display metadata is NOT persisted (id-only tags) and is re-hydrated at
-//! render time, matching the podcast-subscriptions convention.
+//! tags (coordinates); NIP-F4 episodes as `e` tags; Wavlake/RSS tracks as
+//! NIP-73 `i` tags.
 
-use crate::stores::{auth_store, nostr_client};
 use crate::stores::music_player::MusicTrack;
 use crate::stores::nostr_music::TrackSource;
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation, Published};
+use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, Tag};
-
+use nostr_sdk::prelude::{Filter, FromBech32, Kind, Tag};
+use std::time::Duration;
 
 const LIST_KIND: u16 = 30003;
 const D_TAG: &str = "music-library";
+const LIST_TITLE: &str = "My Music Library";
+const LIST_ALT: &str = "User's saved music tracks";
 
 /// A saved track in the user's Music Library. Carries the source identifier
 /// (for tag round-tripping + re-hydration) plus optional cached display fields
@@ -59,7 +66,12 @@ impl MusicLibraryItem {
             TrackSource::RssPodcast { episode_guid, .. } => {
                 format!("podcast:item:guid:{}", episode_guid)
             }
-            TrackSource::Bible { translation, book, chapter, .. } => {
+            TrackSource::Bible {
+                translation,
+                book,
+                chapter,
+                ..
+            } => {
                 format!("bible:{}:{}:{}", translation, book, chapter)
             }
             TrackSource::Quran { reciter, surah, .. } => format!("quran:{}:{}", reciter, surah),
@@ -76,7 +88,6 @@ impl MusicLibraryItem {
                 crate::stores::nostr_music::PodcastAddr::Legacy { coordinate, .. } => {
                     Some(Tag::custom("a", vec![coordinate.clone()]))
                 }
-                // NIP-F4 episodes are regular (event-id addressed); persist via `e` tag.
                 crate::stores::nostr_music::PodcastAddr::F4 { event_id } => {
                     Some(Tag::custom("e", vec![event_id.clone()]))
                 }
@@ -107,7 +118,8 @@ pub struct MusicLibraryState {
     pub loaded: bool,
 }
 
-pub static MUSIC_LIBRARY: GlobalStore<MusicLibraryState> = Global::new(MusicLibraryState::default);
+pub static MUSIC_LIBRARY: GlobalStore<MusicLibraryState> =
+    Global::new(MusicLibraryState::default);
 
 /// Fetch the user's Music Library from Nostr (NIP-51 kind 30003, d "music-library").
 pub async fn fetch_music_library() -> Result<Vec<MusicLibraryItem>, String> {
@@ -129,7 +141,6 @@ pub async fn fetch_music_library() -> Result<Vec<MusicLibraryItem>, String> {
             let err = "Client not initialized".to_string();
             let mut state = MUSIC_LIBRARY.write();
             state.loading = false;
-            state.loaded = true;
             state.error = Some(err.clone());
             return Err(err);
         }
@@ -139,7 +150,6 @@ pub async fn fetch_music_library() -> Result<Vec<MusicLibraryItem>, String> {
         {
             let mut state = MUSIC_LIBRARY.write();
             state.loading = false;
-            state.loaded = true;
             state.error = Some(err.clone());
         }
         err
@@ -152,16 +162,16 @@ pub async fn fetch_music_library() -> Result<Vec<MusicLibraryItem>, String> {
             let err = format!("Invalid pubkey: {}", e);
             let mut state = MUSIC_LIBRARY.write();
             state.loading = false;
-            state.loaded = true;
             state.error = Some(err.clone());
             return Err(err);
         }
     };
+    relay::wait_for_user_relays(Duration::from_secs(10), "music library").await;
     let filter = Filter::new()
         .author(pubkey)
         .kind(Kind::from(LIST_KIND))
         .identifier(D_TAG)
-        .limit(1);
+        .limit(5);
     nostr_client::ensure_relays_ready(&client).await;
     let items = match nostr_client::fetch_with_client(
         &client,
@@ -171,9 +181,9 @@ pub async fn fetch_music_library() -> Result<Vec<MusicLibraryItem>, String> {
     .await
     {
         Ok(events) => {
-            if let Some(event) = events.into_iter().next() {
+            if let Some(event) = events.into_iter().max_by_key(|ev| ev.created_at) {
                 log::info!("Found music library event: {}", event.id);
-                parse_library_event(&event)
+                parse_library_tags(event.tags.iter())
             } else {
                 log::info!("No music library found on Nostr");
                 Vec::new()
@@ -198,33 +208,23 @@ pub async fn fetch_music_library() -> Result<Vec<MusicLibraryItem>, String> {
     Ok(items)
 }
 
-/// Parse a kind-30003 music-library event into items (id-only; display fields
-/// are left `None` for runtime hydration).
-fn parse_library_event(event: &nostr::event::Event) -> Vec<MusicLibraryItem> {
+/// Parse kind-30003 music-library tags into items (id-only; display fields are
+/// merged from in-session cache or hydrated on demand).
+fn parse_library_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<MusicLibraryItem> {
     let mut items = Vec::new();
-    for tag in event.tags.iter() {
+    let mut seen = std::collections::HashSet::new();
+    for tag in tags {
         let tag_vec: Vec<&str> = tag.as_slice().iter().map(|s| s.as_str()).collect();
-        match tag_vec.as_slice() {
-            ["a", coordinate] | ["a", coordinate, _] => {
-                if let Some(item) = item_from_coordinate(coordinate) {
-                    items.push(item);
-                }
-            }
-            // NIP-F4 podcast episodes (kind 54) are persisted as `e` tags
-            // (regular, event-id addressed). Reconstruct a library stub so
-            // saved F4 episodes survive a reload instead of being silently
-            // dropped (round-trip parity with `to_tag`'s F4 branch).
-            ["e", event_id] | ["e", event_id, _] => {
-                if let Some(item) = item_from_f4_event_id(event_id) {
-                    items.push(item);
-                }
-            }
-            ["i", identifier] | ["i", identifier, _] => {
-                if let Some(item) = item_from_external_id(identifier) {
-                    items.push(item);
-                }
-            }
-            _ => {}
+        let parsed = match tag_vec.as_slice() {
+            ["a", coordinate] | ["a", coordinate, ..] => item_from_coordinate(coordinate),
+            ["e", event_id] | ["e", event_id, ..] => item_from_f4_event_id(event_id),
+            ["i", identifier] | ["i", identifier, ..] => item_from_external_id(identifier),
+            _ => None,
+        };
+        if let Some(item) = parsed
+            && seen.insert(item.key())
+        {
+            items.push(item);
         }
     }
     items
@@ -276,13 +276,11 @@ fn item_from_coordinate(coordinate: &str) -> Option<MusicLibraryItem> {
     })
 }
 
-/// Reconstruct a library stub for an NIP-F4 podcast episode (kind 54) from
-/// its `e`-tag event id. The author pubkey / show title are not carried by
-/// the `e` tag, so they're left empty (mirroring the stub pattern used by
-/// [`item_from_coordinate`] for legacy episodes, where `podcast_title` is
-/// also empty). The stub is sufficient for `is_saved`/dedup and appears in
-/// the library list; metadata is re-fetched on demand.
+/// Reconstruct a library stub for an NIP-F4 podcast episode (kind 54) from its `e` tag.
 fn item_from_f4_event_id(event_id: &str) -> Option<MusicLibraryItem> {
+    if event_id.trim().is_empty() {
+        return None;
+    }
     let source = TrackSource::NostrPodcast {
         pubkey: String::new(),
         podcast_title: String::new(),
@@ -328,58 +326,46 @@ fn item_from_external_id(identifier: &str) -> Option<MusicLibraryItem> {
         });
     }
     if let Some(episode_id_str) = identifier.strip_prefix("podcast:item:")
-        && let Ok(episode_id) = episode_id_str.parse::<u64>() {
-            return Some(MusicLibraryItem {
-                track_id: episode_id_str.to_string(),
-                source: TrackSource::RssMusic {
-                    feed_id: 0,
-                    feed_url: String::new(),
-                    episode_id,
-                    album_title: String::new(),
-                    artist: None,
-                },
-                title: None,
+        && let Ok(episode_id) = episode_id_str.parse::<u64>()
+    {
+        return Some(MusicLibraryItem {
+            track_id: episode_id_str.to_string(),
+            source: TrackSource::RssMusic {
+                feed_id: 0,
+                feed_url: String::new(),
+                episode_id,
+                album_title: String::new(),
                 artist: None,
-                album_art_url: None,
-            });
-        }
+            },
+            title: None,
+            artist: None,
+            album_art_url: None,
+        });
+    }
     None
 }
 
-/// Add a track to the library. Idempotent: returns early if already saved.
-pub async fn add_track(track: &MusicTrack) -> Result<(), String> {
-    let item = MusicLibraryItem::from_track(track);
-    let key = item.key();
-    if is_saved(&key) {
-        return Ok(());
-    }
-    let mut items = MUSIC_LIBRARY.read().items.clone();
-    items.push(item);
-    publish_library(&items).await?;
-    {
-        let mut state = MUSIC_LIBRARY.write();
-        state.items = items;
-    }
-    Ok(())
+fn add_item_mutation(item: &MusicLibraryItem) -> Option<ListMutation> {
+    let tag = item.to_tag()?;
+    let tag_kind = tag.kind().to_string();
+    let tag_content = tag.content().map(str::to_string);
+    Some(
+        ListMutation::add_tag_unless(tag, move |existing| {
+            existing.kind() == tag_kind && existing.content().map(str::to_string) == tag_content
+        })
+        .and_add_tag_unless(Tag::custom("title", [LIST_TITLE]), |t| t.kind() == "title")
+        .and_add_tag_unless(Tag::custom("alt", [LIST_ALT]), |t| t.kind() == "alt"),
+    )
 }
 
-/// Remove a track from the library by its key.
-pub async fn remove_track(key: &str) -> Result<(), String> {
-    let mut items = MUSIC_LIBRARY.read().items.clone();
-    let before = items.len();
-    items.retain(|i| i.key() != key);
-    if items.len() == before {
-        return Ok(());
-    }
-    publish_library(&items).await?;
-    {
-        let mut state = MUSIC_LIBRARY.write();
-        state.items = items;
-    }
-    Ok(())
+fn remove_item_mutation(key: &str) -> ListMutation {
+    let key = key.to_string();
+    ListMutation::remove_where(move |tag| {
+        matches!(tag.kind(), "a" | "e" | "i") && tag.content() == Some(key.as_str())
+    })
 }
 
-async fn publish_library(items: &[MusicLibraryItem]) -> Result<(), String> {
+async fn publish_change(mutation: ListMutation) -> Result<Published, String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
@@ -392,29 +378,54 @@ async fn publish_library(items: &[MusicLibraryItem]) -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     nostr_client::ensure_relays_ready(&client).await;
-    let mut tags = vec![
-        Tag::identifier(D_TAG),
-        Tag::custom(
-            "title",
-            vec!["My Music Library".to_string()],
-        ),
-        Tag::custom(
-            "alt",
-            vec!["User's saved music tracks".to_string()],
-        ),
-    ];
-    for item in items {
-        if let Some(tag) = item.to_tag() {
-            tags.push(tag);
-        }
-    }
-    let builder = EventBuilder::new(Kind::from(LIST_KIND), "").tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("music-library".to_string()),
+    publish_verified_replaceable(
+        Kind::from(LIST_KIND),
+        Some(D_TAG.to_string()),
+        mutation,
+        QueueEventType::Other("music-library".to_string()),
     )
     .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
+    .map_err(|e| e.to_string())
+}
+
+fn apply_published_tags(tags: &[Tag], remembered: Option<MusicLibraryItem>) {
+    let known = MUSIC_LIBRARY.read().items.clone();
+    let items: Vec<MusicLibraryItem> = parse_library_tags(tags.iter())
+        .into_iter()
+        .map(|parsed| {
+            let key = parsed.key();
+            if let Some(ref rem) = remembered
+                && rem.key() == key
+            {
+                return rem.clone();
+            }
+            known
+                .iter()
+                .find(|k| k.key() == key)
+                .cloned()
+                .unwrap_or(parsed)
+        })
+        .collect();
+    let mut state = MUSIC_LIBRARY.write();
+    state.items = items;
+    state.loaded = true;
+}
+
+/// Add a track to the library as a verified delta on the newest relay version.
+pub async fn add_track(track: &MusicTrack) -> Result<(), String> {
+    let item = MusicLibraryItem::from_track(track);
+    let Some(mutation) = add_item_mutation(&item) else {
+        return Err("This audio source cannot be saved to the Nostr music library".to_string());
+    };
+    let published = publish_change(mutation).await?;
+    apply_published_tags(&published.tags, Some(item));
+    Ok(())
+}
+
+/// Remove a track from the library by its key as a verified delta.
+pub async fn remove_track(key: &str) -> Result<(), String> {
+    let published = publish_change(remove_item_mutation(key)).await?;
+    apply_published_tags(&published.tags, None);
     Ok(())
 }
 
@@ -439,6 +450,7 @@ pub fn is_loading() -> bool {
     MUSIC_LIBRARY.read().loading
 }
 
+#[allow(dead_code)]
 pub fn is_loaded() -> bool {
     MUSIC_LIBRARY.read().loaded
 }
@@ -446,4 +458,75 @@ pub fn is_loaded() -> bool {
 /// Reset account-scoped music library state (logout / account switch).
 pub fn reset() {
     *MUSIC_LIBRARY.write() = MusicLibraryState::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+
+    fn make_event(tags: &[Tag]) -> nostr::event::Event {
+        EventBuilder::new(Kind::from(LIST_KIND), "")
+            .tags(tags.to_vec())
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap()
+    }
+
+    #[test]
+    fn delta_add_and_remove_preserves_remote_entries_and_unknown_tags() {
+        let wavlake = MusicLibraryItem {
+            track_id: "wl-1".into(),
+            source: TrackSource::Wavlake {
+                artist_id: "a1".into(),
+                album_id: "al1".into(),
+            },
+            title: Some("Song 1".into()),
+            artist: Some("Artist".into()),
+            album_art_url: None,
+        };
+        let first_tags = preview_mutation(None, &add_item_mutation(&wavlake).unwrap(), Some(D_TAG));
+        let parsed = parse_library_tags(first_tags.iter());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].key(), "wavlake:wl-1");
+
+        // Simulate another device adding a Nostr track + unknown custom tag.
+        let mut remote_tags = first_tags;
+        remote_tags.push(Tag::custom("a", ["36787:deadbeef:track-2"]));
+        remote_tags.push(Tag::custom("x", ["foreign-metadata"]));
+
+        let rss_music = MusicLibraryItem {
+            track_id: "9988".into(),
+            source: TrackSource::RssMusic {
+                feed_id: 42,
+                feed_url: "https://example.com/music.xml".into(),
+                episode_id: 9988,
+                album_title: "Album".into(),
+                artist: None,
+            },
+            title: None,
+            artist: None,
+            album_art_url: None,
+        };
+        let updated = preview_mutation(
+            Some(&make_event(&remote_tags)),
+            &add_item_mutation(&rss_music).unwrap(),
+            Some(D_TAG),
+        );
+        let parsed_after_add = parse_library_tags(updated.iter());
+        assert_eq!(parsed_after_add.len(), 3);
+        assert!(updated.iter().any(|t| t.kind() == "x" && t.content() == Some("foreign-metadata")));
+
+        // Remove only Wavlake item; remote Nostr track + RSS Music + unknown tag survive.
+        let after_remove = preview_mutation(
+            Some(&make_event(&updated)),
+            &remove_item_mutation("wavlake:wl-1"),
+            Some(D_TAG),
+        );
+        let parsed_after_remove = parse_library_tags(after_remove.iter());
+        assert_eq!(parsed_after_remove.len(), 2);
+        assert!(after_remove
+            .iter()
+            .any(|t| t.kind() == "x" && t.content() == Some("foreign-metadata")));
+    }
 }

@@ -1,384 +1,416 @@
-//! Publication Detail Route
-//! View NKBIP-01 publication with TOC (Kind 30040/30041)
+//! Publication Detail Viewer — NKBIP-01 (`kind 30040` index + `kind 30041`/mixed leaves)
+//!
+//! Features:
+//! - 52px frosted sticky header + `min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player`
+//! - Progressive lazy loading (`fetch_publication_root` mounts immediately; active chapter
+//!   hydrates on demand + next 2 chapters prefetch in background via `fetch_sections_batch`)
+//! - Chapter-by-Chapter default + NBIP-03 synced `PublicationReadingFlow::{Chapters, Continuous}`
+//!   toggle inside `ArticleDisplayModal { show_reading_flow: true }`
+//! - Honors NKBIP-01 4th-element `event_id` pinning & `auto-update` (`no`/`ask`/`yes`)
+//! - Distraction-free book reading: Discussion & Highlights default-collapsed (1-tap toggle)
+//! - Author trust header, NKBIP-01 Info/External-IDs drawer, NKBIP-04 Bookshelf button,
+//!   `Ask AI` (`QuickAiDrawer` `AiContextKind::Publication`), cross-platform `PublicationDownloadMenu`,
+//!   NKBIP-02 `RelatedEmbeddingsPanel`, `SectionOutline` (`on_headings_ready` + `ArticleTocList`).
+use crate::components::content_menu::{ContentMenu, ContentMenuType};
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, BookmarkIcon, CheckIcon, CopyIcon, Link2Icon,
-    RefreshIcon, ShareIcon,
+    AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, BookmarkIcon, CheckIcon, CopyIcon,
+    ExternalLinkIcon, InfoIcon, Link2Icon, ListIcon, MessageCircleIcon, PenSquareIcon, RefreshIcon,
+    ShareIcon, ZapIcon,
 };
-use crate::components::{CitationMetadata, PublicationProgress, PublicationSectionContent, PublicationSectionSkeleton, PublicationTocDynamic, PublicationTocHorizontal, PublicationTocSkeleton, SectionMetadata, SectionNavigation, SectionOutline};
+#[cfg(feature = "ai_chat")]
+use crate::components::icons::SparklesIcon;
+#[cfg(feature = "ai_chat")]
+use crate::stores::ui::ai_chat_seed_store::{
+    open_quick_ai, AiContextKind, AiContextPayload, AiQuickPrompt,
+};
+use crate::components::viewers::article_viewer::display_modal::{
+    article_measure_class, article_prose_classes, article_prose_style, article_surface_class,
+    ArticleDisplayModal,
+};
+use crate::components::viewers::CommentThreadSection;
+use crate::components::{
+    CitationMetadata, Nip05Badge, NoteFollowReportBanner, ProfileTrustBadge, ProfileTrustSheet,
+    PublicationDownloadMenu, PublicationProgress, PublicationSectionContent,
+    PublicationSectionSkeleton, PublicationTocDynamic, PublicationTocHorizontal,
+    PublicationTocSkeleton, ReactionButton, RelatedEmbeddingsPanel, ReplyComposer, SectionMetadata,
+    SectionNavigation, SectionOutline, ShareModal, ShareTarget, Sheet, SheetContent, SheetHeader,
+    SheetSide, SheetTitle, UserAvatar, WotAuthorCue, ZapModal,
+};
+use crate::hooks::{
+    use_comment_thread_for_coordinate, use_mute_block_cache, use_reaction, use_stale_guard,
+};
 use crate::routes::Route;
 use crate::stores::publication_store::{self, PublicationSection, PublicationTree};
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::settings_store::{AppSettingsStoreExt, PublicationReadingFlow, SETTINGS};
+use crate::stores::{auth_store, directory_store, nostr_client, profiles};
 use crate::utils::asciidoc::copy_formatted_content;
+use crate::utils::format::format_npub_short;
+use crate::utils::is_valid_http_url;
+use crate::utils::markdown::{ArticleHeading, ArticleHighlightSpan};
+use crate::utils::nip84::{self, Highlight, HighlightColor};
 use crate::utils::nkbip08::extract_book_wikilinks;
+use crate::utils::time::format_relative_time_ex;
 use dioxus::prelude::*;
-use lru::LruCache;
-use std::num::NonZeroUsize;
-use crate::components::{ShareModal, ShareTarget};
-/// Maximum number of dynamically loaded sections to cache
-const DYNAMIC_SECTIONS_CACHE_SIZE: usize = 100;
-/// Publication detail view with TOC navigation
+use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostr::event::Event as NostrEvent;
+use nostr_sdk::prelude::Coordinate;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+const CONTINUOUS_BATCH_SIZE: usize = 3;
+
 #[component]
 pub fn PublicationViewer(naddr: String) -> Element {
     let nav = use_navigator();
+    let toast = consume_toast();
+
     let mut loading = use_signal(|| true);
     let mut tree = use_signal(|| None::<PublicationTree>);
     let mut selected_section = use_signal(|| None::<String>);
-    let mut error = use_signal(|| None::<String>);
-    let mut copied = use_signal(|| false);
-    let mut citation_count = use_signal(|| 0usize);
-    let mut show_share_modal = use_signal(|| false);
     let mut current_toc_parent = use_signal(|| None::<PublicationSection>);
-    let mut suppress_auto_parent = use_signal(|| false);
-    let auth = auth_store::AUTH_STATE.read();
-    let _is_logged_in = auth.pubkey.is_some();
-    use_effect(move || {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
+    let mut error = use_signal(|| None::<String>);
+    let mut section_errors = use_signal(HashMap::<String, String>::new);
+    let mut section_loading = use_signal(HashSet::<String>::new);
+
+    // Reader Kit & UI sheets/modals.
+    let mut headings = use_signal(Vec::<ArticleHeading>::new);
+    let mut citation_count = use_signal(|| 0usize);
+    let mut copied = use_signal(|| false);
+    let mut show_display_modal = use_signal(|| false);
+    let mut show_share_modal = use_signal(|| false);
+    let mut show_info_sheet = use_signal(|| false);
+    let mut show_mobile_toc = use_signal(|| false);
+    let mut show_zap_modal = use_signal(|| false);
+    let mut show_trust_sheet = use_signal(|| false);
+    let mut show_social_panel = use_signal(|| false);
+    let mut show_comment_composer = use_signal(|| false);
+    let mut shelf_busy = use_signal(|| false);
+    let mut continuous_visible = use_signal(|| CONTINUOUS_BATCH_SIZE);
+    let mut highlights = use_signal(Vec::<Highlight>::new);
+    let trust_ore_stats = use_signal(|| None);
+
+    let load_guard = use_stale_guard();
+    let sec_guard = use_stale_guard();
+    let hl_guard = use_stale_guard();
+
+    let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let current_user_pk = auth_store::get_pubkey();
+    let reader_prefs = SETTINGS.resolve().articles().cloned();
+    let reading_flow = reader_prefs.publication_reading_flow;
+    let client_init = *nostr_client::CLIENT_INITIALIZED.read();
+
+    // 1. Progressive root load: mounts reader immediately once kind `30040` arrives!
+    use_effect(use_reactive((&naddr, &client_init), move |(addr, init)| {
+        if !init {
             return;
         }
-        let addr = naddr.clone();
+        let stamp = load_guard.bump();
+        tree.set(None);
+        selected_section.set(None);
+        current_toc_parent.set(None);
+        error.set(None);
+        section_errors.write().clear();
+        section_loading.write().clear();
+        headings.set(Vec::new());
+        citation_count.set(0);
+        continuous_visible.set(CONTINUOUS_BATCH_SIZE);
+        loading.set(true);
+
         spawn(async move {
-            loading.set(true);
-            match publication_store::fetch_publication_tree(&addr).await {
-                Ok(t) => {
-                    if !t.root.section_addresses.is_empty() {
-                        selected_section.set(Some(t.root.section_addresses[0].address.clone()));
+            match publication_store::fetch_publication_root(&addr).await {
+                Ok(root_tree) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
                     }
-                    tree.set(Some(t));
+                    let first_addr = root_tree
+                        .root
+                        .section_addresses
+                        .first()
+                        .map(|r| r.address.clone());
+                    let auto_upd = root_tree.root.auto_update;
+                    let initial_refs: Vec<_> = root_tree
+                        .root
+                        .section_addresses
+                        .iter()
+                        .take(CONTINUOUS_BATCH_SIZE)
+                        .cloned()
+                        .collect();
+                    tree.set(Some(root_tree));
+                    selected_section.set(first_addr);
                     loading.set(false);
+
+                    // Non-blocking batched hydration of the opening chapters.
+                    if !initial_refs.is_empty()
+                        && let Ok(loaded) =
+                            publication_store::fetch_sections_batch(&initial_refs, auto_upd).await
+                        && !load_guard.is_stale(stamp)
+                    {
+                        let mut guard_tree = tree.write();
+                        if let Some(ref mut t) = *guard_tree {
+                            for sec in loaded {
+                                t.resolve_section(sec);
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
+                    if !load_guard.is_stale(stamp) {
+                        error.set(Some(e));
+                        loading.set(false);
+                    }
                 }
             }
         });
-    });
-    let go_back = move |_| {
-        nav.push(Route::PublicationsHome {});
-    };
-    let mut handle_section_select = move |address: String| {
-        let section_opt = tree
-            .read()
-            .as_ref()
-            .and_then(|t| t.sections.get(&address).cloned());
-        if let Some(section) = section_opt
-            && section.is_index && !section.child_addresses.is_empty() {
-                current_toc_parent.set(Some(section));
-            }
-        selected_section.set(Some(address));
-    };
-    let mut dynamic_sections = use_signal(|| {
-        LruCache::<String, publication_store::PublicationSection>::new(
-            NonZeroUsize::new(DYNAMIC_SECTIONS_CACHE_SIZE).unwrap(),
-        )
-    });
-    use_drop(move || {
-        dynamic_sections.write().clear();
-    });
-    let mut section_load_errors = use_signal(std::collections::HashMap::<String, String>::new);
-    let mut section_loading = use_signal(std::collections::HashSet::<String>::new);
-    let current_section = use_memo(move || {
-        let sel = selected_section.read().clone();
-        sel.and_then(|addr| {
-            if let Some(section) = tree
-                .read()
-                .as_ref()
-                .and_then(|t| t.sections.get(&addr).cloned())
-            {
-                return Some(section);
-            }
-            dynamic_sections.read().peek(&addr).cloned()
-        })
-    });
-    let mut retry_section_load = move |addr: String| {
-        section_load_errors.write().remove(&addr);
-        dynamic_sections.write().pop(&addr);
-    };
-    use_effect(move || {
-        let sel = selected_section.read().clone();
-        if let Some(addr) = sel {
-            let in_tree = tree
-                .read()
-                .as_ref()
-                .map(|t| t.sections.contains_key(&addr))
-                .unwrap_or(false);
-            let in_dynamic = dynamic_sections.read().contains(&addr);
-            let is_loading = section_loading.read().contains(&addr);
-            let has_error = section_load_errors.read().contains_key(&addr);
-            if !in_tree && !in_dynamic && !is_loading && !has_error {
-                let addr_for_log = addr.clone();
-                let addr_for_check = addr.clone();
-                let addr_for_error = addr.clone();
-                let addr_for_loading = addr.clone();
-                section_loading.write().insert(addr_for_loading.clone());
-                section_load_errors.write().remove(&addr_for_error);
+    }));
+
+    // 2. Lazy fetch active section + background prefetch next 2 sections (eliminates infinite loop).
+    let sel_for_effect = selected_section.read().clone();
+    let tree_rev = tree.read().as_ref().map(|t| (t.root.event.id, t.revision));
+    use_effect(use_reactive(
+        (&sel_for_effect, &tree_rev),
+        move |(sel_opt, _)| {
+            let Some(addr) = sel_opt else {
+                return;
+            };
+            let Some(t_snap) = tree.peek().clone() else {
+                return;
+            };
+            let already_resolved = t_snap.sections.contains_key(&addr);
+            let is_busy = section_loading.peek().contains(&addr);
+            let has_err = section_errors.peek().contains_key(&addr);
+            let auto_upd = t_snap.root.auto_update;
+
+            // Fetch active section if missing.
+            if !already_resolved && !is_busy && !has_err {
+                let sref = t_snap.find_section_ref(&addr).unwrap_or(
+                    publication_store::SectionReference {
+                        address: addr.clone(),
+                        relay_hint: None,
+                        event_id: None,
+                    },
+                );
+                let token = sec_guard.bump();
+                section_loading.write().insert(addr.clone());
+                let addr_c = addr.clone();
                 spawn(async move {
-                    let parts: Vec<&str> = addr.split(':').collect();
-                    if parts.len() >= 3 {
-                        let kind_result = parts[0].parse::<u16>();
-                        let pubkey_result = nostr_sdk::prelude::PublicKey::from_hex(parts[1]);
-                        match (kind_result, pubkey_result) {
-                            (Ok(kind), Ok(pubkey)) => {
-                                let d_tag = parts[2..].join(":");
-                                let filter = nostr_sdk::prelude::Filter::new()
-                                    .kind(nostr_sdk::prelude::Kind::Custom(kind))
-                                    .author(pubkey)
-                                    .identifier(&d_tag);
-                                let start = instant::Instant::now();
-                                match nostr_client::fetch_events_aggregated(
-                                    filter,
-                                    std::time::Duration::from_secs(10),
-                                )
-                                .await
-                                {
-                                    Ok(events) => {
-                                        let current_sel = selected_section.read().clone();
-                                        if current_sel != Some(addr_for_check.clone()) {
-                                            log::debug!(
-                                                "Dropping stale section fetch result for addr={} (selection changed)",
-                                                addr_for_log
-                                            );
-                                            section_loading.write().remove(&addr_for_loading);
-                                            return;
-                                        }
-                                        if dynamic_sections.read().contains(&addr_for_check) {
-                                            section_loading.write().remove(&addr_for_loading);
-                                            return;
-                                        }
-                                        if let Some(event) = events.first() {
-                                            if let Some(section) =
-                                                publication_store::parse_publication_section(event)
-                                            {
-                                                dynamic_sections.write().put(addr.clone(), section);
-                                                section_load_errors.write().remove(&addr_for_error);
-                                            } else {
-                                                log::warn!(
-                                                    "Failed to parse publication section for addr={}",
-                                                    addr_for_log
-                                                );
-                                                section_load_errors.write().insert(
-                                                    addr_for_error.clone(),
-                                                    "Failed to parse section content".to_string(),
-                                                );
-                                            }
-                                        } else {
-                                            log::warn!(
-                                                "No events found for section addr={} (took {:?})",
-                                                addr_for_log,
-                                                start.elapsed()
-                                            );
-                                            section_load_errors.write().insert(
-                                                addr_for_error.clone(),
-                                                "Section not found".to_string(),
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "Failed to fetch section addr={}: {} (took {:?})",
-                                            addr_for_log,
-                                            e,
-                                            start.elapsed()
-                                        );
-                                        section_load_errors.write().insert(
-                                            addr_for_error.clone(),
-                                            format!("Network error: {}", e),
-                                        );
-                                    }
+                    match publication_store::fetch_single_section(&sref, auto_upd, false).await {
+                        Ok(Some(sec)) => {
+                            let resolved_a_tag = sec.a_tag.clone();
+                            {
+                                let mut guard_tree = tree.write();
+                                if let Some(ref mut t) = *guard_tree {
+                                    t.resolve_section(sec);
                                 }
                             }
-                            (Err(e), _) => {
-                                log::warn!(
-                                    "Failed to parse kind from addr={}: {}",
-                                    addr_for_log,
-                                    e
-                                );
-                                section_load_errors.write().insert(
-                                    addr_for_error.clone(),
-                                    format!("Invalid section address: {}", e),
-                                );
+                            if !sec_guard.is_stale(token) && selected_section.peek().as_deref() == Some(addr_c.as_str()) {
+                                // Normalize raw event_id selection to canonical a_tag once resolved!
+                                if resolved_a_tag != addr_c {
+                                    selected_section.set(Some(resolved_a_tag));
+                                }
                             }
-                            (_, Err(e)) => {
-                                log::warn!(
-                                    "Failed to parse pubkey from addr={}: {}",
-                                    addr_for_log,
-                                    e
-                                );
-                                section_load_errors.write().insert(
-                                    addr_for_error.clone(),
-                                    format!("Invalid author key: {}", e),
-                                );
-                            }
+                            section_errors.write().remove(&addr_c);
                         }
-                    } else if let Ok(event_id) = nostr_sdk::prelude::EventId::from_hex(&addr) {
-                        let filter = nostr_sdk::prelude::Filter::new().id(event_id);
-                        let start = instant::Instant::now();
-                        match nostr_client::fetch_events_aggregated(
-                            filter,
-                            std::time::Duration::from_secs(10),
-                        )
-                        .await
-                        {
-                            Ok(events) => {
-                                let current_sel = selected_section.read().clone();
-                                if current_sel != Some(addr_for_check.clone()) {
-                                    section_loading.write().remove(&addr_for_loading);
-                                    return;
-                                }
-                                if dynamic_sections.read().contains(&addr_for_check) {
-                                    section_loading.write().remove(&addr_for_loading);
-                                    return;
-                                }
-                                if let Some(event) = events.first() {
-                                    if let Some(section) =
-                                        publication_store::parse_publication_section(event)
-                                    {
-                                        dynamic_sections.write().put(section.a_tag.clone(), section);
-                                        selected_section.set(Some(addr_for_check.clone()));
-                                        section_load_errors.write().remove(&addr_for_error);
-                                    } else {
-                                        log::warn!(
-                                            "Failed to parse publication section for event_id={}",
-                                            addr_for_log
-                                        );
-                                        section_load_errors.write().insert(
-                                            addr_for_error.clone(),
-                                            "Failed to parse section content".to_string(),
-                                        );
-                                    }
-                                } else {
-                                    log::warn!(
-                                        "No events found for section event_id={} (took {:?})",
-                                        addr_for_log,
-                                        start.elapsed()
-                                    );
-                                    section_load_errors.write().insert(
-                                        addr_for_error.clone(),
-                                        "Section not found".to_string(),
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "Failed to fetch section event_id={}: {} (took {:?})",
-                                    addr_for_log,
-                                    e,
-                                    start.elapsed()
-                                );
-                                section_load_errors.write().insert(
-                                    addr_for_error.clone(),
-                                    format!("Network error: {}", e),
-                                );
-                            }
+                        Ok(None) => {
+                            section_errors
+                                .write()
+                                .insert(addr_c.clone(), "Section not found on relays".to_string());
                         }
-                    } else {
-                        log::warn!(
-                            "Invalid address format (expected kind:pubkey:d-tag or event ID): {}",
-                            addr_for_log
-                        );
-                        section_load_errors
-                            .write()
-                            .insert(addr_for_error.clone(), "Invalid address format".to_string());
+                        Err(e) => {
+                            section_errors.write().insert(addr_c.clone(), e);
+                        }
                     }
-                    section_loading.write().remove(&addr_for_loading);
+                    section_loading.write().remove(&addr_c);
                 });
             }
-        }
-    });
-    use_effect(move || {
-        if *suppress_auto_parent.read() {
-            suppress_auto_parent.set(false);
-            return;
-        }
-        if let Some(ref section) = *current_section.read() {
-            let is_root = tree
-                .read()
-                .as_ref()
-                .map(|t| t.root.a_tag == section.a_tag)
-                .unwrap_or(false);
-            if is_root {
+
+            // Background prefetch of next 2 chapters in reading order.
+            let ordered = t_snap.ordered_reading_addresses();
+            if let Some(pos) = ordered.iter().position(|a| a == &addr) {
+                let prefetch_refs: Vec<_> = ordered
+                    .iter()
+                    .skip(pos + 1)
+                    .take(2)
+                    .filter(|next_a| {
+                        !t_snap.sections.contains_key(*next_a)
+                            && !section_loading.peek().contains(*next_a)
+                    })
+                    .map(|next_a| {
+                        t_snap.find_section_ref(next_a).unwrap_or(
+                            publication_store::SectionReference {
+                                address: next_a.clone(),
+                                relay_hint: None,
+                                event_id: None,
+                            },
+                        )
+                    })
+                    .collect();
+                if !prefetch_refs.is_empty() {
+                    spawn(async move {
+                        if let Ok(prefetched) =
+                            publication_store::fetch_sections_batch(&prefetch_refs, auto_upd).await
+                            && !prefetched.is_empty()
+                        {
+                            let mut guard_tree = tree.write();
+                            if let Some(ref mut t) = *guard_tree {
+                                for sec in prefetched {
+                                    t.resolve_section(sec);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        },
+    ));
+
+    // 3. Continuous mode progressive batch loader: hydrate visible window on demand.
+    let vis_count = *continuous_visible.read();
+    use_effect(use_reactive(
+        (&reading_flow, &vis_count, &tree_rev),
+        move |(flow, count, _)| {
+            if flow != PublicationReadingFlow::Continuous {
                 return;
             }
-            let in_tree = tree
-                .read()
+            let Some(t_snap) = tree.peek().clone() else {
+                return;
+            };
+            let ordered = t_snap.ordered_reading_addresses();
+            let missing: Vec<_> = ordered
+                .into_iter()
+                .take(count)
+                .filter(|a| !t_snap.sections.contains_key(a))
+                .map(|a| {
+                    t_snap.find_section_ref(&a).unwrap_or(
+                        publication_store::SectionReference {
+                            address: a,
+                            relay_hint: None,
+                            event_id: None,
+                        },
+                    )
+                })
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            let auto_upd = t_snap.root.auto_update;
+            spawn(async move {
+                if let Ok(loaded) = publication_store::fetch_sections_batch(&missing, auto_upd).await
+                    && !loaded.is_empty()
+                {
+                    let mut guard_tree = tree.write();
+                    if let Some(ref mut t) = *guard_tree {
+                        for sec in loaded {
+                            t.resolve_section(sec);
+                        }
+                    }
+                }
+            });
+        },
+    ));
+
+    // 4. Fetch NIP-84 highlights for active section (or root book).
+    let active_coord_for_hl = {
+        let sel = selected_section.read().clone();
+        let t_opt = tree.read();
+        sel.and_then(|a| {
+            t_opt
                 .as_ref()
-                .map(|t| t.sections.contains_key(&section.a_tag))
-                .unwrap_or(false);
-            if !in_tree && section.is_index && !section.child_addresses.is_empty() {
-                let current_parent = current_toc_parent.read().clone();
-                let should_update = current_parent
-                    .as_ref()
-                    .map(|p| p.a_tag != section.a_tag)
-                    .unwrap_or(true);
-                if should_update {
-                    current_toc_parent.set(Some(section.clone()));
-                }
-            }
-        }
-    });
-    let handle_toc_back = move |_| {
-        let current_parent = current_toc_parent.read().clone();
-        if let Some(parent) = current_parent
-            && let Some(ref t) = *tree.read() {
-                let parent_a_tag_lower = parent.a_tag.to_lowercase();
-                let is_direct_child_of_root = t
-                    .root
-                    .section_addresses
-                    .iter()
-                    .any(|s| s.address.to_lowercase() == parent_a_tag_lower);
-                if is_direct_child_of_root {
-                    suppress_auto_parent.set(true);
-                    current_toc_parent.set(None);
-                } else if let Some(node) = t.nodes.get(&parent.a_tag) {
-                    if let Some(ref parent_addr) = node.parent {
-                        if *parent_addr == t.root.a_tag {
-                            current_toc_parent.set(None);
-                            if !t.root.section_addresses.is_empty() {
-                                selected_section
-                                    .set(Some(t.root.section_addresses[0].address.clone()));
-                            }
-                        } else {
-                            selected_section.set(Some(parent_addr.clone()));
-                        }
-                    } else {
-                        current_toc_parent.set(None);
-                        if !t.root.section_addresses.is_empty() {
-                            selected_section.set(Some(t.root.section_addresses[0].address.clone()));
-                        }
-                    }
-                } else {
-                    current_toc_parent.set(None);
-                    if !t.root.section_addresses.is_empty() {
-                        selected_section.set(Some(t.root.section_addresses[0].address.clone()));
-                    }
-                }
-            }
+                .and_then(|t| t.sections.get(&a).map(|s| (s.a_tag.clone(), s.event.id.to_hex())))
+        })
+        .or_else(|| {
+            t_opt
+                .as_ref()
+                .map(|t| (t.root.a_tag.clone(), t.root.event.id.to_hex()))
+        })
     };
+    use_effect(use_reactive(&active_coord_for_hl, move |target_opt| {
+        let Some((coord, ev_id)) = target_opt else {
+            highlights.set(Vec::new());
+            return;
+        };
+        let token = hl_guard.bump();
+        spawn(async move {
+            if let Ok(list) = nip84::fetch_highlights_for_article(&coord, Some(&ev_id), 80).await
+                && !hl_guard.is_stale(token)
+            {
+                highlights.set(list);
+            }
+        });
+    }));
+
+    // 5. NIP-22 comments scoped to root `30040` coordinate (lazily displayed when social panel toggled).
+    let comment_event_id = use_memo(move || tree.read().as_ref().map(|t| t.root.event.id));
+    let comment_coord = use_memo(move || {
+        tree.read().as_ref().map(|t| {
+            Coordinate::new(t.root.event.kind, t.root.event.pubkey).identifier(&t.root.d_tag)
+        })
+    });
+    let comment_thread = use_comment_thread_for_coordinate(comment_event_id, comment_coord);
+
+    // 6. NIP-25 reaction hook for root `30040`.
+    let root_event_opt = tree.read().as_ref().map(|t| t.root.event.clone());
+    let reaction = use_reaction(
+        root_event_opt
+            .as_ref()
+            .map(|e| e.id.to_hex())
+            .unwrap_or_default(),
+        root_event_opt
+            .as_ref()
+            .map(|e| e.pubkey.to_hex())
+            .unwrap_or_default(),
+        None,
+    );
+
+    let current_section = use_memo(move || {
+        let sel = selected_section.read().clone()?;
+        tree.read().as_ref()?.sections.get(&sel).cloned()
+    });
+
+    let handle_section_select = move |address: String| {
+        let maybe_parent = tree
+            .peek()
+            .as_ref()
+            .and_then(|t| t.sections.get(&address).cloned());
+        if let Some(sec) = maybe_parent
+            && sec.is_index
+            && !sec.child_addresses.is_empty()
+        {
+            current_toc_parent.set(Some(sec));
+        }
+        headings.set(Vec::new());
+        selected_section.set(Some(address));
+        show_mobile_toc.set(false);
+    };
+
+    let handle_toc_back = move |_| {
+        let cur_parent = current_toc_parent.peek().clone();
+        if let Some(parent) = cur_parent {
+            let grand = tree
+                .peek()
+                .as_ref()
+                .and_then(|t| t.parent_section_of(&parent.a_tag));
+            current_toc_parent.set(grand);
+        }
+    };
+
     let nav_sections = use_memo(move || {
         let sel = selected_section.read().clone();
-        let tree_opt = tree.read().clone();
-        if let (Some(addr), Some(ref t)) = (sel, tree_opt) {
-            let addresses: Vec<_> = t
-                .root
-                .section_addresses
-                .iter()
-                .map(|s| s.address.clone())
-                .collect();
-            if let Some(current_idx) = addresses.iter().position(|a| a == &addr) {
-                let prev = if current_idx > 0 {
-                    let prev_addr = &addresses[current_idx - 1];
-                    t.sections
-                        .get(prev_addr)
-                        .map(|s| (prev_addr.clone(), s.title.clone()))
+        let t_opt = tree.read().clone();
+        if let (Some(addr), Some(t)) = (sel, t_opt) {
+            let ordered = t.ordered_reading_addresses();
+            if let Some(idx) = ordered.iter().position(|a| a == &addr) {
+                let prev = if idx > 0 {
+                    let p_addr = ordered[idx - 1].clone();
+                    let p_title = t.title_for(&p_addr);
+                    Some((p_addr, p_title))
                 } else {
                     None
                 };
-                let next = if current_idx < addresses.len() - 1 {
-                    let next_addr = &addresses[current_idx + 1];
-                    t.sections
-                        .get(next_addr)
-                        .map(|s| (next_addr.clone(), s.title.clone()))
+                let next = if idx + 1 < ordered.len() {
+                    let n_addr = ordered[idx + 1].clone();
+                    let n_title = t.title_for(&n_addr);
+                    Some((n_addr, n_title))
                 } else {
                     None
                 };
@@ -387,244 +419,684 @@ pub fn PublicationViewer(naddr: String) -> Element {
         }
         (None, None)
     });
+
+    let inline_highlight_spans: Vec<ArticleHighlightSpan> = if reader_prefs.show_inline_highlights {
+        highlights
+            .read()
+            .iter()
+            .map(|h| ArticleHighlightSpan {
+                id: h.event.id.to_hex(),
+                quote: h.content.clone(),
+                color_id: h.color.unwrap_or(HighlightColor::Gold).id().to_string(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let surface_cls = article_surface_class(&reader_prefs);
+    let measure_cls = article_measure_class(&reader_prefs);
+    let prose_cls = article_prose_classes(&reader_prefs);
+    let prose_style = article_prose_style(&reader_prefs);
+
+    let go_back = move |_| {
+        nav.push(Route::PublicationsHome {});
+    };
+
+    let tree_opt = tree.read().clone();
+    let active_sec = current_section.read().clone();
+
     rsx! {
-        div { class: "h-[calc(100dvh-4rem)] flex flex-col",
-            div { class: "shrink-0 flex items-center justify-between px-4 py-3 border-b border-border bg-background",
-                button {
-                    class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors",
-                    onclick: go_back,
-                    ArrowLeftIcon { class: "w-5 h-5" }
-                    "Publications"
-                }
-                if let Some(ref pub_tree) = *tree.read() {
-                    h1 { class: "text-lg font-semibold text-foreground truncate max-w-md hidden md:block",
-                        "{pub_tree.root.title}"
-                    }
-                }
-                div { class: "flex items-center gap-2",
-                    {
-                        let count = *citation_count.read();
-                        let suffix = if count > 1 { "s" } else { "" };
-                        if count > 0 {
-                            rsx! {
-                                span { class: "inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-purple-500/20 text-purple-600 dark:text-purple-400 rounded-full whitespace-nowrap",
-                                    "📚 {count} citation{suffix}"
-                                }
-                            }
-                        } else {
-                            rsx! {}
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player flex flex-col {surface_cls}",
+            // 52px frosted sticky header
+            header { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-1.5 min-w-0",
+                        button {
+                            r#type: "button",
+                            aria_label: "Back to Publications",
+                            class: "p-2 -ml-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0 cursor-pointer",
+                            onclick: go_back,
+                            ArrowLeftIcon { class: "w-5 h-5".to_string() }
                         }
-                    }
-                    {
-                        let section_content = current_section.read().as_ref().map(|s| s.content.clone());
-                        let has_content = section_content.is_some();
-                        rsx! {
+                        if tree_opt.is_some() {
                             button {
-                                class: "flex items-center gap-1.5 px-3 py-1.5 text-sm border border-border rounded-md hover:bg-accent transition-colors disabled:opacity-50",
-                                disabled: !has_content,
-                                title: "Copy section content",
-                                onclick: move |_| {
-                                    if let Some(content) = current_section.read().as_ref().map(|s| s.content.clone())
-                                    {
-                                        spawn(async move {
-                                            match copy_formatted_content(&content).await {
-                                                Ok(_) => {
-                                                    copied.set(true);
-                                                    spawn(async move {
-                                                        crate::platform::timer::sleep_ms(2000).await;
-                                                        copied.set(false);
-                                                    });
-                                                }
-                                                Err(e) => log::error!("Failed to copy: {:?}", e),
-                                            }
-                                        });
+                                r#type: "button",
+                                aria_label: "Open table of contents",
+                                title: "Table of Contents",
+                                class: "lg:hidden p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition shrink-0 cursor-pointer",
+                                onclick: move |_| show_mobile_toc.set(true),
+                                ListIcon { class: "w-4.5 h-4.5".to_string() }
+                            }
+                        }
+                        if let Some(ref pub_tree) = tree_opt {
+                            div { class: "min-w-0",
+                                h1 { class: "nb-font-editorial text-sm sm:text-base font-bold text-foreground truncate",
+                                    "{pub_tree.root.title}"
+                                }
+                                if let Some(ref sec) = active_sec {
+                                    p { class: "text-[11px] text-muted-foreground truncate hidden sm:block",
+                                        "{sec.title}"
                                     }
-                                },
-                                if *copied.read() {
-                                    CheckIcon { class: "w-4 h-4 text-green-500" }
-                                    "Copied!"
-                                } else {
-                                    CopyIcon { class: "w-4 h-4" }
-                                    "Copy"
                                 }
                             }
                         }
                     }
-                    button {
-                        class: "p-2 rounded-lg hover:bg-accent transition-colors",
-                        title: "Bookmark",
-                        BookmarkIcon { class: "w-5 h-5" }
-                    }
-                    button {
-                        class: "p-2 rounded-lg hover:bg-accent transition-colors",
-                        title: "Share",
-                        onclick: move |_| show_share_modal.set(true),
-                        ShareIcon { class: "w-5 h-5" }
+
+                    // Right action cluster
+                    div { class: "flex items-center gap-1 shrink-0",
+                        if *citation_count.read() > 0 {
+                            {
+                                let count = *citation_count.read();
+                                let suffix = if count == 1 { "" } else { "s" };
+                                rsx! {
+                                    span { class: "hidden md:inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-full bg-violet-500/12 text-violet-700 dark:text-violet-300 font-medium",
+                                        BookmarkIcon { class: "w-3 h-3".to_string() }
+                                        "{count} citation{suffix}"
+                                    }
+                                }
+                            }
+                        }
+
+                        // Distraction-free Discussion & Highlights toggle (default OFF for books)
+                        if tree_opt.is_some() {
+                            {
+                                let social_open = *show_social_panel.read();
+                                let c_count = comment_thread.known_total();
+                                rsx! {
+                                    button {
+                                        r#type: "button",
+                                        title: if social_open { "Hide discussion & highlights" } else { "Show discussion & highlights" },
+                                        class: if social_open {
+                                            "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-primary/12 text-primary border border-primary/25 transition cursor-pointer"
+                                        } else {
+                                            "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                        },
+                                        onclick: move |_| show_social_panel.set(!social_open),
+                                        MessageCircleIcon { class: "w-4 h-4".to_string() }
+                                        if c_count > 0 {
+                                            span { class: "tabular-nums", "{c_count}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // `Aa` Reading Display & Reading Flow (`Chapters | Continuous`) modal
+                        button {
+                            r#type: "button",
+                            title: "Reading display & flow settings",
+                            class: "px-2.5 py-1.5 rounded-full text-xs font-serif font-bold text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                            onclick: move |_| show_display_modal.set(true),
+                            "Aa"
+                        }
+
+                        // `Ask AI` drawer trigger (`AiContextKind::Publication`)
+                        if let Some(ref pub_tree) = tree_opt {
+                            {
+                                #[cfg(feature = "ai_chat")]
+                                {
+                                    let p_title = pub_tree.root.title.clone();
+                                    let p_naddr = pub_tree.root.naddr.clone();
+                                    let p_author = pub_tree.root.author.clone().unwrap_or_default();
+                                    let sec_title = active_sec.as_ref().map(|s| s.title.clone());
+                                    let body_text = active_sec
+                                        .as_ref()
+                                        .map(|s| s.content.clone())
+                                        .or_else(|| pub_tree.root.summary.clone())
+                                        .unwrap_or_default();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            title: "Ask AI about this publication",
+                                            class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-primary hover:bg-primary/10 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                let excerpt: String = body_text.chars().take(400).collect();
+                                                let ctx_body: String = body_text.chars().take(12_000).collect();
+                                                let subtitle = match &sec_title {
+                                                    Some(st) => format!("NKBIP-01 Publication · {st}"),
+                                                    None => "NKBIP-01 Publication".to_string(),
+                                                };
+                                                open_quick_ai(AiContextPayload {
+                                                    kind: AiContextKind::Publication,
+                                                    title: p_title.clone(),
+                                                    subtitle: Some(subtitle),
+                                                    excerpt,
+                                                    system_context: format!(
+                                                        "Publication: {p_title}\nAuthor: {p_author}\nChapter: {}\n\n{ctx_body}",
+                                                        sec_title.as_deref().unwrap_or("(Index)"),
+                                                    ),
+                                                    source_route: Some(Route::PublicationDetail { naddr: p_naddr.clone() }),
+                                                    suggested_prompts: vec![
+                                                        AiQuickPrompt::new("Summarize chapter", "Summarize the main arguments and takeaways of this chapter."),
+                                                        AiQuickPrompt::new("Key terms", "Explain any specialized terms, references, or concepts introduced in this passage."),
+                                                        AiQuickPrompt::new("Discussion questions", "Suggest thoughtful study or discussion questions based on this section."),
+                                                        AiQuickPrompt::new("Connect ideas", "How do the ideas in this section connect to the broader publication?"),
+                                                    ],
+                                                    auto_prompt: None,
+                                                });
+                                            },
+                                            SparklesIcon { class: "w-4 h-4".to_string() }
+                                            span { class: "hidden md:inline", "Ask AI" }
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "ai_chat"))]
+                                {
+                                    let _ = pub_tree;
+                                    rsx! {}
+                                }
+                            }
+                        }
+
+                        // Export (.adoc / .md / Print)
+                        if let Some(ref pub_tree) = tree_opt {
+                            PublicationDownloadMenu { tree: pub_tree.clone() }
+                        }
+
+                        // NKBIP-04 Bookshelf toggle
+                        if let Some(ref pub_tree) = tree_opt {
+                            if has_signer {
+                                {
+                                    let on_shelf = directory_store::is_publication_in_bookshelf(&pub_tree.root.a_tag);
+                                    let root_for_shelf = pub_tree.root.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: *shelf_busy.read(),
+                                            title: if on_shelf { "Remove from Bookshelf (NKBIP-04)" } else { "Save to Bookshelf (NKBIP-04)" },
+                                            class: if on_shelf {
+                                                "p-2 rounded-full text-primary bg-primary/10 hover:bg-primary/15 transition cursor-pointer"
+                                            } else {
+                                                "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                if *shelf_busy.peek() {
+                                                    return;
+                                                }
+                                                let p = root_for_shelf.clone();
+                                                shelf_busy.set(true);
+                                                spawn(async move {
+                                                    match directory_store::toggle_publication_in_bookshelf(&p, false).await {
+                                                        Ok(added) => toast.success(
+                                                            if added { "Saved to Bookshelf".to_string() } else { "Removed from Bookshelf".to_string() },
+                                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                                        ),
+                                                        Err(e) => toast.error(
+                                                            format!("Bookshelf update failed: {e}"),
+                                                            ToastOptions::new().duration(Duration::from_secs(4)),
+                                                        ),
+                                                    }
+                                                    shelf_busy.set(false);
+                                                });
+                                            },
+                                            BookmarkIcon { class: "w-4.5 h-4.5".to_string(), filled: on_shelf }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Edit CTA for author
+                            if current_user_pk.as_deref() == Some(pub_tree.root.event.pubkey.to_hex().as_str()) {
+                                Link {
+                                    to: Route::PublicationNew { edit: Some(pub_tree.root.naddr.clone()) },
+                                    title: "Edit publication",
+                                    class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                    PenSquareIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+
+                            button {
+                                r#type: "button",
+                                title: "Publication metadata & external IDs",
+                                class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| show_info_sheet.set(true),
+                                InfoIcon { class: "w-4.5 h-4.5".to_string() }
+                            }
+                            button {
+                                r#type: "button",
+                                title: "Share",
+                                class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| show_share_modal.set(true),
+                                ShareIcon { class: "w-4.5 h-4.5".to_string() }
+                            }
+                        }
                     }
                 }
             }
+
             if let Some(ref e) = *error.read() {
-                div { class: "flex-1 flex items-center justify-center",
-                    div { class: "text-center",
-                        p { class: "text-destructive mb-4", "Error loading publication: {e}" }
+                div { class: "flex-1 flex items-center justify-center p-6",
+                    div { class: "rounded-2xl bg-destructive/10 border border-destructive/25 p-6 max-w-md text-center space-y-3",
+                        AlertTriangleIcon { class: "w-8 h-8 text-destructive mx-auto".to_string() }
+                        p { class: "text-sm text-destructive", "Error loading publication: {e}" }
                         button {
-                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg",
+                            r#type: "button",
+                            class: "px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-medium cursor-pointer",
                             onclick: go_back,
                             "Back to Publications"
                         }
                     }
                 }
-            }
-            if !*nostr_client::CLIENT_INITIALIZED.read()
-                || (*loading.read() && tree.read().is_none())
-            {
-                div { class: "flex-1 flex",
-                    aside { class: "hidden lg:block w-64 shrink-0 border-r border-border overflow-y-auto scrollbar-hide",
+            } else if !client_init || (*loading.read() && tree_opt.is_none()) {
+                div { class: "flex-1 flex max-w-7xl w-full mx-auto",
+                    aside { class: "hidden lg:block w-64 shrink-0 border-r border-border/60",
                         PublicationTocSkeleton {}
                     }
-                    main { class: "flex-1 overflow-y-auto scrollbar-hide p-6",
+                    main { class: "flex-1 p-6 max-w-3xl mx-auto",
                         PublicationSectionSkeleton {}
                     }
                 }
-            } else if let Some(ref pub_tree) = *tree.read() {
-                div { class: "flex-1 flex overflow-hidden",
-                    aside { class: "hidden lg:block w-64 shrink-0 border-r border-border overflow-y-auto scrollbar-hide",
-                        PublicationTocDynamic {
-                            tree: pub_tree.clone(),
-                            selected: selected_section.read().clone(),
-                            current_parent: current_toc_parent.read().clone(),
-                            on_select: EventHandler::new(handle_section_select),
-                            on_back: EventHandler::new(handle_toc_back),
-                        }
+            } else if let Some(ref pub_tree) = tree_opt {
+                {
+                    let root = &pub_tree.root;
+                    let author_hex = root.event.pubkey.to_hex();
+                    let author_profile = profiles::get_profile_tracked(&author_hex);
+                    if author_profile.is_none() {
+                        profiles::queue_profile_request(author_hex.clone());
                     }
-                    div { class: "flex-1 flex overflow-hidden",
-                        main {
-                            id: "publication-content",
-                            class: "flex-1 overflow-y-auto scrollbar-hide",
-                            div { class: "sticky top-0 z-10 bg-background px-6 py-2 border-b border-border",
-                                PublicationProgress {
+                    let author_name = author_profile
+                        .as_ref()
+                        .and_then(profiles::display_name_or_name)
+                        .or_else(|| root.author.clone())
+                        .unwrap_or_else(|| format_npub_short(&author_hex));
+                    let author_pic = author_profile.as_ref().and_then(|p| p.picture.clone());
+                    let author_nip05 = author_profile.as_ref().and_then(|p| p.nip05.clone());
+                    let author_lud16 = author_profile.as_ref().and_then(|p| p.lud16.clone());
+                    let author_lud06 = author_profile.as_ref().and_then(|p| p.lud06.clone());
+                    let is_own = current_user_pk.as_deref() == Some(author_hex.as_str());
+                    let ordered_addrs = pub_tree.ordered_reading_addresses();
+                    let sel_addr = selected_section.read().clone();
+                    let is_sec_loading = sel_addr
+                        .as_ref()
+                        .is_some_and(|a| section_loading.read().contains(a));
+                    let sec_err = sel_addr
+                        .as_ref()
+                        .and_then(|a| section_errors.read().get(a).cloned());
+
+                    rsx! {
+                        div { class: "flex-1 flex w-full max-w-[1440px] mx-auto items-start",
+                            // Left sticky TOC sidebar (`.scrollbar-minimal`)
+                            aside { class: "hidden lg:block w-64 shrink-0 border-r border-border/60 sticky top-[52px] h-[calc(100dvh-52px)] overflow-y-auto scrollbar-minimal",
+                                PublicationTocDynamic {
                                     tree: pub_tree.clone(),
-                                    current_section: selected_section.read().clone(),
-                                }
-                                div { class: "lg:hidden mt-2",
-                                    PublicationTocHorizontal {
-                                        tree: pub_tree.clone(),
-                                        selected: selected_section.read().clone(),
-                                        on_select: EventHandler::new(handle_section_select),
-                                    }
-                                }
-                            }
-                            div { class: "max-w-3xl mx-auto px-6 py-8",
-                                {
-                                    let sel_addr = selected_section.read().clone();
-                                    let is_section_loading = sel_addr
-                                        .as_ref()
-                                        .map(|a| section_loading.read().contains(a))
-                                        .unwrap_or(false);
-                                    let section_error = sel_addr
-                                        .as_ref()
-                                        .and_then(|a| section_load_errors.read().get(a).cloned());
-                                    if is_section_loading {
-                                        rsx! {
-                                            div { class: "flex flex-col items-center justify-center py-16",
-                                                div { class: "animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full mb-4" }
-                                                p { class: "text-muted-foreground", "Loading section..." }
+                                    selected: sel_addr.clone(),
+                                    current_parent: current_toc_parent.read().clone(),
+                                    on_select: EventHandler::new(handle_section_select),
+                                    on_back: EventHandler::new(handle_toc_back),
+                                    on_sections_resolved: Some(EventHandler::new(move |resolved: Vec<PublicationSection>| {
+                                        let mut guard_tree = tree.write();
+                                        if let Some(ref mut t) = *guard_tree {
+                                            for s in resolved {
+                                                t.resolve_section(s);
                                             }
                                         }
-                                    } else if let Some(error_msg) = section_error {
-                                        let retry_addr = sel_addr.clone().unwrap_or_default();
-                                        rsx! {
-                                            div { class: "flex flex-col items-center justify-center py-16",
-                                                div { class: "bg-destructive/10 border border-destructive/20 rounded-lg p-6 max-w-md text-center",
-                                                    div { class: "flex items-center justify-center gap-2 text-destructive mb-3",
-                                                        AlertTriangleIcon { class: "w-5 h-5" }
-                                                        span { class: "font-medium", "Failed to load section" }
+                                    })),
+                                }
+                            }
+
+                            // Center Reading Column
+                            main { class: "flex-1 min-w-0",
+                                // Progress strip + mobile horizontal pills
+                                div { class: "sticky top-[52px] z-10 bg-background/90 backdrop-blur-sm px-4 sm:px-6 py-2.5 border-b border-border/60",
+                                    PublicationProgress {
+                                        tree: pub_tree.clone(),
+                                        current_section: sel_addr.clone(),
+                                    }
+                                    div { class: "lg:hidden mt-2",
+                                        PublicationTocHorizontal {
+                                            tree: pub_tree.clone(),
+                                            selected: sel_addr.clone(),
+                                            on_select: EventHandler::new(handle_section_select),
+                                        }
+                                    }
+                                }
+
+                                div { class: "mx-auto px-4 sm:px-6 py-6 sm:py-8 {measure_cls}",
+                                    NoteFollowReportBanner { event_id: root.event.id.to_hex() }
+
+                                    // Compact Author & Book Provenance Header
+                                    div { class: "mb-6 pb-4 border-b border-border/60 flex items-center justify-between gap-3 flex-wrap",
+                                        div { class: "flex items-center gap-2.5 min-w-0 flex-wrap",
+                                            Link {
+                                                to: Route::Profile {
+                                                    pubkey: crate::utils::nips::nip19_urls::profile_route_id(&author_hex),
+                                                },
+                                                class: "inline-flex items-center gap-2 hover:opacity-85 transition",
+                                                UserAvatar {
+                                                    picture: author_pic.clone(),
+                                                    name: author_name.clone(),
+                                                    class: "w-8 h-8 rounded-full".to_string(),
+                                                    author_pubkey: Some(author_hex.clone()),
+                                                }
+                                                span { class: "text-sm font-semibold text-foreground truncate", "{author_name}" }
+                                            }
+                                            if let Some(ref nip05) = author_nip05 {
+                                                Nip05Badge {
+                                                    pubkey: author_hex.clone(),
+                                                    nip05: nip05.clone(),
+                                                    show_address: false,
+                                                }
+                                            }
+                                            WotAuthorCue { author_pubkey: author_hex.clone() }
+                                            ProfileTrustBadge {
+                                                pubkey_hex: author_hex.clone(),
+                                                is_own_profile: is_own,
+                                                on_open_sheet: move |_| show_trust_sheet.set(true),
+                                            }
+                                        }
+                                        div { class: "flex items-center gap-1.5 text-xs text-muted-foreground",
+                                            if let Some(ref ver) = root.version {
+                                                span { class: "px-2 py-0.5 rounded-full bg-muted font-mono", "v{ver}" }
+                                            }
+                                            span { "{format_relative_time_ex(root.event.created_at, true, true)}" }
+                                            ContentMenu {
+                                                content_type: ContentMenuType::Publication,
+                                                author_pubkey: author_hex.clone(),
+                                                naddr: root.naddr.clone(),
+                                                event_id: Some(root.event.id.to_hex()),
+                                                title: Some(root.title.clone()),
+                                            }
+                                        }
+                                    }
+
+                                    // Reading Flow: Continuous vertical stream vs. Chapter-by-Chapter default
+                                    if reading_flow == PublicationReadingFlow::Continuous {
+                                        div { class: "space-y-12",
+                                            for (idx, addr) in ordered_addrs.iter().take(vis_count).enumerate() {
+                                                if let Some(sec) = pub_tree.sections.get(addr) {
+                                                    div {
+                                                        key: "cont-{addr}",
+                                                        class: "pb-10 border-b border-border/60 last:border-0",
+                                                        div { class: "mb-3 flex items-center justify-between text-xs text-muted-foreground",
+                                                            span { class: "font-mono uppercase tracking-wider", "Chapter {idx + 1}" }
+                                                            SectionMetadata { section: sec.clone() }
+                                                        }
+                                                        PublicationSectionContent {
+                                                            section: sec.clone(),
+                                                            auto_update: root.auto_update,
+                                                            prose_class: Some(prose_cls.clone()),
+                                                            prose_style: Some(prose_style.clone()),
+                                                            highlights: inline_highlight_spans.clone(),
+                                                            on_child_select: Some(EventHandler::new(handle_section_select)),
+                                                            on_children_loaded: Some(EventHandler::new(move |loaded: Vec<PublicationSection>| {
+                                                                let mut guard_tree = tree.write();
+                                                                if let Some(ref mut t) = *guard_tree {
+                                                                    for s in loaded {
+                                                                        t.resolve_section(s);
+                                                                    }
+                                                                }
+                                                            })),
+                                                        }
                                                     }
-                                                    p { class: "text-sm text-muted-foreground mb-4", "{error_msg}" }
+                                                } else {
+                                                    div { key: "cont-skel-{addr}",
+                                                        PublicationSectionSkeleton {}
+                                                    }
+                                                }
+                                            }
+                                            if vis_count < ordered_addrs.len() {
+                                                div { class: "text-center pt-2",
                                                     button {
-                                                        class: "inline-flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors",
-                                                        onclick: move |_| retry_section_load(retry_addr.clone()),
-                                                        RefreshIcon { class: "w-4 h-4" }
+                                                        r#type: "button",
+                                                        class: "px-5 py-2.5 rounded-full bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let next = *continuous_visible.peek() + CONTINUOUS_BATCH_SIZE;
+                                                            continuous_visible.set(next);
+                                                        },
+                                                        "Load Next Chapters ({ordered_addrs.len().saturating_sub(vis_count)} remaining)"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if is_sec_loading {
+                                        PublicationSectionSkeleton {}
+                                    } else if let Some(err_msg) = sec_err {
+                                        {
+                                            let retry_addr = sel_addr.clone().unwrap_or_default();
+                                            rsx! {
+                                                div { class: "rounded-2xl bg-destructive/10 border border-destructive/25 p-6 text-center space-y-3 my-8",
+                                                    div { class: "flex items-center justify-center gap-2 text-destructive font-semibold text-sm",
+                                                        AlertTriangleIcon { class: "w-5 h-5".to_string() }
+                                                        span { "Failed to load section" }
+                                                    }
+                                                    p { class: "text-xs text-muted-foreground", "{err_msg}" }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground text-xs font-medium cursor-pointer",
+                                                        onclick: move |_| {
+                                                            section_errors.write().remove(&retry_addr);
+                                                        },
+                                                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
                                                         "Retry"
                                                     }
                                                 }
                                             }
                                         }
-                                    } else if let Some(ref section) = *current_section.read() {
-                                        rsx! {
-                                            div { class: "mb-6",
-                                                SectionMetadata { section: section.clone() }
-                                            }
-                                            PublicationSectionContent {
-                                                section: section.clone(),
-                                                on_citations_loaded: move |metadata: CitationMetadata| {
-                                                    citation_count.set(metadata.count);
-                                                },
-                                                on_child_select: move |child_address: String| {
-                                                    handle_section_select(child_address);
-                                                },
-                                            }
-                                            {
-                                                let (prev, next) = nav_sections.read().clone();
-                                                rsx! {
-                                                    SectionNavigation {
-                                                        prev_section: prev,
-                                                        next_section: next,
-                                                        on_navigate: handle_section_select,
+                                    } else if let Some(ref sec) = active_sec {
+                                        {
+                                            let sec_for_copy = sec.content.clone();
+                                            let sec_for_latest = sec.a_tag.clone();
+                                            let sec_relay_hint = pub_tree
+                                                .find_section_ref(&sec.a_tag)
+                                                .and_then(|r| r.relay_hint);
+                                            let auto_upd_for_latest = root.auto_update;
+                                            let (prev, next) = nav_sections.read().clone();
+                                            rsx! {
+                                                // `auto-update: ask` newer revision banner
+                                                if sec.has_newer_version {
+                                                    div { class: "mb-5 rounded-2xl bg-amber-500/10 border border-amber-500/25 px-4 py-3 flex items-center justify-between gap-3 flex-wrap text-xs",
+                                                        span { class: "text-amber-800 dark:text-amber-200 font-medium",
+                                                            "A newer revision of this section is available on relays."
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "px-3 py-1 rounded-full bg-amber-600 text-white font-medium hover:bg-amber-700 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let addr_c = sec_for_latest.clone();
+                                                                let hint_c = sec_relay_hint.clone();
+                                                                spawn(async move {
+                                                                    let sref = publication_store::SectionReference {
+                                                                        address: addr_c,
+                                                                        relay_hint: hint_c,
+                                                                        event_id: None,
+                                                                    };
+                                                                    if let Ok(Some(latest)) =
+                                                                        publication_store::fetch_single_section(&sref, auto_upd_for_latest, true).await
+                                                                    {
+                                                                        let mut guard_tree = tree.write();
+                                                                        if let Some(ref mut t) = *guard_tree {
+                                                                            t.resolve_section(latest);
+                                                                        }
+                                                                    }
+                                                                });
+                                                            },
+                                                            "Load Latest"
+                                                        }
                                                     }
+                                                }
+
+                                                div { class: "mb-4 flex items-center justify-between gap-2 flex-wrap",
+                                                    SectionMetadata { section: sec.clone() }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border border-border/70 hover:bg-accent transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let c = sec_for_copy.clone();
+                                                            spawn(async move {
+                                                                if copy_formatted_content(&c).await.is_ok() {
+                                                                    copied.set(true);
+                                                                    crate::platform::timer::sleep_ms(1800).await;
+                                                                    copied.set(false);
+                                                                }
+                                                            });
+                                                        },
+                                                        if *copied.read() {
+                                                            CheckIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
+                                                            span { "Copied" }
+                                                        } else {
+                                                            CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                                                            span { "Copy Section" }
+                                                        }
+                                                    }
+                                                }
+
+                                                PublicationSectionContent {
+                                                    section: sec.clone(),
+                                                    auto_update: root.auto_update,
+                                                    prose_class: Some(prose_cls.clone()),
+                                                    prose_style: Some(prose_style.clone()),
+                                                    highlights: inline_highlight_spans.clone(),
+                                                    on_citations_loaded: Some(EventHandler::new(move |meta: CitationMetadata| {
+                                                        citation_count.set(meta.count);
+                                                    })),
+                                                    on_headings_ready: Some(EventHandler::new(move |h: Vec<ArticleHeading>| {
+                                                        headings.set(h);
+                                                    })),
+                                                    on_child_select: Some(EventHandler::new(handle_section_select)),
+                                                    on_children_loaded: Some(EventHandler::new(move |loaded: Vec<PublicationSection>| {
+                                                        let mut guard_tree = tree.write();
+                                                        if let Some(ref mut t) = *guard_tree {
+                                                            for s in loaded {
+                                                                t.resolve_section(s);
+                                                            }
+                                                        }
+                                                    })),
+                                                }
+
+                                                SectionNavigation {
+                                                    prev_section: prev,
+                                                    next_section: next,
+                                                    on_navigate: EventHandler::new(handle_section_select),
                                                 }
                                             }
                                         }
                                     } else {
-                                        rsx! {
-                                            div { class: "text-center py-16",
-                                                h2 { class: "text-2xl font-bold text-foreground mb-4", "{pub_tree.root.title}" }
-                                                if let Some(ref author) = pub_tree.root.author {
-                                                    p { class: "text-lg text-muted-foreground mb-4", "by {author}" }
+                                        // Cover / Empty Book Summary
+                                        div { class: "text-center py-14 space-y-4",
+                                            h2 { class: "nb-font-editorial text-3xl font-bold text-foreground",
+                                                "{root.title}"
+                                            }
+                                            if let Some(ref author) = root.author {
+                                                p { class: "text-base text-muted-foreground", "by {author}" }
+                                            }
+                                            if let Some(ref summary) = root.summary {
+                                                p { class: "text-sm text-muted-foreground max-w-lg mx-auto leading-relaxed",
+                                                    "{summary}"
                                                 }
-                                                if let Some(ref summary) = pub_tree.root.summary {
-                                                    p { class: "text-muted-foreground max-w-md mx-auto mb-6", "{summary}" }
+                                            }
+                                            p { class: "text-xs text-muted-foreground",
+                                                "{root.section_addresses.len()} section(s)"
+                                            }
+                                        }
+                                    }
+
+                                    // NKBIP-02 Related via Embeddings (auto-hidden when 0 embeddings exist!)
+                                    RelatedEmbeddingsPanel {
+                                        source_event_id: active_sec
+                                            .as_ref()
+                                            .map(|s| s.event.id.to_hex())
+                                            .unwrap_or_else(|| root.event.id.to_hex()),
+                                    }
+
+                                    // Distraction-free Discussion, Reactions, Zaps & Highlights (toggled from header)
+                                    if *show_social_panel.read() {
+                                        div { class: "mt-8 pt-6 border-t border-border/70 space-y-6",
+                                            div { class: "flex items-center flex-wrap gap-2",
+                                                ReactionButton {
+                                                    reaction: reaction.clone(),
+                                                    has_signer,
                                                 }
-                                                p { class: "text-sm text-muted-foreground", "{pub_tree.root.section_addresses.len()} sections" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-muted/60 hover:bg-accent transition cursor-pointer",
+                                                    onclick: move |_| show_zap_modal.set(true),
+                                                    ZapIcon { class: "w-4 h-4 text-amber-500".to_string() }
+                                                    "Zap Author"
+                                                }
+                                                if has_signer {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition ml-auto cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let cur = *show_comment_composer.peek();
+                                                            show_comment_composer.set(!cur);
+                                                        },
+                                                        "Add Comment"
+                                                    }
+                                                }
+                                            }
+
+                                            if !highlights.read().is_empty() {
+                                                div { class: "space-y-2",
+                                                    h3 { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                                                        "Community Highlights ({highlights.read().len()})"
+                                                    }
+                                                    div { class: "space-y-2",
+                                                        for hl in highlights.read().iter().take(8) {
+                                                            blockquote {
+                                                                key: "{hl.event.id.to_hex()}",
+                                                                class: "border-l-2 border-amber-500/60 bg-amber-500/6 rounded-r-xl px-3.5 py-2 text-xs sm:text-sm text-foreground/90",
+                                                                "“{hl.content}”"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if *show_comment_composer.read() && has_signer {
+                                                ReplyComposer {
+                                                    target: root.event.clone(),
+                                                    root_event: None,
+                                                    on_close: move |_| show_comment_composer.set(false),
+                                                    on_success: move |new_ev: NostrEvent| {
+                                                        comment_thread.add.call(new_ev);
+                                                        show_comment_composer.set(false);
+                                                    },
+                                                }
+                                            }
+
+                                            CommentThreadSection {
+                                                thread: comment_thread,
+                                                root: root.event.clone(),
+                                                cached_muted_posts: cached_muted_posts.read().clone(),
+                                                cached_blocked_users: cached_blocked_users.read().clone(),
+                                                cached_muted_words: cached_muted_words.read().clone(),
+                                                trailing: None,
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if let Some(ref section) = *current_section.read() {
-                            {
-                                let book_refs = extract_book_wikilinks(&section.content);
-                                rsx! {
-                                    aside { class: "hidden xl:block w-56 shrink-0 border-l border-border overflow-y-auto scrollbar-hide p-4",
-                                        div { class: "sticky top-4 space-y-6",
-                                            SectionOutline {
-                                                content: section.content.clone(),
-                                                on_heading_click: move |id: String| {
-                                                    let js = format!(
-                                                        "document.getElementById({})?.scrollIntoView({{ behavior: 'smooth', block: 'start' }})",
-                                                        // A heading id is derived from article content.
-                                                        crate::platform::editor_dom::js_string_literal(&id),
-                                                    );
-                                                    let _ = document::eval(&js);
-                                                },
-                                            }
-                                            if !book_refs.is_empty() {
-                                                div { class: "pt-4 border-t border-border",
-                                                    h3 { class: "text-xs font-medium text-muted-foreground uppercase tracking-wider mb-3 flex items-center gap-2",
-                                                        BookOpenIcon { class: "w-3 h-3" }
-                                                        "Referenced Books"
-                                                    }
-                                                    ul { class: "space-y-2",
-                                                        for book_ref in book_refs.iter() {
-                                                            li { key: "{book_ref.raw}",
-                                                                Link {
-                                                                    class: "text-sm text-muted-foreground hover:text-foreground transition-colors flex items-start gap-2",
-                                                                    to: Route::PublicationSearch {
-                                                                        query: book_ref.to_query_string(),
-                                                                    },
-                                                                    Link2Icon { class: "w-3 h-3 mt-1 shrink-0" }
-                                                                    span { "{book_ref.display_text()}" }
+
+                            // Right sticky outline & Referenced Books (`.scrollbar-minimal`)
+                            if let Some(ref sec) = active_sec {
+                                {
+                                    let book_refs = extract_book_wikilinks(&sec.content);
+                                    let has_headings = !headings.read().is_empty();
+                                    if has_headings || !book_refs.is_empty() {
+                                        rsx! {
+                                            aside { class: "hidden xl:block w-56 shrink-0 border-l border-border/60 sticky top-[52px] h-[calc(100dvh-52px)] overflow-y-auto scrollbar-minimal p-4 space-y-6",
+                                                SectionOutline {
+                                                    headings: headings.read().clone(),
+                                                }
+                                                if !book_refs.is_empty() {
+                                                    div { class: "pt-4 border-t border-border/60",
+                                                        h3 { class: "text-[11px] font-semibold text-muted-foreground uppercase tracking-[0.14em] mb-2.5 flex items-center gap-1.5",
+                                                            BookOpenIcon { class: "w-3.5 h-3.5".to_string() }
+                                                            "Referenced Books"
+                                                        }
+                                                        ul { class: "space-y-2",
+                                                            for book_ref in book_refs.iter() {
+                                                                li { key: "{book_ref.raw}",
+                                                                    Link {
+                                                                        class: "text-xs text-muted-foreground hover:text-primary transition flex items-start gap-1.5",
+                                                                        to: Route::PublicationSearch {
+                                                                            query: book_ref.to_query_string(),
+                                                                        },
+                                                                        Link2Icon { class: "w-3 h-3 mt-0.5 shrink-0".to_string() }
+                                                                        span { "{book_ref.display_text()}" }
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -632,36 +1104,213 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                 }
                                             }
                                         }
+                                    } else {
+                                        rsx! {}
                                     }
                                 }
                             }
                         }
+
+                        // Mobile TOC Sheet Drawer
+                        if *show_mobile_toc.read() {
+                            Sheet {
+                                open: true,
+                                on_open_change: move |open: bool| show_mobile_toc.set(open),
+                                SheetContent {
+                                    side: SheetSide::Left,
+                                    class: Some("w-80 max-w-[85vw] bg-background border-r border-border p-0 flex flex-col".to_string()),
+                                    SheetHeader {
+                                        class: Some("px-4 py-3 border-b border-border/70".to_string()),
+                                        SheetTitle { "Table of Contents" }
+                                    }
+                                    div { class: "flex-1 overflow-y-auto scrollbar-styled",
+                                        PublicationTocDynamic {
+                                            tree: pub_tree.clone(),
+                                            selected: sel_addr.clone(),
+                                            current_parent: current_toc_parent.read().clone(),
+                                            on_select: EventHandler::new(handle_section_select),
+                                            on_back: EventHandler::new(handle_toc_back),
+                                            on_sections_resolved: Some(EventHandler::new(move |resolved: Vec<PublicationSection>| {
+                                                let mut guard_tree = tree.write();
+                                                if let Some(ref mut t) = *guard_tree {
+                                                    for s in resolved {
+                                                        t.resolve_section(s);
+                                                    }
+                                                }
+                                            })),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // NKBIP-01 Metadata, External IDs & Derivative Attribution Sheet
+                        if *show_info_sheet.read() {
+                            Sheet {
+                                open: true,
+                                on_open_change: move |open: bool| show_info_sheet.set(open),
+                                SheetContent {
+                                    side: SheetSide::Right,
+                                    class: Some("w-full max-w-md bg-background border-l border-border p-0 flex flex-col".to_string()),
+                                    SheetHeader {
+                                        class: Some("px-5 py-4 border-b border-border/70".to_string()),
+                                        SheetTitle { "Publication Details" }
+                                    }
+                                    div { class: "flex-1 overflow-y-auto scrollbar-styled p-5 space-y-4 text-sm",
+                                        div { class: "space-y-1",
+                                            p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "Title" }
+                                            p { class: "font-semibold text-foreground", "{root.title}" }
+                                        }
+                                        if !root.authors.is_empty() {
+                                            div { class: "space-y-1",
+                                                p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "Contributors" }
+                                                ul { class: "space-y-1",
+                                                    for (idx, (name, role)) in root.authors.iter().enumerate() {
+                                                        li { key: "auth-{idx}", class: "flex items-center gap-2",
+                                                            span { class: "font-medium text-foreground", "{name}" }
+                                                            if let Some(r) = role {
+                                                                span { class: "px-2 py-0.5 rounded-full text-[11px] bg-muted text-muted-foreground capitalize", "{r}" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref sum) = root.summary {
+                                            div { class: "space-y-1",
+                                                p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "Summary" }
+                                                p { class: "text-muted-foreground leading-relaxed", "{sum}" }
+                                            }
+                                        }
+                                        div { class: "grid grid-cols-2 gap-3 pt-2 border-t border-border/60 text-xs",
+                                            div {
+                                                span { class: "text-muted-foreground block", "Type" }
+                                                span { class: "font-medium capitalize", "{root.pub_type.as_str()}" }
+                                            }
+                                            div {
+                                                span { class: "text-muted-foreground block", "Auto-Update" }
+                                                span { class: "font-mono", "{root.auto_update.as_str()}" }
+                                            }
+                                            if let Some(ref ver) = root.version {
+                                                div {
+                                                    span { class: "text-muted-foreground block", "Version" }
+                                                    span { class: "font-mono", "{ver}" }
+                                                }
+                                            }
+                                            if let Some(ref pub_on) = root.published_on_str {
+                                                div {
+                                                    span { class: "text-muted-foreground block", "Published On" }
+                                                    span { class: "font-mono", "{pub_on}" }
+                                                }
+                                            }
+                                            if let Some(ref pub_by) = root.published_by {
+                                                div { class: "col-span-2",
+                                                    span { class: "text-muted-foreground block", "Publisher" }
+                                                    span { class: "font-medium", "{pub_by}" }
+                                                }
+                                            }
+                                        }
+                                        if !root.external_ids.is_empty() {
+                                            div { class: "space-y-1.5 pt-2 border-t border-border/60",
+                                                p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "External Identifiers (i-tags)" }
+                                                div { class: "flex flex-wrap gap-1.5",
+                                                    for ext in root.external_ids.iter() {
+                                                        span { key: "{ext}", class: "px-2.5 py-1 rounded-lg bg-muted font-mono text-xs break-all", "{ext}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref src) = root.source_url {
+                                            div { class: "space-y-1 pt-2 border-t border-border/60",
+                                                p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "Source" }
+                                                if is_valid_http_url(src) {
+                                                    a {
+                                                        href: "{src}",
+                                                        target: "_blank",
+                                                        rel: "noopener noreferrer",
+                                                        class: "inline-flex items-center gap-1 text-xs text-primary hover:underline break-all",
+                                                        span { "{src}" }
+                                                        ExternalLinkIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                                    }
+                                                } else {
+                                                    span { class: "text-xs text-muted-foreground break-all", "{src}" }
+                                                }
+                                            }
+                                        }
+                                        if root.original_author.is_some() || root.original_event.is_some() {
+                                            div { class: "space-y-1 pt-2 border-t border-border/60 text-xs",
+                                                p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "Derivative Attribution" }
+                                                if let Some(ref oa) = root.original_author {
+                                                    p { class: "font-mono text-muted-foreground break-all", "Author: {oa}" }
+                                                }
+                                                if let Some(ref oe) = root.original_event {
+                                                    p { class: "font-mono text-muted-foreground break-all", "Source: {oe}" }
+                                                }
+                                            }
+                                        }
+                                        if !root.seen_on.is_empty() {
+                                            div { class: "space-y-1.5 pt-2 border-t border-border/60",
+                                                p { class: "text-[11px] uppercase tracking-wider font-semibold text-muted-foreground", "Seen on Relays" }
+                                                div { class: "flex flex-wrap gap-1.5",
+                                                    for r in root.seen_on.iter().take(6) {
+                                                        span { key: "{r}", class: "px-2 py-0.5 rounded-full bg-muted text-[11px] font-mono text-muted-foreground", "{r}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if *show_zap_modal.read() {
+                            ZapModal {
+                                recipient_pubkey: author_hex.clone(),
+                                recipient_name: author_name.clone(),
+                                lud16: author_lud16,
+                                lud06: author_lud06,
+                                event_id: Some(root.event.id.to_hex()),
+                                on_close: move |_| show_zap_modal.set(false),
+                            }
+                        }
+
+                        ProfileTrustSheet {
+                            open: show_trust_sheet,
+                            pubkey_hex: author_hex,
+                            display_name: author_name,
+                            ore_stats: trust_ore_stats,
+                        }
                     }
                 }
             } else {
-                div { class: "flex-1 flex items-center justify-center",
-                    div { class: "text-center",
-                        BookOpenIcon { class: "w-16 h-16 text-muted-foreground mx-auto mb-4" }
-                        h2 { class: "text-xl font-semibold text-foreground mb-2",
-                            "Publication Not Found"
-                        }
-                        p { class: "text-muted-foreground mb-6",
-                            "This publication doesn't exist or couldn't be loaded."
-                        }
+                div { class: "flex-1 flex items-center justify-center p-6",
+                    div { class: "text-center space-y-3",
+                        BookOpenIcon { class: "w-14 h-14 text-muted-foreground/60 mx-auto".to_string() }
+                        h2 { class: "text-xl font-semibold text-foreground", "Publication Not Found" }
+                        p { class: "text-sm text-muted-foreground", "This publication doesn't exist or couldn't be loaded." }
                         button {
-                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg",
+                            r#type: "button",
+                            class: "px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-medium cursor-pointer",
                             onclick: go_back,
                             "Back to Publications"
                         }
                     }
                 }
             }
-            if *show_share_modal.read() {
-                if let Some(ref pub_tree) = *tree.read() {
-                    ShareModal {
-                        target: ShareTarget::event(&pub_tree.root.event.clone(), None),
-                        on_close: move |_| show_share_modal.set(false),
-                    }
+
+            if *show_display_modal.read() {
+                ArticleDisplayModal {
+                    show_reading_flow: true,
+                    on_close: move |_| show_display_modal.set(false),
+                }
+            }
+
+            if *show_share_modal.read()
+                && let Some(ref pub_tree) = tree_opt
+            {
+                ShareModal {
+                    target: ShareTarget::event(&pub_tree.root.event, None),
+                    on_close: move |_| show_share_modal.set(false),
                 }
             }
         }

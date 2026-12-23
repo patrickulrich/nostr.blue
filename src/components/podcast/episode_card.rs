@@ -259,6 +259,32 @@ pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
                     }
                 }
                 if !episode.is_live {
+                    button {
+                        r#type: "button",
+                        class: "p-2 hover:bg-muted rounded-full transition text-muted-foreground hover:text-foreground",
+                        title: "Play Next",
+                        onclick: {
+                            let ep = episode.clone();
+                            move |e: Event<MouseData>| {
+                                e.stop_propagation();
+                                music_player::play_next(ep.to_music_track());
+                            }
+                        },
+                        icons::ListIcon { class: "w-4 h-4" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-2 hover:bg-muted rounded-full transition text-muted-foreground hover:text-foreground",
+                        title: "Add to Queue",
+                        onclick: {
+                            let ep = episode.clone();
+                            move |e: Event<MouseData>| {
+                                e.stop_propagation();
+                                music_player::add_to_queue(ep.to_music_track());
+                            }
+                        },
+                        icons::PlusIcon { class: "w-4 h-4" }
+                    }
                     crate::components::downloads::DownloadButton {
                         track: episode.to_music_track(),
                     }

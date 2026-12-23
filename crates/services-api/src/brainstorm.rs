@@ -25,7 +25,7 @@
 //!   background calls fail closed with [`OreError::ProxyBlocked`] when a full
 //!   proxy is active.
 
-use instant::Instant;
+use universal_time::Instant;
 use lru::LruCache;
 use nostrblue_platform::http::{
     http_client, is_full_proxy_active, read_response_bytes_bounded, send_with_timeout,

@@ -2,6 +2,7 @@
 use super::*;
 use crate::stores::nostr_client;
 use crate::stores::publish_queue::{self, types::QueueEventType};
+use dioxus::prelude::ReadableExt;
 use mostro_core::prelude::*;
 use nostr::prelude::*;
 use nostr_sdk::prelude::Kind as NostrKind;
@@ -41,9 +42,15 @@ pub(super) fn dm_live_filter(
     }
 }
 
-/// Pure transport-aware builder for the batch backfill filter (adds
-/// `.since(last_sync - 3d)` to the live shape; no limit so the one-shot
-/// `fetch_events` returns everything in the window).
+/// Max stored events fetched per one-shot backfill request.
+pub(super) const BACKFILL_LIMIT: usize = 200;
+
+/// Pure transport-aware builder for the batch backfill filter.
+///
+/// Builds a fresh filter (NOT wrapping `dm_live_filter`, which sets
+/// `.limit(0)` for live-only subscriptions!) with `.since(last_sync - 3d)`
+/// and a positive `.limit(BACKFILL_LIMIT)` so NIP-01 relays actually return
+/// historical events missed while offline.
 #[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
 pub(super) fn dm_backfill_filter(
     transport: Transport,
@@ -52,8 +59,22 @@ pub(super) fn dm_backfill_filter(
     last_sync_secs: i64,
 ) -> Filter {
     let since_secs = last_sync_secs.saturating_sub(BACKFILL_SLACK_SECS).max(0);
-    dm_live_filter(transport, daemon_pubkey, trade_pubkeys)
-        .since(nostr::types::time::Timestamp::from(since_secs as u64))
+    let since = nostr::types::time::Timestamp::from(since_secs as u64);
+    match transport {
+        Transport::Nip44Direct => match daemon_pubkey {
+            Some(daemon) => Filter::new()
+                .kind(NostrKind::PrivateDirectMessage)
+                .author(daemon)
+                .pubkeys(trade_pubkeys.iter().copied())
+                .since(since)
+                .limit(BACKFILL_LIMIT),
+            None => Filter::new()
+                .kind(NostrKind::GiftWrap)
+                .pubkeys(trade_pubkeys.iter().copied())
+                .since(since)
+                .limit(BACKFILL_LIMIT),
+        },
+    }
 }
 
 /// Build a filter that subscribes to all Mostro DMs addressed to any of the
@@ -155,28 +176,136 @@ impl Drop for BackfillGuard {
 /// `created_at` (see `nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK =
 /// 0..172800` — up to 2 days back). Re-processed events are deduped via
 /// `dedup::SEEN_EVENTS`.
+/// Resolve the configured Mostro daemon's relays as parsed [`RelayUrl`]s
+/// (falling back to default P2P relays when unconfigured).
+///
+/// Mostro relays are registered with `RelayCapabilities::GOSSIP` so untargeted
+/// `FetchTarget::Auto` / `SubTarget::Auto` calls skip them. Every Mostro fetch
+/// and subscription should target these URLs explicitly.
+pub fn daemon_relay_urls() -> Vec<nostr::types::RelayUrl> {
+    crate::stores::relay::specialty::resolve_p2p_relay_urls()
+        .into_iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(&u).ok())
+        .collect()
+}
+
+/// One active trade routed by a recipient trade pubkey.
+///
+/// Multiple entries may share the same pubkey in full privacy mode (where
+/// every trade uses `identity_keys`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TradeRouteEntry {
+    pub trade_index: u32,
+    pub order_id: String,
+    pub privacy_mode: bool,
+    pub last_request_id: Option<u64>,
+}
+
+/// Resolve which trade candidate an incoming Mostro message belongs to.
+///
+/// - In normal mode (`candidates.len() == 1`), returns the unique match immediately.
+/// - In privacy mode (multiple active trades share `identity_keys`), matches by
+///   `msg_order_id` first, then `msg_request_id` (for placeholder → UUID
+///   migration), and falls back to the unique candidate only if unambiguous.
+pub fn select_matching_trade(
+    candidates: &[TradeRouteEntry],
+    msg_order_id: Option<uuid::Uuid>,
+    msg_request_id: Option<u64>,
+) -> Option<&TradeRouteEntry> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(oid) = msg_order_id {
+        let oid_str = oid.to_string();
+        if let Some(exact) = candidates.iter().find(|c| c.order_id == oid_str) {
+            return Some(exact);
+        }
+    }
+    if let Some(rid) = msg_request_id
+        && let Some(by_req) = candidates.iter().find(|c| c.last_request_id == Some(rid))
+    {
+        return Some(by_req);
+    }
+    if candidates.len() == 1 {
+        return Some(&candidates[0]);
+    }
+    // Multiple privacy-mode trades and neither order_id nor request_id matched:
+    // check if exactly one placeholder is waiting for a NewOrder ACK.
+    let placeholders: Vec<&TradeRouteEntry> = candidates
+        .iter()
+        .filter(|c| {
+            c.order_id.starts_with("maker-")
+                || c.order_id.starts_with("taker-")
+                || c.order_id.starts_with("range-child-pending-")
+        })
+        .collect();
+    if placeholders.len() == 1 {
+        return Some(placeholders[0]);
+    }
+    None
+}
+
+/// Build a multi-valued routing map from trade pubkey → monitored trade entries.
+/// Includes active trades PLUS terminal trades with unclaimed bond payouts,
+/// unrated success, or within the 24h post-terminal grace window.
+pub fn build_trade_route_map() -> HashMap<PublicKey, Vec<TradeRouteEntry>> {
+    let keys = match super::super::keys::try_get() {
+        Some(k) => k,
+        None => return HashMap::new(),
+    };
+    let mut map: HashMap<PublicKey, Vec<TradeRouteEntry>> = HashMap::new();
+    for trade in super::super::trade_store::monitored_trades_for_daemon() {
+        let pk_opt = trade
+            .my_trade_pubkey
+            .as_deref()
+            .and_then(|hex| PublicKey::from_hex(hex).ok())
+            .or_else(|| {
+                keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)
+                    .ok()
+                    .map(|k| k.public_key())
+            });
+        if let Some(pk) = pk_opt {
+            map.entry(pk).or_default().push(TradeRouteEntry {
+                trade_index: trade.trade_index.unwrap_or(0),
+                order_id: trade.order_id.clone(),
+                privacy_mode: trade.privacy_mode,
+                last_request_id: trade.last_request_id,
+            });
+        }
+        // Also listen on any pending maker key-rotation target so late ACKs
+        // arriving after the 15s wait still unwrap and finalize cleanly.
+        if let (Some(rot_pk_hex), Some(rot_idx)) = (
+            trade.pending_rotation_pubkey.as_deref(),
+            trade.pending_rotation_index,
+        ) && let Ok(rot_pk) = PublicKey::from_hex(rot_pk_hex)
+        {
+            map.entry(rot_pk).or_default().push(TradeRouteEntry {
+                trade_index: rot_idx,
+                order_id: trade.order_id.clone(),
+                privacy_mode: trade.privacy_mode,
+                last_request_id: trade.last_request_id,
+            });
+        }
+    }
+    map
+}
+
 pub async fn backfill_active_trades() {
-    // Short-circuit if a backfill is already running. `swap` returns the
-    // previous value; `true` means another caller owns it. The guard resets
-    // the flag when this function returns (or panics).
     if IS_BACKFILLING.swap(true, Ordering::SeqCst) {
         log::debug!("backfill_active_trades already in progress; skipping");
         return;
     }
     let _guard = BackfillGuard;
 
-    let key_map = build_trade_key_map();
-    if key_map.is_empty() {
+    let route_map = build_trade_route_map();
+    if route_map.is_empty() {
         return;
     }
-    // Resolve the expected daemon once: every envelope below is
-    // authenticated against this key. No config → nothing to verify
-    // against → do not apply anything (fail closed).
     let Some(expected_daemon) = configured_daemon_pubkey() else {
         log::warn!("mostro: no daemon configured; skipping trade backfill");
         return;
     };
-    let all_pks: Vec<PublicKey> = key_map.keys().cloned().collect();
+    let all_pks: Vec<PublicKey> = route_map.keys().copied().collect();
     let last_sync = read_backfill_cursor();
     let filter = backfill_filter(&all_pks, last_sync);
 
@@ -185,9 +314,21 @@ pub async fn backfill_active_trades() {
         None => return,
     };
 
+    ensure_node_relays_connected().await;
+    let relay_urls = daemon_relay_urls();
+    let target = if relay_urls.is_empty() {
+        crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        let targets: Vec<_> = relay_urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        crate::stores::nostr_client::FetchTarget::Targeted(targets)
+    };
+
     let events = match crate::stores::nostr_client::fetch_with_client(
         &client,
-        crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
+        target,
         crate::stores::nostr_client::FetchProfile::Slow,
     )
     .await
@@ -200,29 +341,34 @@ pub async fn backfill_active_trades() {
     };
 
     let now_secs = crate::platform::timestamp::now_secs() as i64;
+    let mut ordered_events: Vec<Event> = events.into_iter().collect();
+    ordered_events.sort_by_key(|e| (e.created_at, e.id));
     let mut applied = 0usize;
-    for event in events.into_iter() {
-        // Dedup against the global LRU so we don't double-apply events that
-        // were already processed by a prior backfill or the live subscription.
+    for event in ordered_events {
         if super::super::dedup::is_seen(&event.id) {
             continue;
         }
-        super::super::dedup::mark_seen(event.id);
 
         let recipient = match event.tags.public_keys().next() {
             Some(pk) => pk,
             None => continue,
         };
-        let (trade_index, order_id) = match key_map.get(&recipient) {
-            Some(entry) => entry,
+        let candidates = match route_map.get(&recipient) {
+            Some(entries) => entries,
             None => continue,
         };
-        let keys_state = super::super::keys::try_get();
-        let keys = match keys_state {
+        let keys = match super::super::keys::try_get() {
             Some(k) => k,
             None => continue,
         };
-        let tk = match keys.get_trade_key_by_index(*trade_index) {
+        // All entries sharing `recipient` share the same decryption key.
+        // Honor `first.trade_index > 0` for both Reputation and Full Privacy trades
+        // (legacy pre-upgrade privacy trades have `trade_index == 0` -> `None`).
+        let first = &candidates[0];
+        let tk = match keys.get_trade_key_for_trade(
+            if first.trade_index > 0 { Some(first.trade_index) } else { None },
+            first.privacy_mode,
+        ) {
             Ok(k) => k,
             Err(_) => continue,
         };
@@ -232,11 +378,35 @@ pub async fn backfill_active_trades() {
             Ok(None) => continue,
             Err(_) => continue,
         };
+        // Mark seen ONLY AFTER signature/decryption verification succeeds
+        // (prevents pre-verify event-ID censorship poisoning).
+        super::super::dedup::mark_seen(event.id);
+        let inner = unwrapped.message.get_inner_message_kind();
         let action = unwrapped
             .message
             .inner_action()
             .unwrap_or(mostro_core::prelude::Action::CantDo);
-        let payload = unwrapped.message.get_inner_message_kind().payload.clone();
+        // Never treat account-scoped restore/info replies as trade updates.
+        if matches!(
+            action,
+            mostro_core::prelude::Action::RestoreSession
+                | mostro_core::prelude::Action::LastTradeIndex
+                | mostro_core::prelude::Action::Orders
+                | mostro_core::prelude::Action::UserInfo
+        ) {
+            continue;
+        }
+        let Some(matched) = select_matching_trade(candidates, inner.id, inner.request_id) else {
+            log::debug!(
+                "backfill: could not disambiguate event {} among {} trades sharing pubkey {}",
+                event.id,
+                candidates.len(),
+                recipient
+            );
+            continue;
+        };
+        let order_id = &matched.order_id;
+        let payload = inner.payload.clone();
         let my_pk_hex = tk.public_key().to_hex();
 
         let mut trade = match super::super::trade_store::find_by_order_id(order_id) {
@@ -253,8 +423,6 @@ pub async fn backfill_active_trades() {
             &expected_daemon,
             &my_pk_hex,
         );
-        // Phase 2.3 (M4/M8): surface toasts from the backfill path too
-        // (e.g., a CantDo reason or BondSlashed that arrived while offline).
         for t in toasts {
             let body = t.body.unwrap_or_default();
             super::super::enqueue_background_toast(t.title, body);
@@ -304,73 +472,100 @@ pub fn node_info_filter() -> Filter {
         .limit(0)
 }
 
-/// Fetch the daemon's current PoW requirement from kind 38385 events.
-/// Returns `None` if the info event can't be fetched or has no `pow` tag.
-pub async fn fetch_daemon_pow(node_pubkey: PublicKey, relays: &[String]) -> Option<u8> {
+/// Fetch, authenticate (`MOSTRO-075`), and apply the daemon's latest kind-38385
+/// info event to `MOSTRO_NODE_CONFIG` and `MOSTRO_NODE_INFO`.
+pub async fn fetch_and_apply_daemon_info(
+    node_pubkey: PublicKey,
+    relays: &[String],
+) -> Option<super::super::node_config::MostroNodeInfo> {
     let client = crate::stores::nostr_client::get_client()?;
     let filter = Filter::new()
         .author(node_pubkey)
         .kind(NostrKind::Custom(38385))
-        .limit(1);
-    let urls: Vec<nostr::types::url::Url> = relays.iter().filter_map(|u| nostr::types::url::Url::parse(u).ok()).collect();
-    let targets: Vec<_> = urls
+        .identifier(node_pubkey.to_hex())
+        .limit(5);
+    let mut target_urls: Vec<nostr::types::RelayUrl> = relays
         .iter()
-        .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
-        .map(|u| (u, vec![filter.clone()]))
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
         .collect();
+    for fallback in daemon_relay_urls() {
+        if !target_urls.contains(&fallback) {
+            target_urls.push(fallback);
+        }
+    }
+    let fetch_target = if target_urls.is_empty() {
+        crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        let targets: Vec<_> = target_urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        crate::stores::nostr_client::FetchTarget::Targeted(targets)
+    };
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
-        crate::stores::nostr_client::FetchTarget::Targeted(targets),
+        fetch_target,
         crate::stores::nostr_client::FetchProfile::Slow,
     )
     .await
     .ok()?;
-    let event = events.iter().max_by_key(|e| e.created_at)?;
-    for tag in event.tags.iter() {
-        if tag.kind() == "pow"
-            && let Some(val) = tag.content() {
-                return val.parse().ok();
-            }
+    let mut candidates: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.pubkey == node_pubkey)
+        .collect();
+    candidates.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    for event in candidates {
+        if let Some(info) = super::super::node_config::MostroNodeInfo::from_event(event) {
+            super::super::node_config::update_pow_from_event(event);
+            return Some(info);
+        }
     }
-    Some(0)
+    None
 }
 
-/// Determine the effective PoW difficulty to use when sending a Mostro message.
+/// Fetch the daemon's current base PoW requirement from kind-38385 events
+/// (hydrating all daemon capabilities in the process).
+pub async fn fetch_daemon_pow(node_pubkey: PublicKey, relays: &[String]) -> Option<u8> {
+    fetch_and_apply_daemon_info(node_pubkey, relays)
+        .await
+        .map(|info| info.pow)
+}
+
+/// Determine the effective PoW difficulty to use when sending a specific
+/// [`Action`] to a Mostro daemon.
 ///
-/// If the cached `node.pow` is already non-zero we trust it (the live
-/// subscription on the P2P home page keeps it fresh via
-/// [`super::super::node_config::update_pow_from_event`]).
-///
-/// When `node.pow` is `0` (never initialised, e.g. the user went straight
-/// to "Create Order" without visiting the P2P home page), we proactively
-/// fetch the daemon's kind-38385 info event and read its `pow` tag.
-/// On success the cached config is updated so subsequent sends skip the
-/// fetch.
-///
-/// Falls back to `0` on any error (client missing, relay timeout, etc.).
+/// Always hydrates the full kind-38385 info event when `info_updated_at == 0`
+/// or `MOSTRO_NODE_INFO` is unpopulated (never short-circuiting on `pow > 0`
+/// while `pow_first_contact` or capabilities are still unknown).
+pub async fn resolve_effective_pow_for_action(
+    node: &super::super::node_config::MostroNodeConfig,
+    node_pk: PublicKey,
+    action: &Action,
+) -> u8 {
+    let needs_hydrate = node.info_updated_at == 0
+        || super::super::node_config::MOSTRO_NODE_INFO
+            .try_read()
+            .map(|g| g.is_none())
+            .unwrap_or(true);
+    if needs_hydrate {
+        ensure_node_relays_connected().await;
+        let _ = fetch_and_apply_daemon_info(node_pk, &node.relays).await;
+    }
+    if let Some(fresh_cfg) = super::super::node_config::try_get()
+        && matches_pubkey(&fresh_cfg.pubkey, &node_pk)
+    {
+        return fresh_cfg.effective_pow_for_action(action);
+    }
+    node.effective_pow_for_action(action)
+}
+
+/// Determine the effective PoW difficulty for first-contact/general outbound
+/// actions (`Action::NewOrder` lane: `max(pow, pow_first_contact)`).
 pub async fn resolve_effective_pow(
     node: &super::super::node_config::MostroNodeConfig,
     node_pk: PublicKey,
 ) -> u8 {
-    if node.pow > 0 {
-        return node.pow;
-    }
-    // Slow path: PoW is unknown (cold start). Ensure daemon relays are in
-    // the pool and connected before fetching the kind-38385 info event.
-    // Without this, callers like `request_restore_inner` that don't
-    // explicitly call `ensure_node_relays_connected` will fail silently —
-    // `fetch_events_from` returns `RelayNotFound` for relays not in the pool.
-    ensure_node_relays_connected().await;
-    match fetch_daemon_pow(node_pk, &node.relays).await {
-        Some(fetched) if fetched > 0 => {
-            if let Some(mut cfg) = super::super::node_config::try_get() {
-                cfg.pow = fetched;
-                let _ = super::super::save_node_config(cfg).await;
-            }
-            fetched
-        }
-        _ => 0,
-    }
+    resolve_effective_pow_for_action(node, node_pk, &Action::NewOrder).await
 }
 
 /// Add the configured Mostro daemon relays to the nostr-sdk client pool
@@ -386,56 +581,5 @@ pub async fn ensure_node_relays_connected() {
         None => return,
     };
     crate::stores::relay::specialty::ensure_p2p_relays_connected(&client).await;
-}
-
-/// Build a one-shot backfill filter for Mostro DMs addressed to a single
-/// trade pubkey, on the current daemon's transport. Uses `.since()` +
-/// `.limit(200)` to fetch historical events that may have been missed before
-/// the live subscription was active.
-pub fn active_trade_backfill_filter(
-    trade_pubkey: PublicKey,
-    since: Timestamp,
-) -> Filter {
-    let (transport, daemon_pk) = current_transport_and_daemon();
-    dm_live_filter(transport, daemon_pk, std::slice::from_ref(&trade_pubkey))
-        .since(since)
-        .limit(200)
-}
-
-/// Build a map from trade pubkey → (trade_index, order_id) for all active trades.
-/// Used for O(1) routing of incoming GiftWraps: read the outer `p` tag,
-/// look up which trade it belongs to, then unwrap with the correct key.
-///
-/// Phase 1.5 (C3): previously this skipped trades with `trade_index == None`,
-/// which silently disabled background monitoring for ALL privacy-mode trades
-/// (in privacy mode, identity == trade key, so `trade_index` is set to `None`
-/// by `flow::maybe_trade_index`). The fix is to look up the trade pubkey from
-/// the persisted `my_trade_pubkey` field first (set at take/create time),
-/// then fall back to deriving from `trade_index` when present.
-pub fn build_trade_key_map() -> std::collections::HashMap<PublicKey, (u32, String)> {
-    let keys_state = super::super::keys::try_get();
-    let keys = match keys_state {
-        Some(k) => k,
-        None => return std::collections::HashMap::new(),
-    };
-    let mut map = std::collections::HashMap::new();
-    for trade in super::super::trade_store::active_trades_for_daemon() {
-        // Preferred path: use the persisted trade pubkey (works for both
-        // privacy-mode and normal-mode trades, doesn't require derivation).
-        if let Some(pk_hex) = trade.my_trade_pubkey.as_ref()
-            && let Ok(pk) = super::super::helpers::parse_node_pubkey(pk_hex) {
-                let idx = trade.trade_index.unwrap_or(0);
-                map.insert(pk, (idx, trade.order_id.clone()));
-                continue;
-            }
-        // Fallback: derive from trade_index. Required for restored trades
-        // where `my_trade_pubkey` isn't populated yet (Phase 3.3 will fix
-        // the restore path to populate it).
-        if let Some(idx) = trade.trade_index
-            && let Ok(tk) = keys.get_trade_key_by_index(idx) {
-                map.insert(tk.public_key(), (idx, trade.order_id.clone()));
-            }
-    }
-    map
 }
 

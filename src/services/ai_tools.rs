@@ -10,7 +10,7 @@ use crate::stores::ai_provider_store::{AiProviderState, CustomMcpServer};
 use crate::stores::nostr_client::{get_client, stream_events_from};
 use crate::stores::relay::{fetch_events_from_relays, nip11_info};
 use crate::stores::subscription_manager::SubTarget;
-use instant::Instant;
+use universal_time::Instant;
 use nostr::filter::MatchEventOptions;
 use nostr::nips::nip19::Nip19;
 use nostr_sdk::prelude::*;
@@ -1470,7 +1470,10 @@ fn tool_convert_nip19(args_str: &str) -> Result<serde_json::Value, String> {
 
 fn convert_pubkey(pk: &PublicKey, target: &str) -> Result<serde_json::Value, String> {
     match target {
-        "npub" => Ok(json!({"result": pk.to_bech32().map_err(|e| e.to_string())?})),
+        "npub" => {
+            let Ok(npub) = pk.to_bech32();
+            Ok(json!({"result": npub}))
+        }
         "hex" => Ok(json!({"result": pk.to_hex()})),
         "nprofile" => {
             let nprofile =
@@ -1486,7 +1489,10 @@ fn convert_pubkey(pk: &PublicKey, target: &str) -> Result<serde_json::Value, Str
 
 fn convert_event_id(id: &EventId, target: &str) -> Result<serde_json::Value, String> {
     match target {
-        "note" => Ok(json!({"result": id.to_bech32().map_err(|e| e.to_string())?})),
+        "note" => {
+            let Ok(note) = id.to_bech32();
+            Ok(json!({"result": note}))
+        }
         "hex" => Ok(json!({"result": id.to_hex()})),
         "nevent" => {
             let nevent = nostr::nips::nip19::Nip19Event::new(*id);

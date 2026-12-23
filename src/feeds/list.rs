@@ -25,6 +25,8 @@
 //! This module is pure and I/O-free (Phase-1 style): unit-testable without
 //! a client, relay pool, or database.
 
+use crate::feeds::definition::FeedSortOrder;
+use crate::feeds::ordering::{cmp_feed_items, sort_feed_items};
 use crate::feeds::types::FeedItem;
 use nostr::event::EventId;
 use std::collections::HashSet;
@@ -136,8 +138,7 @@ impl FeedList {
             landed.push(item);
         }
         if existing_mutated {
-            self.items
-                .sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
+            sort_feed_items(&mut self.items);
         }
         if landed.is_empty() {
             return (landed, existing_mutated);
@@ -145,14 +146,13 @@ impl FeedList {
         for item in &landed {
             self.seen.insert(item.event().id);
         }
-        landed.sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
+        sort_feed_items(&mut landed);
         // The merge consumes the landed items; clone them for the return
         // value (bounded by batch size — callers use it for prefetch/count
         // bookkeeping and would clone anyway).
         let landed_ret = landed.clone();
-        // Merge-insert two newest-first sequences in O(n + m) — no re-sort
-        // of the surviving prefix, no re-ordering of untouched items, and
-        // (via the peekable iterators) no deep clones of moved items.
+        // Merge-insert two newest-first sequences in O(n + m) using deterministic
+        // `(desc sort_timestamp, asc event_id)` tiebreaking.
         let old = std::mem::take(&mut self.items);
         let mut old_iter = old.into_iter().peekable();
         let mut new_iter = landed.into_iter().peekable();
@@ -160,7 +160,7 @@ impl FeedList {
         loop {
             match (old_iter.peek(), new_iter.peek()) {
                 (Some(o), Some(n)) => {
-                    if o.sort_timestamp() >= n.sort_timestamp() {
+                    if cmp_feed_items(o, n) != std::cmp::Ordering::Greater {
                         merged.push(old_iter.next().unwrap());
                     } else {
                         merged.push(new_iter.next().unwrap());
@@ -173,6 +173,20 @@ impl FeedList {
         }
         self.items = merged;
         (landed_ret, existing_mutated)
+    }
+
+    /// Merge a batch while honoring `sort_order` (preserving
+    /// [`FeedSortOrder::Engagement`] instead of clobbering it chronologically).
+    pub fn insert_batch_with_sort(
+        &mut self,
+        batch: Vec<FeedItem>,
+        sort_order: FeedSortOrder,
+    ) -> (Vec<FeedItem>, bool) {
+        let (landed, mutated) = self.insert_batch_with_mutation(batch);
+        if sort_order == FeedSortOrder::Engagement && (!landed.is_empty() || mutated) {
+            crate::feeds::planner::sort_custom_feed_items(&mut self.items, sort_order);
+        }
+        (landed, mutated)
     }
 
     /// Incrementally merge a batch into the list, returning the items that
@@ -259,7 +273,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .expect("signed test note");
-        FeedItem::OriginalPost(event)
+        FeedItem::original(event)
     }
 
     fn repost_at(secs: u64, original: &FeedItem) -> FeedItem {
@@ -272,11 +286,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .expect("signed repost");
-        FeedItem::Repost {
-            original: event.clone(),
-            reposted_by: repost.pubkey,
-            repost_timestamp: repost.created_at,
-        }
+        FeedItem::repost(event.clone(), repost.pubkey, repost.created_at)
     }
 
     fn stamps(list: &FeedList) -> Vec<u64> {
@@ -298,7 +308,7 @@ mod tests {
     }
 
     fn item_from(event: &nostr::event::Event) -> FeedItem {
-        FeedItem::OriginalPost(event.clone())
+        FeedItem::original(event.clone())
     }
 
     fn event_at(secs: u64, content: &str) -> nostr::event::Event {

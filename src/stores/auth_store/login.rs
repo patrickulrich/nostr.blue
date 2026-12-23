@@ -523,31 +523,12 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
                 log::debug!("Read-only: failed to load NIP-65 relay list ({})", e);
             }
         });
+        // Warm the signed-in read-only user's own Kind-0 immediately from DB.
+        let _ = crate::stores::profiles::warm_profile_from_db(pubkey).await;
         match crate::utils::sdk_compat::db_contact_profiles(&client, pubkey).await {
             Ok(db_contacts) => {
-                let mut inserted = 0u32;
-                {
-                    let mut cache = crate::stores::profiles::PROFILE_CACHE
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    for (contact_pk, metadata, created_at) in &db_contacts {
-                        let pk_hex = contact_pk.to_hex();
-                        if cache.peek(&pk_hex).is_some() {
-                            continue;
-                        }
-                        let mut profile = crate::stores::profiles::metadata_to_profile(
-                            pk_hex.clone(),
-                            metadata,
-                        );
-                        // Stamp the source event's created_at so
-                        // `needs_revalidation` anchors on the snapshot's
-                        // DATA age, not this insertion moment (see
-                        // `warmup_profiles_from_db`).
-                        profile.event_created_at = *created_at;
-                        cache.put(pk_hex, profile);
-                        inserted += 1;
-                    }
-                }
+                let inserted =
+                    crate::stores::profiles::insert_db_warmed_profiles(&db_contacts);
                 log::info!(
                     "Read-only: loaded {}/{} profiles from SDK database",
                     inserted,
@@ -703,7 +684,7 @@ pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult,
         const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
         const LOGIN_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
-        let start = instant::Instant::now();
+        let start = universal_time::Instant::now();
         loop {
             crate::platform::timer::sleep(LOGIN_POLL_INTERVAL).await;
             match Nip55Signer::poll_intent_result() {

@@ -1,11 +1,73 @@
 use crate::http_json::{self, number_field, pretty_json, string_field, JsonResponse};
 use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use url::Url;
 
 pub const PPQ_API_ROOT: &str = "https://api.ppq.ai";
 pub const PPQ_CHAT_BASE_URL: &str = "https://api.ppq.ai/v1";
+
+/// Supported PPQ deposit payment rails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PpqTopupMethod {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub bonus_badge: Option<&'static str>,
+    pub default_currency: &'static str,
+    pub is_lightning: bool,
+}
+
+pub const PPQ_TOPUP_METHODS: &[PpqTopupMethod] = &[
+    PpqTopupMethod {
+        id: "btc-lightning",
+        label: "Bitcoin Lightning",
+        bonus_badge: Some("+5% bonus"),
+        default_currency: "USD",
+        is_lightning: true,
+    },
+    PpqTopupMethod {
+        id: "btc",
+        label: "Bitcoin (On-Chain)",
+        bonus_badge: None,
+        default_currency: "USD",
+        is_lightning: false,
+    },
+    PpqTopupMethod {
+        id: "lbtc",
+        label: "Liquid Bitcoin",
+        bonus_badge: None,
+        default_currency: "USD",
+        is_lightning: false,
+    },
+    PpqTopupMethod {
+        id: "ltc",
+        label: "Litecoin",
+        bonus_badge: None,
+        default_currency: "USD",
+        is_lightning: false,
+    },
+    PpqTopupMethod {
+        id: "xmr",
+        label: "Monero",
+        bonus_badge: None,
+        default_currency: "USD",
+        is_lightning: false,
+    },
+];
+
+/// Per-request PPQ privacy, search, and routing flags applied to chat completions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PpqChatOptions {
+    #[serde(default)]
+    pub web_search: bool,
+    #[serde(default)]
+    pub zdr: bool,
+    #[serde(default)]
+    pub pii_redaction: bool,
+    #[serde(default)]
+    pub auto_route: bool,
+}
 
 fn build_ppq_url(segments: &[&str]) -> Result<String, String> {
     let mut url = Url::parse(PPQ_API_ROOT).map_err(|e| format!("Invalid PPQ API root: {}", e))?;
@@ -33,7 +95,7 @@ pub struct PpqBalance {
     pub raw_json: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PpqTopupInvoice {
     pub invoice_id: String,
     pub status: Option<String>,
@@ -41,7 +103,25 @@ pub struct PpqTopupInvoice {
     pub address: Option<String>,
     pub amount: Option<f64>,
     pub currency: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
     pub raw_json: String,
+}
+
+impl PpqTopupInvoice {
+    pub fn is_settled(&self) -> bool {
+        self.status.as_deref().is_some_and(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            matches!(lower.as_str(), "settled" | "paid" | "completed" | "confirmed")
+        })
+    }
+
+    pub fn is_expired_or_failed(&self) -> bool {
+        self.status.as_deref().is_some_and(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            matches!(lower.as_str(), "expired" | "failed" | "cancelled" | "canceled" | "invalid")
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,7 +180,31 @@ pub async fn get_balance(credit_id: &str) -> Result<PpqBalance, String> {
         Some(json!({ "credit_id": credit_id })),
     )
     .await?;
-    let data = data_or_root(&value);
+    Ok(parse_balance(&value))
+}
+
+/// Query PPQ credit balance using a Bearer API key (works for BYOK or managed
+/// keys even when a Credit ID is not stored).
+pub async fn get_balance_with_api_key(api_key: &str) -> Result<PpqBalance, String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err("PPQ API key is required".to_string());
+    }
+    let value = send_request(
+        Method::POST,
+        &format!("{PPQ_API_ROOT}/credits/balance"),
+        Some(vec![(
+            "Authorization".to_string(),
+            format!("Bearer {trimmed}"),
+        )]),
+        Some(json!({})),
+    )
+    .await?;
+    Ok(parse_balance(&value))
+}
+
+fn parse_balance(value: &Value) -> PpqBalance {
+    let data = data_or_root(value);
     let amount = number_field(
         data,
         &[
@@ -113,11 +217,11 @@ pub async fn get_balance(credit_id: &str) -> Result<PpqBalance, String> {
         ],
     );
     let currency = string_field(data, &["currency"]).unwrap_or_else(|| "USD".to_string());
-    Ok(PpqBalance {
+    PpqBalance {
         amount,
         currency,
-        raw_json: pretty_json(&value),
-    })
+        raw_json: pretty_json(value),
+    }
 }
 
 pub const IMPORT_KEY_NAME: &str = "nostr.blue";
@@ -290,7 +394,7 @@ pub async fn create_topup_invoice(
         })),
     )
     .await?;
-    parse_topup_invoice(&value)
+    parse_topup_invoice(&value, Some(method))
 }
 
 pub async fn get_topup_status(api_key: &str, invoice_id: &str) -> Result<PpqTopupInvoice, String> {
@@ -305,7 +409,7 @@ pub async fn get_topup_status(api_key: &str, invoice_id: &str) -> Result<PpqTopu
         None,
     )
     .await?;
-    parse_topup_invoice(&value)
+    parse_topup_invoice(&value, None)
 }
 
 pub async fn get_nwc_auto_topup(credit_id: &str) -> Result<Option<PpqNwcAutoTopup>, String> {
@@ -445,7 +549,7 @@ fn api_key_payload(input: &PpqApiKeyInput) -> Value {
     })
 }
 
-fn parse_topup_invoice(value: &Value) -> Result<PpqTopupInvoice, String> {
+fn parse_topup_invoice(value: &Value, method: Option<&str>) -> Result<PpqTopupInvoice, String> {
     let data = data_or_root(value);
     let invoice_id = string_field(data, &["invoice_id", "id", "invoiceId"]).ok_or_else(|| {
         "PPQ topup invoice response missing required id (<redacted response>)".to_string()
@@ -465,6 +569,9 @@ fn parse_topup_invoice(value: &Value) -> Result<PpqTopupInvoice, String> {
         address: string_field(data, &["address", "payment_address", "paymentAddress"]),
         amount: number_field(data, &["amount"]),
         currency: string_field(data, &["currency"]),
+        method: method
+            .map(str::to_string)
+            .or_else(|| string_field(data, &["method", "payment_method", "paymentMethod"])),
         raw_json: pretty_json(value),
     })
 }
@@ -644,5 +751,25 @@ mod tests {
             ]),
             "nostr.blue-3"
         );
+    }
+
+    #[test]
+    fn topup_invoice_status_predicates_handle_settled_and_expired() {
+        let settled = parse_topup_invoice(
+            &json!({"invoice_id": "inv-1", "status": "Settled", "amount": 5.0}),
+            Some("btc-lightning"),
+        )
+        .unwrap();
+        assert!(settled.is_settled());
+        assert!(!settled.is_expired_or_failed());
+        assert_eq!(settled.method.as_deref(), Some("btc-lightning"));
+
+        let expired = parse_topup_invoice(
+            &json!({"invoice_id": "inv-2", "status": "Expired"}),
+            None,
+        )
+        .unwrap();
+        assert!(!expired.is_settled());
+        assert!(expired.is_expired_or_failed());
     }
 }

@@ -19,16 +19,16 @@
   },
   "devDependencies": {
     "@moq/net": "0.1.2",
-    "@playwright/test": "^1.66.0",
-    "@tailwindcss/cli": "^4.1.18",
+    "@playwright/test": "^1.66.1",
+    "@tailwindcss/cli": "^4.3.5",
     "@tailwindcss/typography": "^0.5.19",
-    "esbuild": "^0.27.2",
-    "tailwindcss": "^4.1.18"
+    "esbuild": "^0.28.2",
+    "tailwindcss": "^4.3.5"
   },
   "dependencies": {
-    "@isomorphic-git/lightning-fs": "^4.6.2",
+    "@isomorphic-git/lightning-fs": "^4.10.5",
     "buffer": "^6.0.3",
-    "isomorphic-git": "^1.36.1",
+    "isomorphic-git": "^1.45.14",
     "leaflet": "1.9.4",
     "leaflet.markercluster": "1.5.3",
     "maplibre-gl": "5.24.2",

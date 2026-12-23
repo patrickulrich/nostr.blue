@@ -2,7 +2,7 @@ use super::ViewerHeader;
 use crate::components::icons::{self, MoreHorizontalIcon};
 use crate::components::{ConfirmModal, ShareKind, ShareModal, ShareTarget, UserAvatar};
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::routes::Route;
+use crate::routes::{MapQuery, Route};
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack, MUSIC_PLAYER};
 use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::radio::{
@@ -178,6 +178,25 @@ pub fn RadioViewer(naddr: String) -> Element {
                         return;
                     }
                     health.set(obs_res.0);
+                    if let Some(ref obs) = obs_res.1 {
+                        // Bridge kind 31239 observed track info into MUSIC_PLAYER.now_playing
+                        // when this station is active (brings live titles to Icecast/MP3 streams).
+                        let playing_this = MUSIC_PLAYER
+                            .peek()
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|t| t.id == coord);
+                        if playing_this {
+                            let np = crate::utils::radio::NowPlaying {
+                                title: obs.title.clone(),
+                                artist: obs.artist.clone(),
+                                album_art: None,
+                            };
+                            if np.has_data() {
+                                music_player::set_now_playing(Some(np));
+                            }
+                        }
+                    }
                     observed_track.set(obs_res.1);
                     if let Ok(loaded_comments) = comments_res {
                         let author_pks: Vec<String> = loaded_comments
@@ -206,28 +225,75 @@ pub fn RadioViewer(naddr: String) -> Element {
             }
         });
     }));
-    let station_id = station
-        .read()
-        .as_ref()
-        .map(|s| s.coordinate.clone())
-        .unwrap_or_default();
-    let station_id_for_memo = station_id.clone();
     let is_playing = use_memo(move || {
+        let station_coord = station.read().as_ref().map(|s| s.coordinate.clone());
+        let Some(station_coord) = station_coord else {
+            return false;
+        };
         let store = MUSIC_PLAYER.resolve();
         let current = store.current_track().cloned();
         if let Some(ref cur) = current {
-            cur.id == station_id_for_memo && store.is_playing().cloned()
+            cur.id == station_coord && store.is_playing().cloned()
         } else {
             false
         }
     });
+
+    // Bridge observed kind 31239 track metadata whenever playback starts on this station.
+    use_effect(move || {
+        let active = *is_playing.read();
+        let obs = observed_track.read().clone();
+        if active
+            && let Some(obs) = obs
+        {
+            let np = crate::utils::radio::NowPlaying {
+                title: obs.title.clone(),
+                artist: obs.artist.clone(),
+                album_art: None,
+            };
+            if np.has_data() && MUSIC_PLAYER.peek().now_playing.is_none() {
+                music_player::set_now_playing(Some(np));
+            }
+        }
+    });
+
+    // Live NIP-22 kind 1111 station chat subscription via sanctioned `use_relay_subscription_to`.
+    let live_chat_filter = {
+        let coord = station.read().as_ref().map(|s| s.coordinate.clone());
+        coord.map(|c| {
+            Filter::new()
+                .kind(Kind::Custom(1111))
+                .custom_tag(
+                    nostr::filter::SingleLetterTag::from_char('A').unwrap(),
+                    c,
+                )
+                .since(nostr::types::time::Timestamp::from(
+                    crate::platform::timestamp::now_secs(),
+                ))
+        })
+    };
+    let live_chat_relays = crate::stores::relay::radio_publish_target_relays();
+    crate::hooks::use_relay_subscription_to(live_chat_filter, None, live_chat_relays, move |ev| {
+        if ev.kind == Kind::Custom(1111) {
+            let mut list = comments.peek().clone();
+            if !list.iter().any(|existing| existing.id == ev.id) {
+                let pk = ev.pubkey.to_hex();
+                list.push(ev.clone());
+                comments.set(list);
+                spawn(async move {
+                    let _ = profiles::fetch_profile(pk).await;
+                });
+            }
+        }
+    });
+
     rsx! {
         // Root onclick closes the overflow menu on any outside click. Clicks on
         // child controls (play, stream selector) intentionally call
         // `stop_propagation()` where needed so they don't dismiss the menu
         // mid-interaction; other clicks bubble up and close it.
         div {
-            class: "min-h-screen",
+            class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
             onclick: move |_| {
                 if *is_menu_open.read() {
                     is_menu_open.set(false);
@@ -489,7 +555,14 @@ pub fn RadioViewer(naddr: String) -> Element {
                         div { class: "text-center space-y-2",
                             h1 { class: "text-2xl font-bold", "{s.name}" }
                             if let Some(location) = s.location.as_ref().or(s.country_code.as_ref()) {
-                                p { class: "text-muted-foreground", "{location}" }
+                                Link {
+                                    to: Route::Maps {
+                                        query: MapQuery::search(location.clone()).with_label(&s.name),
+                                    },
+                                    class: "inline-flex items-center gap-1 text-muted-foreground hover:text-primary hover:underline transition",
+                                    icons::MapPinIcon { class: "w-3.5 h-3.5" }
+                                    "{location}"
+                                }
                             }
                             if let Some(obs_health) = health.read().as_ref() {
                                 {
@@ -552,7 +625,24 @@ pub fn RadioViewer(naddr: String) -> Element {
                                         button {
                                             key: "{idx}",
                                             class: if *selected_stream_idx.read() == idx { "flex items-center justify-between p-3 rounded-lg border-2 border-primary bg-primary/10" } else { "flex items-center justify-between p-3 rounded-lg border border-border hover:border-primary/50 transition" },
-                                            onclick: move |_| selected_stream_idx.set(idx),
+                                            onclick: {
+                                                let switch_station = s.clone();
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    selected_stream_idx.set(idx);
+                                                    let is_this_station_active = MUSIC_PLAYER
+                                                        .read()
+                                                        .current_track
+                                                        .as_ref()
+                                                        .is_some_and(|cur| cur.id == switch_station.coordinate);
+                                                    if is_this_station_active {
+                                                        music_player::play_radio_station(
+                                                            &switch_station,
+                                                            Some(idx),
+                                                        );
+                                                    }
+                                                }
+                                            },
                                             div { class: "flex items-center gap-3",
                                                 span { class: "font-medium",
                                                     "{stream.format.display_name()}"
@@ -736,6 +826,10 @@ pub fn RadioViewer(naddr: String) -> Element {
                                                 if *comment_submitting.read() { "Posting..." } else { "Post" }
                                             }
                                         }
+                                    } else {
+                                        div { class: "px-3.5 py-2.5 rounded-xl bg-muted/50 border border-border/60 text-xs text-muted-foreground",
+                                            "Sign in with a Nostr account to join the live station chat."
+                                        }
                                     }
                                     if *comments_loading.read() && comments.read().is_empty() {
                                         p { class: "text-sm text-muted-foreground py-4 text-center",
@@ -779,7 +873,13 @@ pub fn RadioViewer(naddr: String) -> Element {
                                                                         alt: author_name.clone(),
                                                                         author_pubkey: profile_pk,
                                                                     }
-                                                                    span { class: "text-sm font-medium truncate", "{author_name}" }
+                                                                    Link {
+                                                                        to: Route::AddressViewer {
+                                                                            address: crate::utils::nips::nip19_urls::profile_route_id(&pk_hex),
+                                                                        },
+                                                                        class: "text-sm font-medium truncate hover:underline hover:text-primary",
+                                                                        "{author_name}"
+                                                                    }
                                                                 }
                                                                 span { class: "text-xs text-muted-foreground shrink-0", "{rel_time}" }
                                                             }

@@ -1,25 +1,37 @@
+use crate::components::icons::{AlertTriangleIcon, PollIcon, RefreshIcon, ZapIcon};
 use crate::components::{
     ClientInitializing, FeedTypeDropdown, FeedTypeOption, LoadMoreNotice, NewItemsNotice, PollCard,
-    ZapPollCard,
+    PublishQueueIndicator, WotTogglePill, ZapPollCard,
 };
 use crate::hooks::{use_new_feed_items, use_paginated_feed, LiveSubscriptionFilter, Paint};
 use crate::routes::polls::poll_feed::{self, FeedType, PollFeedParams, PollFeedSide, PollTab};
+use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::services::aggregation::{
     fetch_interaction_counts_batch, fetch_interaction_counts_batch_without_zaps,
     fetch_zap_poll_votes_batch, stream_interaction_counts,
     stream_interaction_counts_without_zaps, InteractionCounts, InteractionStreamHandle,
     ZapPollVoteReport,
 };
+use crate::stores::social::wot_store;
 use crate::utils::nips::zap_poll::KIND_ZAP_POLL;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollFormatFilter {
+    All,
+    Standard,
+    ZapPolls,
+}
+
 #[component]
 pub fn Polls() -> Element {
     let mut feed_type = use_signal(|| FeedType::Following);
     let mut tab = use_signal(|| PollTab::Open);
+    let mut format_filter = use_signal(|| PollFormatFilter::All);
+    let mut wot_only = use_signal(|| false);
     let followed: Signal<Option<Vec<PublicKey>>> = use_signal(|| None);
     let side = PollFeedSide { followed };
 
@@ -97,8 +109,7 @@ pub fn Polls() -> Element {
         }
     });
 
-    // Effect 2: once a page settles, fetch counts (excluding kind-9735 for zap
-    // polls) and batch-fetch verified tallies for newly listed zap polls.
+    // Effect 2: once a page settles, fetch counts and batch-fetch verified tallies.
     use_effect(move || {
         let loading = *feed.loading.read();
         let loading_more = *feed.loading_more.read();
@@ -232,8 +243,6 @@ pub fn Polls() -> Element {
         }
     });
 
-    // The interaction streams outlive a reload — Effect 1 retires the previous
-    // ones — but not the page.
     use_drop(move || {
         let handles = std::mem::take(&mut *interaction_stream_handles.write());
         crate::platform::spawn::spawn_forever_catch_unwind("polls_unmount", async move {
@@ -244,49 +253,108 @@ pub fn Polls() -> Element {
     });
 
     let active_tab = *tab.read();
+    let cur_feed_type = *feed_type.read();
+    let is_global = cur_feed_type == FeedType::Global;
+    let cur_format = *format_filter.read();
+    let apply_wot = is_global && *wot_only.read() && wot_store::is_wot_active();
     let sentinel_id = feed.sentinel_id.clone();
+
+    let polls_list_id = use_hook(|| format!("nb-polls-list-{}", uuid::Uuid::new_v4()));
+    let raw_snapshot = feed.items.read().clone();
+    let zap_kind = Kind::Custom(KIND_ZAP_POLL);
+    let filtered_snapshot: Vec<Event> = raw_snapshot
+        .iter()
+        .filter(|ev| {
+            match cur_format {
+                PollFormatFilter::All => {}
+                PollFormatFilter::Standard if ev.kind == zap_kind => return false,
+                PollFormatFilter::ZapPolls if ev.kind != zap_kind => return false,
+                _ => {}
+            }
+            !apply_wot || wot_store::is_known_or_trusted(&ev.pubkey.to_hex())
+        })
+        .cloned()
+        .collect();
+    let polls_head_key = filtered_snapshot.first().map(|e| e.id.to_hex());
+    let polls_window = crate::hooks::use_windowed_list_scoped(
+        filtered_snapshot.len(),
+        polls_head_key,
+        Some(polls_list_id.clone()),
+        crate::hooks::WindowConfig::FEED,
+    );
+    let visible_polls = &filtered_snapshot[polls_window.range()];
+    let is_refreshing = *feed.loading.read();
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    FeedTypeDropdown {
-                        selected: *feed_type.read(),
-                        prefix_icon: Some("📊".to_string()),
-                        options: vec![
-                            FeedTypeOption::new(FeedType::Following, FeedType::Following.label()),
-                            FeedTypeOption::new(FeedType::Global, FeedType::Global.label()),
-                        ],
-                        on_select: move |next: FeedType| feed_type.set(next),
-                    }
-                    div { class: "flex items-center gap-2",
-                        button {
-                            class: "px-4 py-2 text-sm rounded-lg hover:bg-accent transition",
-                            onclick: move |_| {
-                                feed.refresh.call(());
-                            },
-                            "↻ Refresh"
+            // Unified 52px frosted sticky header (zero redundant page-level + button)
+            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+                div { class: "h-[52px] px-4 flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2.5 min-w-0",
+                        MobileMenuAvatarTrigger {}
+                        FeedTypeDropdown {
+                            selected: cur_feed_type,
+                            options: vec![
+                                FeedTypeOption::with_description(
+                                    FeedType::Following,
+                                    FeedType::Following.label(),
+                                    "Polls from accounts you follow",
+                                ),
+                                FeedTypeOption::with_description(
+                                    FeedType::Global,
+                                    FeedType::Global.label(),
+                                    "Public polls across Nostr",
+                                ),
+                            ],
+                            on_select: move |next: FeedType| feed_type.set(next),
                         }
-                        Link {
-                            to: crate::routes::Route::PollNew {},
-                            class: "px-4 py-2 text-sm rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition font-medium",
-                            "Create Poll"
+                    }
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        if is_global {
+                            WotTogglePill {
+                                active: *wot_only.read(),
+                                compact: true,
+                                on_toggle: move |_| {
+                                    let next = !*wot_only.peek();
+                                    wot_only.set(next);
+                                },
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-2 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer disabled:opacity-50",
+                            aria_label: "Refresh polls",
+                            title: "Refresh polls",
+                            disabled: is_refreshing,
+                            onclick: move |_| feed.refresh.call(()),
+                            RefreshIcon {
+                                class: if is_refreshing {
+                                    "w-4 h-4 animate-spin".to_string()
+                                } else {
+                                    "w-4 h-4".to_string()
+                                },
+                            }
+                        }
+                        div { class: "lg:hidden",
+                            PublishQueueIndicator {}
                         }
                     }
                 }
+
+                // Open / Closed underline tabs
                 div {
                     role: "tablist",
                     aria_label: "Poll status",
-                    class: "max-w-2xl mx-auto px-4 flex border-t border-border",
+                    class: "px-2 flex border-t border-border/50",
                     button {
                         r#type: "button",
                         role: "tab",
                         aria_selected: if active_tab == PollTab::Open { "true" } else { "false" },
                         tabindex: if active_tab == PollTab::Open { "0" } else { "-1" },
                         class: if active_tab == PollTab::Open {
-                            "flex-1 py-2.5 text-sm font-medium text-primary border-b-2 border-primary transition"
+                            "flex-1 py-2.5 text-sm font-semibold text-foreground border-b-2 border-blue-500 transition cursor-pointer"
                         } else {
-                            "flex-1 py-2.5 text-sm font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent transition"
+                            "flex-1 py-2.5 text-sm font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent transition cursor-pointer"
                         },
                         onclick: move |_| tab.set(PollTab::Open),
                         onkeydown: move |e: KeyboardEvent| {
@@ -303,9 +371,9 @@ pub fn Polls() -> Element {
                         aria_selected: if active_tab == PollTab::Closed { "true" } else { "false" },
                         tabindex: if active_tab == PollTab::Closed { "0" } else { "-1" },
                         class: if active_tab == PollTab::Closed {
-                            "flex-1 py-2.5 text-sm font-medium text-primary border-b-2 border-primary transition"
+                            "flex-1 py-2.5 text-sm font-semibold text-foreground border-b-2 border-blue-500 transition cursor-pointer"
                         } else {
-                            "flex-1 py-2.5 text-sm font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent transition"
+                            "flex-1 py-2.5 text-sm font-medium text-muted-foreground hover:text-foreground border-b-2 border-transparent transition cursor-pointer"
                         },
                         onclick: move |_| tab.set(PollTab::Closed),
                         onkeydown: move |e: KeyboardEvent| {
@@ -317,8 +385,38 @@ pub fn Polls() -> Element {
                         "Closed"
                     }
                 }
+
+                // Format filter pills (All · Standard · Zap Polls)
+                div { class: "px-4 py-2 border-t border-border/50 flex items-center gap-1.5 overflow-x-auto scrollbar-hide",
+                    for (fmt, label) in [
+                        (PollFormatFilter::All, "All"),
+                        (PollFormatFilter::Standard, "Standard"),
+                        (PollFormatFilter::ZapPolls, "Zap Polls"),
+                    ] {
+                        {
+                            let active = cur_format == fmt;
+                            rsx! {
+                                button {
+                                    key: "fmt-{label}",
+                                    r#type: "button",
+                                    class: if active {
+                                        "inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-blue-500/12 text-blue-500 whitespace-nowrap transition cursor-pointer"
+                                    } else {
+                                        "inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground whitespace-nowrap transition cursor-pointer"
+                                    },
+                                    onclick: move |_| format_filter.set(fmt),
+                                    if fmt == PollFormatFilter::ZapPolls {
+                                        ZapIcon { class: "w-3 h-3 text-amber-500".to_string(), filled: active }
+                                    }
+                                    "{label}"
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            div { class: "max-w-2xl mx-auto",
+
+            div {
                 NewItemsNotice {
                     count: *new_items.count.read(),
                     singular: "poll",
@@ -328,40 +426,75 @@ pub fn Polls() -> Element {
                 }
                 if !*feed.ready.read() {
                     ClientInitializing {}
-                } else if feed.items.read().is_empty()
+                } else if raw_snapshot.is_empty()
                     && (*feed.loading.read()
                         || (!*feed.settled.read() && feed.error.read().is_none()))
                 {
                     div { class: "divide-y divide-border",
-                        for _ in 0..3 {
-                            div { class: "p-4 space-y-3 animate-pulse",
+                        for i in 0..3 {
+                            div { key: "pskel-{i}", class: "p-4 space-y-3 animate-pulse",
                                 div { class: "flex items-center gap-3",
-                                    div { class: "w-10 h-10 rounded-full bg-muted" }
+                                    div { class: "w-9 h-9 rounded-full bg-muted" }
                                     div { class: "h-4 w-32 bg-muted rounded" }
                                 }
                                 div { class: "h-4 w-3/4 bg-muted rounded" }
-                                div { class: "h-10 w-full bg-muted rounded-lg" }
-                                div { class: "h-10 w-full bg-muted rounded-lg" }
+                                div { class: "h-10 w-full bg-muted rounded-xl" }
+                                div { class: "h-10 w-full bg-muted rounded-xl" }
                             }
                         }
                     }
                 } else if let Some(err) = feed.error.read().as_ref() {
-                    div { class: "text-center py-12 px-4",
-                        div { class: "text-6xl mb-4", "⚠️" }
-                        h3 { class: "text-xl font-semibold mb-2", "Error" }
-                        p { class: "text-muted-foreground", "{err}" }
+                    div { class: "flex flex-col items-center justify-center py-16 px-6 text-center space-y-3",
+                        div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-destructive",
+                            AlertTriangleIcon { class: "w-7 h-7".to_string() }
+                        }
+                        h3 { class: "text-base font-semibold", "Could not load polls" }
+                        p { class: "text-sm text-muted-foreground max-w-sm", "{err}" }
                         button {
-                            class: "mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                            onclick: move |_| {
-                                feed.refresh.call(());
-                            },
+                            r#type: "button",
+                            class: "px-5 py-2 rounded-full bg-blue-500 text-white text-xs font-semibold hover:bg-blue-600 transition cursor-pointer",
+                            onclick: move |_| feed.refresh.call(()),
                             "Try Again"
                         }
                     }
-                } else if feed.items.read().is_empty() && !*feed.loading.read() {
-                    if *feed.has_more.read() {
+                } else if filtered_snapshot.is_empty() && !*feed.loading.read() {
+                    if !raw_snapshot.is_empty() && (apply_wot || cur_format != PollFormatFilter::All) {
+                        div { class: "flex flex-col items-center justify-center py-16 px-6 text-center space-y-3",
+                            div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                                PollIcon { class: "w-7 h-7".to_string() }
+                            }
+                            h3 { class: "text-base font-semibold",
+                                if apply_wot {
+                                    "No polls from your Web of Trust on this page"
+                                } else {
+                                    "No matching polls on this page"
+                                }
+                            }
+                            p { class: "text-sm text-muted-foreground max-w-sm",
+                                "Try relaxing your filter or loading older polls."
+                            }
+                            div { class: "flex items-center gap-2",
+                                if apply_wot {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-4 py-2 rounded-full bg-blue-500 text-white text-xs font-semibold hover:bg-blue-600 transition cursor-pointer",
+                                        onclick: move |_| wot_only.set(false),
+                                        "Show all polls"
+                                    }
+                                }
+                                if cur_format != PollFormatFilter::All {
+                                    button {
+                                        r#type: "button",
+                                        class: "px-4 py-2 rounded-full bg-muted hover:bg-accent text-xs font-semibold transition cursor-pointer",
+                                        onclick: move |_| format_filter.set(PollFormatFilter::All),
+                                        "All Formats"
+                                    }
+                                }
+                            }
+                        }
+                    } else if *feed.has_more.read() {
                         div { class: "text-center py-12 px-4 space-y-4",
-                            p { class: "text-muted-foreground",
+                            p { class: "text-muted-foreground text-sm",
                                 "No polls in recent results"
                             }
                             if feed.load_more_error.read().is_some() {
@@ -371,68 +504,89 @@ pub fn Polls() -> Element {
                             } else {
                                 button {
                                     r#type: "button",
-                                    class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
+                                    class: "px-5 py-2 rounded-full bg-blue-500 text-white text-xs font-semibold hover:bg-blue-600 transition disabled:opacity-50 cursor-pointer",
                                     disabled: *feed.loading_more.read(),
                                     onclick: move |_| feed.load_more.call(()),
                                     if *feed.loading_more.read() {
                                         "Loading older polls..."
                                     } else {
-                                        "No polls in recent results — Load older polls"
+                                        "Load older polls"
                                     }
                                 }
                             }
                         }
                     } else {
-                        div { class: "text-center py-12 px-4",
-                            div { class: "text-6xl mb-4", "📊" }
-                            h3 { class: "text-xl font-semibold mb-2",
+                        div { class: "flex flex-col items-center justify-center py-16 px-6 text-center space-y-3",
+                            div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
+                                PollIcon { class: "w-7 h-7".to_string() }
+                            }
+                            h3 { class: "text-base font-semibold",
                                 if active_tab == PollTab::Closed {
                                     "No closed polls yet"
                                 } else {
-                                    "No polls yet"
+                                    "No open polls yet"
                                 }
                             }
-                            p { class: "text-muted-foreground",
-                                if *feed_type.read() == FeedType::Following {
-                                    "Polls from people you follow will appear here"
+                            p { class: "text-sm text-muted-foreground max-w-sm",
+                                if cur_feed_type == FeedType::Following {
+                                    "Polls from people you follow will appear here."
                                 } else {
-                                    "Polls from everyone will appear here"
+                                    "Public NIP-88 polls and Zap Polls across Nostr will appear here."
                                 }
                             }
                             Link {
                                 to: crate::routes::Route::PollNew {},
-                                class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                                class: "px-5 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 hover:opacity-95 transition",
                                 "Create a Poll"
                             }
                         }
                     }
                 } else {
-                    div { class: "divide-y divide-border",
-                        for event in feed.items.read().iter() {
-                            if event.kind == Kind::Custom(KIND_ZAP_POLL) {
-                                ZapPollCard {
-                                    key: "{event.id}",
-                                    event: event.clone(),
-                                    precomputed_counts: interaction_counts
-                                        .read()
-                                        .get(&event.id.to_hex())
-                                        .cloned(),
-                                    precomputed_tally: zap_poll_tallies
-                                        .read()
-                                        .get(&event.id)
-                                        .cloned(),
-                                    managed_tally: true,
-                                    managed_tally_failed: *zap_poll_tally_error.read(),
+                    div { id: "{polls_list_id}", class: "divide-y divide-border",
+                        if polls_window.top_spacer_px > 0.0 {
+                            div {
+                                aria_hidden: "true",
+                                style: "height: {polls_window.top_spacer_px:.0}px;",
+                            }
+                        }
+                        for (offset, event) in visible_polls.iter().enumerate() {
+                            div {
+                                key: "{event.id}",
+                                class: "nb-virtual-item",
+                                "data-virtual-index": "{polls_window.start + offset}",
+                                if event.kind == zap_kind {
+                                    ZapPollCard {
+                                        event: event.clone(),
+                                        precomputed_counts: interaction_counts
+                                            .read()
+                                            .get(&event.id.to_hex())
+                                            .cloned(),
+                                        precomputed_tally: zap_poll_tallies
+                                            .read()
+                                            .get(&event.id)
+                                            .cloned(),
+                                        managed_tally: true,
+                                        managed_tally_failed: *zap_poll_tally_error.read(),
+                                        show_wot_cue: is_global,
+                                        show_report_banner: is_global,
+                                    }
+                                } else {
+                                    PollCard {
+                                        event: event.clone(),
+                                        precomputed_counts: interaction_counts
+                                            .read()
+                                            .get(&event.id.to_hex())
+                                            .cloned(),
+                                        show_wot_cue: is_global,
+                                        show_report_banner: is_global,
+                                    }
                                 }
-                            } else {
-                                PollCard {
-                                    key: "{event.id}",
-                                    event: event.clone(),
-                                    precomputed_counts: interaction_counts
-                                        .read()
-                                        .get(&event.id.to_hex())
-                                        .cloned(),
-                                }
+                            }
+                        }
+                        if polls_window.bottom_spacer_px > 0.0 {
+                            div {
+                                aria_hidden: "true",
+                                style: "height: {polls_window.bottom_spacer_px:.0}px;",
                             }
                         }
                     }
@@ -444,15 +598,15 @@ pub fn Polls() -> Element {
                     if *feed.has_more.read() {
                         div { id: "{sentinel_id}", class: "p-8 flex justify-center",
                             if *feed.loading_more.read() {
-                                div { class: "flex items-center gap-3 text-muted-foreground",
-                                    span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                div { class: "flex items-center gap-3 text-muted-foreground text-sm",
+                                    span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
                                     "Loading more..."
                                 }
                             }
                         }
                     } else {
                         div { class: "p-8 flex justify-center",
-                            p { class: "text-muted-foreground text-sm", "No more polls to load" }
+                            p { class: "text-muted-foreground text-xs", "No more polls to load" }
                         }
                     }
                 }

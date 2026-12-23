@@ -1,18 +1,19 @@
 use crate::error::NostrBlueError;
-use crate::feeds::classify::{classify_event, classify_events, FeedRules};
+use crate::feeds::classify::{
+    classify_event_dynamic, classify_events, classify_events_dynamic, DynamicFeedRules, FeedRules,
+};
+use crate::feeds::definition::HomeContentTypes;
 use crate::hooks::UserList;
 use crate::stores::relay;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::list_encryption::get_all_list_members;
-#[cfg(feature = "native")]
-use crate::utils::process_events_to_feed_items;
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostr::types::url::RelayUrl;
 use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
 use nostr_sdk::relay::{RelayStatus as PoolRelayStatus, SyncDirection, SyncOptions};
 use nostr_sdk::client::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,8 +29,20 @@ pub const FEED_LIMIT: usize = 33;
 /// commonly cap around 500 events per filter regardless of the requested
 /// limit.
 pub const PAGINATION_LIMIT: usize = 100;
-#[cfg(feature = "native")]
-const NDB_FEED_LIMIT: usize = 200;
+const DB_FEED_LIMIT: usize = 200;
+
+/// Read the active Home feed content-type settings (falls back to clean
+/// Kind-1 + Reposts defaults when called outside a Dioxus runtime in tests).
+pub fn current_home_content_types() -> HomeContentTypes {
+    if dioxus_core::Runtime::try_current().is_some() {
+        crate::stores::settings_store::SETTINGS
+            .peek()
+            .home_feed
+            .content_types
+    } else {
+        HomeContentTypes::default()
+    }
+}
 
 /// One backward-pagination page: classified feed items plus the raw floor.
 ///
@@ -43,34 +56,59 @@ const NDB_FEED_LIMIT: usize = 200;
 pub struct FeedPage {
     pub items: Vec<FeedItem>,
     pub raw_floor: Option<u64>,
+    /// GOSSIP-only relays newly added to the pool while fetching this page
+    /// (e.g. for a `RelayFeed`) so the route's `Keep::NOTHING` teardown can
+    /// remove them even if realtime never finished subscribing.
+    pub added_relays: Vec<String>,
 }
 
 impl FeedPage {
     /// Classify `events` under `rules`, recording the raw floor first.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_events(events: Vec<nostr::event::Event>, rules: FeedRules) -> Self {
         let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
         Self {
             items: classify_events(events, rules),
             raw_floor,
+            added_relays: Vec::new(),
+        }
+    }
+
+    /// Classify `events` under [`DynamicFeedRules`], recording the raw floor first.
+    pub fn from_events_dynamic(
+        events: Vec<nostr::event::Event>,
+        rules: &DynamicFeedRules,
+    ) -> Self {
+        let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
+        Self {
+            items: classify_events_dynamic(events, rules),
+            raw_floor,
+            added_relays: Vec::new(),
         }
     }
 }
 
-/// Classify `events` into a page, then hydrate NIP-18 reposts whose `content`
-/// does not embed the original event (dropped by the classifier; the `e` tag
-/// is the authoritative, required reference) so they join the page as normal
-/// [`FeedItem::Repost`]s. One bounded `ids` fetch for the whole page's
-/// dropped reposts — see `feeds::repost_hydration`.
-async fn feed_page_with_hydration(
+/// Classify `events` into a page using explicit [`DynamicFeedRules`], then
+/// hydrate NIP-18 reposts whose `content` does not embed the original event
+/// (enforcing `dynamic` rules and preserving multi-reposter bundling).
+async fn feed_page_with_hydration_rules(
     events: Vec<nostr::event::Event>,
-    rules: FeedRules,
+    dynamic: DynamicFeedRules,
 ) -> FeedPage {
-    let candidates = crate::feeds::repost_hydration::select_hydration_candidates(&events);
-    let mut page = FeedPage::from_events(events, rules);
+    let candidates = if dynamic.content_types.reposts {
+        crate::feeds::repost_hydration::select_hydration_candidates(&events)
+    } else {
+        Vec::new()
+    };
+    let mut page = FeedPage::from_events_dynamic(events, &dynamic);
     if candidates.is_empty() {
         return page;
     }
-    let hydrated = crate::feeds::repost_hydration::hydrate_repost_batch(candidates).await;
+    let hydrated = crate::feeds::repost_hydration::hydrate_repost_batch_filtered(
+        candidates,
+        Some(&dynamic),
+    )
+    .await;
     if hydrated.is_empty() {
         return page;
     }
@@ -79,10 +117,20 @@ async fn feed_page_with_hydration(
         hydrated.len(),
         page.items.len() + hydrated.len()
     );
-    page.items.extend(hydrated);
-    page.items
-        .sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
+    let mut list = crate::feeds::FeedList::from_items(page.items);
+    list.insert_batch(hydrated);
+    page.items = list.into_items();
     page
+}
+
+/// Classify `events` into a page using the active `HomeContentTypes`, then
+/// hydrate NIP-18 reposts whose `content` does not embed the original event.
+async fn feed_page_with_hydration(
+    events: Vec<nostr::event::Event>,
+    rules: FeedRules,
+) -> FeedPage {
+    let dynamic = DynamicFeedRules::for_home(rules, current_home_content_types());
+    feed_page_with_hydration_rules(events, dynamic).await
 }
 
 fn resolve_since(adaptive_since: u64, cached_cursor: Option<u64>) -> Option<u64> {
@@ -98,11 +146,24 @@ fn resolve_since(adaptive_since: u64, cached_cursor: Option<u64>) -> Option<u64>
 }
 
 pub fn feed_kinds() -> Vec<Kind> {
-    vec![
-        Kind::TextNote,
-        Kind::Repost,
-        Kind::Comment,
-    ]
+    current_home_content_types().all_kinds()
+}
+
+/// Volume-separated kind legs for the active Home content-type settings.
+/// Keeps bursty kind-1 streams in their own filter leg so non-note verticals
+/// (photos, videos, articles, polls, highlights) are never crowded out.
+pub fn split_filter_by_kind_legs(base: &Filter) -> Vec<Filter> {
+    let legs = current_home_content_types().kind_legs();
+    if legs.len() <= 1 {
+        return vec![base.clone()];
+    }
+    legs.into_iter()
+        .map(|kinds| {
+            let mut f = base.clone();
+            f.kinds = Some(kinds.into_iter().collect());
+            f
+        })
+        .collect()
 }
 
 const FOLLOWING_INITIAL_WINDOW_SECS: u64 = 86400;
@@ -143,16 +204,27 @@ pub fn exclusive_pagination_cursor(item: Option<&FeedItem>) -> Option<u64> {
     item.map(|entry| entry.sort_timestamp().as_secs())
 }
 
+pub fn merge_paginated_feed_items_ordered(
+    current: Vec<FeedItem>,
+    fetched_page: Vec<FeedItem>,
+    sort_order: crate::feeds::definition::FeedSortOrder,
+) -> (Vec<FeedItem>, Vec<FeedItem>, bool, Option<u64>) {
+    let mut list = crate::feeds::list::FeedList::from_sorted_items(current);
+    let (unique_items, existing_mutated) = list.insert_batch_with_sort(fetched_page, sort_order);
+    let next_cursor = list.cursor();
+    (list.into_items(), unique_items, existing_mutated, next_cursor)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn merge_paginated_feed_items(
     current: Vec<FeedItem>,
     fetched_page: Vec<FeedItem>,
-) -> (Vec<FeedItem>, Vec<FeedItem>, Option<u64>) {
-    // Incremental merge via FeedList (plan wave B1): no full re-sort, and
-    // the cursor comes from the merged view's gap-proof walk.
-    let mut list = crate::feeds::list::FeedList::from_sorted_items(current);
-    let unique_items = list.insert_batch_returning(fetched_page);
-    let next_cursor = list.cursor();
-    (list.into_items(), unique_items, next_cursor)
+) -> (Vec<FeedItem>, Vec<FeedItem>, bool, Option<u64>) {
+    merge_paginated_feed_items_ordered(
+        current,
+        fetched_page,
+        crate::feeds::definition::FeedSortOrder::Chronological,
+    )
 }
 
 pub fn build_global_feed_filter(until: Option<u64>, cached_cursor: Option<u64>) -> Filter {
@@ -171,7 +243,7 @@ pub fn build_global_feed_filter(until: Option<u64>, cached_cursor: Option<u64>) 
         filter = filter.until(Timestamp::from(until_ts));
         filter = filter.since(Timestamp::from(pagination_since_floor(until_ts, None)));
     } else {
-        let adaptive_since = Timestamp::now().as_secs().saturating_sub(86400);
+        let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(86400);
         if let Some(since) = resolve_since(adaptive_since, cached_cursor) {
             filter = filter.since(Timestamp::from(since));
         }
@@ -211,32 +283,6 @@ pub fn build_following_feed_filter(
     }
 
     filter
-}
-
-pub async fn sync_global_feed_page(until: Option<u64>) {
-    let Some(client) = nostr_client::get_client() else {
-        log::debug!("Skipping global feed negentropy sync: client unavailable");
-        return;
-    };
-    let filter = build_global_feed_filter(until, None);
-    let sync_opts = SyncOptions::default()
-        .direction(SyncDirection::Down)
-        .initial_timeout(Duration::from_secs(5));
-    match client.sync(filter).opts(sync_opts).await {
-        Ok(output) => {
-            log::info!(
-                "Global feed negentropy sync complete: {} received, {} sent",
-                output.value.received.len(),
-                output.value.sent.len()
-            );
-        }
-        Err(e) => {
-            log::warn!(
-                "Global feed negentropy sync failed, continuing with DB read: {}",
-                e
-            );
-        }
-    }
 }
 
 /// Max relays for following-feed negentropy reconciliation. Bounds sync cost
@@ -318,16 +364,22 @@ pub async fn sync_following_feed_page(authors: Vec<PublicKey>, until: Option<u64
     if authors.is_empty() {
         return;
     }
+    // NIP-77 reconciliation filters omit `.limit(...)` and always bound the
+    // time window so initial sync (`until == None`) does not reconcile every
+    // followed author's full history.
     let mut filter = Filter::new()
         .kinds(feed_kinds())
-        .authors(authors.clone())
-        .limit(FEED_LIMIT);
+        .authors(authors.clone());
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
         filter = filter.since(Timestamp::from(pagination_since_floor(
             until_ts,
             Some(authors.len()),
         )));
+    } else {
+        let window = adaptive_since_window(authors.len());
+        let since = crate::platform::timestamp::now_secs().saturating_sub(window);
+        filter = filter.since(Timestamp::from(since));
     }
     // Bounded explicit targets. An untargeted `client.sync(filter)` with
     // hundreds of authors makes the SDK gossip-break-down every author's
@@ -373,9 +425,11 @@ pub async fn sync_following_feed_page(authors: Vec<PublicKey>, until: Option<u64
 
 pub async fn load_paginated_global_feed(
     until: Option<u64>,
+    wot_only: bool,
 ) -> Result<FeedPage, NostrBlueError> {
-    sync_global_feed_page(until).await;
-    load_global_feed(until, None, 0).await
+    // Do not block pagination on a 5s NIP-77 `client.sync()` round-trip;
+    // `load_global_feed_with_wot` already performs DB-merge + quorum relay fetch.
+    load_global_feed_with_wot(until, None, 0, wot_only).await
 }
 
 pub async fn load_following_feed(
@@ -417,7 +471,12 @@ pub async fn load_following_feed(
         let global = load_global_feed(until, None, 0).await?;
         return Ok((global, true));
     }
-    let filter = build_following_feed_filter(authors.clone(), until, Timestamp::now(), cached_cursor);
+    let filter = build_following_feed_filter(
+        authors.clone(),
+        until,
+        Timestamp::from(crate::platform::timestamp::now_secs()),
+        cached_cursor,
+    );
     log::info!(
         "Fetching events from {} followed accounts",
         filter.authors.as_ref().map(|a| a.len()).unwrap_or(0)
@@ -470,21 +529,25 @@ pub async fn load_following_feed(
     }
 }
 /// Fetch following-feed events using the reactive outbox planner (`A1`),
-/// sending per-relay targeted author filters so every followed author's write
-/// relays are queried without hitting the SDK gossip `HashMap::extend` bug.
-/// On native platforms, merges instant local DB rows with the targeted relay fetch.
+/// sending per-relay targeted author filters (split into volume-separated kind
+/// legs when extra Home content types are enabled) so every followed author's
+/// write relays are queried without hitting the SDK gossip `HashMap::extend` bug.
+/// Merges instant local SDK DB rows (Web `nostr-sqlite` & Native `nostr-ndb`)
+/// with the targeted relay fetch.
 async fn fetch_following_via_outbox(
     authors: &[PublicKey],
     base_filter: &Filter,
 ) -> Result<Vec<nostr::event::Event>, NostrBlueError> {
+    let leg_filters = split_filter_by_kind_legs(base_filter);
     if let Some(client) = nostr_client::get_client() {
         let plan =
             crate::stores::relay::coverage::plan_and_connect_follow_outbox(&client, authors).await;
         if !plan.relay_authors.is_empty() {
             let mut merged: Vec<nostr::event::Event> = Vec::new();
             let mut seen = HashSet::new();
-            #[cfg(feature = "native")]
-            if let Ok(db_events) = client.database().query(base_filter.clone()).await {
+            if let Ok(db_events) =
+                nostr_client::query_db_multi(leg_filters.clone()).await
+            {
                 for ev in db_events {
                     if seen.insert(ev.id) {
                         merged.push(ev);
@@ -495,9 +558,15 @@ async fn fetch_following_via_outbox(
                 .relay_authors
                 .into_iter()
                 .map(|(url, assigned)| {
-                    let mut f = base_filter.clone();
-                    f.authors = Some(assigned.into_iter().collect());
-                    (url, vec![f])
+                    let per_relay_legs: Vec<Filter> = leg_filters
+                        .iter()
+                        .map(|leg| {
+                            let mut f = leg.clone();
+                            f.authors = Some(assigned.iter().copied().collect());
+                            f
+                        })
+                        .collect();
+                    (url, per_relay_legs)
                 })
                 .collect();
             match nostr_client::fetch_events_quorum_targeted(
@@ -522,18 +591,9 @@ async fn fetch_following_via_outbox(
             }
         }
     }
-    #[cfg(feature = "native")]
-    {
-        nostr_client::fetch_events_ndb_first(base_filter.clone(), Duration::from_secs(10))
-            .await
-            .map_err(NostrBlueError::Other)
-    }
-    #[cfg(not(feature = "native"))]
-    {
-        nostr_client::fetch_events_from_connected_relays(base_filter.clone(), Duration::from_secs(10))
-            .await
-            .map_err(NostrBlueError::Other)
-    }
+    nostr_client::fetch_events_db_merge(base_filter.clone(), Duration::from_secs(10))
+        .await
+        .map_err(NostrBlueError::Other)
 }
 
 async fn try_feed_from_favorite_relays(
@@ -561,10 +621,16 @@ async fn try_feed_from_favorite_relays(
         Some(c) => c,
         None => return Ok(FeedPage::default()),
     };
-    let filter = build_following_feed_filter(authors.to_vec(), until, Timestamp::now(), None);
+    let filter = build_following_feed_filter(
+        authors.to_vec(),
+        until,
+        Timestamp::from(crate::platform::timestamp::now_secs()),
+        None,
+    );
+    let legs = split_filter_by_kind_legs(&filter);
     let targets: Vec<_> = relay_urls
         .into_iter()
-        .map(|u| (u, vec![filter.clone()]))
+        .map(|u| (u, legs.clone()))
         .collect();
     match crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -592,55 +658,105 @@ pub struct PerRelayPage {
     pub page: FeedPage,
 }
 
-/// Shared per-relay fetch: one filter per relay (its own `until`),
-/// author defense filter, cross-relay dedup, single classification.
+/// Shared per-relay fetch: one filter per relay (its own `until` and assigned
+/// outbox author subset), author defense filter applied *before* computing
+/// `floor` and `at_limit`, cross-relay dedup, and single dynamic classification.
 async fn fetch_feed_page_per_relay(
-    authors: &[PublicKey],
     rules: FeedRules,
-    per_relay_untils: &[(RelayUrl, Option<u64>)],
-    build_filter: impl Fn(Option<u64>) -> Filter,
+    per_relay_targets: &[(RelayUrl, Vec<PublicKey>, Option<u64>)],
+    build_filter: impl Fn(&[PublicKey], Option<u64>) -> Filter,
 ) -> Result<PerRelayPage, NostrBlueError> {
     let client = nostr_client::get_client()
         .ok_or_else(|| NostrBlueError::Other("Client not initialized".to_string()))?;
-    let author_set: HashSet<PublicKey> = authors.iter().copied().collect();
-    let targets: Vec<(RelayUrl, Filter)> = per_relay_untils
-        .iter()
-        .map(|(url, until)| (url.clone(), build_filter(*until)))
-        .collect();
-    let target_limits: std::collections::HashMap<RelayUrl, usize> = targets
+    let mut relay_author_sets: HashMap<RelayUrl, HashSet<PublicKey>> =
+        HashMap::with_capacity(per_relay_targets.len());
+    let mut primary_targets: Vec<(RelayUrl, Filter)> = Vec::with_capacity(per_relay_targets.len());
+    let mut extra_leg_targets: Vec<(RelayUrl, Vec<Filter>)> = Vec::new();
+    for (url, authors, until) in per_relay_targets {
+        if authors.is_empty() {
+            continue;
+        }
+        relay_author_sets.insert(url.clone(), authors.iter().copied().collect());
+        let base_filter = build_filter(authors, *until);
+        let mut legs = split_filter_by_kind_legs(&base_filter);
+        if let Some(primary) = legs.first().cloned() {
+            primary_targets.push((url.clone(), primary));
+            if legs.len() > 1 {
+                legs.remove(0);
+                extra_leg_targets.push((url.clone(), legs));
+            }
+        }
+    }
+    if primary_targets.is_empty() {
+        return Ok(PerRelayPage::default());
+    }
+    let target_limits: HashMap<RelayUrl, usize> = primary_targets
         .iter()
         .filter_map(|(url, filter)| filter.limit.map(|l| (url.clone(), l)))
         .collect();
-    let results =
-        nostr_client::fetch_page_per_relay(&client, targets, Duration::from_secs(10)).await;
+    let primary_fut =
+        nostr_client::fetch_page_per_relay(&client, primary_targets, Duration::from_secs(10));
+    let extra_fut = async {
+        if extra_leg_targets.is_empty() {
+            Vec::new()
+        } else {
+            nostr_client::fetch_events_quorum_targeted(
+                &client,
+                extra_leg_targets,
+                Duration::from_secs(8),
+                1_000,
+                Duration::from_millis(600),
+            )
+            .await
+            .unwrap_or_default()
+        }
+    };
+    let (results, extra_events) = futures::future::join(primary_fut, extra_fut).await;
     let mut folds = Vec::with_capacity(results.len());
     let mut seen: HashSet<nostr::event::EventId> = HashSet::new();
     let mut union = Vec::new();
-    let mut total_raw = 0usize;
+    let mut total_matched = 0usize;
     for result in results {
-        let raw_count = result.events.len();
-        total_raw += raw_count;
+        // Defense-in-depth: filter out off-author events BEFORE computing
+        // `floor` and `at_limit` so relays ignoring the authors filter cannot
+        // poison this relay's pagination cursor or exhaustion verdict.
+        let allowed_authors = relay_author_sets.get(&result.url);
+        let matched: Vec<nostr::event::Event> = result
+            .events
+            .into_iter()
+            .filter(|ev| allowed_authors.is_none_or(|set| set.contains(&ev.pubkey)))
+            .collect();
+        let matched_count = matched.len();
+        total_matched += matched_count;
         let at_limit = target_limits
             .get(&result.url)
-            .is_some_and(|&lim| lim > 0 && raw_count >= lim);
-        let floor = result.events.iter().map(|e| e.created_at.as_secs()).min();
-        for event in result.events {
-            // Defense-in-depth against relays ignoring the authors
-            // filter (same rule as the Phase-1 connected fetch).
-            if !author_set.contains(&event.pubkey) {
-                continue;
-            }
+            .is_some_and(|&lim| lim > 0 && matched_count >= lim);
+        let floor = matched.iter().map(|e| e.created_at.as_secs()).min();
+        for event in matched {
             if seen.insert(event.id) {
                 union.push(event);
             }
         }
         folds.push((result.url, floor, result.settled, result.handshake_slow, at_limit));
     }
+    if !extra_events.is_empty() {
+        let all_allowed: HashSet<PublicKey> = relay_author_sets
+            .values()
+            .flat_map(|set| set.iter().copied())
+            .collect();
+        for event in extra_events {
+            if (all_allowed.is_empty() || all_allowed.contains(&event.pubkey))
+                && seen.insert(event.id)
+            {
+                union.push(event);
+            }
+        }
+    }
     log::info!(
-        "Per-relay page: {} relays ({} settled), {} raw -> {} unique events",
+        "Per-relay page: {} relays ({} settled), {} matched -> {} unique events",
         folds.len(),
         folds.iter().filter(|(_, _, settled, _, _)| *settled).count(),
-        total_raw,
+        total_matched,
         union.len()
     );
     Ok(PerRelayPage {
@@ -652,7 +768,7 @@ async fn fetch_feed_page_per_relay(
 /// Resolve the followed-author set for the per-relay following loaders.
 /// Errors defer to the Phase-1 union loader (which owns the global-feed
 /// fallback chain).
-async fn following_authors() -> Result<Vec<PublicKey>, NostrBlueError> {
+pub(super) async fn following_authors() -> Result<Vec<PublicKey>, NostrBlueError> {
     let pubkey_str = auth_store::get_pubkey().ok_or(NostrBlueError::NotAuthenticated)?;
     let contacts = nostr_client::fetch_contacts(pubkey_str).await.map_err(|e| {
         log::warn!("Per-relay pagination: failed to fetch contacts: {}", e);
@@ -669,19 +785,17 @@ async fn following_authors() -> Result<Vec<PublicKey>, NostrBlueError> {
 }
 
 /// Phase-2 per-relay variant of `load_following_feed` for pagination:
-/// every relay gets its own `until` (its own cursor) instead of the
-/// global floor, and the page reports per-relay fold inputs.
+/// every outbox & read relay gets its own assigned author subset and `until`
+/// cursor, and the page reports per-relay fold inputs.
 pub async fn load_following_feed_per_relay(
-    per_relay_untils: &[(RelayUrl, Option<u64>)],
+    per_relay_targets: &[(RelayUrl, Vec<PublicKey>, Option<u64>)],
 ) -> Result<PerRelayPage, NostrBlueError> {
-    let authors = following_authors().await?;
     log::info!(
-        "Per-relay following page: {} relays, {} authors",
-        per_relay_untils.len(),
-        authors.len()
+        "Per-relay following page: {} targeted outbox/read relays",
+        per_relay_targets.len(),
     );
-    let now = Timestamp::now();
-    fetch_feed_page_per_relay(&authors, FeedRules::FOLLOWING, per_relay_untils, |until| {
+    let now = Timestamp::from(crate::platform::timestamp::now_secs());
+    fetch_feed_page_per_relay(FeedRules::FOLLOWING, per_relay_targets, |authors, until| {
         // Per-relay backward walks use `until` + `limit` WITHOUT a `since` floor
         // so `RelayCursorSet`'s empty-EOSE exhaustion rule is genuinely gap-proof
         // across quiet periods older than 24h.
@@ -692,7 +806,7 @@ pub async fn load_following_feed_per_relay(
         };
         let mut filter = Filter::new()
             .kinds(feed_kinds())
-            .authors(authors.clone())
+            .authors(authors.to_vec())
             .limit(limit);
         if let Some(until_ts) = until {
             filter = filter.until(Timestamp::from(until_ts));
@@ -710,16 +824,12 @@ pub async fn load_following_feed_per_relay(
 
 /// Phase-2 per-relay variant of `load_following_with_replies`.
 pub async fn load_following_with_replies_per_relay(
-    per_relay_untils: &[(RelayUrl, Option<u64>)],
+    per_relay_targets: &[(RelayUrl, Vec<PublicKey>, Option<u64>)],
 ) -> Result<PerRelayPage, NostrBlueError> {
-    let authors = following_authors().await?;
     fetch_feed_page_per_relay(
-        &authors,
         FeedRules::FOLLOWING_WITH_REPLIES,
-        per_relay_untils,
-        |until| {
-            // Parity with `load_following_with_replies`: paginated pages
-            // bound only `until` (replies live anywhere in the past).
+        per_relay_targets,
+        |authors, until| {
             let limit = if until.is_some() {
                 PAGINATION_LIMIT
             } else {
@@ -727,13 +837,13 @@ pub async fn load_following_with_replies_per_relay(
             };
             let mut filter = Filter::new()
                 .kinds(feed_kinds())
-                .authors(authors.clone())
+                .authors(authors.to_vec())
                 .limit(limit);
             if let Some(until_ts) = until {
                 filter = filter.until(Timestamp::from(until_ts));
             } else {
                 let window = adaptive_since_window(authors.len());
-                let adaptive_since = Timestamp::now().as_secs().saturating_sub(window);
+                let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(window);
                 if let Some(since) = resolve_since(adaptive_since, None) {
                     filter = filter.since(Timestamp::from(since));
                 }
@@ -744,23 +854,11 @@ pub async fn load_following_with_replies_per_relay(
     .await
 }
 
-/// Phase-2 per-relay variant of `load_people_list_feed`. An empty member
-/// list yields an empty page (no folds) — the caller settles on it.
+/// Phase-2 per-relay variant of `load_people_list_feed`.
 pub async fn load_people_list_feed_per_relay(
-    list: &UserList,
-    per_relay_untils: &[(RelayUrl, Option<u64>)],
+    per_relay_targets: &[(RelayUrl, Vec<PublicKey>, Option<u64>)],
 ) -> Result<PerRelayPage, NostrBlueError> {
-    let members = get_all_list_members(&list.event).await.map_err(|e| {
-        log::error!("Failed to get list members: {}", e);
-        NostrBlueError::Other(format!("Failed to decrypt list members: {}", e))
-    })?;
-    if members.is_empty() {
-        log::warn!("People list '{}' has no members", list.name);
-        return Ok(PerRelayPage::default());
-    }
-    let member_count = members.len();
-    fetch_feed_page_per_relay(&members, FeedRules::BROADCAST, per_relay_untils, |until| {
-        // Parity with `load_people_list_feed`'s paginated branch.
+    fetch_feed_page_per_relay(FeedRules::BROADCAST, per_relay_targets, |authors, until| {
         let limit = if until.is_some() {
             PAGINATION_LIMIT
         } else {
@@ -768,15 +866,13 @@ pub async fn load_people_list_feed_per_relay(
         };
         let mut filter = Filter::new()
             .kinds(feed_kinds())
-            .authors(members.clone())
+            .authors(authors.to_vec())
             .limit(limit);
         if let Some(until_ts) = until {
-            // Gap-proof per-relay backward walk: `until` + `limit` without a
-            // `since` floor so quiet periods don't trigger premature EOSE exhaustion.
             filter = filter.until(Timestamp::from(until_ts));
         } else {
-            let window = adaptive_since_window(member_count);
-            let adaptive_since = Timestamp::now().as_secs().saturating_sub(window);
+            let window = adaptive_since_window(authors.len());
+            let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(window);
             if let Some(since) = resolve_since(adaptive_since, None) {
                 filter = filter.since(Timestamp::from(since));
             }
@@ -786,12 +882,14 @@ pub async fn load_people_list_feed_per_relay(
     .await
 }
 
-/// Map a streamed event to a top-level Following-feed item via the unified
-/// classifier (replies dropped, reposts unwrapped, topic posts from comments
-/// included). Borrows so the streaming closure can consult the same event
-/// for the e-tag hydration fallback when classification drops it.
-fn following_stream_event_to_item(event: &nostr::event::Event) -> Option<FeedItem> {
-    classify_event(event, FeedRules::FOLLOWING)
+/// Map a streamed event to a top-level Following-feed item via the dynamic
+/// classifier (honoring Home content-type toggles, dropping replies,
+/// unwrapping reposts, keeping topic roots).
+fn following_stream_event_to_item(
+    event: &nostr::event::Event,
+    rules: &DynamicFeedRules,
+) -> Option<FeedItem> {
+    classify_event_dynamic(event, rules)
 }
 
 /// Dropped-repost accumulator for one streaming pass: NIP-18 reposts whose
@@ -818,6 +916,7 @@ impl DroppedReposts {
 #[allow(clippy::too_many_arguments)]
 async fn stream_following_batch<F>(
     filter: Filter,
+    rules: &DynamicFeedRules,
     timeout: Duration,
     all_items: &mut Vec<FeedItem>,
     seen_ids: &mut std::collections::HashSet<nostr::event::EventId>,
@@ -828,12 +927,14 @@ where
     F: FnMut(Vec<FeedItem>),
 {
     nostr_client::stream_events_immediate(filter, timeout, |event| {
-        if let Some(feed_item) = following_stream_event_to_item(&event) {
+        if let Some(feed_item) = following_stream_event_to_item(&event, rules) {
             if seen_ids.insert(feed_item.event().id) {
                 all_items.push(feed_item.clone());
                 on_batch(vec![feed_item]);
             }
-        } else if let Some(ref_id) = crate::utils::repost::repost_original_ref(&event) {
+        } else if rules.content_types.reposts
+            && let Some(ref_id) = crate::utils::repost::repost_original_ref(&event)
+        {
             dropped.push(event, ref_id);
         }
     })
@@ -885,41 +986,57 @@ where
         let global = load_global_feed(until, None, 0).await?;
         return Ok((global, true));
     }
-    let filter = build_following_feed_filter(authors, until, Timestamp::now(), cached_cursor);
+    let content_types = current_home_content_types();
+    let rules = DynamicFeedRules::for_home(FeedRules::FOLLOWING, content_types);
+    let filter = build_following_feed_filter(
+        authors.clone(),
+        until,
+        Timestamp::from(crate::platform::timestamp::now_secs()),
+        cached_cursor,
+    );
+    let leg_filters = split_filter_by_kind_legs(&filter);
     let mut all_items: Vec<FeedItem> = Vec::new();
     let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
     let mut dropped = DroppedReposts::default();
 
-    #[cfg(feature = "native")]
+    // Unified SDK DB pre-step across ALL platforms (Web `nostr-sqlite` &
+    // Native `nostr-ndb`) for instant first paint before relays respond.
     {
-        if let Some(client) = nostr_client::get_client() {
-            let ndb_filter = filter.clone().limit(NDB_FEED_LIMIT);
-            if let Ok(db_events) = client.database().query(ndb_filter).await
-                && !db_events.is_empty() {
-                    let db_events: Vec<nostr::event::Event> =
-                        db_events.into_iter().collect();
-                    // E-tag-only reposts in the local DB are dropped by the
-                    // classifier below; capture them for hydration too.
-                    for repost in crate::feeds::repost_hydration::select_hydration_candidates(
-                        &db_events,
-                    ) {
-                        if let Some(ref_id) = crate::utils::repost::repost_original_ref(&repost) {
-                            dropped.push(repost, ref_id);
-                        }
+        let db_legs: Vec<Filter> = leg_filters
+            .iter()
+            .map(|f| f.clone().limit(DB_FEED_LIMIT))
+            .collect();
+        if let Ok(db_events) = nostr_client::query_db_multi(db_legs).await
+            && !db_events.is_empty()
+        {
+            if rules.content_types.reposts {
+                for repost in
+                    crate::feeds::repost_hydration::select_hydration_candidates(&db_events)
+                {
+                    if let Some(ref_id) = crate::utils::repost::repost_original_ref(&repost) {
+                        dropped.push(repost, ref_id);
                     }
-                    let db_items = process_events_to_feed_items(db_events);
-                    log::info!("nostrdb pre-step: {} items for feed", db_items.len());
-                    for item in &db_items {
-                        seen_ids.insert(item.event().id);
-                    }
-                    on_batch(db_items.clone());
-                    all_items = db_items;
                 }
+            }
+            let db_items = classify_events_dynamic(db_events, &rules);
+            log::info!("local DB pre-step: {} items for following feed", db_items.len());
+            for item in &db_items {
+                seen_ids.insert(item.event().id);
+            }
+            if !db_items.is_empty() {
+                on_batch(db_items.clone());
+                all_items = db_items;
+            }
         }
     }
 
+    // Stream the primary note/repost leg immediately for progressive paint,
+    // and fetch any enabled extra kind legs (Media / Long-form) via outbox so
+    // bursty kind-1 traffic never crowds them out.
+    let primary_leg = leg_filters.first().cloned().unwrap_or_else(|| filter.clone());
     let stream_result = stream_following_batch(
-        filter.clone(),
+        primary_leg.clone(),
+        &rules,
         Duration::from_secs(10),
         &mut all_items,
         &mut seen_ids,
@@ -935,35 +1052,51 @@ where
         let global = load_global_feed(until, None, 0).await?;
         return Ok((global, true));
     }
-    // First-login race guard: an empty stream is a *success* state and
-    // renders as "No posts yet". USER_RELAYS_APPLIED only means the NIP-65
-    // list is in the pool — on a cold first login the user's relays may
-    // still be handshaking, and the stream above then silently skipped them
-    // (only DEFAULT relays served the REQ, and followed authors mostly post
-    // on their own write relays). Wait for a user read relay to connect
-    // and retry once.
+
+    if leg_filters.len() > 1 {
+        let extra_futs = leg_filters.iter().skip(1).map(|extra| {
+            nostr_client::fetch_events_db_merge(extra.clone(), Duration::from_secs(8))
+        });
+        for extra_events in futures::future::join_all(extra_futs).await.into_iter().flatten() {
+            let mut extra_batch = Vec::new();
+            for ev in extra_events {
+                if let Some(item) = classify_event_dynamic(&ev, &rules)
+                    && seen_ids.insert(item.event().id)
+                {
+                    all_items.push(item.clone());
+                    extra_batch.push(item);
+                }
+            }
+            if !extra_batch.is_empty() {
+                on_batch(extra_batch);
+            }
+        }
+    }
+
     if all_items.is_empty()
         && let Some(client) = nostr_client::get_client()
-            && !crate::stores::relay::any_user_read_relay_connected(&client).await {
-                log::info!(
-                    "Following stream empty with no user NIP-65 relays connected; waiting and retrying once"
-                );
-                crate::stores::relay::wait_for_user_read_relay_connected(
-                    &client,
-                    Duration::from_secs(5),
-                    "following_feed_retry",
-                )
-                .await;
-                let _ = stream_following_batch(
-                    filter,
-                    Duration::from_secs(10),
-                    &mut all_items,
-                    &mut seen_ids,
-                    &mut dropped,
-                    &mut on_batch,
-                )
-                .await;
-            }
+        && !crate::stores::relay::any_user_read_relay_connected(&client).await
+    {
+        log::info!(
+            "Following stream empty with no user NIP-65 relays connected; waiting and retrying once"
+        );
+        crate::stores::relay::wait_for_user_read_relay_connected(
+            &client,
+            Duration::from_secs(5),
+            "following_feed_retry",
+        )
+        .await;
+        let _ = stream_following_batch(
+            primary_leg,
+            &rules,
+            Duration::from_secs(10),
+            &mut all_items,
+            &mut seen_ids,
+            &mut dropped,
+            &mut on_batch,
+        )
+        .await;
+    }
     // NIP-18 e-tag-only reposts dropped during the NDB pre-step / stream:
     // hydrate their originals in one bounded fetch so they join the page —
     // without this the feed cursor stays pinned below them and every load
@@ -1001,6 +1134,7 @@ where
         FeedPage {
             items: all_items,
             raw_floor: None,
+            added_relays: Vec::new(),
         },
         false,
     ))
@@ -1058,7 +1192,7 @@ pub async fn load_following_with_replies(
         filter = filter.until(Timestamp::from(until_ts));
     } else {
         let window = adaptive_since_window(authors.len());
-        let adaptive_since = Timestamp::now().as_secs().saturating_sub(window);
+        let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(window);
         if let Some(since) = resolve_since(adaptive_since, cached_cursor) {
             filter = filter.since(Timestamp::from(since));
         }
@@ -1130,43 +1264,72 @@ pub async fn load_following_with_replies(
     }
 }
 
-pub async fn load_global_feed(until: Option<u64>, cached_cursor: Option<u64>, _cached_count: usize) -> Result<FeedPage, NostrBlueError> {
-    log::info!("Loading global feed (until: {:?})...", until);
+pub async fn load_global_feed(
+    until: Option<u64>,
+    cached_cursor: Option<u64>,
+    cached_count: usize,
+) -> Result<FeedPage, NostrBlueError> {
+    load_global_feed_with_wot(until, cached_cursor, cached_count, false).await
+}
+
+pub async fn load_global_feed_with_wot(
+    until: Option<u64>,
+    cached_cursor: Option<u64>,
+    _cached_count: usize,
+    wot_only: bool,
+) -> Result<FeedPage, NostrBlueError> {
+    log::info!(
+        "Loading global feed (until: {:?}, wot_only: {})...",
+        until,
+        wot_only
+    );
     let filter = build_global_feed_filter(until, cached_cursor);
-    log::info!("Fetching events with filter: {:?}", filter);
-    // db-merge (not `fetch_events_aggregated`): the aggregated pattern
-    // returns the stale SDK-DB snapshot whenever the DB is non-empty and
-    // discards the relay refresh in a fire-and-forget spawn, so brand-new
-    // posts need a second refresh to surface. `fetch_events_db_merge`
-    // paints from the DB but merges the network result into the returned
-    // set (deduped by id) — one refresh shows fresh posts.
-    match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
-        Ok(events) => {
-            log::info!("Loaded {} events", events.len());
-            let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
-            let filtered: Vec<_> = events
-                .into_iter()
-                .filter(|ev| {
-                    let pk = ev.pubkey.to_hex();
-                    let trusted = nostr_client::is_following_cached(&pk)
-                        || crate::stores::social::wot_store::is_known_or_trusted(&pk);
-                    crate::stores::social::content_policy::check_broadcast_spam(ev, trusted)
-                        == nostrblue_protocol::anti_spam::SpamVerdict::Clean
-                })
-                .collect();
-            // Broadcast rules: global keeps kind-1 replies (no thread
-            // context to drop them from); comments only as topic posts.
-            let mut page = feed_page_with_hydration(filtered, FeedRules::BROADCAST).await;
-            if raw_floor.is_some() {
-                page.raw_floor = raw_floor;
+    let legs = split_filter_by_kind_legs(&filter);
+    log::info!("Fetching global events across {} kind leg(s)", legs.len());
+    let leg_futs = legs.into_iter().map(|leg| {
+        nostr_client::fetch_events_db_merge(leg, Duration::from_secs(10))
+    });
+    let results = futures::future::join_all(leg_futs).await;
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    let mut last_err = None;
+    for res in results {
+        match res {
+            Ok(batch) => {
+                for ev in batch {
+                    if seen.insert(ev.id) {
+                        events.push(ev);
+                    }
+                }
             }
-            Ok(page)
-        }
-        Err(e) => {
-            log::error!("Failed to fetch events: {}", e);
-            Err(NostrBlueError::Other(format!("Failed to load feed: {}", e)))
+            Err(e) => last_err = Some(e),
         }
     }
+    if events.is_empty()
+        && let Some(e) = last_err
+    {
+        log::error!("Failed to fetch events: {}", e);
+        return Err(NostrBlueError::Other(format!("Failed to load feed: {}", e)));
+    }
+    log::info!("Loaded {} global events", events.len());
+    let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
+    let filtered: Vec<_> = events
+        .into_iter()
+        .filter(|ev| {
+            let pk = ev.pubkey.to_hex();
+            let trusted = nostr_client::is_following_cached(&pk)
+                || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+            crate::stores::social::content_policy::check_broadcast_spam(ev, trusted)
+                == nostrblue_protocol::anti_spam::SpamVerdict::Clean
+        })
+        .collect();
+    let mut dynamic = DynamicFeedRules::for_home(FeedRules::BROADCAST, current_home_content_types());
+    dynamic.wot_only = wot_only;
+    let mut page = feed_page_with_hydration_rules(filtered, dynamic).await;
+    if raw_floor.is_some() {
+        page.raw_floor = raw_floor;
+    }
+    Ok(page)
 }
 
 
@@ -1216,22 +1379,6 @@ pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
     profile_prefetch::prefetch_pubkeys(pubkeys).await;
 }
 
-/// [`prefetch_author_metadata`], then each author's write relays resolved
-/// into the outbox coverage map — for a feed that routes by author.
-pub async fn prefetch_author_metadata_with_relays(feed_items: &[FeedItem]) {
-    use crate::stores::relay::coverage;
-    prefetch_author_metadata(feed_items).await;
-    let pk_hexes: Vec<String> = author_pubkeys(feed_items)
-        .iter()
-        .map(|pk| pk.to_hex())
-        .collect();
-    dioxus::prelude::spawn(async move {
-        for pk_hex in pk_hexes {
-            let _ = coverage::resolve_user_relays(&pk_hex, coverage::RelayPurpose::Write).await;
-        }
-    });
-}
-
 pub async fn load_people_list_feed(
     list: &UserList,
     until: Option<u64>,
@@ -1264,7 +1411,7 @@ pub async fn load_people_list_feed(
     };
     let mut filter = Filter::new()
         .kinds(feed_kinds())
-        .authors(members)
+        .authors(members.clone())
         .limit(limit);
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
@@ -1274,29 +1421,46 @@ pub async fn load_people_list_feed(
         )));
     } else {
         let window = adaptive_since_window(member_count);
-        let adaptive_since = Timestamp::now().as_secs().saturating_sub(window);
+        let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(window);
         if let Some(since) = resolve_since(adaptive_since, cached_cursor) {
             filter = filter.since(Timestamp::from(since));
         }
     }
-    match nostr_client::fetch_events_from_connected_relays(filter, Duration::from_secs(10)).await {
-        Ok(events) => {
-            log::info!(
-                "Loaded {} events from people list '{}'",
-                events.len(),
-                list.name
-            );
-            Ok(feed_page_with_hydration(events, FeedRules::BROADCAST).await)
-        }
-        Err(e) => {
-            log::error!(
-                "Failed to fetch events for people list '{}': {}",
-                list.name,
-                e
-            );
-            Err(NostrBlueError::Other(format!("Failed to load feed: {}", e)))
+    let legs = split_filter_by_kind_legs(&filter);
+    let leg_futs = legs.into_iter().map(|leg| {
+        nostr_client::fetch_events_db_merge(leg, Duration::from_secs(10))
+    });
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    let mut last_err = None;
+    for res in futures::future::join_all(leg_futs).await {
+        match res {
+            Ok(batch) => {
+                for ev in batch {
+                    if seen.insert(ev.id) {
+                        events.push(ev);
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e),
         }
     }
+    if events.is_empty()
+        && let Some(e) = last_err
+    {
+        log::error!(
+            "Failed to fetch events for people list '{}': {}",
+            list.name,
+            e
+        );
+        return Err(NostrBlueError::Other(format!("Failed to load feed: {}", e)));
+    }
+    log::info!(
+        "Loaded {} events from people list '{}'",
+        events.len(),
+        list.name
+    );
+    Ok(feed_page_with_hydration(events, FeedRules::BROADCAST).await)
 }
 
 pub async fn load_relay_feed(
@@ -1304,6 +1468,7 @@ pub async fn load_relay_feed(
     until: Option<u64>,
     cached_cursor: Option<u64>,
     _cached_count: usize,
+    wot_only: bool,
 ) -> Result<FeedPage, NostrBlueError> {
     log::info!("Loading relay feed from {} relays (until: {:?}, cursor: {:?})", relay_urls.len(), until, cached_cursor);
     let client = match crate::stores::nostr_client::get_client() {
@@ -1316,13 +1481,18 @@ pub async fn load_relay_feed(
     let members: std::collections::HashSet<nostr::types::url::RelayUrl> =
         client.relays().all().await.into_keys().collect();
     let diff = crate::stores::relay::room_relays::diff_pool_membership(&relay_urls, &members);
+    let mut newly_added: Vec<String> = Vec::with_capacity(diff.to_add.len());
     for relay_url in &diff.to_add {
-        if let Err(e) = client
+        match client
             .add_relay(relay_url.clone())
             .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
             .await
         {
-            log::warn!("Failed to add relay feed relay {}: {}", relay_url, e);
+            Ok(true) => newly_added.push(relay_url.to_string()),
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("Failed to add relay feed relay {}: {}", relay_url, e);
+            }
         }
     }
     for relay_url in &diff.targets {
@@ -1335,16 +1505,23 @@ pub async fn load_relay_feed(
         filter = filter.until(Timestamp::from(until_ts));
         filter = filter.since(Timestamp::from(pagination_since_floor(until_ts, None)));
     } else {
-        let adaptive_since = Timestamp::now().as_secs().saturating_sub(86400);
+        let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(86400);
         if let Some(since) = resolve_since(adaptive_since, cached_cursor) {
             filter = filter.since(Timestamp::from(since));
         }
     }
-    let fetched = crate::stores::relay::connection::fetch_events_from_relays(
+    let legs = split_filter_by_kind_legs(&filter);
+    let targets: Vec<(RelayUrl, Vec<Filter>)> = diff
+        .targets
+        .into_iter()
+        .map(|url| (url, legs.clone()))
+        .collect();
+    let fetched = nostr_client::fetch_events_quorum_targeted(
         &client,
-        filter,
-        relay_urls.clone(),
+        targets,
         Duration::from_secs(10),
+        2_000,
+        Duration::from_millis(800),
     )
     .await;
     match fetched {
@@ -1361,13 +1538,20 @@ pub async fn load_relay_feed(
                         == nostrblue_protocol::anti_spam::SpamVerdict::Clean
                 })
                 .collect();
-            let mut page = feed_page_with_hydration(filtered, FeedRules::BROADCAST).await;
+            let mut dynamic =
+                DynamicFeedRules::for_home(FeedRules::BROADCAST, current_home_content_types());
+            dynamic.wot_only = wot_only;
+            let mut page = feed_page_with_hydration_rules(filtered, dynamic).await;
             if raw_floor.is_some() {
                 page.raw_floor = raw_floor;
             }
+            page.added_relays = newly_added;
             Ok(page)
         }
         Err(e) => {
+            for url in &newly_added {
+                let _ = client.remove_relay(url.as_str()).force().await;
+            }
             log::error!("Failed to fetch relay feed: {}", e);
             Err(NostrBlueError::Other(format!(
                 "Failed to load relay feed: {}",
@@ -1389,7 +1573,7 @@ mod tests {
             .custom_created_at(Timestamp::from(secs))
             .finalize(&keys)
             .expect("signed test note");
-        FeedItem::OriginalPost(event)
+        FeedItem::original(event)
     }
 
     fn test_author() -> PublicKey {
@@ -1525,8 +1709,10 @@ mod tests {
         let existing = vec![newest.clone(), middle.clone()];
         let fetched = vec![middle, test_post(125, "older"), test_post(175, "between")];
 
-        let (merged, unique, next_cursor) = merge_paginated_feed_items(existing, fetched);
+        let (merged, unique, existing_mutated, next_cursor) =
+            merge_paginated_feed_items(existing, fetched);
 
+        assert!(!existing_mutated);
         assert_eq!(unique.len(), 2);
         let timestamps: Vec<u64> = merged
             .iter()
@@ -1542,7 +1728,10 @@ mod tests {
         let existing = vec![test_post(120, "fresh"), boundary.clone()];
         let fetched = vec![boundary, test_post(90, "older")];
 
-        let (merged, unique, next_cursor) = merge_paginated_feed_items(existing, fetched);
+        let (merged, unique, existing_mutated, next_cursor) =
+            merge_paginated_feed_items(existing, fetched);
+
+        assert!(!existing_mutated);
 
         assert_eq!(unique.len(), 1);
         let timestamps: Vec<u64> = merged

@@ -1,20 +1,20 @@
 //! Repository Commits Page
 //!
 //! View commit history for a repository.
-//! Tries isomorphic-git (universal) first, falls back to GitHub API.
-use crate::components::code::RepoTabNav;
+//! Uses forge REST APIs (GitHub/GitLab/Codeberg) first for instant zero-clone loading,
+//! then falls back to `GitService::get_log`. Every commit links directly to `CodeRepoCommit`
+//! and the header exposes a "Compare" link to `CodeRepoCompare`.
+use crate::components::code::CodeRepoShell;
 use crate::components::icons;
-use crate::routes::Route;
-use crate::services::git_hosting::{
-    fetch_repository, git_service,
-    github_import::{fetch_commits, parse_github_url, GitHubCommit},
-};
-use crate::services::git_types::CommitEntry;
-use crate::stores::nostr_client;
-use crate::utils::nip34::Repository;
-use crate::utils::{format_commit_date, format_time_ago};
-use dioxus::prelude::*;
+use crate::components::CopyButton;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::routes::Route;
+use crate::services::git_hosting::{fetch_repository, file_fetcher, git_service};
+use crate::services::git_types::CommitEntry;
+use crate::stores::{auth_store, nostr_client};
+use crate::utils::format_time_ago;
+use crate::utils::nip34::Repository;
+use dioxus::prelude::*;
 
 /// Split a commit message into its first-line title and optional body.
 pub(super) fn split_commit_message(message: &str) -> (&str, Option<&str>) {
@@ -29,20 +29,15 @@ pub(super) fn short_hash(hash: &str) -> &str {
     hash.get(..7).unwrap_or(hash)
 }
 
-/// Unified commit data from either source
-#[derive(Debug, Clone)]
-enum CommitData {
-    GitHub(Vec<GitHubCommit>),
-    Git(Vec<CommitEntry>),
-}
-
 /// Repository commits page component
 #[component]
 pub fn CodeRepoCommits(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
-    let mut commits_result = use_signal(|| None::<Result<CommitData, String>>);
+    let mut commits_result = use_signal(|| None::<Result<Vec<CommitEntry>, String>>);
+    let mut reload_tick = use_signal(|| 0u32);
     let request_gen = use_stale_guard();
-    use_effect(use_reactive(&naddr, move |n| {
+
+    use_effect(use_reactive((&naddr, &reload_tick), move |(n, _tick)| {
         let generation = request_gen.bump();
         commits_result.set(None);
         repo_result.set(None);
@@ -56,75 +51,55 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                 return;
             }
             if let Ok(ref repo) = result {
-                // Try isomorphic-git first (works for ALL repo sources)
+                // Fast-path: multi-forge REST commits (GitHub/GitLab/Codeberg)
+                if let Ok(rest_commits) = file_fetcher::fetch_commits_rest(repo, None, 50).await
+                    && !rest_commits.is_empty()
+                {
+                    if request_gen.current() != generation {
+                        return;
+                    }
+                    commits_result.set(Some(Ok(rest_commits)));
+                    repo_result.set(Some(result));
+                    return;
+                }
+
+                // Fallback: universal GitService clone + auto-deepened log (GRASP / self-hosted)
                 if git_service::GitService::is_initialized()
                     || git_service::GitService::init().await.is_ok()
                 {
                     match git_service().get_log(repo, None, 50).await {
-                        Ok(entries) if !entries.is_empty() => {
+                        Ok(entries) => {
                             if request_gen.current() != generation {
                                 return;
                             }
-                            commits_result.set(Some(Ok(CommitData::Git(entries))));
+                            commits_result.set(Some(Ok(entries)));
                             repo_result.set(Some(result));
                             return;
                         }
-                        Ok(_) => {
-                            log::warn!(
-                                "git_service get_log returned empty, falling back to GitHub API"
-                            );
-                        }
                         Err(e) => {
-                            log::warn!(
-                                "git_service get_log failed, falling back to GitHub API: {}",
-                                e
-                            );
-                        }
-                    }
-                }
-                // Fall back to GitHub API for GitHub-hosted repos
-                let mut last_github_err: Option<String> = None;
-                for url in repo.clone.iter().chain(repo.web.iter()) {
-                    if request_gen.current() != generation {
-                        return;
-                    }
-                    if let Some((owner, repo_name)) = parse_github_url(url) {
-                        match fetch_commits(&owner, &repo_name, 30).await {
-                            Ok(commits) => {
-                                if request_gen.current() != generation {
-                                    return;
-                                }
-                                commits_result.set(Some(Ok(CommitData::GitHub(commits))));
-                                repo_result.set(Some(result));
+                            if request_gen.current() != generation {
                                 return;
                             }
-                            Err(e) => {
-                                log::warn!(
-                                    "fetch_commits failed for {}/{}: {}",
-                                    owner,
-                                    repo_name,
-                                    e
-                                );
-                                last_github_err = Some(e);
-                                continue;
-                            }
+                            commits_result.set(Some(Err(format!(
+                                "Could not load commits: {e}"
+                            ))));
+                            repo_result.set(Some(result));
+                            return;
                         }
                     }
                 }
+
                 if request_gen.current() != generation {
                     return;
                 }
-                let msg = if let Some(err) = last_github_err {
-                    format!("GitHub API error: {}. Try cloning the repository first by browsing its files.", err)
-                } else {
-                    "Could not load commits. Try cloning the repository first by browsing its files.".to_string()
-                };
-                commits_result.set(Some(Err(msg)));
+                commits_result.set(Some(Err(
+                    "Could not initialize git backend to load commits.".to_string(),
+                )));
             } else if let Err(ref e) = result {
                 if request_gen.current() != generation {
                     return;
                 }
-                commits_result.set(Some(Err(format!("Failed to load repository: {}", e))));
+                commits_result.set(Some(Err(format!("Failed to load repository: {e}"))));
             }
             if request_gen.current() != generation {
                 return;
@@ -132,185 +107,134 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
             repo_result.set(Some(result));
         });
     }));
-    let repo_name = match &*repo_result.read() {
-        Some(Ok(r)) => r.name.clone().unwrap_or_else(|| r.id.clone()),
-        _ => "Repository".to_string(),
+
+    let repo_snapshot = repo_result.read().as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    let repo_name = repo_snapshot
+        .as_ref()
+        .map(|r| r.display_name().to_string())
+        .unwrap_or_else(|| "Repository".to_string());
+    let is_owner = repo_snapshot.as_ref().is_some_and(|r| {
+        auth_store::AUTH_STATE
+            .read()
+            .pubkey
+            .as_deref()
+            .is_some_and(|pk| pk.eq_ignore_ascii_case(&r.pubkey))
+    });
+
+    rsx! {
+        CodeRepoShell {
+            naddr: naddr.clone(),
+            title: "Commits".to_string(),
+            subtitle: Some(repo_name),
+            title_icon: Some(rsx! { icons::GitCommitHorizontalIcon { class: "w-5 h-5".to_string() } }),
+            active_tab: Some("commits".to_string()),
+            is_owner,
+            trailing: Some(rsx! {
+                Link {
+                    to: Route::CodeRepoCompare { naddr: naddr.clone() },
+                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-border rounded-lg hover:bg-accent transition",
+                    icons::GitCompareIcon { class: "w-3.5 h-3.5".to_string() }
+                    span { "Compare" }
+                }
+            }),
+            match &*commits_result.read() {
+                Some(Ok(list)) if !list.is_empty() => rsx! {
+                    div { class: "space-y-3",
+                        p { class: "text-xs font-medium text-muted-foreground",
+                            "{list.len()} commits"
+                        }
+                        div { class: "rounded-2xl bg-card border border-border/60 shadow-xs divide-y divide-border/60 overflow-hidden",
+                            for commit in list.iter() {
+                                GitCommitRow {
+                                    key: "{commit.oid}",
+                                    naddr: naddr.clone(),
+                                    commit: commit.clone(),
+                                }
+                            }
+                        }
+                    }
+                },
+                Some(Ok(_)) => rsx! { EmptyCommits {} },
+                Some(Err(e)) => rsx! {
+                    div { class: "nb-orb-surface rounded-2xl border border-border/60 p-8 text-center space-y-3",
+                        div { class: "w-14 h-14 mx-auto rounded-full bg-destructive/10 flex items-center justify-center",
+                            icons::InfoCircleIcon { class: "w-7 h-7 text-destructive".to_string() }
+                        }
+                        h3 { class: "font-semibold text-base", "Failed to load commits" }
+                        p { class: "text-muted-foreground text-sm", "{e}" }
+                        button {
+                            r#type: "button",
+                            class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition cursor-pointer",
+                            onclick: move |_| reload_tick.with_mut(|n| *n = n.wrapping_add(1)),
+                            "Retry"
+                        }
+                    }
+                },
+                None => rsx! { LoadingSkeleton {} },
+            }
+        }
+    }
+}
+
+#[component]
+fn GitCommitRow(naddr: String, commit: CommitEntry) -> Element {
+    let (title, body) = split_commit_message(&commit.message);
+    let formatted_date = if commit.timestamp > 0 {
+        format_time_ago(commit.timestamp)
+    } else {
+        "Unknown".to_string()
     };
-    rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::AddressViewer {
-                            address: naddr.clone(),
-                        },
-                        class: "text-muted-foreground hover:text-foreground",
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    div {
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::GitCommitHorizontalIcon { class: "w-5 h-5".to_string() }
-                            "Commits"
-                        }
-                        p { class: "text-sm text-muted-foreground", "{repo_name}" }
-                    }
-                }
-            }
-            RepoTabNav {
-                naddr: naddr.clone(),
-                active_tab: "commits".to_string(),
-            }
-            div { class: "p-4",
-                match &*commits_result.read() {
-                    Some(Ok(CommitData::GitHub(list))) if !list.is_empty() => rsx! {
-                        div { class: "space-y-3",
-                            p { class: "text-sm text-muted-foreground mb-4", "{list.len()} commits" }
-                            div { class: "border border-border rounded-lg divide-y divide-border",
-                                for commit in list.iter() {
-                                    GitHubCommitRow { key: "{commit.sha}", commit: commit.clone() }
-                                }
-                            }
-                        }
-                    },
-                    Some(Ok(CommitData::Git(list))) if !list.is_empty() => rsx! {
-                        div { class: "space-y-3",
-                            p { class: "text-sm text-muted-foreground mb-4", "{list.len()} commits" }
-                            div { class: "border border-border rounded-lg divide-y divide-border",
-                                for commit in list.iter() {
-                                    GitCommitRow { key: "{commit.oid}", commit: commit.clone() }
-                                }
-                            }
-                        }
-                    },
-                    Some(Ok(_)) => rsx! {
-                        EmptyCommits {}
-                    },
-                    Some(Err(e)) => rsx! {
-                        div { class: "text-center py-12",
-                            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
-                            }
-                            h3 { class: "font-semibold text-lg mb-2", "Failed to load commits" }
-                            p { class: "text-muted-foreground text-sm", "{e}" }
-                        }
-                    },
-                    None => rsx! {
-                        LoadingSkeleton {}
-                    },
-                }
-            }
-        }
-    }
-}
+    let short_oid = short_hash(&commit.oid).to_string();
+    let initial = commit
+        .author
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_ascii_uppercase();
 
-/// Commit row for GitHub API data
-#[component]
-fn GitHubCommitRow(commit: GitHubCommit) -> Element {
-    let message = &commit.commit.message;
-    let (title, body) = split_commit_message(message);
-    let date = &commit.commit.author.date;
-    let formatted_date = format_commit_date(date);
-    let short_sha = short_hash(&commit.sha);
     rsx! {
-        div { class: "p-4 hover:bg-muted/50 transition",
-            div { class: "flex items-start justify-between gap-4",
-                div { class: "flex-1 min-w-0",
-                    if let Some(href) = crate::utils::validation::safe_external_href(&commit.html_url) {
-                        a {
-                            href: "{href}",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            class: "font-medium hover:text-primary truncate block",
-                            "{title}"
-                        }
-                    } else {
-                        span {
-                            class: "font-medium truncate block",
-                            "{title}"
-                        }
-                    }
-                    if let Some(b) = body {
-                        if !b.is_empty() {
-                            p { class: "text-sm text-muted-foreground mt-1 line-clamp-2",
-                                "{b}"
-                            }
-                        }
-                    }
-                    div { class: "flex items-center gap-3 mt-2 text-sm text-muted-foreground",
-                        if let Some(author) = &commit.author {
-                            div { class: "flex items-center gap-2",
-                                img {
-                                    class: "w-5 h-5 rounded-full",
-                                    src: "{author.avatar_url}",
-                                    alt: "{author.login}",
-                                }
-                                span { "{author.login}" }
-                            }
-                        } else {
-                            div { class: "flex items-center gap-2",
-                                div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center text-xs",
-                                    "{commit.commit.author.name.chars().next().unwrap_or('?')}"
-                                }
-                                span { "{commit.commit.author.name}" }
-                            }
-                        }
-                        span { "committed {formatted_date}" }
+        div { class: "p-4 hover:bg-accent/35 transition flex items-start justify-between gap-4",
+            div { class: "flex-1 min-w-0",
+                Link {
+                    to: Route::CodeRepoCommit {
+                        naddr: naddr.clone(),
+                        sha: commit.oid.clone(),
+                    },
+                    class: "font-medium text-sm text-foreground hover:text-primary hover:underline truncate block",
+                    "{title}"
+                }
+                if let Some(b) = body {
+                    if !b.is_empty() {
+                        p { class: "text-xs text-muted-foreground mt-1 line-clamp-2", "{b}" }
                     }
                 }
-                if let Some(href) = crate::utils::validation::safe_external_href(&commit.html_url) {
-                    a {
-                        href: "{href}",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition",
-                        crate::components::icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
-                        "{short_sha}"
+                div { class: "flex items-center gap-3 mt-2 text-xs text-muted-foreground flex-wrap",
+                    div { class: "flex items-center gap-1.5",
+                        div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center text-[11px] font-semibold text-foreground/80",
+                            "{initial}"
+                        }
+                        span { class: "font-medium text-foreground/80", "{commit.author}" }
                     }
-                } else {
-                    span {
-                        class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono",
-                        crate::components::icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
-                        "{short_sha}"
-                    }
+                    span { "committed {formatted_date}" }
                 }
             }
-        }
-    }
-}
-
-/// Commit row for isomorphic-git data
-#[component]
-fn GitCommitRow(commit: CommitEntry) -> Element {
-    let message = &commit.message;
-    let (title, body) = split_commit_message(message);
-    let formatted_date = format_time_ago(commit.timestamp);
-    let short_oid = short_hash(&commit.oid);
-    let initial = commit.author.chars().next().unwrap_or('?');
-    rsx! {
-        div { class: "p-4 hover:bg-muted/50 transition",
-            div { class: "flex items-start justify-between gap-4",
-                div { class: "flex-1 min-w-0",
-                    p { class: "font-medium truncate", "{title}" }
-                    if let Some(b) = body {
-                        if !b.is_empty() {
-                            p { class: "text-sm text-muted-foreground mt-1 line-clamp-2",
-                                "{b}"
-                            }
-                        }
-                    }
-                    div { class: "flex items-center gap-3 mt-2 text-sm text-muted-foreground",
-                        div { class: "flex items-center gap-2",
-                            div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center text-xs",
-                                "{initial}"
-                            }
-                            span { "{commit.author}" }
-                        }
-                        span { "committed {formatted_date}" }
-                    }
-                }
-                span { class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono",
-                    crate::components::icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
+            div { class: "flex items-center gap-1.5 shrink-0",
+                Link {
+                    to: Route::CodeRepoCommit {
+                        naddr,
+                        sha: commit.oid.clone(),
+                    },
+                    class: "inline-flex items-center gap-1.5 px-2.5 py-1 bg-muted hover:bg-accent rounded-lg text-xs font-mono text-foreground transition",
+                    icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
                     "{short_oid}"
+                }
+                CopyButton {
+                    value: commit.oid.clone(),
+                    label: String::new(),
+                    copied_label: String::new(),
+                    title: "Copy full commit SHA".to_string(),
+                    icon: true,
+                    class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition".to_string(),
                 }
             }
         }
@@ -320,21 +244,22 @@ fn GitCommitRow(commit: CommitEntry) -> Element {
 #[component]
 fn EmptyCommits() -> Element {
     rsx! {
-        div { class: "text-center py-12",
-            div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                crate::components::icons::GitCommitHorizontalIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
+        div { class: "nb-orb-surface rounded-2xl border border-border/60 p-8 text-center space-y-2",
+            div { class: "w-14 h-14 mx-auto rounded-full bg-muted flex items-center justify-center",
+                icons::GitCommitHorizontalIcon { class: "w-7 h-7 text-muted-foreground".to_string() }
             }
-            h3 { class: "font-semibold text-lg mb-2", "No Commits" }
+            h3 { class: "font-semibold text-base", "No Commits" }
             p { class: "text-muted-foreground text-sm", "This repository has no commits yet." }
         }
     }
 }
+
 #[component]
 fn LoadingSkeleton() -> Element {
     rsx! {
         div { class: "space-y-3 animate-pulse",
             for i in 0..5 {
-                div { key: "{i}", class: "bg-card p-4 border border-border rounded-lg",
+                div { key: "{i}", class: "rounded-2xl bg-card p-4 border border-border/60",
                     div { class: "h-4 bg-muted rounded w-3/4 mb-3" }
                     div { class: "flex items-center gap-3",
                         div { class: "h-5 w-5 bg-muted rounded-full" }

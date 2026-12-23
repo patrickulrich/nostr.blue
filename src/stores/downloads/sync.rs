@@ -6,7 +6,7 @@
 //! browse tree. Nostr podcasts and music tracks are cached write-through as
 //! the user browses/plays them.
 
-use super::model::{DownloadStatus, ShowCacheEntry};
+use super::model::ShowCacheEntry;
 use crate::stores::audio::music_player::MusicTrack;
 use crate::stores::audio::podcast_subscription::{PodcastSubscription, PODCAST_SUBS};
 use dioxus::prelude::*;
@@ -133,34 +133,16 @@ async fn sync_show(
 }
 
 /// Enqueue up to `settings.episodes_per_show` newest not-yet-known episodes
-/// of a show (auto-flagged, so storage-cap LRU eviction may reclaim them).
+/// of a show (auto-flagged, so retention/storage-cap eviction may reclaim them).
 async fn enqueue_newest_for_show(show_key: &str, episodes: &[MusicTrack]) {
     let settings = super::store::DOWNLOADS.read().settings.clone();
-    if !settings.enabled || settings.episodes_per_show == 0 {
-        return;
-    }
-    let mut candidates: Vec<&MusicTrack> = episodes
-        .iter()
-        .filter(|t| !t.is_live_stream && t.media_url.starts_with("http"))
-        .collect();
-    // Newest first (fall back to list order when dates are missing).
-    candidates.sort_by_key(|t| std::cmp::Reverse(t.created_at.unwrap_or(0)));
     let known: std::collections::HashSet<String> = {
         let state = super::store::DOWNLOADS.read();
         state.items.iter().map(|i| i.id.clone()).collect()
     };
-    let mut enqueued = 0usize;
-    for track in candidates {
-        if enqueued >= settings.episodes_per_show as usize {
-            break;
-        }
-        if known.contains(&track.id) {
-            continue;
-        }
-        if super::manager::enqueue(track, true) {
-            enqueued += 1;
-        }
-    }
+    let chosen = super::model::plan_auto_downloads(episodes, &known, &settings, None);
+    let to_enqueue: Vec<MusicTrack> = chosen.into_iter().cloned().collect();
+    let enqueued = super::manager::enqueue_many(&to_enqueue, true);
     if enqueued > 0 {
         log::info!(
             "Auto-download: enqueued {enqueued} episode(s) for {show_key} (target {})",
@@ -169,47 +151,9 @@ async fn enqueue_newest_for_show(show_key: &str, episodes: &[MusicTrack]) {
     }
 }
 
-/// Retention: keep at most `settings.keep_per_show` newest AUTO-downloaded
-/// episodes of a show; delete older auto items. Manual downloads are never
-/// evicted here.
-async fn enforce_show_retention(show_key: &str) {
-    let keep = super::store::DOWNLOADS.read().settings.keep_per_show as usize;
-    if keep == 0 {
-        return;
-    }
-    let mut auto_items: Vec<super::model::DownloadItem> = {
-        let state = super::store::DOWNLOADS.read();
-        state
-            .items
-            .iter()
-            .filter(|i| {
-                i.auto
-                    && super::model::show_key_for_track(&i.track)
-                        .is_some_and(|k| k == show_key)
-            })
-            .cloned()
-            .collect()
-    };
-    if auto_items.len() <= keep {
-        return;
-    }
-    auto_items.sort_by_key(|i| {
-        std::cmp::Reverse(i.track.created_at.unwrap_or_else(|| {
-            i.completed_at.unwrap_or(i.created_at)
-        }))
-    });
-    let victims: Vec<String> = auto_items
-        .iter()
-        .skip(keep)
-        .map(|i| i.id.clone())
-        .collect();
-    log::info!(
-        "Retention: evicting {} older auto-download(s) from {show_key} (keep {keep})",
-        victims.len()
-    );
-    for id in victims {
-        super::manager::delete(&id);
-    }
+/// Retention + played-cleanup + storage cap pass. Manual downloads are never evicted.
+async fn enforce_show_retention(_show_key: &str) {
+    super::manager::run_cleanup_pass();
 }
 
 /// Toggle auto-download for a show (show-page button) and act immediately:
@@ -318,95 +262,6 @@ pub fn cache_track(track: &MusicTrack) {
 }
 
 // ---------------------------------------------------------------------------
-// Offline library queries (UI)
-// ---------------------------------------------------------------------------
-
-/// Downloaded episodes grouped by show, sorted by most recent completion.
-pub async fn downloaded_episodes_by_show() -> Vec<DownloadedShow> {
-    let items: Vec<super::model::DownloadItem> = {
-        let state = super::store::DOWNLOADS.read();
-        state
-            .items
-            .iter()
-            .filter(|i| {
-                i.kind == super::model::MediaKind::Podcast
-                    && i.status == DownloadStatus::Completed
-            })
-            .cloned()
-            .collect()
-    };
-    group_by_show(items).await
-}
-
-/// Downloaded music tracks, newest completion first.
-pub async fn downloaded_music() -> Vec<MusicTrack> {
-    let mut items: Vec<super::model::DownloadItem> = {
-        let state = super::store::DOWNLOADS.read();
-        state
-            .items
-            .iter()
-            .filter(|i| {
-                i.kind == super::model::MediaKind::Music && i.status == DownloadStatus::Completed
-            })
-            .cloned()
-            .collect()
-    };
-    items.sort_by_key(|item| std::cmp::Reverse(item.completed_at));
-    items.into_iter().map(|i| i.track).collect()
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct DownloadedShow {
-    pub show_key: String,
-    pub title: String,
-    pub image: Option<String>,
-    pub auto_download: bool,
-    pub episode_count: usize,
-    pub downloaded_count: usize,
-    pub bytes: u64,
-    pub latest_episode_at: Option<u64>,
-    pub tracks: Vec<MusicTrack>,
-}
-
-async fn group_by_show(items: Vec<super::model::DownloadItem>) -> Vec<DownloadedShow> {
-    let mut shows: Vec<DownloadedShow> = Vec::new();
-    for item in items {
-        let show_title = item.track.artist.clone();
-        let image = item.track.album_art_url.clone();
-        let latest = item.track.created_at;
-        let show_key = super::model::show_key_for_track(&item.track)
-            .unwrap_or_else(|| "podcasts".to_string());
-        let entry = match shows.iter_mut().find(|s| s.show_key == show_key) {
-            Some(entry) => entry,
-            None => {
-                shows.push(DownloadedShow {
-                    show_key: show_key.clone(),
-                    title: if show_title.is_empty() {
-                        "Unknown Show".into()
-                    } else {
-                        show_title.clone()
-                    },
-                    image: image.clone(),
-                    auto_download: false,
-                    episode_count: 0,
-                    downloaded_count: 0,
-                    bytes: 0,
-                    latest_episode_at: None,
-                    tracks: Vec::new(),
-                });
-                shows.last_mut().expect("just pushed")
-            }
-        };
-        entry.episode_count += 1;
-        entry.downloaded_count += 1;
-        entry.bytes += item.bytes_downloaded;
-        entry.latest_episode_at = entry.latest_episode_at.max(latest);
-        entry.tracks.push(item.track.clone());
-    }
-    shows
-}
-
-// ---------------------------------------------------------------------------
 // Android Auto browse mirrors
 // ---------------------------------------------------------------------------
 
@@ -417,7 +272,7 @@ async fn mirror_show_browse_cache(
     sub: &PodcastSubscription,
     feed: &crate::services::podcast_rss::RssPodcast,
 ) {
-    #[cfg(feature = "mobile_platform")]
+    #[cfg(feature = "android_auto")]
     {
         let key = browse_key_for_sub(sub);
         let tracks: Vec<MusicTrack> = feed
@@ -425,17 +280,22 @@ async fn mirror_show_browse_cache(
             .iter()
             .take(50)
             .map(|episode| {
-                crate::stores::audio::podcast_episode::DisplayEpisode::from_rss_episode(
+                let mut track = crate::stores::audio::podcast_episode::DisplayEpisode::from_rss_episode(
                     episode, feed,
                 )
-                .to_music_track()
+                .to_music_track();
+                super::resolver::rewrite_track(&mut track);
+                track
             })
             .collect();
         if let Ok(json) = serde_json::to_string(&tracks) {
-            let _ = crate::platform::android_media::save_browse_cache(&key, &json);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::platform::android_media::save_browse_cache(&key, &json);
+            })
+            .await;
         }
     }
-    #[cfg(not(feature = "mobile_platform"))]
+    #[cfg(not(feature = "android_auto"))]
     {
         let _ = (sub, feed);
     }
@@ -443,18 +303,19 @@ async fn mirror_show_browse_cache(
 
 /// Mirror the subscription list itself (kept offline-fresh for Android Auto).
 async fn mirror_subscriptions_browse_cache() {
-    #[cfg(feature = "mobile_platform")]
+    #[cfg(feature = "android_auto")]
     {
         let subs = PODCAST_SUBS.read().subscriptions.clone();
         if let Ok(json) = serde_json::to_string(&subs) {
-            let _ = crate::platform::android_media::save_browse_cache("subscriptions", &json);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::platform::android_media::save_browse_cache("subscriptions", &json);
+            })
+            .await;
         }
     }
-    #[cfg(not(feature = "mobile_platform"))]
-    {}
 }
 
-#[cfg(feature = "mobile_platform")]
+#[cfg(feature = "android_auto")]
 fn browse_key_for_sub(sub: &PodcastSubscription) -> String {
     if let Some(guid) = sub.podcast_guid.as_deref() {
         format!("episodes:rss:{guid}")

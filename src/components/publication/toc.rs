@@ -1,272 +1,284 @@
-//! Publication Table of Contents Component
-//! Tree-based navigation for publication sections (NKBIP-01 Kind 30040/30041)
+//! Publication Table of Contents Component (NKBIP-01 Kind 30040/30041)
+//!
+//! - Zero render-body `spawn`: strictly driven by `use_effect` + `use_stale_guard()`
+//! - Uses batched parallel `publication_store::fetch_sections_batch` + `SECTIONS_CACHE`
+//! - True deduplicated `PublicationProgress` (never >100%)
+//! - Design-system compliant `.scrollbar-minimal` (desktop sidebar) & `.scrollbar-hide` (mobile pills).
 use crate::components::icons::{ArrowLeftIcon, ChevronDownIcon};
-use crate::stores::nostr_client;
+use crate::hooks::use_stale_guard;
 use crate::stores::publication_store::{
-    build_event_id_to_coordinate_map, extend_address_order_with_coordinates,
-    parse_publication_section, sections_by_addresses_filter, PublicationSection, PublicationTree,
-    SectionReference,
+    self, PublicationSection, PublicationTree, SectionReference,
 };
 use dioxus::prelude::*;
-use std::time::Duration;
-/// Dynamic Table of Contents that updates based on current navigation level
-/// Uses tree's parent relationships instead of manual breadcrumb tracking
+
+/// Dynamic Table of Contents that navigates arbitrary-depth `30040` sub-indexes.
 #[component]
 pub fn PublicationTocDynamic(
-    /// The root publication tree
     tree: PublicationTree,
-    /// Currently selected section address
     selected: Option<String>,
-    /// Current parent section (for showing its children)
     current_parent: Option<PublicationSection>,
-    /// Callback when a section is selected
     on_select: EventHandler<String>,
-    /// Callback when navigating back up
     on_back: EventHandler<()>,
+    #[props(default)] on_sections_resolved: Option<EventHandler<Vec<PublicationSection>>>,
 ) -> Element {
-    let items_to_show: Vec<String> = if let Some(ref parent) = current_parent {
-        parent
-            .child_addresses
-            .iter()
-            .map(|a| a.address.clone())
-            .collect()
+    let refs_to_show: Vec<SectionReference> = if let Some(ref parent) = current_parent {
+        parent.child_addresses.clone()
     } else {
-        tree.root
-            .section_addresses
-            .iter()
-            .map(|a| a.address.clone())
-            .collect()
+        tree.root.section_addresses.clone()
     };
     let current_title = current_parent
         .as_ref()
         .map(|p| p.title.clone())
         .unwrap_or_else(|| tree.root.title.clone());
-    let item_count = items_to_show.len();
+    let parent_key = current_parent
+        .as_ref()
+        .map(|p| p.a_tag.clone())
+        .unwrap_or_else(|| tree.root.a_tag.clone());
+    let item_count = refs_to_show.len();
     let has_parent = current_parent.is_some();
+
     rsx! {
-        nav { class: "publication-toc",
+        nav { class: "publication-toc flex flex-col h-full",
             if has_parent {
-                div { class: "px-3 py-2 border-b border-border",
+                div { class: "px-3 py-2 border-b border-border/70 shrink-0",
                     button {
-                        class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors w-full",
+                        r#type: "button",
+                        class: "flex items-center gap-2 text-xs font-medium text-muted-foreground hover:text-foreground transition w-full cursor-pointer",
                         onclick: move |_| on_back.call(()),
-                        ArrowLeftIcon { class: "w-4 h-4" }
-                        span { class: "truncate", "Back" }
+                        ArrowLeftIcon { class: "w-3.5 h-3.5".to_string() }
+                        span { class: "truncate", "Up one level" }
                     }
                 }
             }
-            div { class: "px-3 py-2 border-b border-border",
+            div { class: "px-3.5 py-3 border-b border-border/70 shrink-0",
                 h2 { class: "font-semibold text-sm text-foreground truncate", "{current_title}" }
-                p { class: "text-xs text-muted-foreground mt-0.5", "{item_count} items" }
+                p { class: "text-[11px] text-muted-foreground mt-0.5",
+                    if item_count == 1 { "1 section" } else { "{item_count} sections" }
+                }
             }
-            div { class: "py-2 overflow-y-auto max-h-[calc(100vh-14rem)]",
+            div { class: "flex-1 py-2 overflow-y-auto scrollbar-minimal",
                 DynamicTocList {
-                    key: "{current_title}",
-                    addresses: items_to_show.clone(),
+                    key: "{parent_key}",
+                    section_refs: refs_to_show,
                     tree: tree.clone(),
                     selected: selected.clone(),
                     on_select,
+                    on_sections_resolved,
                 }
             }
         }
     }
 }
-/// List component for dynamic TOC items
+
 #[component]
 fn DynamicTocList(
-    addresses: Vec<String>,
+    section_refs: Vec<SectionReference>,
     tree: PublicationTree,
     selected: Option<String>,
     on_select: EventHandler<String>,
+    #[props(default)] on_sections_resolved: Option<EventHandler<Vec<PublicationSection>>>,
 ) -> Element {
-    let mut sections = use_signal(Vec::<PublicationSection>::new);
-    let mut loading = use_signal(|| true);
-    let addresses_key = addresses.join(",");
-    let mut last_key = use_signal(String::new);
-    if addresses_key != *last_key.read() {
-        last_key.set(addresses_key.clone());
-        let addrs = addresses.clone();
-        let captured_key = addresses_key.clone();
+    let mut loaded_map = use_signal(std::collections::HashMap::<String, PublicationSection>::new);
+    let mut loading = use_signal(|| false);
+    let guard = use_stale_guard();
+
+    let refs_key: String = section_refs
+        .iter()
+        .map(|r| r.address.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    let auto_update = tree.root.auto_update;
+    let refs_for_effect = section_refs.clone();
+    let tree_sections_snapshot = tree.sections.clone();
+
+    use_effect(use_reactive(&refs_key, move |_| {
+        let token = guard.bump();
+        // Seed synchronously from `tree.sections` + `SECTIONS_CACHE`.
+        let mut initial = std::collections::HashMap::new();
+        let mut missing = Vec::new();
+        for r in &refs_for_effect {
+            if let Some(sec) = tree_sections_snapshot
+                .get(&r.address)
+                .cloned()
+                .or_else(|| publication_store::get_cached_section(&r.address))
+            {
+                initial.insert(r.address.clone(), sec);
+            } else {
+                missing.push(r.clone());
+            }
+        }
+        loaded_map.set(initial);
+
+        if missing.is_empty() {
+            loading.set(false);
+            return;
+        }
+        loading.set(true);
         spawn(async move {
-            loading.set(true);
-            let refs: Vec<SectionReference> = addrs
-                .iter()
-                .map(|a| SectionReference {
-                    address: a.clone(),
-                    relay_hint: None,
-                    event_id: None,
-                })
-                .collect();
-            let mut found_sections: Vec<PublicationSection> = Vec::new();
-            let mut all_raw_events: Vec<nostr::event::Event> = Vec::new();
-            let filters = sections_by_addresses_filter(&refs);
-            for filter in filters {
-                if let Ok(events) =
-                    nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await
-                {
-                    for event in &events {
-                        all_raw_events.push(event.clone());
+            match publication_store::fetch_sections_batch(&missing, auto_update).await {
+                Ok(fetched) => {
+                    if guard.is_stale(token) {
+                        return;
                     }
-                    for event in events {
-                        if let Some(section) = parse_publication_section(&event) {
-                            found_sections.push(section);
+                    if !fetched.is_empty() {
+                        {
+                            let mut map = loaded_map.write();
+                            for sec in &fetched {
+                                map.insert(sec.a_tag.clone(), sec.clone());
+                                map.insert(sec.event.id.to_hex(), sec.clone());
+                            }
+                        }
+                        if let Some(cb) = on_sections_resolved {
+                            cb.call(fetched);
+                        }
+                    }
+                    loading.set(false);
+                }
+                Err(e) => {
+                    log::warn!("Failed to hydrate TOC sections: {e}");
+                    if !guard.is_stale(token) {
+                        loading.set(false);
+                    }
+                }
+            }
+        });
+    }));
+
+    let map_read = loaded_map.read();
+    let is_loading = *loading.read();
+
+    rsx! {
+        ul { class: "space-y-0.5 px-2",
+            for (idx, sref) in section_refs.iter().enumerate() {
+                {
+                    let resolved = map_read
+                        .get(&sref.address)
+                        .or_else(|| tree.sections.get(&sref.address))
+                        .cloned();
+                    let target_addr = resolved
+                        .as_ref()
+                        .map(|s| s.a_tag.clone())
+                        .unwrap_or_else(|| sref.address.clone());
+                    let is_selected = selected.as_deref() == Some(target_addr.as_str())
+                        || selected.as_deref() == Some(sref.address.as_str());
+                    let label = resolved
+                        .as_ref()
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| tree.title_for(&sref.address));
+                    let is_index = resolved
+                        .as_ref()
+                        .map(|s| s.is_index && !s.child_addresses.is_empty())
+                        .unwrap_or_else(|| sref.address.starts_with("30040:"));
+                    let child_count = resolved
+                        .as_ref()
+                        .map(|s| s.child_addresses.len())
+                        .unwrap_or(0);
+                    let click_addr = target_addr.clone();
+                    rsx! {
+                        li { key: "{sref.address}-{idx}",
+                            button {
+                                r#type: "button",
+                                class: format!(
+                                    "w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-left transition cursor-pointer {}",
+                                    if is_selected {
+                                        "bg-primary/12 text-primary font-semibold"
+                                    } else {
+                                        "hover:bg-accent text-foreground"
+                                    },
+                                ),
+                                onclick: move |_| on_select.call(click_addr.clone()),
+                                span { class: "text-[11px] font-mono text-muted-foreground/80 w-5 shrink-0 tabular-nums",
+                                    "{idx + 1}."
+                                }
+                                span { class: "flex-1 text-sm truncate", "{label}" }
+                                if is_index && child_count > 0 {
+                                    span { class: "text-[11px] text-muted-foreground tabular-nums",
+                                        "{child_count}"
+                                    }
+                                    ChevronDownIcon { class: "w-3.5 h-3.5 -rotate-90 text-muted-foreground shrink-0".to_string() }
+                                } else if is_loading && resolved.is_none() {
+                                    span { class: "w-2 h-2 rounded-full bg-muted-foreground/30 animate-pulse shrink-0" }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if captured_key != *last_key.read() {
-                return;
-            }
-            let mut seen = std::collections::HashSet::new();
-            found_sections.retain(|s| seen.insert(s.a_tag.clone()));
-            let mut address_order: std::collections::HashMap<String, usize> = addrs
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (a.clone(), i))
-                .collect();
-            let event_id_map = build_event_id_to_coordinate_map(&all_raw_events);
-            extend_address_order_with_coordinates(&mut address_order, &event_id_map);
-            found_sections
-                .sort_by_key(|s| address_order.get(&s.a_tag).copied().unwrap_or(usize::MAX));
-            sections.set(found_sections);
-            loading.set(false);
-        });
-    }
-    if *loading.read() {
-        rsx! {
-            div { class: "px-2 space-y-1",
-                for _ in 0..5 {
-                    div { class: "h-8 bg-muted/50 rounded animate-pulse" }
-                }
-            }
-        }
-    } else {
-        rsx! {
-            ul { class: "space-y-0.5 px-1",
-                for section in sections.read().iter() {
-                    DynamicTocItem {
-                        key: "{section.a_tag}",
-                        section: section.clone(),
-                        is_selected: selected.as_ref() == Some(&section.a_tag),
-                        on_select,
-                    }
-                }
-            }
         }
     }
 }
-/// Single item in the dynamic TOC
-#[component]
-fn DynamicTocItem(
-    section: PublicationSection,
-    is_selected: bool,
-    on_select: EventHandler<String>,
-) -> Element {
-    let a_tag = section.a_tag.clone();
-    let is_index = section.is_index;
-    let child_count = section.child_addresses.len();
-    rsx! {
-        li {
-            button {
-                class: format!(
-                    "w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left transition-colors {}",
-                    if is_selected {
-                        "bg-primary/10 text-primary"
-                    } else {
-                        "hover:bg-accent text-foreground"
-                    },
-                ),
-                onclick: move |_| on_select.call(a_tag.clone()),
-                span { class: "flex-1 text-sm truncate", "{section.title}" }
-                if is_index && child_count > 0 {
-                    span { class: "text-xs text-muted-foreground", "{child_count}" }
-                    ChevronDownIcon { class: "w-3.5 h-3.5 -rotate-90 text-muted-foreground" }
-                }
-            }
-        }
-    }
-}
-/// Compact horizontal TOC for mobile/narrow views
+
+/// Compact horizontal TOC pills for mobile/narrow viewports (uses `.scrollbar-hide`).
 #[component]
 pub fn PublicationTocHorizontal(
     tree: PublicationTree,
     selected: Option<String>,
     on_select: EventHandler<String>,
 ) -> Element {
-    let sections: Vec<_> = tree
-        .root
-        .section_addresses
-        .iter()
-        .filter_map(|s| {
-            tree.sections
-                .get(&s.address)
-                .map(|sec| (s.address.clone(), sec.clone()))
-        })
-        .collect();
+    let ordered = tree.ordered_reading_addresses();
+    if ordered.is_empty() {
+        return rsx! {};
+    }
     rsx! {
-        div { class: "flex gap-2 overflow-x-auto pb-2 scrollbar-thin",
-            for (addr , section) in sections.iter() {
-                button {
-                    key: "{addr}",
-                    class: format!(
-                        "px-3 py-1.5 text-sm rounded-full whitespace-nowrap transition-colors {}",
-                        if selected.as_ref() == Some(addr) {
-                            "bg-primary text-primary-foreground"
-                        } else {
-                            "bg-accent hover:bg-accent/80"
-                        },
-                    ),
-                    onclick: {
-                        let addr = addr.clone();
-                        move |_| on_select.call(addr.clone())
-                    },
-                    "{section.title}"
+        div { class: "flex gap-1.5 overflow-x-auto pb-1 scrollbar-hide",
+            for (idx, addr) in ordered.iter().enumerate() {
+                {
+                    let title = tree.title_for(addr);
+                    let is_active = selected.as_deref() == Some(addr.as_str());
+                    let click_addr = addr.clone();
+                    rsx! {
+                        button {
+                            key: "{addr}-{idx}",
+                            r#type: "button",
+                            class: format!(
+                                "px-3 py-1 text-xs font-medium rounded-full whitespace-nowrap transition shrink-0 cursor-pointer {}",
+                                if is_active {
+                                    "bg-primary text-primary-foreground"
+                                } else {
+                                    "bg-muted/70 text-muted-foreground hover:text-foreground hover:bg-accent"
+                                },
+                            ),
+                            onclick: move |_| on_select.call(click_addr.clone()),
+                            "{idx + 1}. {title}"
+                        }
+                    }
                 }
             }
         }
     }
 }
-/// Progress indicator showing reading position
+
+/// Deduplicated, clamped (0–100%) reading progress indicator.
 #[component]
 pub fn PublicationProgress(tree: PublicationTree, current_section: Option<String>) -> Element {
-    let total = tree.sections.len();
-    let all_sections: Vec<String> = tree
-        .root
-        .section_addresses
-        .iter()
-        .map(|s| s.address.clone())
-        .chain(tree.nodes.values().flat_map(|n| n.children.iter().cloned()))
-        .collect();
-    let current_index = current_section
-        .and_then(|addr| all_sections.iter().position(|a| *a == addr))
-        .unwrap_or(0);
-    let progress = if total > 0 {
-        ((current_index + 1) as f64 / total as f64 * 100.0).round() as u32
-    } else {
-        0
-    };
+    let (cur, total, progress) = tree.progress_for(current_section.as_deref());
     rsx! {
-        div { class: "flex items-center gap-2 text-xs text-muted-foreground",
-            div { class: "flex-1 h-1 bg-muted rounded-full overflow-hidden",
+        div { class: "flex items-center gap-3 text-xs text-muted-foreground",
+            div { class: "flex-1 h-1.5 bg-muted rounded-full overflow-hidden",
                 div {
-                    class: "h-full bg-primary transition-all duration-300",
+                    class: "h-full bg-primary transition-all duration-300 rounded-full",
                     style: "width: {progress}%",
                 }
             }
-            span { "{progress}%" }
+            if total > 0 {
+                span { class: "tabular-nums shrink-0 font-medium",
+                    "{cur} / {total} · {progress}%"
+                }
+            }
         }
     }
 }
-/// Skeleton loader for TOC
+
+/// Skeleton loader for TOC.
 #[component]
 pub fn PublicationTocSkeleton() -> Element {
     rsx! {
         nav { class: "publication-toc animate-pulse",
-            div { class: "px-3 py-2 border-b border-border",
+            div { class: "px-3.5 py-3 border-b border-border/70",
                 div { class: "h-4 bg-muted rounded w-3/4" }
-                div { class: "h-3 bg-muted rounded w-1/3 mt-1" }
+                div { class: "h-3 bg-muted rounded w-1/3 mt-1.5" }
             }
-            div { class: "py-2 space-y-2 px-2",
+            div { class: "py-2 space-y-2 px-3",
                 for _ in 0..8 {
                     div { class: "flex items-center gap-2 py-1",
                         div { class: "w-4 h-4 bg-muted rounded" }

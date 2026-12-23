@@ -1885,18 +1885,28 @@ fn process_incoming_group_events_inner(
         let active_gid = ACTIVE_MLS_GROUP.peek().clone();
         let mut active_groups_touched: HashSet<String> = HashSet::new();
         let mut should_notify = false;
+        let mut should_notify_calendar = false;
         let mut appended_any = false;
 
         for msg in new_messages {
             let gid = msg.mls_group_id_hex.clone();
             let is_inbound = !our_pk.is_empty() && !msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
             let is_chat = msg.kind == KIND_INNER_CHAT_RUMOR;
+            let is_calendar_event = matches!(
+                msg.kind,
+                nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT
+                    | nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT
+            );
             if append_decrypted_message(msg) {
                 appended_any = true;
                 if active_gid.as_deref() == Some(gid.as_str()) {
                     active_groups_touched.insert(gid);
-                } else if notify_live && is_inbound && is_chat {
-                    should_notify = true;
+                } else if notify_live && is_inbound {
+                    if is_calendar_event {
+                        should_notify_calendar = true;
+                    } else if is_chat {
+                        should_notify = true;
+                    }
                 }
             }
         }
@@ -1907,12 +1917,39 @@ fn process_incoming_group_events_inner(
         if appended_any {
             spawn_persist_messages();
         }
+        if should_notify_calendar {
+            let now_ts = crate::platform::timestamp::now_secs();
+            crate::stores::ui::notifications::dispatch_category_os_alert(
+                nostrblue_protocol::notification_policy::AlertCategory::Calendar,
+                os_notify::NotifyKind::Calendar,
+                &format!("mls-cal-{now_ts}"),
+                None,
+                Some("mls-calendar"),
+                now_ts,
+                None,
+                "New private group event",
+                "An event was scheduled in an encrypted MLS group",
+                Some("/dms"),
+                false,
+                true,
+                false,
+            );
+        }
         if should_notify {
-            os_notify::send(
+            let now_ts = crate::platform::timestamp::now_secs();
+            crate::stores::ui::notifications::dispatch_category_os_alert(
+                nostrblue_protocol::notification_policy::AlertCategory::DirectMessage,
                 os_notify::NotifyKind::DirectMessage,
+                &format!("mls-dm-{now_ts}"),
+                None,
+                Some("mls-dm"),
+                now_ts,
+                None,
                 "New encrypted group message",
                 "You received a message in an MLS group",
                 Some("/dms"),
+                false,
+                true,
                 false,
             );
         }

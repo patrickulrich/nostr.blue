@@ -1,31 +1,37 @@
 //! New Issue Page
 //!
-//! Create a new NIP-34 Git issue (Kind 1621) for a repository.
-use crate::components::code::page_header::{CodeIcon, CodePageHeader, PublishButton};
-use crate::components::code::LabelPicker;
+//! Create a new NIP-34 Git issue (Kind 1621) with Write/Preview markdown toggle,
+//! `LabelPicker`, `NostrUserPicker` assignees, and `NostrPublishOptionsBar`.
+use crate::components::code::{CodeMarkdownBody, LabelPicker, NostrUserPicker};
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerWidth,
+    NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar, SegmentedOption,
+};
+use crate::hooks::{calculate_multi_hash, use_code_repo, use_stale_guard, use_unsaved_changes};
 use crate::routes::Route;
-use crate::services::git_hosting::{fetch_repo_issues, publish_issue_by_naddr};
+use crate::services::git_hosting::{fetch_repo_issues, publish_issue_by_naddr_with_tags};
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
-use std::collections::HashSet;
-use crate::hooks::{calculate_multi_hash, use_code_repo, use_stale_guard, use_unsaved_changes};
-use crate::components::ApiAuthRequiredState;
+
 /// New issue page component
 #[component]
 pub fn CodeIssueNew(naddr: String) -> Element {
-    let auth = auth_store::AUTH_STATE.read();
     let mut title = use_signal(String::new);
     let mut content = use_signal(String::new);
     let mut selected_labels = use_signal(Vec::<String>::new);
     let mut existing_labels = use_signal(Vec::<String>::new);
-    let mut assignees_input = use_signal(String::new);
+    let mut assignees = use_signal(Vec::<String>::new);
+    let mut editor_mode = use_signal(|| "write".to_string());
+    let nostr_opts = use_signal(NostrOptionsState::default);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+
     let content_hash = use_memo(move || {
         let t = title.read();
         let c = content.read();
         let l = selected_labels.read().join("\0");
-        let a = assignees_input.read();
+        let a = assignees.read().join("\0");
         calculate_multi_hash(&[&t, &c, &l, &a])
     });
     let unsaved = use_unsaved_changes(content_hash);
@@ -33,15 +39,12 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     let nav = use_navigator();
     let naddr_for_labels = naddr.clone();
     let repo_result = repo.loaded;
-    // Fetch existing labels from repo issues for suggestions
+
     let labels_gen = use_stale_guard();
     use_effect(move || {
         let n = naddr_for_labels.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        if !auth_store::AUTH_STATE.read().is_authenticated {
+        if !client_initialized || !auth_store::AUTH_STATE.read().is_authenticated {
             return;
         }
         let generation = labels_gen.bump();
@@ -59,188 +62,163 @@ pub fn CodeIssueNew(naddr: String) -> Element {
             }
         });
     });
-    if !auth.is_authenticated {
-        return rsx! {
-ApiAuthRequiredState {
-                description: Some("Connect with your Nostr identity to create issues.".to_string()),
-                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
-                back_label: "Back to Repository".to_string(),
-            }
-        };
-    }
-    let handle_submit = {
-        let naddr = naddr.clone();
-        move |_| {
-            if *is_publishing.peek() {
-                return;
-            }
-            let title_val = title.read().clone();
-            let content_val = content.read().clone();
-            let labels_val = selected_labels.read().clone();
-            let assignees_val = assignees_input.read().clone();
-            let naddr = naddr.clone();
-            if content_val.trim().is_empty() {
-                error_message.set(Some("Please describe the issue".to_string()));
-                return;
-            }
-            is_publishing.set(true);
-            error_message.set(None);
-            spawn(async move {
-                let label_list: Vec<&str> = labels_val.iter().map(|s| s.as_str()).collect();
-                let assignee_list: Vec<&str> = if assignees_val.is_empty() {
-                    vec![]
-                } else {
-                    assignees_val
-                        .split(',')
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                };
-                let mut seen = HashSet::new();
-                let mut canonical_assignees: Vec<String> = Vec::new();
-                for a in &assignee_list {
-                    match nostr::key::PublicKey::parse(a) {
-                        Ok(pk) => {
-                            let hex = pk.to_hex();
-                            if seen.insert(hex.clone()) {
-                                canonical_assignees.push(hex);
-                            }
-                        }
-                        Err(_) => {
-                            error_message.set(Some(format!("Invalid assignee pubkey: {}", a)));
-                            is_publishing.set(false);
-                            return;
-                        }
-                    }
-                }
-                let subject = if title_val.is_empty() {
-                    None
-                } else {
-                    Some(title_val.as_str())
-                };
-                let canonical_refs: Vec<&str> =
-                    canonical_assignees.iter().map(|s| s.as_str()).collect();
-                match publish_issue_by_naddr(
-                    &naddr,
-                    subject,
-                    &content_val,
-                    &label_list,
-                    &canonical_refs,
-                )
-                .await
-                {
-                    Ok(event_id) => {
-                        unsaved.mark_saved(*content_hash.peek());
-                        is_publishing.set(false);
-                        nav.push(Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id(&event_id, None) });
-                    }
-                    Err(e) => {
-                        error_message.set(Some(e));
-                        is_publishing.set(false);
-                    }
-                }
-            });
+
+    let naddr_for_submit = naddr.clone();
+    let handle_submit = use_callback(move |_: ()| {
+        if *is_publishing.peek() {
+            return;
         }
-    };
-    let repo_name = match &*repo_result.read() {
-        Some(Ok(r)) => r.name.clone().unwrap_or_else(|| r.id.clone()),
-        _ => "Repository".to_string(),
-    };
-    rsx! {
-        div { class: "min-h-screen",
-            CodePageHeader {
-                back_to: Route::AddressViewer { address: naddr.clone() },
-                back_label: "Back to repository".to_string(),
-                title: "New Issue".to_string(),
-                icon: CodeIcon::Issue,
-                trailing: rsx! {
-                    PublishButton {
-                        busy: is_publishing,
-                        label: "New Issue",
-                        onclick: handle_submit,
-                    }
-                },
+        let title_val = title.read().clone();
+        let content_val = content.read().clone();
+        let labels_val = selected_labels.read().clone();
+        let assignees_val = assignees.read().clone();
+        let opts_tags = nostr_opts.read().to_publish_options().to_nostr_tags();
+        let naddr = naddr_for_submit.clone();
+        if content_val.trim().is_empty() {
+            error_message.set(Some("Please describe the issue".to_string()));
+            return;
+        }
+        is_publishing.set(true);
+        error_message.set(None);
+        spawn(async move {
+            let label_list: Vec<&str> = labels_val.iter().map(|s| s.as_str()).collect();
+            let assignee_refs: Vec<&str> = assignees_val.iter().map(|s| s.as_str()).collect();
+            let subject = (!title_val.trim().is_empty()).then_some(title_val.trim());
+            match publish_issue_by_naddr_with_tags(
+                &naddr,
+                subject,
+                &content_val,
+                &label_list,
+                &assignee_refs,
+                &opts_tags,
+            )
+            .await
+            {
+                Ok(event_id) => {
+                    unsaved.mark_saved(*content_hash.peek());
+                    is_publishing.set(false);
+                    nav.push(Route::AddressViewer {
+                        address: crate::utils::nips::nip19_urls::note_route_id(&event_id, None),
+                    });
+                }
+                Err(e) => {
+                    error_message.set(Some(e));
+                    is_publishing.set(false);
+                }
             }
-            div { class: "p-4 space-y-6",
-                if let Some(error) = error_message.read().as_ref() {
-                    div { class: "p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                        "{error}"
-                    }
-                }
-                div { class: "p-4 bg-muted rounded-lg",
-                    p { class: "text-sm text-muted-foreground",
-                        "Creating issue for "
-                        span { class: "font-medium text-foreground", "{repo_name}" }
-                    }
-                }
-                div { class: "p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
-                    div { class: "flex items-start gap-3",
-                        div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-blue-500".to_string() }
-                        }
-                        div {
-                            p { class: "text-sm",
-                                span { class: "font-medium", "NIP-34 Git Issue" }
-                                span { class: "text-muted-foreground",
-                                    " - Your issue will be published as a Kind 1621 event on Nostr. It will be publicly visible and linked to the repository."
-                                }
-                            }
-                        }
-                    }
-                }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Title "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
-                    }
+        });
+    });
+
+    let (repo_name, priority_pubkeys) = match &*repo_result.read() {
+        Some(Ok(r)) => {
+            let mut pks = vec![r.pubkey.clone()];
+            pks.extend(r.maintainers.clone());
+            (r.name.clone().unwrap_or_else(|| r.id.clone()), pks)
+        }
+        _ => ("Repository".to_string(), Vec::new()),
+    };
+    let can_submit = !*is_publishing.read() && !content.read().trim().is_empty();
+
+    let preview_tags = {
+        let mut tags = Vec::new();
+        let t = title.read().trim().to_string();
+        if !t.is_empty() {
+            tags.push(vec!["subject".to_string(), t]);
+        }
+        for lbl in selected_labels.read().iter() {
+            tags.push(vec!["t".to_string(), lbl.to_lowercase()]);
+        }
+        for pk in assignees.read().iter() {
+            tags.push(vec!["p".to_string(), pk.clone()]);
+        }
+        tags
+    };
+
+    rsx! {
+        ComposerShell {
+            action: Some(CreateAction::CodeRepo),
+            title: "New Issue".to_string(),
+            subtitle: Some(format!("NIP-34 Kind 1621 · {repo_name}")),
+            width: ComposerWidth::Standard,
+            back_route: Some(Route::AddressViewer { address: naddr.clone() }),
+            submit_label: "Create Issue".to_string(),
+            submitting_label: "Publishing…".to_string(),
+            can_submit,
+            is_submitting: *is_publishing.read(),
+            on_submit: handle_submit,
+            error: error_message.read().clone(),
+            on_dismiss_error: move |_| error_message.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            ComposerCard {
+                title: Some(format!("Issue for {repo_name}")),
+                description: Some("Published publicly as a NIP-34 Kind 1621 event linked to this repository.".to_string()),
+
+                ComposerField { label: "Title (optional)".to_string(),
                     input {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                         r#type: "text",
                         placeholder: "Brief summary of the issue",
                         value: "{title}",
                         oninput: move |e| title.set(e.value()),
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Description "
-                        span { class: "text-destructive", "*" }
-                    }
-                    textarea {
-                        class: "w-full h-48 px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary resize-y",
-                        placeholder: "Describe the issue in detail. What happened? What did you expect to happen?",
-                        value: "{content}",
-                        oninput: move |e| content.set(e.value()),
-                    }
-                    p { class: "text-xs text-muted-foreground mt-1",
-                        "Markdown formatting is supported"
+                ComposerField {
+                    label: "Description".to_string(),
+                    required: true,
+                    helper: Some("Markdown formatting with fenced code blocks is supported.".to_string()),
+                    div { class: "space-y-2.5",
+                        ComposerSegmentedControl {
+                            options: vec![
+                                SegmentedOption::new("write", "Write"),
+                                SegmentedOption::new("preview", "Preview"),
+                            ],
+                            value: editor_mode.read().clone(),
+                            on_change: move |v| editor_mode.set(v),
+                        }
+                        if *editor_mode.read() == "write" {
+                            textarea {
+                                class: "w-full h-48 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
+                                placeholder: "Describe the issue in detail. What happened? What did you expect to happen?",
+                                value: "{content}",
+                                oninput: move |e| content.set(e.value()),
+                            }
+                        } else {
+                            div { class: "min-h-48 p-4 bg-background border border-border rounded-xl",
+                                if content.read().trim().is_empty() {
+                                    p { class: "text-sm text-muted-foreground italic", "Nothing to preview yet." }
+                                } else {
+                                    CodeMarkdownBody { content: content.read().clone() }
+                                }
+                            }
+                        }
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Labels "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
-                    }
+                ComposerField { label: "Labels (optional)".to_string(),
                     LabelPicker {
                         selected_labels: selected_labels.read().clone(),
                         on_change: move |labels: Vec<String>| selected_labels.set(labels),
                         existing_labels: existing_labels.read().clone(),
                     }
                 }
-                div {
-                    label { class: "block text-sm font-medium mb-2",
-                        "Assignees "
-                        span { class: "text-muted-foreground font-normal", "(optional)" }
+                ComposerField {
+                    label: "Assignees (optional)".to_string(),
+                    helper: Some("Search Nostr profiles or paste npub / hex pubkey.".to_string()),
+                    NostrUserPicker {
+                        selected: assignees,
+                        priority_pubkeys,
+                        placeholder: "Search assignees or paste npub...".to_string(),
+                        on_change: move |list: Vec<String>| assignees.set(list),
                     }
-                    input {
-                        class: "w-full px-3 py-2 bg-muted rounded-lg text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "Pubkeys (hex or npub), comma separated",
-                        value: "{assignees_input}",
-                        oninput: move |e| assignees_input.set(e.value()),
-                    }
-                    p { class: "text-xs text-muted-foreground mt-1", "Comma-separated pubkeys (hex or npub) of people to assign" }
                 }
+            }
+
+            NostrPublishOptionsBar {
+                state: nostr_opts,
+                caps: NostrOptionsCaps::CODE,
+                event_kind: 1621,
+                preview_tags,
+                disabled: *is_publishing.read(),
             }
         }
     }

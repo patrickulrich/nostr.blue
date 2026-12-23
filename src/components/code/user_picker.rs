@@ -2,32 +2,43 @@
 //!
 //! Reusable autocomplete for selecting Nostr users by name, npub, or hex pubkey.
 //! Used by repo settings, zap distribution, and issue assignees.
+use crate::components::{PopoverBackdrop, UserAvatar, WotAuthorCue};
+use crate::components::wot::wot_author_tier;
 use crate::hooks::use_profile_typeahead::{
     use_profile_typeahead, TypeaheadOptions, UseProfileTypeahead,
 };
 use crate::services::search::profile_search::ProfileSearchResult;
-use crate::utils::truncate_pubkey;
+use crate::stores::auth_store;
+use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use dioxus_core::Task;
 use nostr_sdk::prelude::PublicKey;
 use std::collections::HashSet;
 
-/// Filter out already-selected pubkeys and sort priority pubkeys first.
+/// Filter out already-selected pubkeys and sort priority + WoT-trusted pubkeys first.
 fn filter_picker_results(
     results: &[ProfileSearchResult],
     selected: &[String],
     priority: &[String],
 ) -> Vec<ProfileSearchResult> {
     let priority_set: HashSet<&str> = priority.iter().map(|s| s.as_str()).collect();
+    let my_pk = auth_store::get_pubkey();
     let mut filtered: Vec<ProfileSearchResult> = results
         .iter()
         .filter(|r| !selected.contains(&r.pubkey.to_hex()))
         .cloned()
         .collect();
     filtered.sort_by(|a, b| {
-        let a_pri = priority_set.contains(a.pubkey.to_hex().as_str());
-        let b_pri = priority_set.contains(b.pubkey.to_hex().as_str());
-        b_pri.cmp(&a_pri).then_with(|| b.relevance.cmp(&a.relevance))
+        let a_hex = a.pubkey.to_hex();
+        let b_hex = b.pubkey.to_hex();
+        let a_pri = priority_set.contains(a_hex.as_str());
+        let b_pri = priority_set.contains(b_hex.as_str());
+        let a_tier = wot_author_tier(&a_hex, None, my_pk.as_deref());
+        let b_tier = wot_author_tier(&b_hex, None, my_pk.as_deref());
+        b_pri
+            .cmp(&a_pri)
+            .then_with(|| a_tier.cmp(&b_tier))
+            .then_with(|| b.relevance.cmp(&a.relevance))
     });
     filtered
 }
@@ -281,7 +292,10 @@ pub fn NostrUserPicker(
                     }
                     // Dropdown
                     if *show_dropdown.read() && (!results.is_empty() || is_searching) {
-                        div { class: "absolute z-50 w-full mt-1 bg-background border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto",
+                        PopoverBackdrop {
+                            on_close: move |_| show_dropdown.set(false),
+                        }
+                        div { class: "absolute z-50 w-full mt-1 bg-popover text-popover-foreground border border-border rounded-xl shadow-xl max-h-60 overflow-y-auto scrollbar-styled",
                             if is_searching && results.is_empty() {
                                 div { class: "px-3 py-2 text-sm text-muted-foreground", "Searching..." }
                             }
@@ -297,9 +311,9 @@ pub fn NostrUserPicker(
                                             key: "{hex}",
                                             r#type: "button",
                                             class: if is_sel {
-                                                "w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-accent bg-accent transition"
+                                                "w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-accent bg-accent transition cursor-pointer"
                                             } else {
-                                                "w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-accent transition"
+                                                "w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-accent transition cursor-pointer"
                                             },
                                             onmousedown: {
                                                 let hex = hex.clone();
@@ -314,26 +328,23 @@ pub fn NostrUserPicker(
                                                     show_dropdown.set(false);
                                                 }
                                             },
-                                            if let Some(ref pic) = picture {
-                                                img {
-                                                    src: "{pic}",
-                                                    class: "w-8 h-8 rounded-full shrink-0",
-                                                    alt: "{display}",
-                                                    loading: "lazy",
-                                                }
-                                            } else {
-                                                div { class: "w-8 h-8 rounded-full bg-muted flex items-center justify-center text-xs font-bold shrink-0",
-                                                    {display.chars().next().unwrap_or('?').to_string()}
-                                                }
+                                            UserAvatar {
+                                                picture: picture.clone(),
+                                                name: display.clone(),
+                                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                                author_pubkey: Some(hex.clone()),
                                             }
                                             div { class: "flex-1 min-w-0",
-                                                div { class: "text-sm font-medium truncate", "{display}" }
+                                                div { class: "flex items-center gap-1.5 min-w-0",
+                                                    span { class: "text-sm font-medium truncate", "{display}" }
+                                                    WotAuthorCue { author_pubkey: hex.clone() }
+                                                }
                                                 if let Some(ref uname) = username {
                                                     div { class: "text-xs text-muted-foreground truncate", "@{uname}" }
                                                 }
                                             }
-                                            div { class: "text-xs text-muted-foreground font-mono",
-                                                "{truncate_pubkey(&hex)}"
+                                            div { class: "text-xs text-muted-foreground font-mono shrink-0",
+                                                "{format_npub_short(&hex)}"
                                             }
                                         }
                                     }
@@ -363,18 +374,16 @@ fn SelectedUserChip(
     let display = profile
         .as_ref()
         .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| truncate_pubkey(&pubkey));
+        .unwrap_or_else(|| format_npub_short(&pubkey));
     let picture = profile.as_ref().and_then(|p| p.picture.clone());
 
     rsx! {
-        div { class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded-full text-sm",
-            if let Some(ref pic) = picture {
-                img {
-                    src: "{pic}",
-                    class: "w-5 h-5 rounded-full",
-                    alt: "{display}",
-                    loading: "lazy",
-                }
+        div { class: "flex items-center gap-1.5 px-2.5 py-1 bg-muted rounded-full text-xs font-medium",
+            UserAvatar {
+                picture,
+                name: display.clone(),
+                class: "w-4 h-4 rounded-full shrink-0".to_string(),
+                author_pubkey: Some(pubkey),
             }
             span { "{display}" }
             button {

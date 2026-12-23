@@ -179,16 +179,12 @@ impl PolicyState {
         }
         // NIP-62 parity with nostr-sqlite: suppress kind-1059 gift wraps `#p`-tagged
         // to a vanished pubkey (allowing NIP-59's ±2-day timestamp jitter).
-        if event.kind == Kind::GiftWrap
+        event.kind == Kind::GiftWrap
             && event.tags.public_keys().any(|pk| {
                 self.vanished_pubkeys.get(&pk).is_some_and(|&v_at| {
                     event.created_at.as_secs() <= v_at.saturating_add(NIP59_TIMESTAMP_JITTER_SECS)
                 })
             })
-        {
-            return true;
-        }
-        false
     }
 
     fn insert_deleted_coord(&mut self, key: (u16, PublicKey, String), ts: u64) {

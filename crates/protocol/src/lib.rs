@@ -5,46 +5,66 @@ pub mod anti_spam;
 pub mod article_meta;
 pub mod attestations;
 pub mod audio;
+pub mod close_friends;
+pub mod code_diff;
+pub mod code_highlight;
 pub mod content_filter;
 pub mod data_state;
 pub mod date_math;
 pub mod duration;
 pub mod error;
 pub mod event;
+pub mod fitness_insights;
 pub mod format;
+pub mod games;
+pub mod hidden_words;
+pub mod ics_rrule;
 pub mod identicon;
 pub mod list_kinds;
 pub mod local_blob;
+pub mod private_lists;
 pub mod media;
 pub mod media_placeholder;
 pub mod media_strip;
 pub mod mention_ranges;
 pub mod nip13_policy;
+pub mod nip68;
+pub mod nip84_display;
 pub mod nip85;
 pub mod nips;
 pub mod nips_registry;
 pub mod nkbips;
+pub mod nsite;
 pub mod notification_nip78;
+pub mod notification_policy;
+pub mod ots;
+pub mod owner_attestation;
 pub mod pagination;
 pub mod parsing;
 pub mod path_validation;
+pub mod pinboards;
+pub mod ratings;
 pub mod recipes;
 pub mod stories;
 pub mod text;
+pub mod topics;
 pub mod validation;
 pub mod video_kinds;
+pub mod wallet_keys;
 pub mod workout_merger;
 pub mod zap_splits;
 pub mod zeroize_string;
 
 pub use nips::chess;
 pub use nips::{
-    nip06, nip101e, nip17_media, nip19, nip36, nip48, nip49, nip52, nip53, nip54, nip57_private,
-    nip66, nip73, zap_poll,
+    nip06, nip101e, nip15, nip17_media, nip19, nip36, nip48, nip49, nip52, nip53, nip54,
+    nip57_private, nip66, nip73, nip99_commerce, zap_poll,
 };
-pub use nkbips::{nkbip03, nkbip06, nkbip08};
-pub use audio::{blip10, podcast};
-pub use parsing::{asciidoc_markdown, content_parser, markdown, mention_extractor, nostr_entities};
+pub use nkbips::{nkbip03, nkbip04, nkbip06, nkbip08};
+pub use audio::{blip10, opml, pc20_favorites, podcast};
+pub use parsing::{
+    asciidoc_markdown, content_parser, djot, markdown, mention_extractor, nostr_entities,
+};
 pub use recipes::{recipe, recipe_tags};
 pub use data_state::DataState;
 pub use error::log_fetch_error;

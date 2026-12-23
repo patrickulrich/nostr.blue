@@ -196,9 +196,9 @@ fn artist_route(track: &MusicTrack) -> Option<Route> {
         #[cfg(not(feature = "scripture"))]
         TrackSource::Bible { .. } => None,
         #[cfg(feature = "scripture")]
-        TrackSource::Quran { surah, .. } => Some(Route::FaithQuranSurah {
+        TrackSource::Quran { surah, ayah, .. } => Some(Route::FaithQuranSurah {
             surah: *surah,
-            ayah: None,
+            ayah: *ayah,
         }),
         #[cfg(not(feature = "scripture"))]
         TrackSource::Quran { .. } => None,
@@ -395,6 +395,32 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                     }
                 }
                 if !track.is_live_stream {
+                    button {
+                        r#type: "button",
+                        class: "p-2 hover:bg-muted rounded-full transition text-muted-foreground hover:text-foreground",
+                        title: "Play Next",
+                        onclick: {
+                            let t = track.clone();
+                            move |e: Event<MouseData>| {
+                                e.stop_propagation();
+                                music_player::play_next(t.clone());
+                            }
+                        },
+                        icons::ListIcon { class: "w-4 h-4" }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "p-2 hover:bg-muted rounded-full transition text-muted-foreground hover:text-foreground",
+                        title: "Add to Queue",
+                        onclick: {
+                            let t = track.clone();
+                            move |e: Event<MouseData>| {
+                                e.stop_propagation();
+                                music_player::add_to_queue(t.clone());
+                            }
+                        },
+                        icons::PlusIcon { class: "w-4 h-4" }
+                    }
                     crate::components::downloads::DownloadButton {
                         track: track.clone(),
                     }
@@ -460,7 +486,7 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
                     "{badge_letter}"
                 }
                 div {
-                    class: "absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center",
+                    class: "absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 transition flex items-center justify-center",
                     div { class: "w-12 h-12 bg-primary rounded-full flex items-center justify-center shadow-lg",
                         if *is_playing.read() {
                             icons::PauseIcon { class: "w-5 h-5" }
@@ -470,7 +496,7 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
                     }
                 }
                 div {
-                    class: "absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition",
+                    class: "absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 pointer-coarse:opacity-100 transition",
                     SaveToLibraryButton {
                         saved: *is_saved.read(),
                         on_toggle: toggle_library,
@@ -572,13 +598,14 @@ struct AddToPlaylistButtonProps {
 fn AddToPlaylistButton(props: AddToPlaylistButtonProps) -> Element {
     rsx! {
         button {
-            class: "{props.class}",
+            r#type: "button",
+            class: "{props.class} inline-flex items-center justify-center",
             title: "Add to Playlist",
             onclick: move |e: MouseEvent| {
                 e.stop_propagation();
                 props.on_open.call(());
             },
-            "♪+"
+            icons::MusicIcon { class: "w-4 h-4" }
         }
     }
 }
@@ -666,6 +693,7 @@ mod tests {
             TrackSource::Quran {
                 reciter: s(),
                 surah: 0,
+                ayah: None,
             },
         ]
     }

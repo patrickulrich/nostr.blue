@@ -1,35 +1,48 @@
 //! Pull Requests Service
 //!
-//! Handles fetching and publishing NIP-34 Git patch events (Kind 1617).
-use crate::stores::code_store::{cache_pr_events, get_cached_pr, update_pr_statuses};
-use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
-use crate::utils::nip34::{decode_event_id, GitComment, IssueStatus, PullRequest};
-use dioxus::signals::ReadableExt;
+//! Handles fetching and publishing NIP-34 Git Patches (Kind 1617), branch-based
+//! Pull Requests (Kind 1618), PR Updates (Kind 1619), status events (1630-1633),
+//! NIP-32 label overlays (1985), and NIP-22/1622 general + inline diff comments.
+use crate::services::git_hosting::relay_routing::{
+    fetch_code_events_multi, fetch_code_events_with_db_merge, publish_code_event,
+    repo_relays_for_coordinate, repo_relays_for_naddr, search_code_events,
+};
+use crate::stores::code_store::{
+    apply_label_overlays, apply_pr_updates, cache_pr_events, get_cached_pr, get_cached_repo,
+    update_pr_statuses,
+};
+use crate::stores::nostr_client::FetchProfile;
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::utils::nip34::{
+    decode_event_id, GitComment, IssueStatus, PullRequest, REVIEW_LABEL_NAMESPACE,
+};
 use nostr_sdk::prelude::*;
-use std::time::Duration;
-/// Default timeout for fetching events
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn send_and_ensure_published(
-    _client: &Client,
-    builder: EventBuilder,
-    action: &str,
-) -> Result<EventId, String> {
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::GitHosting,
-    )
-    .await
-    .map_err(|e| format!("{action}: {e}"))?;
-    let event_id = event.id;
-    Ok(event_id)
+fn normalize_sha1(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(trimmed)
+    } else {
+        Err(format!("Invalid 40-character SHA-1 commit hash: {raw}"))
+    }
 }
 
-/// Fetch status events for a set of PR event IDs and apply them to the cache
-async fn fetch_and_apply_pr_statuses(event_ids: &[EventId]) {
+fn pr_repo_context(pr_id_hex: &str) -> (Option<Coordinate>, Vec<String>) {
+    if let Some(pr) = get_cached_pr(pr_id_hex) {
+        let relays = repo_relays_for_naddr(&pr.repository_naddr);
+        let coord = crate::utils::nip34::decode_naddr(&pr.repository_naddr).ok();
+        return (coord, relays);
+    }
+    (None, Vec::new())
+}
+
+/// Fetch status events (1630-1633), PR updates (1619), and label overlays (1985)
+/// for a batch of PR event IDs and apply them to the cache.
+async fn hydrate_pr_metadata(event_ids: &[EventId], repo_relays: &[String]) {
     if event_ids.is_empty() {
         return;
     }
+    let hex_ids: Vec<String> = event_ids.iter().map(|id| id.to_hex()).collect();
     let status_filter = Filter::new()
         .kinds(vec![
             Kind::GitStatusOpen,
@@ -38,130 +51,180 @@ async fn fetch_and_apply_pr_statuses(event_ids: &[EventId]) {
             Kind::GitStatusDraft,
         ])
         .events(event_ids.to_vec());
-    if let Ok(status_events) = fetch_events_aggregated(status_filter, FETCH_TIMEOUT).await {
-        update_pr_statuses(&status_events);
+    let updates_upper = Filter::new()
+        .kind(Kind::GitPullRequestUpdate)
+        .custom_tags(SingleLetterTag::from_char('E').unwrap(), hex_ids);
+    let updates_lower = Filter::new()
+        .kind(Kind::GitPullRequestUpdate)
+        .events(event_ids.to_vec());
+    let label_filter = Filter::new().kind(Kind::Label).events(event_ids.to_vec());
+
+    if let Ok(events) = fetch_code_events_multi(
+        vec![status_filter, updates_upper, updates_lower, label_filter],
+        repo_relays,
+        FetchProfile::Ui,
+    )
+    .await
+    {
+        apply_pr_updates(&events);
+        update_pr_statuses(&events);
+        apply_label_overlays(&events);
     }
 }
-/// Fetch a pull request by its event ID (note1 or nevent1)
+
+/// Fetch a pull request (Kind 1617 or Kind 1618) by its event ID (hex, note1, or nevent1)
 pub async fn fetch_pull_request(event_ref: &str) -> Result<PullRequest, String> {
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     let event_hex = event_id.to_hex();
-    if let Some(pr) = get_cached_pr(&event_hex) {
-        return Ok(pr);
+    let (_, mut relays) = pr_repo_context(&event_hex);
+    if let Ok((_, _, _, hint_relays)) = crate::utils::nip34::decode_nevent(event_ref) {
+        relays.extend(hint_relays.into_iter().map(|r| r.to_string()));
     }
-    let filter = Filter::new().id(event_id).kind(Kind::GitPatch);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
-        .await
-        .map_err(|e| format!("Failed to fetch pull request: {}", e))?;
-    cache_pr_events(&events);
-    let status_filter = Filter::new()
-        .kinds(vec![
-            Kind::GitStatusOpen,
-            Kind::GitStatusApplied,
-            Kind::GitStatusClosed,
-            Kind::GitStatusDraft,
-        ])
-        .event(event_id);
-    if let Ok(status_events) = fetch_events_aggregated(status_filter, FETCH_TIMEOUT).await {
-        update_pr_statuses(&status_events);
+
+    if get_cached_pr(&event_hex).is_none() {
+        let filter = Filter::new()
+            .id(event_id)
+            .kinds(vec![Kind::GitPatch, Kind::GitPullRequest]);
+        let events = fetch_code_events_with_db_merge(filter, &relays, FetchProfile::Std)
+            .await
+            .map_err(|e| format!("Failed to fetch pull request: {e}"))?;
+        cache_pr_events(&events);
+        if let Some(pr) = get_cached_pr(&event_hex) {
+            relays.extend(repo_relays_for_naddr(&pr.repository_naddr));
+        }
     }
-    get_cached_pr(&event_id.to_hex()).ok_or_else(|| "Pull request not found".to_string())
+
+    hydrate_pr_metadata(std::slice::from_ref(&event_id), &relays).await;
+    get_cached_pr(&event_hex).ok_or_else(|| "Pull request not found".to_string())
 }
-/// Fetch pull requests for a repository by naddr
+
+/// Fetch pull requests (1617 + 1618) for a repository by naddr
 pub async fn fetch_repo_prs(naddr: &str) -> Result<Vec<PullRequest>, String> {
-    use crate::utils::nip34::decode_naddr;
-    let coord = decode_naddr(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
-    fetch_repository_prs(&coord, 50).await
+    let (coord, hint_relays) =
+        crate::utils::nip34::decode_repo_naddr(naddr).map_err(|e| format!("Invalid naddr: {e}"))?;
+    let mut relays: Vec<String> = hint_relays.into_iter().map(|r| r.to_string()).collect();
+    relays.extend(repo_relays_for_coordinate(&coord));
+    fetch_repository_prs_with_relays(&coord, 100, &relays).await
 }
-/// Fetch pull requests for a repository coordinate
+
+/// Fetch pull requests (1617 + 1618) for a repository coordinate
 pub async fn fetch_repository_prs(
     coordinate: &Coordinate,
     limit: usize,
 ) -> Result<Vec<PullRequest>, String> {
+    let relays = repo_relays_for_coordinate(coordinate);
+    fetch_repository_prs_with_relays(coordinate, limit, &relays).await
+}
+
+async fn fetch_repository_prs_with_relays(
+    coordinate: &Coordinate,
+    limit: usize,
+    relays: &[String],
+) -> Result<Vec<PullRequest>, String> {
     let filter = Filter::new()
-        .kind(Kind::GitPatch)
+        .kinds(vec![Kind::GitPatch, Kind::GitPullRequest])
         .custom_tag(
             SingleLetterTag::from_char('a').unwrap(),
             coordinate.to_string(),
         )
         .limit(limit);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = fetch_code_events_with_db_merge(filter, relays, FetchProfile::Std)
         .await
-        .map_err(|e| format!("Failed to fetch pull requests: {}", e))?;
+        .map_err(|e| format!("Failed to fetch pull requests: {e}"))?;
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
-    fetch_and_apply_pr_statuses(&event_ids).await;
+    hydrate_pr_metadata(&event_ids, relays).await;
     Ok(events
         .iter()
         .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
         .collect())
 }
-/// Fetch PRs assigned to a user (tagged with #p)
+
+/// Fetch PRs assigned to / referencing a user (tagged with #p)
 pub async fn fetch_prs_assigned_to(
     pubkey: &PublicKey,
     limit: usize,
 ) -> Result<Vec<PullRequest>, String> {
     let filter = Filter::new()
-        .kind(Kind::GitPatch)
+        .kinds(vec![Kind::GitPatch, Kind::GitPullRequest])
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), pubkey.to_hex())
         .limit(limit);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
         .await
-        .map_err(|e| format!("Failed to fetch assigned PRs: {}", e))?;
+        .map_err(|e| format!("Failed to fetch assigned PRs: {e}"))?;
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
-    fetch_and_apply_pr_statuses(&event_ids).await;
+    hydrate_pr_metadata(&event_ids, &[]).await;
     Ok(events
         .iter()
         .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
         .collect())
 }
+
 /// Fetches PRs mentioning the given pubkey.
-///
-/// Note: NIP-34 uses p-tags for both assignment and mentions with no protocol-level
-/// distinction, so this delegates to `fetch_prs_assigned_to`.
 pub async fn fetch_prs_mentioning(
     pubkey: &PublicKey,
     limit: usize,
 ) -> Result<Vec<PullRequest>, String> {
     fetch_prs_assigned_to(pubkey, limit).await
 }
-/// Search PRs by text (NIP-50)
-///
-/// When `query` is `None`, no `.search()` filter is applied — the relay returns
-/// all PRs up to `limit`, which is useful for filter-only queries.
+
+/// Search PRs (1617 + 1618) by text via NIP-50 search relays
 pub async fn search_prs(query: Option<&str>, limit: usize) -> Result<Vec<PullRequest>, String> {
-    let mut filter = Filter::new().kind(Kind::GitPatch).limit(limit);
-    if let Some(q) = query {
+    let mut filter = Filter::new()
+        .kinds(vec![Kind::GitPatch, Kind::GitPullRequest])
+        .limit(limit);
+    if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
         filter = filter.search(q);
     }
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = search_code_events(filter)
         .await
-        .map_err(|e| format!("Failed to search pull requests: {}", e))?;
+        .map_err(|e| format!("Failed to search pull requests: {e}"))?;
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
-    fetch_and_apply_pr_statuses(&event_ids).await;
+    hydrate_pr_metadata(&event_ids, &[]).await;
     Ok(events
         .iter()
         .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
         .collect())
 }
-/// Fetch pull requests by author
+
+/// Fetch pull requests by author (returning hydrated cached entries with statuses & updates)
 pub async fn fetch_user_prs(pubkey: &PublicKey, limit: usize) -> Result<Vec<PullRequest>, String> {
     let filter = Filter::new()
-        .kind(Kind::GitPatch)
+        .kinds(vec![Kind::GitPatch, Kind::GitPullRequest])
         .author(*pubkey)
         .limit(limit);
-    let events = fetch_events_aggregated(filter, FETCH_TIMEOUT)
+    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
         .await
-        .map_err(|e| format!("Failed to fetch pull requests: {}", e))?;
+        .map_err(|e| format!("Failed to fetch pull requests: {e}"))?;
     cache_pr_events(&events);
     let event_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
-    fetch_and_apply_pr_statuses(&event_ids).await;
-    Ok(events.iter().filter_map(PullRequest::from_event).collect())
+    hydrate_pr_metadata(&event_ids, &[]).await;
+    Ok(events
+        .iter()
+        .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
+        .collect())
 }
-/// Publish a new patch/pull request
+
+fn parse_linked_issue_ids(closes_issues: &[&str]) -> Result<Vec<EventId>, String> {
+    let mut invalid_ids = Vec::new();
+    let mut parsed_issue_ids = Vec::new();
+    for issue_id in closes_issues {
+        if let Ok(eid) = decode_event_id(issue_id) {
+            parsed_issue_ids.push(eid);
+        } else {
+            invalid_ids.push(*issue_id);
+        }
+    }
+    if !invalid_ids.is_empty() {
+        return Err(format!("Invalid issue IDs: {}", invalid_ids.join(", ")));
+    }
+    Ok(parsed_issue_ids)
+}
+
+/// Publish a new NIP-34 Git Patch (Kind 1617)
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_patch(
     repository: &Coordinate,
@@ -173,75 +236,244 @@ pub async fn publish_patch(
     closes_issues: &[&str],
     branch_name: Option<&str>,
 ) -> Result<EventId, String> {
-    let client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
+    let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
     let mut builder = EventBuilder::new(Kind::GitPatch, content)
         .tag(Tag::coordinate(repository.clone(), None))
         .tag(Tag::public_key(repository.public_key));
-    if let Some(hash) = commit {
-        builder = builder.tag(Tag::custom(
-            "commit",
-            [hash],
-        ));
+
+    let coord_key = format!(
+        "{}:{}:{}",
+        repository.kind.as_u16(),
+        repository.public_key.to_hex(),
+        repository.identifier
+    );
+    if let Some(repo) = get_cached_repo(&coord_key)
+        && let Some(ref euc) = repo.euc
+    {
+        builder = builder.tag(Tag::custom("r", [euc.clone()]));
     }
-    if let Some(hash) = parent_commit {
-        builder = builder.tag(Tag::custom(
-            "parent-commit",
-            [hash],
-        ));
+    if let Some(hash) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("commit", [hash]));
+    }
+    if let Some(hash) = parent_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("parent-commit", [hash]));
     }
     if is_cover_letter {
         builder = builder.tag(Tag::hashtag("cover-letter"));
     }
     for label in labels {
-        builder = builder.tag(Tag::hashtag(*label));
-    }
-    // Validate all issue IDs upfront (supports hex, note1, NIP-21, and nevent1)
-    let mut invalid_ids = Vec::new();
-    let mut parsed_issue_ids = Vec::new();
-    for issue_id in closes_issues {
-        if let Ok(eid) = EventId::parse(issue_id) {
-            parsed_issue_ids.push(eid);
-        } else if let Ok(eid) = decode_event_id(issue_id) {
-            parsed_issue_ids.push(eid);
-        } else {
-            invalid_ids.push(*issue_id);
+        let cleaned = label.trim().to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            builder = builder.tag(Tag::hashtag(cleaned));
         }
     }
-    if !invalid_ids.is_empty() {
-        return Err(format!("Invalid issue IDs: {}", invalid_ids.join(", ")));
-    }
-    // Add linked issue tags with "closes" marker
+    // Standard NIP-34/NIP-10 index-3 marker: ["e", id, "", "closes"]
     for eid in &parsed_issue_ids {
-        builder = builder.tag(Tag::custom('e',
-            [
-                eid.to_hex(),
-                String::new(),
-                String::new(),
-                "closes".to_string(),
-            ],
-        ));
-    }
-    // Add branch name tag
-    if let Some(name) = branch_name {
         builder = builder.tag(Tag::custom(
-            "branch",
-            [name],
+            "e",
+            [eid.to_hex(), String::new(), "closes".to_string()],
         ));
     }
-    let event_id = send_and_ensure_published(&client, builder, "Failed to publish").await?;
-    let filter = Filter::new().id(event_id);
-    if let Ok(events) = fetch_events_aggregated(filter, Duration::from_secs(2)).await {
-        cache_pr_events(&events);
+    if let Some(name) = branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("branch-name", [name]));
     }
-    Ok(event_id)
+    builder = builder.tag(Tag::custom("alt", ["Git patch submission"]));
+    publish_pr_builder(repository, builder).await
 }
-/// Publish a PR update event (Kind 1619)
-///
-/// Used when the PR author pushes new commits or updates the patch content.
-/// References the original PR event.
+
+async fn publish_pr_builder(
+    repository: &Coordinate,
+    builder: EventBuilder,
+) -> Result<EventId, String> {
+    let relays = repo_relays_for_coordinate(repository);
+    let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
+    cache_pr_events(std::slice::from_ref(&event));
+    Ok(event.id)
+}
+
+/// Publish a patch (Kind 1617) with extra Nostr options tags
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_patch_with_tags(
+    repository: &Coordinate,
+    content: &str,
+    commit: Option<&str>,
+    parent_commit: Option<&str>,
+    is_cover_letter: bool,
+    labels: &[&str],
+    closes_issues: &[&str],
+    branch_name: Option<&str>,
+    extra_tags: &[Tag],
+) -> Result<EventId, String> {
+    let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
+    let mut builder = EventBuilder::new(Kind::GitPatch, content)
+        .tag(Tag::coordinate(repository.clone(), None))
+        .tag(Tag::public_key(repository.public_key));
+
+    let coord_key = format!(
+        "{}:{}:{}",
+        Kind::GitRepoAnnouncement.as_u16(),
+        repository.public_key.to_hex(),
+        repository.identifier
+    );
+    if let Some(repo) = get_cached_repo(&coord_key)
+        && let Some(ref euc) = repo.euc
+    {
+        builder = builder.tag(Tag::custom("r", [euc.clone()]));
+    }
+    if let Some(hash) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("commit", [hash]));
+    }
+    if let Some(hash) = parent_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("parent-commit", [hash]));
+    }
+    if is_cover_letter {
+        builder = builder.tag(Tag::hashtag("cover-letter"));
+    }
+    for label in labels {
+        let cleaned = label.trim().to_ascii_lowercase();
+        if !cleaned.is_empty() {
+            builder = builder.tag(Tag::hashtag(cleaned));
+        }
+    }
+    for eid in &parsed_issue_ids {
+        builder = builder.tag(Tag::custom(
+            "e",
+            [eid.to_hex(), String::new(), "closes".to_string()],
+        ));
+    }
+    if let Some(name) = branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("branch-name", [name]));
+    }
+    builder = builder
+        .tag(Tag::custom("alt", ["Git patch submission"]))
+        .tags(extra_tags.iter().cloned());
+
+    publish_pr_builder(repository, builder).await
+}
+
+/// Publish a NIP-34 Branch-Based Pull Request (Kind 1618).
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_pull_request(
+    repository: &Coordinate,
+    subject: &str,
+    content: &str,
+    current_commit: &str,
+    clone_urls: &[&str],
+    branch_name: Option<&str>,
+    merge_base: Option<&str>,
+    labels: &[&str],
+    closes_issues: &[&str],
+) -> Result<EventId, String> {
+    let commit_hex = normalize_sha1(current_commit)?;
+    let merge_base_hex = match merge_base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => Some(normalize_sha1(h)?),
+        None => None,
+    };
+    let parsed_clones: Vec<String> = clone_urls
+        .iter()
+        .filter_map(|u| url::Url::parse(u.trim()).ok().map(|parsed| parsed.to_string()))
+        .collect();
+    if parsed_clones.is_empty() {
+        return Err("At least one valid clone URL is required for a branch Pull Request".into());
+    }
+    let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
+
+    let mut builder = EventBuilder::new(Kind::GitPullRequest, content)
+        .tag(Tag::coordinate(repository.clone(), None))
+        .tag(Tag::public_key(repository.public_key))
+        .tag(Tag::custom("c", [commit_hex]))
+        .tag(Tag::custom("clone", parsed_clones));
+
+    let subj = subject.trim();
+    if !subj.is_empty() {
+        builder = builder.tag(Tag::custom("subject", [subj]));
+    }
+    if let Some(branch) = branch_name.map(str::trim).filter(|b| !b.is_empty()) {
+        builder = builder.tag(Tag::custom("branch-name", [branch]));
+    }
+    if let Some(mb) = merge_base_hex {
+        builder = builder.tag(Tag::custom("merge-base", [mb]));
+    }
+    for label in labels {
+        let l = label.trim().to_ascii_lowercase();
+        if !l.is_empty() {
+            builder = builder.tag(Tag::hashtag(l));
+        }
+    }
+    for eid in &parsed_issue_ids {
+        builder = builder.tag(Tag::custom(
+            "e",
+            [eid.to_hex(), String::new(), "closes".to_string()],
+        ));
+    }
+    builder = builder.tag(Tag::custom("alt", [format!("Pull request: {subj}")]));
+    publish_pr_builder(repository, builder).await
+}
+
+/// Publish a branch-based PR (Kind 1618) with extra Nostr options tags
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_pull_request_with_tags(
+    repository: &Coordinate,
+    subject: &str,
+    content: &str,
+    current_commit: &str,
+    clone_urls: &[&str],
+    branch_name: Option<&str>,
+    merge_base: Option<&str>,
+    labels: &[&str],
+    closes_issues: &[&str],
+    extra_tags: &[Tag],
+) -> Result<EventId, String> {
+    let commit_hex = normalize_sha1(current_commit)?;
+    let merge_base_hex = match merge_base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => Some(normalize_sha1(h)?),
+        None => None,
+    };
+    let parsed_clones: Vec<String> = clone_urls
+        .iter()
+        .filter_map(|u| url::Url::parse(u.trim()).ok().map(|parsed| parsed.to_string()))
+        .collect();
+    if parsed_clones.is_empty() {
+        return Err("At least one valid clone URL is required for a branch Pull Request".into());
+    }
+    let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
+
+    let mut builder = EventBuilder::new(Kind::GitPullRequest, content)
+        .tag(Tag::coordinate(repository.clone(), None))
+        .tag(Tag::public_key(repository.public_key))
+        .tag(Tag::custom("c", [commit_hex]))
+        .tag(Tag::custom("clone", parsed_clones));
+
+    let subj = subject.trim();
+    if !subj.is_empty() {
+        builder = builder.tag(Tag::custom("subject", [subj]));
+    }
+    if let Some(branch) = branch_name.map(str::trim).filter(|b| !b.is_empty()) {
+        builder = builder.tag(Tag::custom("branch-name", [branch]));
+    }
+    if let Some(mb) = merge_base_hex {
+        builder = builder.tag(Tag::custom("merge-base", [mb]));
+    }
+    for label in labels {
+        let l = label.trim().to_ascii_lowercase();
+        if !l.is_empty() {
+            builder = builder.tag(Tag::hashtag(l));
+        }
+    }
+    for eid in &parsed_issue_ids {
+        builder = builder.tag(Tag::custom(
+            "e",
+            [eid.to_hex(), String::new(), "closes".to_string()],
+        ));
+    }
+    builder = builder
+        .tag(Tag::custom("alt", [format!("Pull request: {subj}")]))
+        .tags(extra_tags.iter().cloned());
+
+    publish_pr_builder(repository, builder).await
+}
+
+/// Publish a NIP-34 PR Update event (Kind 1619) with spec-compliant `E`/`P`/`c`/`clone`/`merge-base`.
 pub async fn publish_pr_update(
     pr_id: EventId,
     repository: &Coordinate,
@@ -249,27 +481,46 @@ pub async fn publish_pr_update(
     commit: Option<&str>,
     parent_commit: Option<&str>,
 ) -> Result<EventId, String> {
-    let client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let mut builder = EventBuilder::new(Kind::from(1619), content)
-        .tag(Tag::event(pr_id))
+    let pr_hex = pr_id.to_hex();
+    let cached_pr = get_cached_pr(&pr_hex);
+    let pr_author = cached_pr
+        .as_ref()
+        .and_then(|p| PublicKey::from_hex(&p.pubkey).ok())
+        .or_else(|| {
+            crate::stores::auth_store::get_pubkey().and_then(|pk| PublicKey::from_hex(&pk).ok())
+        });
+
+    let mut builder = EventBuilder::new(Kind::GitPullRequestUpdate, content)
         .tag(Tag::coordinate(repository.clone(), None))
-        .tag(Tag::public_key(repository.public_key));
-    if let Some(hash) = commit {
-        builder = builder.tag(Tag::custom(
-            "commit",
-            [hash],
-        ));
+        .tag(Tag::public_key(repository.public_key))
+        .tag(Tag::custom("E", [pr_hex]));
+    if let Some(author) = pr_author {
+        builder = builder.tag(Tag::custom("P", [author.to_hex()]));
     }
-    if let Some(hash) = parent_commit {
-        builder = builder.tag(Tag::custom(
-            "parent-commit",
-            [hash],
-        ));
+    if let Some(hash) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_sha1(hash).unwrap_or_else(|_| hash.to_string());
+        builder = builder.tag(Tag::custom("c", [normalized]));
     }
-    send_and_ensure_published(&client, builder, "Failed to publish PR update").await
+    if let Some(pr) = cached_pr.as_ref() {
+        let clones: Vec<String> = pr
+            .clone_urls
+            .iter()
+            .filter_map(|u| url::Url::parse(u.trim()).ok().map(|p| p.to_string()))
+            .collect();
+        if !clones.is_empty() {
+            builder = builder.tag(Tag::custom("clone", clones));
+        }
+    }
+    if let Some(hash) = parent_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = normalize_sha1(hash).unwrap_or_else(|_| hash.to_string());
+        builder = builder.tag(Tag::custom("merge-base", [normalized]));
+    }
+
+    builder = builder.tag(Tag::custom("alt", ["Pull request update"]));
+    let relays = repo_relays_for_coordinate(repository);
+    let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
+    apply_pr_updates(std::slice::from_ref(&event));
+    Ok(event.id)
 }
 
 /// Publish a PR update by event ID and naddr strings
@@ -282,27 +533,54 @@ pub async fn publish_pr_update_by_id(
 ) -> Result<String, String> {
     use crate::utils::nip34::decode_naddr;
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
-    let coord = decode_naddr(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
+    let coord = decode_naddr(naddr).map_err(|e| format!("Invalid naddr: {e}"))?;
     let result = publish_pr_update(event_id, &coord, content, commit, parent_commit).await?;
     Ok(result.to_hex())
 }
 
-/// Update PR status (Kind 1630-1633)
+/// Update PR status (Kind 1630-1633) with NIP-34 `"root"` marker, `a`, `p`, `k`, and optional `merge-commit`.
 pub async fn update_pr_status(pr_id: EventId, status: IssueStatus) -> Result<EventId, String> {
-    let client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let kind = status.to_kind();
-    let builder = EventBuilder::new(kind, "").tag(Tag::event(pr_id));
-    let event_id = send_and_ensure_published(&client, builder, "Failed to publish status").await?;
-    let filter = Filter::new().id(event_id);
-    if let Ok(events) = fetch_events_aggregated(filter, Duration::from_secs(2)).await {
-        update_pr_statuses(&events);
-    }
-    Ok(event_id)
+    update_pr_status_with_commit(pr_id, status, None).await
 }
+
+/// Update PR status with an optional `merge-commit` SHA-1 (for `IssueStatus::Applied`).
+pub async fn update_pr_status_with_commit(
+    pr_id: EventId,
+    status: IssueStatus,
+    merge_commit: Option<&str>,
+) -> Result<EventId, String> {
+    let pr_hex = pr_id.to_hex();
+    let cached = get_cached_pr(&pr_hex);
+    let (repo_coord, relays) = pr_repo_context(&pr_hex);
+
+    let mut builder = EventBuilder::new(status.to_kind(), "").tag(Tag::custom(
+        "e",
+        [pr_hex, String::new(), "root".to_string()],
+    ));
+    if let Some(ref coord) = repo_coord {
+        builder = builder
+            .tag(Tag::coordinate(coord.clone(), None))
+            .tag(Tag::public_key(coord.public_key));
+    }
+    if let Some(ref pr) = cached {
+        if let Ok(author_pk) = PublicKey::from_hex(&pr.pubkey) {
+            builder = builder.tag(Tag::public_key(author_pk));
+        }
+        builder = builder.tag(Tag::custom("k", [pr.kind.to_string()]));
+    }
+    if status == IssueStatus::Applied
+        && let Some(mc) = merge_commit.map(str::trim).filter(|s| !s.is_empty())
+    {
+        builder = builder.tag(Tag::custom("merge-commit", [mc]));
+    }
+    builder = builder.tag(Tag::custom("alt", [format!("PR status: {}", status.label())]));
+
+    let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
+    update_pr_statuses(std::slice::from_ref(&event));
+    Ok(event.id)
+}
+
 /// Publish a comment on a PR (NIP-22 Comment, Kind 1111)
 pub async fn publish_pr_comment(
     pr_id: EventId,
@@ -311,44 +589,57 @@ pub async fn publish_pr_comment(
     content: &str,
 ) -> Result<EventId, String> {
     use nostr::nips::nip22::CommentTarget;
-    let client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let root_target = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
-    let comment_to = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
+    let pr_kind = get_cached_pr(&pr_id.to_hex())
+        .map(|p| Kind::from(p.kind))
+        .unwrap_or(Kind::GitPatch);
+    let root_target = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
+    let comment_to = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
     let mut builder = CommentBuilder::new(content, comment_to)
         .root(root_target)
         .into_event_builder();
-    if let Some(coord) = repository {
-        builder = builder.tag(Tag::coordinate(coord.clone(), None));
-    }
-    send_and_ensure_published(&client, builder, "Failed to publish comment").await
-}
-/// Fetch comments for a PR
-pub async fn fetch_pr_comments(pr_id: EventId) -> Result<Vec<GitComment>, String> {
-    let filter_upper = Filter::new()
-        .kind(Kind::Comment)
-        .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr_id.to_hex());
-    let filter_lower = Filter::new().kind(Kind::Comment).event(pr_id);
-    let (res_upper, res_lower) = futures::join!(
-        fetch_events_aggregated(filter_upper, FETCH_TIMEOUT),
-        fetch_events_aggregated(filter_lower, FETCH_TIMEOUT),
-    );
-    let events = match (res_upper, res_lower) {
-        (Ok(u), Ok(l)) => {
-            let mut seen = std::collections::HashSet::new();
-            u.into_iter()
-                .chain(l)
-                .filter(|ev| seen.insert(ev.id))
-                .collect::<Vec<_>>()
-        }
-        (Ok(u), Err(_)) => u,
-        (Err(_), Ok(l)) => l,
-        (Err(e), Err(_)) => return Err(format!("Failed to fetch comments: {}", e)),
+    let (resolved_coord, relays) = if let Some(coord) = repository {
+        (Some(coord.clone()), repo_relays_for_coordinate(coord))
+    } else {
+        pr_repo_context(&pr_id.to_hex())
     };
-    Ok(events.iter().filter_map(GitComment::from_event).collect())
+    if let Some(coord) = resolved_coord {
+        builder = builder.tag(Tag::coordinate(coord, None));
+    }
+    let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
+    Ok(event.id)
 }
+
+/// Fetch general conversation comments for a PR (excludes inline diff comments
+/// and structured NIP-22 PR review events so they don't duplicate across tabs).
+pub async fn fetch_pr_comments(pr_id: EventId) -> Result<Vec<GitComment>, String> {
+    let (_, relays) = pr_repo_context(&pr_id.to_hex());
+    let filter_upper = Filter::new()
+        .kinds(vec![Kind::Comment, Kind::GitReply])
+        .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr_id.to_hex());
+    let filter_lower = Filter::new()
+        .kinds(vec![Kind::Comment, Kind::GitReply])
+        .event(pr_id);
+    let events =
+        fetch_code_events_multi(vec![filter_upper, filter_lower], &relays, FetchProfile::Std)
+            .await
+            .map_err(|e| format!("Failed to fetch comments: {e}"))?;
+
+    let mut comments: Vec<GitComment> = events
+        .iter()
+        .filter(|ev| {
+            // Structured reviews are rendered in the dedicated Review panel.
+            !ev.tags.iter().any(|t| {
+                let v = t.as_slice();
+                v.len() >= 2 && v[0] == "L" && v[1] == REVIEW_LABEL_NAMESPACE
+            })
+        })
+        .filter_map(GitComment::from_event)
+        .filter(|c| !c.is_inline_diff)
+        .collect();
+    comments.sort_by_key(|c| c.created_at);
+    Ok(comments)
+}
+
 /// Publish patch/PR by naddr string
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_patch_by_naddr(
@@ -361,9 +652,36 @@ pub async fn publish_patch_by_naddr(
     closes_issues: &[&str],
     branch_name: Option<&str>,
 ) -> Result<String, String> {
+    publish_patch_by_naddr_with_tags(
+        naddr,
+        content,
+        commit,
+        parent_commit,
+        is_cover_letter,
+        labels,
+        closes_issues,
+        branch_name,
+        &[],
+    )
+    .await
+}
+
+/// Publish patch/PR by naddr string with extra Nostr options tags
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_patch_by_naddr_with_tags(
+    naddr: &str,
+    content: &str,
+    commit: Option<&str>,
+    parent_commit: Option<&str>,
+    is_cover_letter: bool,
+    labels: &[&str],
+    closes_issues: &[&str],
+    branch_name: Option<&str>,
+    extra_tags: &[Tag],
+) -> Result<String, String> {
     use crate::utils::nip34::decode_naddr;
-    let coord = decode_naddr(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
-    let result = publish_patch(
+    let coord = decode_naddr(naddr).map_err(|e| format!("Invalid naddr: {e}"))?;
+    let result = publish_patch_with_tags(
         &coord,
         content,
         commit,
@@ -372,38 +690,102 @@ pub async fn publish_patch_by_naddr(
         labels,
         closes_issues,
         branch_name,
+        extra_tags,
     )
     .await?;
     Ok(result.to_hex())
 }
+
+/// Publish branch-based PR (Kind 1618) by naddr string
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_pull_request_by_naddr(
+    naddr: &str,
+    subject: &str,
+    content: &str,
+    current_commit: &str,
+    clone_urls: &[&str],
+    branch_name: Option<&str>,
+    merge_base: Option<&str>,
+    labels: &[&str],
+    closes_issues: &[&str],
+) -> Result<String, String> {
+    publish_pull_request_by_naddr_with_tags(
+        naddr,
+        subject,
+        content,
+        current_commit,
+        clone_urls,
+        branch_name,
+        merge_base,
+        labels,
+        closes_issues,
+        &[],
+    )
+    .await
+}
+
+/// Publish branch-based PR (Kind 1618) by naddr string with extra Nostr options tags
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_pull_request_by_naddr_with_tags(
+    naddr: &str,
+    subject: &str,
+    content: &str,
+    current_commit: &str,
+    clone_urls: &[&str],
+    branch_name: Option<&str>,
+    merge_base: Option<&str>,
+    labels: &[&str],
+    closes_issues: &[&str],
+    extra_tags: &[Tag],
+) -> Result<String, String> {
+    use crate::utils::nip34::decode_naddr;
+    let coord = decode_naddr(naddr).map_err(|e| format!("Invalid naddr: {e}"))?;
+    let result = publish_pull_request_with_tags(
+        &coord,
+        subject,
+        content,
+        current_commit,
+        clone_urls,
+        branch_name,
+        merge_base,
+        labels,
+        closes_issues,
+        extra_tags,
+    )
+    .await?;
+    Ok(result.to_hex())
+}
+
 /// Update PR status by event ID string
 pub async fn update_pr_status_by_id(
     event_ref: &str,
     status: IssueStatus,
 ) -> Result<String, String> {
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     let result = update_pr_status(event_id, status).await?;
     Ok(result.to_hex())
 }
+
 /// Publish comment on PR by event ID string
 pub async fn publish_pr_comment_by_id(
     event_ref: &str,
     author_hex: &str,
     content: &str,
 ) -> Result<String, String> {
-    use nostr_sdk::prelude::PublicKey;
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     let author =
-        PublicKey::from_hex(author_hex).map_err(|e| format!("Invalid author pubkey: {}", e))?;
-    let result = publish_pr_comment(event_id, author, None, content).await?;
+        PublicKey::from_hex(author_hex).map_err(|e| format!("Invalid author pubkey: {e}"))?;
+    let (repo_coord, _) = pr_repo_context(&event_id.to_hex());
+    let result = publish_pr_comment(event_id, author, repo_coord.as_ref(), content).await?;
     Ok(result.to_hex())
 }
+
 /// Fetch comments for PR by event ID string
 pub async fn fetch_pr_comments_by_id(event_ref: &str) -> Result<Vec<GitComment>, String> {
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     fetch_pr_comments(event_id).await
 }
 
@@ -422,13 +804,11 @@ pub struct LineComment {
     pub file_path: String,
     /// Line number within the file the comment is anchored to
     pub line_number: usize,
+    /// Diff side (`Some("old")` for removed lines, `Some("new")` or `None` for added/context)
+    pub side: Option<String>,
 }
 
-/// Publish a line-level comment on a PR
-///
-/// Uses Kind::Comment (1111) like regular PR comments, with additional
-/// `["file", "{file_path}"]` and `["line", "{line_number}"]` tags to
-/// anchor the comment to a specific location in the diff.
+/// Publish a line-level comment on a PR (supporting both added/context `"new"` and deleted `"old"` lines).
 pub async fn publish_line_comment(
     pr_id: EventId,
     pr_author: PublicKey,
@@ -436,68 +816,77 @@ pub async fn publish_line_comment(
     file_path: &str,
     line_number: usize,
 ) -> Result<EventId, String> {
+    publish_line_comment_with_side(pr_id, pr_author, content, file_path, line_number, None).await
+}
+
+/// Publish a line-level comment with explicit diff side (`"old"` / `"new"`).
+pub async fn publish_line_comment_with_side(
+    pr_id: EventId,
+    pr_author: PublicKey,
+    content: &str,
+    file_path: &str,
+    line_number: usize,
+    side: Option<&str>,
+) -> Result<EventId, String> {
     use nostr::nips::nip22::CommentTarget;
-    let client = get_client().ok_or("Client not initialized")?;
-    if !*HAS_SIGNER.read() {
-        return Err("No signer attached. Cannot publish events.".to_string());
-    }
-    let root_target = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
-    let comment_to = CommentTarget::event(pr_id, Kind::GitPatch, Some(pr_author), None);
-    let builder = CommentBuilder::new(content, comment_to)
+    let pr_kind = get_cached_pr(&pr_id.to_hex())
+        .map(|p| Kind::from(p.kind))
+        .unwrap_or(Kind::GitPatch);
+    let root_target = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
+    let comment_to = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
+    let mut builder = CommentBuilder::new(content, comment_to)
         .root(root_target)
         .into_event_builder()
-        .tag(Tag::custom(
-            "file",
-            [file_path.to_string()],
-        ))
-        .tag(Tag::custom(
-            "line",
-            [line_number.to_string()],
-        ));
-    send_and_ensure_published(&client, builder, "Failed to publish line comment").await
+        .tag(Tag::custom("file", [file_path.to_string()]))
+        .tag(Tag::custom("line", [line_number.to_string()]));
+    if let Some(s) = side.filter(|s| *s == "old" || *s == "new") {
+        builder = builder.tag(Tag::custom("side", [s.to_string()]));
+    }
+    let (repo_coord, relays) = pr_repo_context(&pr_id.to_hex());
+    if let Some(coord) = repo_coord {
+        builder = builder.tag(Tag::coordinate(coord, None));
+    }
+    let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
+    Ok(event.id)
 }
 
 /// Fetch line comments for a PR
-///
-/// Fetches all Kind 1111 comments for the PR and filters for those
-/// that have both "file" and "line" tags, parsing them into LineComment structs.
 pub async fn fetch_line_comments(pr_id: EventId) -> Result<Vec<LineComment>, String> {
+    let (_, relays) = pr_repo_context(&pr_id.to_hex());
     let filter_upper = Filter::new()
         .kind(Kind::Comment)
         .custom_tag(SingleLetterTag::from_char('E').unwrap(), pr_id.to_hex());
     let filter_lower = Filter::new().kind(Kind::Comment).event(pr_id);
-    let (res_upper, res_lower) = futures::join!(
-        fetch_events_aggregated(filter_upper, FETCH_TIMEOUT),
-        fetch_events_aggregated(filter_lower, FETCH_TIMEOUT),
-    );
-    let events = match (res_upper, res_lower) {
-        (Ok(u), Ok(l)) => {
-            let mut seen = std::collections::HashSet::new();
-            u.into_iter()
-                .chain(l)
-                .filter(|ev| seen.insert(ev.id))
-                .collect::<Vec<_>>()
-        }
-        (Ok(u), Err(_)) => u,
-        (Err(_), Ok(l)) => l,
-        (Err(e), Err(_)) => return Err(format!("Failed to fetch line comments: {}", e)),
-    };
+    let events =
+        fetch_code_events_multi(vec![filter_upper, filter_lower], &relays, FetchProfile::Std)
+            .await
+            .map_err(|e| format!("Failed to fetch line comments: {e}"))?;
+
     let mut comments = Vec::new();
     for event in &events {
         let mut file_path = None;
         let mut line_number = None;
+        let mut side = None;
         for tag in event.tags.iter() {
-            let kind = tag.kind();
-            if kind == "file" {
-                if let Some(f) = tag.content() {
-                    file_path = Some(f.to_string());
+            match tag.kind() {
+                "file" => {
+                    if let Some(f) = tag.content() {
+                        file_path = Some(f.to_string());
+                    }
                 }
-            } else if kind == "line"
-                && let Some(l) = tag.content() {
-                    line_number = l.parse::<usize>().ok();
+                "line" => {
+                    if let Some(l) = tag.content() {
+                        line_number = l.parse::<usize>().ok();
+                    }
                 }
+                "side" => {
+                    if let Some(s) = tag.content() {
+                        side = Some(s.to_string());
+                    }
+                }
+                _ => {}
+            }
         }
-        // Only include comments that have both file and line tags
         if let (Some(fp), Some(ln)) = (file_path, line_number) {
             comments.push(LineComment {
                 event_id: event.id.to_hex(),
@@ -506,10 +895,10 @@ pub async fn fetch_line_comments(pr_id: EventId) -> Result<Vec<LineComment>, Str
                 created_at: event.created_at.as_secs(),
                 file_path: fp,
                 line_number: ln,
+                side,
             });
         }
     }
-    // Sort by creation time ascending
     comments.sort_by_key(|c| c.created_at);
     Ok(comments)
 }
@@ -522,17 +911,32 @@ pub async fn publish_line_comment_by_id(
     file_path: &str,
     line_number: usize,
 ) -> Result<String, String> {
+    publish_line_comment_by_id_with_side(event_ref, author_hex, content, file_path, line_number, None)
+        .await
+}
+
+/// Publish a line-level comment with explicit diff side (`"old"` / `"new"`) by event ID string.
+pub async fn publish_line_comment_by_id_with_side(
+    event_ref: &str,
+    author_hex: &str,
+    content: &str,
+    file_path: &str,
+    line_number: usize,
+    side: Option<&str>,
+) -> Result<String, String> {
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     let author =
-        PublicKey::from_hex(author_hex).map_err(|e| format!("Invalid author pubkey: {}", e))?;
-    let result = publish_line_comment(event_id, author, content, file_path, line_number).await?;
+        PublicKey::from_hex(author_hex).map_err(|e| format!("Invalid author pubkey: {e}"))?;
+    let result =
+        publish_line_comment_with_side(event_id, author, content, file_path, line_number, side)
+            .await?;
     Ok(result.to_hex())
 }
 
 /// Fetch line comments for a PR by event ID string
 pub async fn fetch_line_comments_by_id(event_ref: &str) -> Result<Vec<LineComment>, String> {
     let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {}", e))?;
+        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     fetch_line_comments(event_id).await
 }

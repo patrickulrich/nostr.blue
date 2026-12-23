@@ -117,7 +117,7 @@ pub async fn wait_for_any_relay_connected(client: &Client, timeout: Duration) ->
         return true;
     }
 
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     loop {
         let elapsed = start.elapsed();
         if elapsed >= timeout {
@@ -430,7 +430,7 @@ pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
         }
     };
     let entry_had_signer = read_signals().has_signer;
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     let notify = crate::stores::nostr_client::readiness_notify();
     loop {
         let notified = notify.notified();
@@ -588,7 +588,7 @@ async fn wait_user_read_relays(
     }
 
     use futures::StreamExt;
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     let mut waits: futures::stream::FuturesUnordered<_> = handles
         .into_iter()
         .map(|relay| async move {
@@ -693,22 +693,33 @@ pub async fn fetch_events_from_relays(
         .into_iter()
         .map(|u| (u, vec![filter.clone()]))
         .collect();
-    client
-        .fetch_events(targets)
-        .timeout(timeout)
-        .await
-        .map(|events| {
-            let events: Vec<_> = events.into_iter().collect();
-            log::info!("Received {} events from targeted relay fetch", events.len());
-            events
-        })
-        .map_err(|e| format!("Failed to fetch from specific relays: {}", e))
+    crate::stores::nostr_client::fetching::fetch_events_quorum_targeted(
+        client,
+        targets,
+        timeout,
+        10_000,
+        Duration::ZERO,
+    )
+    .await
+    .map(|events| {
+        let validated = crate::stores::nostr_client::facade::validate_against_filters(
+            std::slice::from_ref(&filter),
+            events,
+        );
+        log::info!(
+            "Received {} events from targeted relay fetch",
+            validated.len()
+        );
+        validated
+    })
+    .map_err(|e| format!("Failed to fetch from specific relays: {}", e))
 }
 /// Ensure the video relay is connected
 /// Delegates to specialty::ensure_video_relay
 ///
 /// # Arguments
 /// * `client` - The Nostr client instance
+#[allow(dead_code)]
 pub async fn ensure_video_relay_connected(client: &Client) {
     super::specialty::ensure_video_relay(client).await;
 }
@@ -743,13 +754,50 @@ pub async fn ensure_chess_relays_connected(client: &Client) {
     }
     let _ = client.connect().await;
 }
-/// Fetch addressable event by coordinate with relay hints using 5-phase targeted strategy.
+/// Pick the newest matching replaceable/addressable event using NIP-01
+/// tie-breaking (highest `created_at`, then lexicographically lowest `id`),
+/// rejecting any event whose kind, author, or `d`-tag does not match.
+fn pick_newest_coordinate_event(
+    events: impl IntoIterator<Item = nostr::event::Event>,
+    parsed_kind: nostr::event::Kind,
+    author: nostr::key::PublicKey,
+    identifier: &str,
+) -> Option<nostr::event::Event> {
+    let mut best: Option<nostr::event::Event> = None;
+    for ev in events {
+        if ev.kind != parsed_kind || ev.pubkey != author {
+            continue;
+        }
+        if parsed_kind.is_addressable()
+            && ev.tags.identifier().as_deref().unwrap_or("") != identifier
+        {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(cur) => {
+                ev.created_at > cur.created_at
+                    || (ev.created_at == cur.created_at && ev.id < cur.id)
+            }
+        };
+        if replace {
+            best = Some(ev);
+        }
+    }
+    best
+}
+
+/// Fetch addressable event by coordinate with relay hints using a targeted
+/// multi-phase strategy with `event_cache::ADDRESSABLES`, `hint_index`,
+/// NIP-01 newest-wins selection, and non-blocking SWR background refresh.
 ///
-/// 1. DB check (instant)
-/// 2. Broadcast to connected relays (fast, 3s)
-/// 3. Relay hints from naddr (ephemeral connections, cleaned up)
-/// 4. Author relays via NIP-65 resolution (ephemeral connections, cleaned up)
-/// 5. Gossip/outbox fallback (last resort)
+/// - Phase 0: Reactive `event_cache::ADDRESSABLES` hit (0 ms, spawns SWR refresh)
+/// - Phase 1: DB check (instant, newest-wins, warms `event_cache`, spawns SWR refresh)
+/// - Phase 1.5: Dedicated specialty relay for kind-31237 radio stations
+/// - Phase 2: Broadcast to connected READ relays (quorum, fast 3s)
+/// - Phase 3: Relay hints from naddr + `hint_index::hints_for_coordinate` (ephemeral, cleaned up)
+/// - Phase 4: Author write relays via NIP-65 resolution (ephemeral, cleaned up)
+/// - Phase 5: Gossip/outbox fallback (last resort)
 pub async fn fetch_event_by_coordinate_with_relays(
     client: &std::sync::Arc<Client>,
     kind: u16,
@@ -757,35 +805,172 @@ pub async fn fetch_event_by_coordinate_with_relays(
     identifier: &str,
     relay_hints: Vec<String>,
 ) -> Result<Option<nostr::event::Event>, String> {
-    use nostr::event::{Kind};
-    use nostr::filter::{Filter};
-    use nostr::key::{PublicKey};
+    use nostr::event::Kind;
+    use nostr::filter::Filter;
+    use nostr::key::PublicKey;
     let author = PublicKey::from_hex(pubkey)
         .or_else(|_| PublicKey::parse(pubkey))
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
     let parsed_kind = Kind::from(kind);
-    let mut filter = Filter::new().kind(parsed_kind).author(author).limit(1);
+    let mut filter = Filter::new().kind(parsed_kind).author(author).limit(5);
     if parsed_kind.is_addressable() {
         filter = filter.identifier(identifier.to_string());
     }
-
-    // Phase 1: DB check (instant)
-    if let Ok(db_events) = client.database().query(filter.clone()).await
-        && let Some(event) = db_events.into_iter().next() {
-            log::debug!(
-                "fetch_event_by_coordinate: found kind {} in DB: {}:{}",
-                kind, pubkey, identifier
-            );
-            return Ok(Some(event));
-        }
-
-    log::info!(
-        "fetch_event_by_coordinate: fetching kind {} {}:{}",
-        kind, pubkey, identifier
+    let author_hex = author.to_hex();
+    let coord_str = format!("{kind}:{author_hex}:{identifier}");
+    let coord_key = crate::stores::event_cache::CoordinateKey::new(
+        kind,
+        author,
+        if parsed_kind.is_addressable() {
+            identifier
+        } else {
+            ""
+        },
     );
 
-    // Phase 1.5: Dedicated specialty relay for kind-31237 radio stations
-    // (GOSSIP-only, so Phase 2 broadcast over READ relays does not query it).
+    // Combine explicit `naddr` hints with `hint_index::hints_for_coordinate`.
+    let mut combined_hints = relay_hints;
+    for indexed_hint in super::hint_index::hints_for_coordinate(&coord_str) {
+        if !combined_hints.contains(&indexed_hint) {
+            combined_hints.push(indexed_hint);
+        }
+    }
+    if kind == 30311
+        && !super::is_relay_blocked(super::specialty::urls::LIVELIER)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+        && !combined_hints
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(super::specialty::urls::LIVELIER))
+    {
+        combined_hints.push(super::specialty::urls::LIVELIER.to_string());
+    }
+    if matches!(kind, 34235 | 34236)
+        && !super::is_relay_blocked(super::specialty::urls::VIDEO)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+        && !combined_hints
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(super::specialty::urls::VIDEO))
+    {
+        combined_hints.push(super::specialty::urls::VIDEO.to_string());
+    }
+    if matches!(kind, 30040 | 30041 | 30045 | 30817)
+        && crate::stores::relay::e2e_override::active_e2e_relay().is_none()
+    {
+        for &url in super::specialty::urls::KNOWLEDGE_BASE {
+            if !super::is_relay_blocked(url)
+                && !combined_hints.iter().any(|u| u.eq_ignore_ascii_case(url))
+            {
+                combined_hints.push(url.to_string());
+            }
+        }
+    }
+    if kind == 30818 && crate::stores::relay::e2e_override::active_e2e_relay().is_none() {
+        for &url in super::specialty::urls::WIKI_DISCOVERY
+            .iter()
+            .chain(super::specialty::urls::KNOWLEDGE_BASE.iter())
+        {
+            if !super::is_relay_blocked(url)
+                && !combined_hints.iter().any(|u| u.eq_ignore_ascii_case(url))
+            {
+                combined_hints.push(url.to_string());
+            }
+        }
+    }
+
+    // Spawn a lightweight background SWR refresh when returning a cached
+    // replaceable/addressable edition so reactive subscribers (`get_addressable`)
+    // automatically observe newer editions without delaying initial paint.
+    let spawn_swr_refresh = |client: std::sync::Arc<Client>,
+                             filter: Filter,
+                             hints: Vec<String>,
+                             author_hex: String,
+                             identifier: String| {
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "coord_swr_refresh",
+            async move {
+                let mut candidates: Vec<nostr::event::Event> = Vec::new();
+                if let Ok(events) =
+                    crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_background_with_client(
+                        &client,
+                        filter.clone(),
+                        Duration::from_secs(4),
+                    )
+                    .await
+                {
+                    candidates.extend(events);
+                }
+                let mut extra_urls = hints;
+                for u in super::coverage::resolve_user_relays(
+                    &author_hex,
+                    super::coverage::RelayPurpose::Write,
+                )
+                .await
+                {
+                    if !extra_urls.contains(&u) {
+                        extra_urls.push(u);
+                    }
+                }
+                if !extra_urls.is_empty() {
+                    let ephemeral =
+                        super::coverage::connect_ephemeral_relays_guarded(&client, &extra_urls)
+                            .await;
+                    if !ephemeral.connected.is_empty()
+                        && let Ok(events) = fetch_events_from_relays(
+                            &client,
+                            filter.clone(),
+                            ephemeral.connected.clone(),
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    {
+                        candidates.extend(events);
+                    }
+                    ephemeral.cleanup().await;
+                }
+                if let Some(newest) =
+                    pick_newest_coordinate_event(candidates, parsed_kind, author, &identifier)
+                {
+                    let _ = client.database().save_event(&newest).await;
+                    crate::stores::event_cache::enqueue_ingested_event(newest);
+                }
+            },
+        );
+    };
+
+    // Phase 0: Reactive memory cache (0 ms) + non-blocking SWR refresh
+    if let Some(entity) = crate::stores::event_cache::peek_addressable(&coord_key) {
+        log::debug!("fetch_event_by_coordinate: Phase 0 ADDRESSABLES hit for {coord_str}");
+        spawn_swr_refresh(
+            client.clone(),
+            filter,
+            combined_hints,
+            author_hex,
+            identifier.to_string(),
+        );
+        return Ok(Some((*entity.event).clone()));
+    }
+
+    // Phase 1: DB check (instant, newest-wins) + non-blocking SWR refresh
+    if let Ok(db_events) = client.database().query(filter.clone()).await
+        && let Some(event) =
+            pick_newest_coordinate_event(db_events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind {kind} in DB: {coord_str}");
+        crate::stores::event_cache::ingest_event(&event);
+        spawn_swr_refresh(
+            client.clone(),
+            filter,
+            combined_hints,
+            author_hex,
+            identifier.to_string(),
+        );
+        return Ok(Some(event));
+    }
+
+    log::info!("fetch_event_by_coordinate: fetching kind {kind} {coord_str}");
+
+    // Phase 1.5: Dedicated specialty relays (GOSSIP-only, so Phase 2 broadcast
+    // over READ relays does not query them): kind-31237 radio & kind-30311 livestreams.
     if kind == 31237
         && let Some(radio_url) = super::specialty::ensure_radio_relay_connected(client).await
         && let Ok(events) = fetch_events_from_relays(
@@ -795,31 +980,63 @@ pub async fn fetch_event_by_coordinate_with_relays(
             Duration::from_secs(5),
         )
         .await
-        && let Some(event) = events.into_iter().max_by_key(|e| e.created_at)
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
     {
         log::debug!("fetch_event_by_coordinate: found kind 31237 on radio specialty relay");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
+    }
+    if kind == 30311
+        && let Some(live_url) = super::specialty::ensure_livestream_relays_connected(client).await
+        && let Ok(events) = fetch_events_from_relays(
+            client,
+            filter.clone(),
+            vec![live_url],
+            Duration::from_secs(4),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind 30311 on livestream specialty relay");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
+    }
+    if matches!(kind, 34235 | 34236)
+        && let Some(video_url) =
+            super::specialty::ensure_video_relay_url(client, Duration::from_secs(3)).await
+        && let Ok(events) = fetch_events_from_relays(
+            client,
+            filter.clone(),
+            vec![video_url],
+            Duration::from_secs(4),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
+    {
+        log::debug!("fetch_event_by_coordinate: found kind {kind} on video specialty relay");
+        crate::stores::event_cache::ingest_event(&event);
         return Ok(Some(event));
     }
 
-    // Phase 2: Broadcast to connected relays (fast, 3s)
-    match crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_with_client(
-        client,
-        filter.clone(),
-        Duration::from_secs(3),
-    )
-    .await
+    // Phase 2: Broadcast to connected READ relays (fast, 3s)
+    if let Ok(events) =
+        crate::stores::nostr_client::fetching::fetch_events_from_connected_relays_with_client(
+            client,
+            filter.clone(),
+            Duration::from_secs(3),
+        )
+        .await
+        && let Some(event) = pick_newest_coordinate_event(events, parsed_kind, author, identifier)
     {
-        Ok(events) if !events.is_empty() => {
-            log::debug!("fetch_event_by_coordinate: found via broadcast");
-            return Ok(events.into_iter().next());
-        }
-        _ => {}
+        log::debug!("fetch_event_by_coordinate: found via broadcast");
+        crate::stores::event_cache::ingest_event(&event);
+        return Ok(Some(event));
     }
 
-    // Phase 3: Relay hints from naddr (ephemeral, RAII-guarded)
-    if !relay_hints.is_empty() {
+    // Phase 3: Relay hints from naddr + HintIndex (ephemeral, RAII-guarded)
+    if !combined_hints.is_empty() {
         let ephemeral =
-            super::coverage::connect_ephemeral_relays_guarded(client, &relay_hints).await;
+            super::coverage::connect_ephemeral_relays_guarded(client, &combined_hints).await;
         if !ephemeral.connected.is_empty() {
             let result = fetch_events_from_relays(
                 client,
@@ -830,9 +1047,11 @@ pub async fn fetch_event_by_coordinate_with_relays(
             .await;
             ephemeral.cleanup().await;
             if let Ok(events) = result
-                && let Some(event) = events.into_iter().next()
+                && let Some(event) =
+                    pick_newest_coordinate_event(events, parsed_kind, author, identifier)
             {
                 log::debug!("fetch_event_by_coordinate: found via relay hints");
+                crate::stores::event_cache::ingest_event(&event);
                 return Ok(Some(event));
             }
         } else {
@@ -842,7 +1061,7 @@ pub async fn fetch_event_by_coordinate_with_relays(
 
     // Phase 4: Author relays via NIP-65 (ephemeral, RAII-guarded)
     let author_relay_urls = super::coverage::resolve_user_relays(
-        pubkey,
+        &author_hex,
         super::coverage::RelayPurpose::Write,
     )
     .await;
@@ -858,9 +1077,11 @@ pub async fn fetch_event_by_coordinate_with_relays(
         .await;
         ephemeral.cleanup().await;
         if let Ok(events) = result
-            && let Some(event) = events.into_iter().next()
+            && let Some(event) =
+                pick_newest_coordinate_event(events, parsed_kind, author, identifier)
         {
             log::debug!("fetch_event_by_coordinate: found via author relays");
+            crate::stores::event_cache::ingest_event(&event);
             return Ok(Some(event));
         }
     } else {
@@ -876,12 +1097,14 @@ pub async fn fetch_event_by_coordinate_with_relays(
     .await
     {
         Ok(events) => {
-            if events.is_empty() {
-                log::debug!("fetch_event_by_coordinate: not found (all phases exhausted)");
-            } else {
+            let winner = pick_newest_coordinate_event(events, parsed_kind, author, identifier);
+            if let Some(ref ev) = winner {
                 log::debug!("fetch_event_by_coordinate: found via gossip fallback");
+                crate::stores::event_cache::ingest_event(ev);
+            } else {
+                log::debug!("fetch_event_by_coordinate: not found (all phases exhausted)");
             }
-            Ok(events.into_iter().next())
+            Ok(winner)
         }
         Err(e) => {
             log::error!("fetch_event_by_coordinate: gossip fallback failed: {}", e);

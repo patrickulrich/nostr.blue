@@ -121,10 +121,7 @@ fn test_admin_settled_maps_to_settled_not_success() {
     assert!(!trade.status.is_terminal(), "Settled must not be terminal");
 
     // Now feed a PaymentFailed payload — it must still be applied.
-    let pf_info = mostro_core::prelude::PaymentFailedInfo {
-        payment_attempts: 2,
-        payment_retries_interval: 60,
-    };
+    let pf_info = mostro_core::prelude::PaymentFailedInfo::new(2, 60);
     let (status2, _) = apply_mostro_action_from(
         &mut trade,
         A::PaymentFailed,
@@ -633,10 +630,7 @@ fn test_payment_failed_after_admin_settled_keeps_non_terminal() {
     assert!(!trade.status.is_terminal(), "Settled must not be terminal");
 
     // Now feed a PaymentFailed payload — it must still be applied.
-    let pf_info = mostro_core::prelude::PaymentFailedInfo {
-        payment_attempts: 2,
-        payment_retries_interval: 60,
-    };
+    let pf_info = mostro_core::prelude::PaymentFailedInfo::new(2, 60);
     let (status2, _) = apply_mostro_action_from(
         &mut trade,
         A::PaymentFailed,
@@ -751,24 +745,27 @@ async fn wrap_for(
 fn test_is_daemon_message_requires_seal_and_rumor_from_daemon() {
     let daemon = test_sender();
     let other = impostor();
-    let base = UnwrappedMessage {
-        message: pay_invoice_message("lnbc1x"),
-        signature: None,
-        sender: daemon,
-        identity: daemon,
-        created_at: Timestamp::from(0),
-    };
+    let base = UnwrappedMessage::new(
+        pay_invoice_message("lnbc1x"),
+        daemon,
+        daemon,
+        Timestamp::from(0),
+    );
     assert!(is_daemon_message(&base, &daemon));
     assert!(!is_daemon_message(&base, &other), "wrong expected key");
-    let foreign_seal = UnwrappedMessage {
-        identity: other,
-        ..base.clone()
-    };
+    let foreign_seal = UnwrappedMessage::new(
+        pay_invoice_message("lnbc1x"),
+        daemon,
+        other,
+        Timestamp::from(0),
+    );
     assert!(!is_daemon_message(&foreign_seal, &daemon), "foreign seal signer");
-    let foreign_rumor = UnwrappedMessage {
-        sender: other,
-        ..base.clone()
-    };
+    let foreign_rumor = UnwrappedMessage::new(
+        pay_invoice_message("lnbc1x"),
+        other,
+        daemon,
+        Timestamp::from(0),
+    );
     assert!(!is_daemon_message(&foreign_rumor, &daemon), "foreign rumor author");
 }
 
@@ -904,4 +901,252 @@ fn test_apply_mostro_action_from_accepts_daemon_sender() {
     );
     assert_eq!(status, Some(TradeStatus::WaitingSellerToPay));
     assert_eq!(trade.pending_hold_invoice.as_deref(), Some("lnbc1real"));
+}
+
+#[test]
+fn test_payment_failed_reason_stored_and_guided() {
+    let mut trade = default_test_trade(TradeStatus::Settled);
+    let mut info = PaymentFailedInfo::new(3, 60);
+    info.reason = Some(mostro_core::message::PaymentFailedReason::NoRoute);
+    let payload = Some(P::PaymentFailed(info));
+
+    let (status, toasts) = apply_mostro_action_from(
+        &mut trade,
+        A::PaymentFailed,
+        &payload,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status, Some(TradeStatus::PaymentFailed));
+    assert_eq!(trade.payment_failed_attempts, Some(3));
+    assert_eq!(trade.payment_failed_retries_interval, Some(60));
+    assert_eq!(trade.payment_failed_reason.as_deref(), Some("no-route"));
+    assert!(payment_failed_code_guidance("no-route").is_some());
+    assert!(!toasts.is_empty());
+}
+
+#[test]
+fn test_purchase_completed_stores_payout_proof() {
+    let mut trade = default_test_trade(TradeStatus::Settled);
+    let proof = mostro_core::message::PayoutProof {
+        payment_request: "lnbc100n1proof".to_string(),
+        preimage: "aa".repeat(32),
+        amount: 21_000,
+    };
+    let payload = Some(P::PayoutProof(proof));
+
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::PurchaseCompleted,
+        &payload,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status, Some(TradeStatus::Success));
+    let stored = trade.payout_proof.expect("payout proof must be stored");
+    assert_eq!(stored.payment_request, "lnbc100n1proof");
+    assert_eq!(stored.preimage, "aa".repeat(32));
+    assert_eq!(stored.amount, 21_000);
+}
+
+#[test]
+fn test_bond_slashed_is_forfeiture_notice_not_payout_claim() {
+    let mut trade = default_test_trade(TradeStatus::Dispute);
+    trade.needs_bond_invoice = true;
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::BondSlashed,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status, None);
+    assert!(!trade.needs_bond_payout, "BondSlashed must not prompt slashed user to claim payout");
+    assert!(!trade.needs_bond_invoice);
+}
+
+#[test]
+fn test_dm_backfill_filter_sets_nonzero_limit_and_since() {
+    let pk = nostr::key::Keys::generate().public_key();
+    let daemon = nostr::key::Keys::generate().public_key();
+    let last_sync_secs: i64 = 1_700_000_000;
+    let filter = dm_backfill_filter(Transport::Nip44Direct, Some(daemon), &[pk], last_sync_secs);
+    assert_ne!(filter.limit, Some(0), "backfill filter must NEVER have limit: 0");
+    assert!(filter.limit.is_some_and(|n| n > 0));
+    assert!(filter.since.is_some());
+}
+
+#[test]
+fn test_select_matching_trade_disambiguates_privacy_mode_trades() {
+    let id_a = uuid::Uuid::new_v4();
+    let id_b = uuid::Uuid::new_v4();
+    let entries = vec![
+        TradeRouteEntry {
+            trade_index: 0,
+            order_id: id_a.to_string(),
+            last_request_id: Some(101),
+            privacy_mode: true,
+        },
+        TradeRouteEntry {
+            trade_index: 0,
+            order_id: id_b.to_string(),
+            last_request_id: Some(202),
+            privacy_mode: true,
+        },
+    ];
+
+    // Match by explicit order UUID
+    assert_eq!(
+        select_matching_trade(&entries, Some(id_b), None).map(|e| e.order_id.as_str()),
+        Some(id_b.to_string().as_str())
+    );
+    // Match by request_id when order_id is not yet on the message
+    assert_eq!(
+        select_matching_trade(&entries, None, Some(101)).map(|e| e.order_id.as_str()),
+        Some(id_a.to_string().as_str())
+    );
+    // Ambiguous message with multiple candidates must NOT blindly pick entry 0
+    assert_eq!(select_matching_trade(&entries, None, None), None);
+}
+
+#[test]
+fn test_bond_payout_lifecycle_persists_amount_and_clears_on_accept() {
+    let mut trade = default_test_trade(TradeStatus::CanceledByAdmin);
+    let order = mostro_core::order::SmallOrder {
+        amount: 2500,
+        ..Default::default()
+    };
+    let bpr = mostro_core::message::BondPayoutRequest {
+        order,
+        slashed_at: 1_700_000_000,
+    };
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::AddBondInvoice,
+        &Some(P::BondPayoutRequest(bpr)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert!(trade.needs_bond_payout);
+    assert_eq!(trade.bond_payout_amount_sats, Some(2500));
+    assert!(!trade.bond_payout_accepted);
+
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::BondInvoiceAccepted,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert!(!trade.needs_bond_payout);
+    assert!(trade.bond_payout_accepted);
+}
+
+#[test]
+fn test_check_add_invoice_amount_drift_mostro_078() {
+    assert!(check_add_invoice_amount_drift(100_000, 105_000).is_none());
+    assert!(check_add_invoice_amount_drift(100_000, 120_000).is_some());
+    assert!(check_add_invoice_amount_drift(0, 100_000).is_none());
+}
+
+#[test]
+fn test_v20_5_payer_and_cashu_and_peer_reputation_actions() {
+    let mut trade = default_test_trade(TradeStatus::WaitingSellerToPay);
+    trade.kind = "sell".to_string();
+    trade.role = crate::stores::mostro::trade_store::TradeRole::Taker; // buyer
+
+    let peer = mostro_core::message::Peer {
+        pubkey: "aa".repeat(32),
+        reputation: Some(mostro_core::prelude::UserInfo {
+            rating: 4.85,
+            reviews: 19,
+            operating_days: 90,
+            since: Some(1_690_000_000),
+        }),
+    };
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::HoldInvoicePaymentAccepted,
+        &Some(P::Peer(peer)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    let rep = trade
+        .counterparty_reputation
+        .as_ref()
+        .expect("Peer.reputation must be stored on trade");
+    assert_eq!(rep.reviews, 19);
+    assert_eq!(rep.days, 90);
+
+    let hash = "ab".repeat(32);
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::PayerDeclared,
+        &Some(P::PayerDeclaration(mostro_core::payer::PayerDeclaration::new(
+            hash.clone(),
+        ))),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(trade.payer_declaration_hash.as_deref(), Some(hash.as_str()));
+    assert!(trade.payer_declared_by_me);
+
+    let hist = mostro_core::payer::PaymentHistory {
+        payment_hash: hash.clone(),
+        buyer_mode: mostro_core::payer::BuyerMode::Reputation,
+        successful_trades: 4,
+        distinct_counterparties: 3,
+        experienced_counterparties: 2,
+        first_success_at: Some(1_699_000_000),
+        last_success_at: Some(1_700_000_000),
+    };
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::PaymentHistory,
+        &Some(P::PaymentHistory(hist.clone())),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(trade.payer_history.as_ref(), Some(&hist));
+
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::CashuEscrowLocked,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(trade.cashu_escrow_locked, Some(true));
+}
+
+#[test]
+fn test_maker_new_order_pending_republish_clears_stale_taker_state() {
+    let mut trade = default_test_trade(TradeStatus::WaitingBuyerInvoice);
+    trade.role = crate::stores::mostro::trade_store::TradeRole::Maker;
+    trade.counterparty_pubkey = Some("cc".repeat(32));
+    trade.pending_hold_invoice = Some("lnbc1old".to_string());
+    let small = mostro_core::order::SmallOrder {
+        status: Some(mostro_core::order::Status::Pending),
+        ..Default::default()
+    };
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::NewOrder,
+        &Some(P::Order(small)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status, Some(TradeStatus::Pending));
+    assert!(trade.counterparty_pubkey.is_none());
+    assert!(trade.pending_hold_invoice.is_none());
 }

@@ -26,7 +26,7 @@
 // (`Instant::now` panics there); the `instant` crate polyfills to
 // `performance.now()` on web — the same reason every other hot path in
 // this codebase uses it.
-use instant::Instant;
+use universal_time::Instant;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -99,12 +99,17 @@ pub fn snapshot() -> (Vec<OpSpan>, Option<OpSpan>) {
 mod tests {
     use super::*;
 
+    /// Serialize perf unit tests so their assertions on the global `previous`
+    /// slot do not race when `cargo test` runs them in parallel.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     /// Other tests in this binary legitimately open spans concurrently
     /// (stores call `perf::begin` while under test), so these tests must not
     /// assume sole ownership of the global state: every assertion filters to
     /// this test's uniquely-prefixed span names instead of the whole set.
     #[test]
     fn spans_record_open_set_and_previous() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         const PREFIX: &str = "spans_test_";
         fn own_open() -> Vec<&'static str> {
             snapshot()
@@ -136,6 +141,7 @@ mod tests {
 
     #[test]
     fn same_named_nested_spans_do_not_confuse_each_other() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         const NAME: &str = "same_nested_test";
         {
             let _outer = begin(NAME);

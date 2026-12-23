@@ -1,6 +1,7 @@
 //! The card an issue and a pull request share in a list.
 
 use super::status_badge::{BadgeSize, CodeStatusBadge, StatusDisplayContext};
+use crate::components::NoteFollowReportBanner;
 use crate::routes::Route;
 use crate::utils::nips::nip34::IssueStatus;
 use dioxus::prelude::*;
@@ -11,6 +12,8 @@ use dioxus::prelude::*;
 pub struct CodeEntryCardProps {
     /// The address the card leads to.
     pub address: String,
+    #[props(default)]
+    pub event_id: Option<String>,
     pub status: IssueStatus,
     pub context: StatusDisplayContext,
     pub title: String,
@@ -23,25 +26,30 @@ pub struct CodeEntryCardProps {
 #[component]
 pub fn CodeEntryCard(props: CodeEntryCardProps) -> Element {
     rsx! {
-        Link {
-            to: Route::AddressViewer {
-                address: props.address.clone(),
-            },
-            class: "block p-4 border border-border rounded-lg hover:bg-accent/50 transition",
-            div { class: "flex items-start gap-3",
-                CodeStatusBadge {
-                    status: props.status,
-                    size: BadgeSize::Small,
-                    context: props.context,
-                }
-                div { class: "flex-1 min-w-0",
-                    h3 { class: "font-medium text-foreground line-clamp-2", "{props.title}" }
-                    div { class: "mt-1 flex items-center gap-2 text-sm text-muted-foreground",
-                        {props.meta}
+        div { class: "rounded-2xl bg-card border border-border/60 shadow-xs hover:border-primary/40 transition overflow-hidden",
+            if let Some(ref eid) = props.event_id {
+                NoteFollowReportBanner { event_id: eid.clone() }
+            }
+            Link {
+                to: Route::AddressViewer {
+                    address: props.address.clone(),
+                },
+                class: "block p-4 hover:bg-accent/30 transition",
+                div { class: "flex items-start gap-3",
+                    CodeStatusBadge {
+                        status: props.status,
+                        size: BadgeSize::Small,
+                        context: props.context,
+                    }
+                    div { class: "flex-1 min-w-0",
+                        h3 { class: "font-semibold text-sm sm:text-base text-foreground line-clamp-2", "{props.title}" }
+                        div { class: "mt-1.5 flex items-center flex-wrap gap-x-2 gap-y-1 text-xs text-muted-foreground",
+                            {props.meta}
+                        }
                     }
                 }
+                {props.footer}
             }
-            {props.footer}
         }
     }
 }

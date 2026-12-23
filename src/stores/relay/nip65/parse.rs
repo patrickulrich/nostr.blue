@@ -254,7 +254,7 @@ pub fn load_broadcast_relays() -> Vec<String> {
 }
 #[cfg(feature = "native")]
 pub fn load_local_relays() -> Vec<String> {
-    let path = dirs::config_dir().map(|p| {
+    let path = crate::platform::storage::config_dir().map(|p| {
         p.join("nostr_blue")
             .join(format!("{}.json", LOCAL_RELAYS_KEY))
     });
@@ -277,7 +277,7 @@ pub fn load_local_relays() -> Vec<String> {
 }
 #[cfg(feature = "native")]
 pub fn load_broadcast_relays() -> Vec<String> {
-    let path = dirs::config_dir().map(|p| {
+    let path = crate::platform::storage::config_dir().map(|p| {
         p.join("nostr_blue")
             .join(format!("{}.json", BROADCAST_RELAYS_KEY))
     });
@@ -313,7 +313,8 @@ pub fn save_broadcast_relays(relays: &[String]) -> Result<(), String> {
 }
 #[cfg(feature = "native")]
 pub fn save_local_relays(relays: &[String]) {
-    let Some(config_dir) = dirs::config_dir().map(|p| p.join("nostr_blue")) else {
+    let Some(config_dir) = crate::platform::storage::config_dir().map(|p| p.join("nostr_blue"))
+    else {
         log::error!("Could not determine config directory for local relays");
         return;
     };
@@ -351,7 +352,8 @@ pub fn save_local_relays(relays: &[String]) {
 }
 #[cfg(feature = "native")]
 pub fn save_broadcast_relays(relays: &[String]) -> Result<(), String> {
-    let Some(config_dir) = dirs::config_dir().map(|p| p.join("nostr_blue")) else {
+    let Some(config_dir) = crate::platform::storage::config_dir().map(|p| p.join("nostr_blue"))
+    else {
         return Err("Could not determine config directory for broadcast relays".to_string());
     };
     if let Err(e) = fs::create_dir_all(&config_dir) {

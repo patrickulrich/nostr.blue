@@ -8,22 +8,27 @@ description = "Headless Mostro P2P protocol v2 chat crypto, encrypted attachment
 license = "MIT"
 
 [dependencies]
-base64 = "0.22"
-chacha20poly1305 = "0.10"
-getrandom = "0.2"
-hex = "0.4"
-log = { version = "0.4", features = ["std"] }
-mostro-core = { version = "0.17.5", default-features = true }
-nostr = { version = "0.45.5", default-features = false, features = ["std", "nip04", "nip44", "nip59", "os-rng"] }
+base64 = { workspace = true }
+bech32 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+lightning-invoice = { workspace = true }
+log = { workspace = true }
+mostro-core = { workspace = true }
+nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "os-rng"] }
 nostrblue-protocol = { path = "../protocol" }
-rand = { version = "0.8", features = ["getrandom"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.10"
-uuid = { version = "1.0", features = ["v4"] }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+unicode-normalization = "0.1"
+uuid = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+bitcoin = "0.32"
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { workspace = true, features = ["js"] }

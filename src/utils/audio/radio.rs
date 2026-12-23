@@ -238,7 +238,6 @@ pub struct NowPlaying {
 }
 impl NowPlaying {
     /// Check if any metadata is available
-    #[cfg(not(feature = "mobile_platform"))]
     pub fn has_data(&self) -> bool {
         self.title.is_some() || self.artist.is_some()
     }
@@ -536,8 +535,36 @@ pub async fn fetch_radio_stations(
         return fetch_genre_via_fallback(g, limit, until).await;
     }
 
-    let events = fetch_radio_events(base_filter(None), Duration::from_secs(10)).await?;
-    Ok(parse_station_events(&events))
+    let mut cursor = until;
+    let mut best_stations = Vec::new();
+    for _window in 0..3 {
+        let mut filter = base_filter(None);
+        if let Some(ts) = cursor {
+            filter = filter.until(ts);
+        }
+        let events = fetch_radio_events(filter, Duration::from_secs(10)).await?;
+        if events.is_empty() {
+            break;
+        }
+        let parsed = parse_station_events(&events);
+        if !parsed.is_empty() {
+            best_stations = parsed;
+            break;
+        }
+        // Every event in this window was a non-station kind-31237 squatter
+        // (e.g., general relays while the dedicated radio relay was down):
+        // step strictly past the oldest timestamp and try an older window.
+        match events.iter().map(|e| e.created_at.as_secs()).min() {
+            Some(ts) if ts > 0 => cursor = Some(Timestamp::from_secs(ts - 1)),
+            _ => break,
+        }
+    }
+    if best_stations.is_empty() && until.is_none()
+        && let Some(cached) = fetch_radio_stations_from_db(None, limit).await
+    {
+        return Ok(cached);
+    }
+    Ok(best_stations)
 }
 /// Classify a `RadioStation::from_event` rejection into a stable shape
 /// key for [`note_rejection`]. Pure; testable without a relay.
@@ -649,64 +676,128 @@ pub async fn fetch_radio_stations_from_db(
         return (!stations.is_empty()).then_some(stations);
     }
 
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_RADIO_STATION))
-        .limit(limit);
-    let events: Vec<Event> = client
-        .database()
-        .query(filter)
-        .await
-        .ok()?
-        .into_iter()
-        .collect();
-    let stations = parse_station_events(&events);
+    // Kind-31237 squatter events from general relays can outnumber `limit` at
+    // the top of the local DB; walk a few wider windows so cached valid radio
+    // stations (such as stations loaded on Featured or genre tabs) are never
+    // shadowed by squatters.
+    let window_size = limit.saturating_mul(4).max(100);
+    let mut cursor: Option<Timestamp> = None;
+    let mut by_coord: HashMap<String, RadioStation> = HashMap::new();
+    for _ in 0..4 {
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(KIND_RADIO_STATION))
+            .limit(window_size);
+        if let Some(ts) = cursor {
+            filter = filter.until(ts);
+        }
+        let events: Vec<Event> = client
+            .database()
+            .query(filter)
+            .await
+            .ok()?
+            .into_iter()
+            .collect();
+        if events.is_empty() {
+            break;
+        }
+        for station in parse_station_events(&events) {
+            by_coord
+                .entry(station.coordinate.clone())
+                .and_modify(|existing| {
+                    if station.created_at > existing.created_at {
+                        *existing = station.clone();
+                    }
+                })
+                .or_insert(station);
+        }
+        if by_coord.len() >= limit || events.len() < window_size {
+            break;
+        }
+        match events.iter().map(|e| e.created_at.as_secs()).min() {
+            Some(ts) if ts > 0 => cursor = Some(Timestamp::from_secs(ts - 1)),
+            _ => break,
+        }
+    }
+    let mut stations: Vec<RadioStation> = by_coord.into_values().collect();
+    stations.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+    stations.truncate(limit);
     (!stations.is_empty()).then_some(stations)
 }
-/// Build the batched coordinate filters for [`fetch_stations_by_coordinates`].
-/// Pure; testable without a relay. Returns one chunk of filters per
-/// `chunk_size` coordinates.
+/// Build one coalesced `Filter` per chunk of `(pubkey, d_tag)` coordinates for
+/// [`fetch_stations_by_coordinates`].
+///
+/// Coalescing avoids multi-filter `REQ` arrays (`["REQ", id, f1, ..., f20]`),
+/// which `wss://relay.wavefunc.live` immediately rejects with
+/// `CLOSED "rate-limited"`, poisoning subsequent queries on that connection.
+/// Callers must filter returned stations against the requested `(pubkey, d_tag)`
+/// set to exclude cross-product matches across multiple authors.
 fn station_coordinate_filters(
     coords: &[(String, String)],
     chunk_size: usize,
-) -> Result<Vec<Vec<Filter>>, String> {
-    let mut chunks = Vec::new();
+) -> Result<Vec<Filter>, String> {
+    let chunk_size = chunk_size.max(1);
+    let mut filters = Vec::new();
     for chunk in coords.chunks(chunk_size) {
-        let mut filters = Vec::with_capacity(chunk.len());
+        let mut authors: Vec<PublicKey> = Vec::new();
+        let mut seen_authors: HashSet<PublicKey> = HashSet::new();
+        let mut d_tags: Vec<String> = Vec::new();
+        let mut seen_d_tags: HashSet<String> = HashSet::new();
         for (pubkey, d_tag) in chunk {
             let pk =
                 PublicKey::parse(pubkey).map_err(|e| format!("Invalid pubkey {pubkey}: {e}"))?;
-            filters.push(
-                Filter::new()
-                    .kind(Kind::Custom(KIND_RADIO_STATION))
-                    .author(pk)
-                    .identifier(d_tag.as_str())
-                    .limit(2),
-            );
+            if seen_authors.insert(pk) {
+                authors.push(pk);
+            }
+            if seen_d_tags.insert(d_tag.clone()) {
+                d_tags.push(d_tag.clone());
+            }
         }
-        chunks.push(filters);
+        filters.push(
+            Filter::new()
+                .kind(Kind::Custom(KIND_RADIO_STATION))
+                .authors(authors)
+                .identifiers(d_tags)
+                .limit(chunk.len().saturating_mul(2).max(1)),
+        );
     }
-    Ok(chunks)
+    Ok(filters)
 }
-/// Resolve several favorite stations by `(pubkey, d-tag)` coordinate in one
-/// batched REQ per chunk (~20 filters), instead of a sequential
-/// per-coordinate fetch ladder (previously up to 3×10s + sleeps each).
-/// Newest version per coordinate wins (addressable semantics). Unknown
-/// coordinates are simply absent from the result — callers treat them as
-/// unresolved rather than fatal.
+
+/// Normalize `(pubkey, d_tag)` coordinate pairs to `(canonical_hex, d_tag)` for
+/// exact client-side verification of coalesced `(authors, #d)` responses.
+fn requested_coordinate_set(coords: &[(String, String)]) -> Result<HashSet<(String, String)>, String> {
+    let mut set = HashSet::with_capacity(coords.len());
+    for (pubkey, d_tag) in coords {
+        let pk = PublicKey::parse(pubkey).map_err(|e| format!("Invalid pubkey {pubkey}: {e}"))?;
+        set.insert((pk.to_hex(), d_tag.clone()));
+    }
+    Ok(set)
+}
+
+/// Resolve several stations by `(pubkey, d-tag)` coordinate using one coalesced
+/// single-filter `REQ` per chunk of up to 50 coordinates.
+///
+/// Newest version per coordinate wins (addressable semantics). Cross-product
+/// `(authorA, dTagB)` matches from the coalesced filter are dropped client-side.
+/// Unknown coordinates are simply absent from the result.
 pub async fn fetch_stations_by_coordinates(
     coords: &[(String, String)],
     timeout: Duration,
 ) -> Result<Vec<RadioStation>, String> {
+    let requested = requested_coordinate_set(coords)?;
     let mut newest_by_coord: std::collections::HashMap<String, RadioStation> =
         std::collections::HashMap::new();
-    for filters in station_coordinate_filters(coords, 20)? {
-        let events = crate::stores::nostr_client::fetch_radio_events_multi(filters, timeout)
+    for filter in station_coordinate_filters(coords, 50)? {
+        let events = fetch_radio_events(filter, timeout)
             .await
             .map_err(|e| {
-                log::warn!("Favorites batch station fetch failed: {e}");
+                log::warn!("Batch station coordinate fetch failed: {e}");
                 e
             })?;
         for station in parse_station_events(&events) {
+            if !requested.contains(&(station.pubkey.to_lowercase(), station.d_tag.clone())) {
+                continue;
+            }
             match newest_by_coord.get(&station.coordinate) {
                 Some(existing) if existing.created_at >= station.created_at => {}
                 _ => {
@@ -1075,10 +1166,12 @@ pub fn rank_streams(streams: &[RadioStream]) -> Vec<usize> {
 }
 
 /// One resolved playback stream candidate carried into `MUSIC_PLAYER`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackStreamCandidate {
     pub url: String,
+    #[serde(default)]
     pub is_hls: bool,
+    #[serde(default)]
     pub was_http_upgraded: bool,
 }
 
@@ -1413,6 +1506,39 @@ fn parse_address_parts(addr: &str, expected_kind: u16) -> Option<(String, String
     Some((pk.to_string(), d.to_string()))
 }
 
+/// Build one coalesced `kind 30078` filter for featured station list references
+/// (avoiding multi-filter REQs that trip rate limits on `wss://relay.wavefunc.live`).
+fn featured_list_coordinate_filter(list_refs: &[(String, String)]) -> Option<Filter> {
+    let mut authors: Vec<PublicKey> = Vec::new();
+    let mut seen_authors: HashSet<PublicKey> = HashSet::new();
+    let mut d_tags: Vec<String> = Vec::new();
+    let mut seen_d_tags: HashSet<String> = HashSet::new();
+    for (pk_hex, d_tag) in list_refs {
+        if let Ok(pk) = PublicKey::from_hex(pk_hex) {
+            if seen_authors.insert(pk) {
+                authors.push(pk);
+            }
+            if seen_d_tags.insert(d_tag.clone()) {
+                d_tags.push(d_tag.clone());
+            }
+        }
+    }
+    if authors.is_empty() || d_tags.is_empty() {
+        return None;
+    }
+    Some(
+        Filter::new()
+            .kind(Kind::Custom(30078))
+            .authors(authors)
+            .identifiers(d_tags)
+            .custom_tag(
+                SingleLetterTag::from_char('l').unwrap(),
+                crate::stores::audio::radio_favorites::FAVORITES_LIST_LABEL,
+            )
+            .limit(list_refs.len().saturating_mul(2).max(1)),
+    )
+}
+
 /// Fetch curated featured collections (`kind 30078` `#l: wavefunc:featured:lists`
 /// by [`RADIO_CURATOR_PUBKEY`]) and resolve their stations in 2 targeted trips.
 pub async fn fetch_featured_station_lists() -> Result<Vec<FeaturedStationList>, String> {
@@ -1441,31 +1567,11 @@ pub async fn fetch_featured_station_lists() -> Result<Vec<FeaturedStationList>, 
             list_refs.push((pk, d));
         }
     }
-    if list_refs.is_empty() {
+    let Some(list_filter) = featured_list_coordinate_filter(&list_refs) else {
         return Ok(Vec::new());
-    }
-
-    let mut list_filters: Vec<Filter> = Vec::new();
-    for (pk_hex, d_tag) in &list_refs {
-        if let Ok(pk) = PublicKey::from_hex(pk_hex) {
-            list_filters.push(
-                Filter::new()
-                    .kind(Kind::Custom(30078))
-                    .author(pk)
-                    .identifier(d_tag.as_str())
-                    .custom_tag(
-                        SingleLetterTag::from_char('l').unwrap(),
-                        crate::stores::audio::radio_favorites::FAVORITES_LIST_LABEL,
-                    )
-                    .limit(2),
-            );
-        }
-    }
-    if list_filters.is_empty() {
-        return Ok(Vec::new());
-    }
+    };
     let list_events =
-        fetch_radio_events_targeted_only(list_filters, FetchProfile::Ui).await?;
+        fetch_radio_events_targeted_only(vec![list_filter], FetchProfile::Ui).await?;
 
     let mut newest_lists: HashMap<String, Event> = HashMap::new();
     for ev in list_events {
@@ -1582,7 +1688,7 @@ pub async fn fetch_station_ranking_charts() -> Result<Vec<ResolvedStationChart>,
         .author(observer)
         .limit(20);
     let events = fetch_radio_events_targeted_only(vec![filter], FetchProfile::Ui).await?;
-    let now_secs = Timestamp::now().as_secs();
+    let now_secs = crate::platform::timestamp::now_secs();
 
     let mut newest_by_d: HashMap<String, (u64, StationRankingSnapshot)> = HashMap::new();
     for ev in &events {
@@ -1685,7 +1791,7 @@ pub async fn fetch_station_observation(
     else {
         return (None, None);
     };
-    let now_secs = Timestamp::now().as_secs();
+    let now_secs = crate::platform::timestamp::now_secs();
     let mut best_health: Option<(u64, StationHealthSummary)> = None;
     let mut best_track: Option<(u64, StationObservedTrack)> = None;
     for ev in &events {
@@ -1984,36 +2090,72 @@ mod tests {
         assert!(err.contains("'d' tag"), "unexpected error: {err}");
     }
 
-    /// The batched coordinate-filter chunker: ~20 coordinate filters per
-    /// REQ, each scoped to kind+author+identifier.
+    /// Coalesced coordinate-filter chunker: emits ONE single `Filter` per chunk
+    /// (avoiding multi-filter REQs rejected as rate-limited by
+    /// `wss://relay.wavefunc.live`), deduplicating authors and `#d` identifiers.
     #[test]
     fn test_station_coordinate_filters_chunks() {
-        let pubkey = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-        let coords: Vec<(String, String)> = (0..45)
-            .map(|i| (pubkey.to_string(), format!("st-{i}")))
+        let pk1 = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let pk2 = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let coords: Vec<(String, String)> = (0..115)
+            .map(|i| {
+                let pk = if i % 2 == 0 { pk1 } else { pk2 };
+                (pk.to_string(), format!("st-{i}"))
+            })
             .collect();
-        let chunks = station_coordinate_filters(&coords, 20).unwrap();
-        assert_eq!(chunks.len(), 3); // 20 + 20 + 5
-        assert_eq!(chunks[0].len(), 20);
-        assert_eq!(chunks[2].len(), 5);
-        let first = &chunks[0][0];
+        let filters = station_coordinate_filters(&coords, 50).unwrap();
+        assert_eq!(filters.len(), 3); // 50 + 50 + 15 -> 3 single-filter REQs
+        let first = &filters[0];
         assert_eq!(first.kinds.as_ref().map(|k| k.len()), Some(1));
         assert_eq!(
             first.authors.as_ref().map(|a| a.len()),
-            Some(1),
-            "coordinate filters must scope by author"
+            Some(2),
+            "coalesced filter deduplicates authors within a chunk"
         );
-        // `identifier()` is stored as the `d` generic tag.
         assert_eq!(
             first
                 .generic_tags
                 .get(&SingleLetterTag::from_char('d').unwrap())
                 .map(|ds| ds.len()),
-            Some(1),
-            "coordinate filters must scope by d-tag"
+            Some(50),
+            "coalesced filter batches all d-tags of the chunk into one REQ"
         );
+        assert_eq!(
+            filters[2]
+                .generic_tags
+                .get(&SingleLetterTag::from_char('d').unwrap())
+                .map(|ds| ds.len()),
+            Some(15)
+        );
+        // Cross-product verification set matches exact (author, d_tag) pairs only.
+        let req_set = requested_coordinate_set(&[
+            (pk1.to_string(), "alpha".to_string()),
+            (pk2.to_string(), "beta".to_string()),
+        ])
+        .unwrap();
+        assert!(req_set.contains(&(pk1.to_string(), "alpha".to_string())));
+        assert!(req_set.contains(&(pk2.to_string(), "beta".to_string())));
+        assert!(!req_set.contains(&(pk1.to_string(), "beta".to_string())));
+        assert!(!req_set.contains(&(pk2.to_string(), "alpha".to_string())));
+
+        // Featured lists also coalesce into one filter.
+        let list_filter = featured_list_coordinate_filter(&[
+            (pk1.to_string(), "list-a".to_string()),
+            (pk1.to_string(), "list-b".to_string()),
+            (pk2.to_string(), "list-c".to_string()),
+        ])
+        .expect("featured list filter");
+        assert_eq!(list_filter.authors.as_ref().map(|a| a.len()), Some(2));
+        assert_eq!(
+            list_filter
+                .generic_tags
+                .get(&SingleLetterTag::from_char('d').unwrap())
+                .map(|ds| ds.len()),
+            Some(3)
+        );
+
         // Invalid pubkey rejects the whole batch (fail closed).
-        assert!(station_coordinate_filters(&[("not-a-pubkey".to_string(), "d".to_string())], 20)
+        assert!(station_coordinate_filters(&[("not-a-pubkey".to_string(), "d".to_string())], 50)
             .is_err());
     }
 

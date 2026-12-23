@@ -1,6 +1,12 @@
+//! Create a new NIP-28 Public Chat Channel (`/chats/new`, Kind 40).
+
+use crate::components::composer::{
+    ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth,
+};
 use crate::components::ArticleCoverUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
-use crate::stores::nostr_client::HAS_SIGNER;
+use crate::stores::create_menu_store::CreateAction;
 use crate::stores::social::channel_store::create_channel;
 use dioxus::prelude::*;
 
@@ -9,18 +15,38 @@ pub fn ChatNew() -> Element {
     let mut name = use_signal(String::new);
     let mut about = use_signal(String::new);
     let picture = use_signal(String::new);
+    let categories = use_signal(Vec::<String>::new);
+    let mut relays_text = use_signal(String::new);
     let mut creating = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let has_signer = use_memo(move || *HAS_SIGNER.read());
     let nav = navigator();
 
-    let handle_submit = move |_| {
+    let content_hash = use_memo(move || {
+        let cats_joined = categories.read().join(",");
+        calculate_multi_hash(&[
+            &name.read(),
+            &about.read(),
+            &picture.read(),
+            &cats_joined,
+            &relays_text.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
+    let handle_submit = use_callback(move |_: ()| {
         if *creating.peek() {
             return;
         }
-        let n = name.read().trim().to_string();
-        let a = about.read().trim().to_string();
-        let p = picture.read().trim().to_string();
+        let n = name.peek().trim().to_string();
+        let a = about.peek().trim().to_string();
+        let p = picture.peek().trim().to_string();
+        let cats = categories.peek().clone();
+        let relays: Vec<String> = relays_text
+            .peek()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
 
         if n.is_empty() {
             error.set(Some("Channel name is required".to_string()));
@@ -31,103 +57,102 @@ pub fn ChatNew() -> Element {
         error.set(None);
 
         spawn(async move {
-            match create_channel(&n, &a, &p).await {
+            match create_channel(&n, &a, &p, &relays, &cats).await {
                 Ok(event) => {
+                    unsaved.mark_saved(*content_hash.peek());
                     let channel_id = event.id.to_hex();
                     nav.push(Route::ChatDetail { channel_id });
                 }
                 Err(e) => {
-                    error.set(Some(format!("Failed to create channel: {}", e)));
+                    error.set(Some(format!("Failed to create channel: {e}")));
                     creating.set(false);
                 }
             }
         });
-    };
+    });
+
+    let can_submit = !*creating.read() && !name.read().trim().is_empty();
 
     rsx! {
-        div { class: "min-h-screen",
-            // Header
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border px-4 py-3",
-                div { class: "flex items-center gap-3",
-                    Link {
-                        to: Route::Chats {},
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        "← Back"
+        ComposerShell {
+            action: Some(CreateAction::Channel),
+            title: "New Public Chat".to_string(),
+            subtitle: Some("NIP-28 Kind 40 · Open public room (auto-added to My Chats)".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::Chats {}),
+            submit_label: "Create Channel".to_string(),
+            submitting_label: "Creating…".to_string(),
+            can_submit,
+            is_submitting: *creating.read(),
+            on_submit: handle_submit,
+            error: error.read().clone(),
+            on_dismiss_error: move |_| error.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            ComposerCard {
+                title: Some("Channel Details".to_string()),
+
+                ComposerField { label: "Channel Name".to_string(), required: true,
+                    input {
+                        id: "channel-name",
+                        class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                        r#type: "text",
+                        placeholder: "e.g. Nostr Dev Chat",
+                        value: "{name}",
+                        disabled: *creating.read(),
+                        oninput: move |e| name.set(e.value()),
                     }
-                    h1 { class: "text-xl font-bold", "New Channel" }
+                }
+
+                ComposerField { label: "Description".to_string(),
+                    textarea {
+                        id: "channel-about",
+                        class: "w-full px-3.5 py-2.5 border border-border rounded-xl bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y",
+                        rows: "3",
+                        placeholder: "What is this room about?",
+                        value: "{about}",
+                        disabled: *creating.read(),
+                        oninput: move |e| about.set(e.value()),
+                    }
+                }
+
+                ArticleCoverUploader {
+                    cover_url: picture,
+                    label: "Upload Channel Picture".to_string(),
+                    show_url_input: true,
                 }
             }
 
-            if !*has_signer.read() {
-                div { class: "p-4",
-                    div { class: "p-4 bg-destructive/10 border border-destructive/20 text-destructive rounded-lg",
-                        "You need to sign in to create a channel."
+            ComposerCard {
+                title: Some("Discovery & Relays (Optional)".to_string()),
+
+                ComposerField {
+                    label: "Topics".to_string(),
+                    helper: Some("Helps people discover your room by interest.".to_string()),
+                    ComposerTagChips {
+                        tags: categories,
+                        placeholder: "Add topic and press Enter…".to_string(),
+                        suggestions: vec![
+                            "nostr".to_string(),
+                            "bitcoin".to_string(),
+                            "dev".to_string(),
+                            "music".to_string(),
+                            "art".to_string(),
+                        ],
+                        disabled: *creating.read(),
                     }
                 }
-            } else {
-                div { class: "p-4 max-w-lg mx-auto",
-                    div { class: "space-y-4",
-                        // Name
-                        div {
-                            label { class: "block text-sm font-medium mb-1", r#for: "channel-name",
-                                "Channel Name "
-                                span { class: "text-red-500", "*" }
-                            }
-                            input {
-                                id: "channel-name",
-                                class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "text",
-                                placeholder: "e.g. Nostr Dev Chat",
-                                value: "{name}",
-                                disabled: *creating.read(),
-                                oninput: move |e| name.set(e.value()),
-                            }
-                        }
 
-                        // About
-                        div {
-                            label { class: "block text-sm font-medium mb-1", r#for: "channel-about",
-                                "Description"
-                            }
-                            textarea {
-                                id: "channel-about",
-                                class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                                rows: "3",
-                                placeholder: "What is this channel about?",
-                                value: "{about}",
-                                disabled: *creating.read(),
-                                oninput: move |e| about.set(e.value()),
-                            }
-                        }
-
-                        // Picture
-                        ArticleCoverUploader {
-                            cover_url: picture,
-                            label: "Upload Channel Picture".to_string(),
-                            show_url_input: true,
-                        }
-
-                        // Error
-                        if let Some(ref err) = *error.read() {
-                            div { class: "p-3 bg-destructive/10 border border-destructive/20 text-destructive rounded-lg text-sm",
-                                "{err}"
-                            }
-                        }
-
-                        // Submit
-                        button {
-                            class: "w-full py-3 bg-primary text-primary-foreground hover:bg-primary/90 font-medium rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed",
-                            disabled: *creating.read() || name.read().trim().is_empty(),
-                            onclick: handle_submit,
-                            if *creating.read() {
-                                span { class: "inline-flex items-center gap-2",
-                                    span { class: "inline-block w-4 h-4 border-2 border-primary-foreground border-t-transparent rounded-full animate-spin" }
-                                    "Creating Channel..."
-                                }
-                            } else {
-                                "Create Channel"
-                            }
-                        }
+                ComposerField {
+                    label: "Recommended Relays".to_string(),
+                    helper: Some("Optional wss:// relay URLs (one per line) where messages should live.".to_string()),
+                    textarea {
+                        class: "w-full px-3.5 py-2 border border-border rounded-xl bg-background text-xs font-mono focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y",
+                        rows: "2",
+                        placeholder: "wss://relay.damus.io",
+                        value: "{relays_text}",
+                        disabled: *creating.read(),
+                        oninput: move |e| relays_text.set(e.value()),
                     }
                 }
             }

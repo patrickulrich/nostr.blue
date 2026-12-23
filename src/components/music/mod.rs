@@ -23,6 +23,7 @@ pub mod radio_card;
 pub mod source_tabs;
 pub mod track_card;
 pub mod zap_dialog;
+pub use add_to_playlist_sheet::AddToPlaylistSheet;
 pub use album_card::{album_key, AlbumCard, AlbumCardSkeleton};
 pub use artist_card::{artist_key, ArtistCard, ArtistCardSkeleton};
 pub use player::PersistentMusicPlayer;

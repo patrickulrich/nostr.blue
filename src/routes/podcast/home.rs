@@ -6,8 +6,8 @@
 //! - Trending/recent podcasts from both sources
 //! - NIP-51 subscription management
 use crate::components::{
-    icons, DisplayEpisode, PodcastAddFeedModal, PodcastEpisodeCard, PodcastEpisodeCardSkeleton,
-    PodcastShow, PodcastShowCard, PodcastShowCardSkeleton,
+    icons, DisplayEpisode, OpmlModal, PodcastAddFeedModal, PodcastEpisodeCard,
+    PodcastEpisodeCardSkeleton, PodcastShow,
 };
 use crate::routes::podcast::discovery::{
     BoostedEpisodesRail, BoostedShowsRail, FollowsBoostsRail, LanguageRails, NewValueFeedsRail,
@@ -16,13 +16,19 @@ use crate::routes::podcast::discovery::{
 use crate::components::PodcastIndexInitializingState;
 use crate::routes::Route;
 use crate::services::podcast_index;
-use crate::stores::{auth_store, nostr_client, podcast_subscription};
+use crate::stores::{auth_store, nostr_client, podcast_subscription, relay};
 use crate::utils::podcast;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr::prelude::SingleLetterTag;
 use nostr_sdk::prelude::{Filter, Kind};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
+use universal_time::Instant;
+
+const NOSTR_SHOWS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+static NOSTR_SHOWS_CACHE: Mutex<Option<(Instant, Vec<PodcastShow>)>> = Mutex::new(None);
 /// Podcast home page
 #[component]
 pub fn PodcastHome() -> Element {
@@ -31,9 +37,12 @@ pub fn PodcastHome() -> Element {
     let mut active_tab = use_signal(|| PodcastTab::Discover);
     let mut selected_platform = use_signal(|| String::from("all"));
     let mut show_add_feed_modal = use_signal(|| false);
-    let is_authenticated = auth_store::is_authenticated();
+    let mut show_opml_modal = use_signal(|| false);
     use_effect(move || {
-        if auth_store::is_authenticated() {
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+        if client_ready && has_signer && relays_applied {
             spawn(async move {
                 if let Err(e) = podcast_subscription::fetch_subscriptions().await {
                     log::error!("Failed to fetch podcast subscriptions: {}", e);
@@ -42,17 +51,69 @@ pub fn PodcastHome() -> Element {
         }
     });
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4",
-                    h1 { class: "text-xl font-bold", "Podcasts" }
-                }
-                div { class: "px-4 pb-4",
-                    div { class: "relative",
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            div { class: "sticky top-0 z-20 nb-audio-header border-b border-border",
+                div { class: "max-w-6xl mx-auto px-4 pt-3 pb-2 space-y-2.5",
+                    div { class: "flex items-center justify-between gap-3",
+                        h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight shrink-0",
+                            "Podcasts"
+                        }
+                        div { class: "flex-1 max-w-md relative hidden sm:block",
+                            input {
+                                class: "w-full px-4 py-1.5 pl-9 pr-9 bg-muted/60 border border-border rounded-full text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                                r#type: "text",
+                                placeholder: "Search shows, episodes, guests...",
+                                value: "{search_query}",
+                                oninput: move |e| search_query.set(e.value()),
+                                onkeydown: move |evt| {
+                                    if evt.key() == Key::Enter {
+                                        evt.prevent_default();
+                                        let q = search_query.read().clone();
+                                        submitted_query.set(q);
+                                    }
+                                },
+                            }
+                            div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
+                                icons::SearchIcon { class: "w-4 h-4" }
+                            }
+                            if !search_query.read().is_empty() || !submitted_query.read().is_empty() {
+                                button {
+                                    r#type: "button",
+                                    class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground rounded-full transition",
+                                    title: "Clear search",
+                                    onclick: move |_| {
+                                        search_query.set(String::new());
+                                        submitted_query.set(String::new());
+                                    },
+                                    icons::XMarkAlt3Icon { class: "w-3.5 h-3.5".to_string() }
+                                }
+                            }
+                        }
+                        if *selected_platform.read() != "nostr" {
+                            div { class: "flex items-center gap-1.5 shrink-0",
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/80 text-muted-foreground hover:text-foreground hover:bg-accent transition inline-flex items-center gap-1.5",
+                                    onclick: move |_| show_opml_modal.set(true),
+                                    icons::DownloadIcon { class: "w-3.5 h-3.5" }
+                                    "OPML"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 rounded-full text-xs font-medium bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 transition inline-flex items-center gap-1.5",
+                                    onclick: move |_| show_add_feed_modal.set(true),
+                                    icons::PlusIcon { class: "w-3.5 h-3.5" }
+                                    "Add Feed"
+                                }
+                            }
+                        }
+                    }
+                    // Mobile search pill
+                    div { class: "relative sm:hidden",
                         input {
-                            class: "w-full px-4 py-2 pl-10 bg-muted rounded-full text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "w-full px-4 py-2 pl-9 pr-9 bg-muted/60 border border-border rounded-full text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
                             r#type: "text",
-                            placeholder: "Search podcasts... (Enter to search)",
+                            placeholder: "Search podcasts...",
                             value: "{search_query}",
                             oninput: move |e| search_query.set(e.value()),
                             onkeydown: move |evt| {
@@ -63,41 +124,47 @@ pub fn PodcastHome() -> Element {
                                 }
                             },
                         }
-                        div {
-                            class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
+                        div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
                             icons::SearchIcon { class: "w-4 h-4" }
                         }
+                        if !search_query.read().is_empty() || !submitted_query.read().is_empty() {
+                            button {
+                                r#type: "button",
+                                class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground rounded-full transition",
+                                title: "Clear search",
+                                onclick: move |_| {
+                                    search_query.set(String::new());
+                                    submitted_query.set(String::new());
+                                },
+                                icons::XMarkAlt3Icon { class: "w-3.5 h-3.5".to_string() }
+                            }
+                        }
                     }
-                }
-                div { class: "px-4 pb-3",
-                    div { class: "flex items-center justify-between",
+                    div { class: "flex items-center justify-between gap-2 flex-wrap",
                         div { class: "flex gap-1.5",
-                            for (value , label) in [("all", "All"), ("rss", "RSS/Podcast 2.0"), ("nostr", "Nostr Native")] {
+                            for (value , label) in [("all", "All"), ("rss", "RSS / PC 2.0"), ("nostr", "Nostr Native")] {
                                 button {
-                                    class: if *selected_platform.read() == value { "px-3 py-1.5 rounded-full text-xs font-medium bg-primary text-primary-foreground" } else { "px-3 py-1.5 rounded-full text-xs font-medium bg-muted/50 hover:bg-muted text-muted-foreground" },
+                                    r#type: "button",
+                                    class: if *selected_platform.read() == value {
+                                        "px-3 py-1 rounded-full text-xs font-medium bg-blue-500/12 text-blue-600 dark:text-blue-400 font-semibold transition"
+                                    } else {
+                                        "px-3 py-1 rounded-full text-xs font-medium bg-muted/60 hover:bg-muted text-muted-foreground transition"
+                                    },
                                     onclick: move |_| selected_platform.set(value.to_string()),
                                     "{label}"
                                 }
                             }
                         }
-                        if is_authenticated && *selected_platform.read() != "nostr" {
-                            button {
-                                class: "px-3 py-1.5 rounded-full text-xs font-medium bg-primary/10 text-primary hover:bg-primary/20 transition flex items-center gap-1.5",
-                                onclick: move |_| show_add_feed_modal.set(true),
-                                span { class: "text-sm", "+" }
-                                "Add Feed"
-                            }
-                        }
                     }
                 }
-                div { class: "flex border-b border-border",
+                div { class: "max-w-6xl mx-auto px-4 flex border-t border-border/50",
                     TabButton {
                         label: "Discover",
                         active: *active_tab.read() == PodcastTab::Discover,
                         onclick: move |_| active_tab.set(PodcastTab::Discover),
                     }
                     TabButton {
-                        label: "Recent",
+                        label: "Inbox",
                         active: *active_tab.read() == PodcastTab::Recent,
                         onclick: move |_| active_tab.set(PodcastTab::Recent),
                     }
@@ -106,9 +173,14 @@ pub fn PodcastHome() -> Element {
                         active: *active_tab.read() == PodcastTab::Library,
                         onclick: move |_| active_tab.set(PodcastTab::Library),
                     }
+                    TabButton {
+                        label: "Offline",
+                        active: *active_tab.read() == PodcastTab::Offline,
+                        onclick: move |_| active_tab.set(PodcastTab::Offline),
+                    }
                 }
             }
-            div { class: "p-4",
+            div { class: "max-w-6xl mx-auto px-4 py-5",
                 if !*nostr_client::CLIENT_INITIALIZED.read() {
                     PodcastIndexInitializingState { item_label: "podcasts" }
                 } else if !submitted_query.read().is_empty() {
@@ -127,6 +199,19 @@ pub fn PodcastHome() -> Element {
                         PodcastTab::Library => rsx! {
                             LibraryTab { platform: selected_platform.read().clone() }
                         },
+                        PodcastTab::Offline => rsx! {
+                            div { class: "space-y-4",
+                                div { class: "flex items-center justify-between",
+                                    h2 { class: "text-lg font-bold nb-font-editorial", "Offline Episodes" }
+                                    Link {
+                                        to: Route::SettingsDownloads {},
+                                        class: "text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline",
+                                        "Manage Storage"
+                                    }
+                                }
+                                crate::components::downloads::DownloadedShowsList {}
+                            }
+                        },
                     }
                 }
             }
@@ -139,6 +224,11 @@ pub fn PodcastHome() -> Element {
                 },
             }
         }
+        if *show_opml_modal.read() {
+            OpmlModal {
+                on_close: move |_| show_opml_modal.set(false),
+            }
+        }
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -146,6 +236,7 @@ enum PodcastTab {
     Discover,
     Recent,
     Library,
+    Offline,
 }
 #[derive(Props, Clone, PartialEq)]
 struct TabButtonProps {
@@ -172,11 +263,118 @@ struct DiscoverTabProps {
 #[component]
 fn DiscoverTab(props: DiscoverTabProps) -> Element {
     let mut selected_category = use_signal(|| None::<String>);
+    let mut surprise_loading = use_signal(|| false);
     let show_rss = props.platform != "nostr";
     let show_nostr = props.platform != "rss";
     let trending_days: u64 = 7;
+    let has_signer = nostr_client::has_signer();
+    let active_podcast = {
+        let player = crate::stores::music_player::MUSIC_PLAYER.read();
+        player
+            .current_track
+            .clone()
+            .filter(|t| {
+                matches!(
+                    t.source,
+                    crate::stores::nostr_music::TrackSource::RssPodcast { .. }
+                        | crate::stores::nostr_music::TrackSource::NostrPodcast { .. }
+                )
+            })
+            .map(|t| (t, player.is_playing, player.current_time, player.duration))
+    };
+
+    let trigger_surprise = move |_| {
+        if *surprise_loading.read() || !nostr_client::has_signer() {
+            return;
+        }
+        surprise_loading.set(true);
+        spawn(async move {
+            if let Ok(episodes) = podcast_index::get_random_episodes(Some(1), None, None).await
+                && let Some(ep) = episodes.into_iter().next()
+            {
+                let feed = podcast_index::PodcastFeed {
+                    id: ep.feed_id.unwrap_or(0),
+                    title: ep.feed_title.clone().unwrap_or_else(|| "Podcast".into()),
+                    url: ep.feed_url.clone().unwrap_or_default(),
+                    image: ep.feed_image.clone(),
+                    podcast_guid: ep.podcast_guid.clone(),
+                    ..Default::default()
+                };
+                let track = DisplayEpisode::from_podcast_index_episode(&ep, &feed).to_music_track();
+                crate::stores::music_player::play_track(track, None, None);
+            }
+            surprise_loading.set(false);
+        });
+    };
+
     rsx! {
         div { class: "space-y-8",
+            // Continue Listening / Surprise Me Lounge Strip
+            if let Some((ref track, playing, pos, dur)) = active_podcast {
+                {
+                    let pct = if dur > 0.0 { ((pos / dur) * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+                    rsx! {
+                        div { class: "rounded-2xl border border-border bg-card p-4 flex items-center gap-4 shadow-xs",
+                            if let Some(ref art) = track.album_art_url {
+                                img {
+                                    src: "{art}",
+                                    alt: "{track.title}",
+                                    class: "w-14 h-14 rounded-xl object-cover shrink-0 shadow-xs",
+                                    referrerpolicy: "no-referrer",
+                                }
+                            } else {
+                                div { class: "w-14 h-14 rounded-xl bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
+                                    icons::PodcastIcon { class: "w-6 h-6" }
+                                }
+                            }
+                            div { class: "flex-1 min-w-0 space-y-1",
+                                div { class: "text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400",
+                                    "Continue Listening"
+                                }
+                                div { class: "font-semibold text-sm text-foreground truncate", "{track.title}" }
+                                div { class: "text-xs text-muted-foreground truncate", "{track.artist}" }
+                                if dur > 0.0 {
+                                    div { class: "h-1 bg-muted rounded-full overflow-hidden mt-1.5 max-w-xs",
+                                        div { class: "h-full bg-blue-500 rounded-full", style: "width: {pct:.1}%" }
+                                    }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold hover:from-blue-600 hover:to-blue-700 transition inline-flex items-center gap-1.5 shrink-0",
+                                onclick: move |_| crate::stores::music_player::toggle_play(),
+                                if playing {
+                                    icons::PauseIcon { class: "w-4 h-4" }
+                                    "Pause"
+                                } else {
+                                    icons::PlayIcon { class: "w-4 h-4" }
+                                    "Resume"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_signer && show_rss {
+                div { class: "flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl border border-border bg-card/70",
+                    div { class: "flex items-center gap-2.5 min-w-0",
+                        div { class: "w-9 h-9 rounded-full nb-orb-surface flex items-center justify-center text-blue-500 shrink-0",
+                            icons::ShuffleIcon { class: "w-4 h-4" }
+                        }
+                        div { class: "min-w-0",
+                            div { class: "text-sm font-semibold text-foreground", "Not sure what to listen to?" }
+                            div { class: "text-xs text-muted-foreground truncate", "Jump straight into a curated Podcasting 2.0 episode" }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-1.5 rounded-full bg-blue-500/12 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20 text-xs font-semibold transition disabled:opacity-50 shrink-0",
+                        disabled: *surprise_loading.read(),
+                        onclick: trigger_surprise,
+                        if *surprise_loading.read() { "Finding..." } else { "Surprise Me" }
+                    }
+                }
+            }
             // Trending chart on top (NIP-98 authenticated), with the category
             // browse directly under it.
             if show_rss {
@@ -533,24 +731,6 @@ fn ApiCategoryTiles(props: ApiCategoryTilesProps) -> Element {
         }
     }
 }
-/// Nostr shows tab
-#[component]
-fn NostrShowsTab() -> Element {
-    rsx! {
-        NostrPodcastShows {}
-    }
-}
-/// Recent episodes tab (legacy - used in Discover)
-#[derive(Props, Clone, PartialEq)]
-struct RecentEpisodesTabProps {
-    platform: String,
-}
-#[component]
-fn RecentEpisodesTab(props: RecentEpisodesTabProps) -> Element {
-    rsx! {
-        RecentEpisodesMerged { platform: props.platform }
-    }
-}
 /// Recent tab props
 #[derive(Props, Clone, PartialEq)]
 struct RecentFromSubscriptionsProps {
@@ -562,91 +742,114 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
     let is_authenticated = auth_store::is_authenticated();
     let show_rss = props.platform == "all" || props.platform == "rss";
     let show_nostr = props.platform == "all" || props.platform == "nostr";
-    if !is_authenticated {
-        return rsx! {
-            div { class: "text-center py-16 space-y-4",
-                div { class: "text-4xl", "🎧" }
-                h3 { class: "text-lg font-semibold", "Sign in to see recent episodes" }
-                p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
-                    "Subscribe to podcasts and see their latest episodes here."
-                }
-            }
-        };
-    }
     let mut rss_episodes = use_signal(|| None::<Vec<DisplayEpisode>>);
     let mut nostr_episodes = use_signal(|| None::<Vec<DisplayEpisode>>);
     let mut rss_loading = use_signal(|| true);
     let mut nostr_loading = use_signal(|| true);
+    let rss_guard = crate::hooks::use_stale_guard();
+    let nostr_guard = crate::hooks::use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = nostr_client::has_signer();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
         let subs_loaded = podcast_subscription::PODCAST_SUBS.read().loaded;
+        let subs_count = podcast_subscription::PODCAST_SUBS.read().subscriptions.len();
+        let _ = subs_count;
         if !client_initialized || !has_signer || !subs_loaded {
             return;
         }
+        let token = rss_guard.bump();
         rss_loading.set(true);
         spawn(async move {
             let subscriptions = podcast_subscription::get_rss_subscriptions();
-            let podcast_ids_set: std::collections::HashSet<u64> = subscriptions
-                .iter()
-                .filter_map(|s| s.numeric_id())
-                .collect();
-            let mut all_episodes = Vec::new();
-            if let Ok(live_episodes) = podcast_index::get_live_episodes(Some(50)).await {
-                for ep in live_episodes {
-                    if let Some(feed_id) = ep.feed_id
-                        && podcast_ids_set.contains(&feed_id)
-                            && let Ok(feed) = podcast_index::get_podcast_by_id(feed_id).await {
-                                all_episodes.push(DisplayEpisode::from_podcast_index_live_episode(
-                                    &ep, &feed,
-                                ));
-                            }
+            if subscriptions.is_empty() {
+                if !rss_guard.is_stale(token) {
+                    rss_episodes.set(Some(Vec::new()));
+                    rss_loading.set(false);
+                }
+                return;
+            }
+            let mut feeds_by_id: HashMap<u64, podcast_index::PodcastFeed> = HashMap::new();
+            let mut numeric_ids: Vec<u64> = Vec::new();
+            let mut guid_only: Vec<String> = Vec::new();
+            for sub in subscriptions.iter().take(50) {
+                if let Some(id) = sub.numeric_id() {
+                    numeric_ids.push(id);
+                } else if let Some(ref guid) = sub.podcast_guid {
+                    guid_only.push(guid.clone());
                 }
             }
-            let fetch_futures: Vec<_> = subscriptions
-                .iter()
-                .take(20)
-                .map(|sub| {
-                    let guid = sub.podcast_guid.clone();
-                    let id = sub.numeric_id();
-                    async move {
-                        let feed_result = if let Some(id) = id {
-                            podcast_index::get_podcast_by_id(id).await
-                        } else if let Some(ref guid) = guid {
-                            podcast_index::get_podcast_by_guid(guid).await
-                        } else {
-                            return None;
-                        };
-                        let Ok(feed) = feed_result else {
-                            log::warn!("Failed to fetch podcast: {:?}/{:?}", guid, id);
-                            return None;
-                        };
-                        let episodes =
-                            podcast_index::get_episodes_by_feed_id(feed.id, Some(5), None)
-                                .await
-                                .unwrap_or_default();
-                        let display_episodes: Vec<DisplayEpisode> = episodes
-                            .iter()
-                            .map(|ep| DisplayEpisode::from_podcast_index_episode(ep, &feed))
-                            .collect();
-                        Some(display_episodes)
+            let (id_feeds, guid_feeds) = futures::future::join(
+                futures::future::join_all(
+                    numeric_ids
+                        .iter()
+                        .copied()
+                        .map(podcast_index::get_podcast_by_id),
+                ),
+                async {
+                    if guid_only.is_empty() {
+                        Ok(HashMap::new())
+                    } else {
+                        podcast_index::get_podcasts_batch_by_guid(&guid_only).await
                     }
-                })
-                .collect();
-            let results = futures::future::join_all(fetch_futures).await;
-            for result in results.into_iter().flatten() {
-                all_episodes.extend(result);
+                },
+            )
+            .await;
+            for feed in id_feeds.into_iter().flatten() {
+                feeds_by_id.insert(feed.id, feed);
             }
-            rss_episodes.set(Some(all_episodes));
-            rss_loading.set(false);
+            if let Ok(resolved) = guid_feeds {
+                for feed in resolved.into_values() {
+                    feeds_by_id.insert(feed.id, feed);
+                }
+            }
+            let feed_ids: Vec<u64> = feeds_by_id.keys().copied().collect();
+            let mut all_episodes = Vec::new();
+            let (live_res, batch_eps_res) = futures::future::join(
+                podcast_index::get_live_episodes(Some(50)),
+                async {
+                    if feed_ids.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        podcast_index::get_episodes_by_feed_ids(&feed_ids, None, Some(60), false)
+                            .await
+                    }
+                },
+            )
+            .await;
+            if let Ok(live_episodes) = live_res {
+                for ep in live_episodes {
+                    if let Some(feed_id) = ep.feed_id
+                        && let Some(feed) = feeds_by_id.get(&feed_id)
+                    {
+                        all_episodes.push(DisplayEpisode::from_podcast_index_live_episode(
+                            &ep, feed,
+                        ));
+                    }
+                }
+            }
+            if let Ok(episodes) = batch_eps_res {
+                for ep in &episodes {
+                    if let Some(feed_id) = ep.feed_id
+                        && let Some(feed) = feeds_by_id.get(&feed_id)
+                    {
+                        all_episodes.push(DisplayEpisode::from_podcast_index_episode(ep, feed));
+                    }
+                }
+            }
+            if !rss_guard.is_stale(token) {
+                rss_episodes.set(Some(all_episodes));
+                rss_loading.set(false);
+            }
         });
     });
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
         let subs_loaded = podcast_subscription::PODCAST_SUBS.read().loaded;
-        if !client_initialized || !subs_loaded {
+        if !client_initialized || !has_signer || !subs_loaded {
             return;
         }
+        let token = nostr_guard.bump();
         nostr_loading.set(true);
         spawn(async move {
             let nostr_coords = podcast_subscription::get_nostr_podcasts();
@@ -663,8 +866,10 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                 })
                 .collect();
             if subscribed_pubkeys.is_empty() {
-                nostr_episodes.set(Some(Vec::new()));
-                nostr_loading.set(false);
+                if !nostr_guard.is_stale(token) {
+                    nostr_episodes.set(Some(Vec::new()));
+                    nostr_loading.set(false);
+                }
                 return;
             }
             if let Ok(episodes) = fetch_recent_nostr_episodes().await {
@@ -682,10 +887,25 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
                     }
                 }
             }
-            nostr_episodes.set(Some(all_episodes));
-            nostr_loading.set(false);
+            if !nostr_guard.is_stale(token) {
+                nostr_episodes.set(Some(all_episodes));
+                nostr_loading.set(false);
+            }
         });
     });
+    if !is_authenticated {
+        return rsx! {
+            div { class: "text-center py-16 space-y-4",
+                div { class: "w-12 h-12 rounded-full bg-muted flex items-center justify-center mx-auto text-muted-foreground",
+                    icons::PodcastIcon { class: "w-6 h-6" }
+                }
+                h3 { class: "text-lg font-semibold", "Sign in to see recent episodes" }
+                p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
+                    "Subscribe to podcasts and see their latest episodes here."
+                }
+            }
+        };
+    }
     let merged_episodes = {
         let mut all = Vec::new();
         if show_rss
@@ -733,21 +953,41 @@ fn RecentFromSubscriptions(props: RecentFromSubscriptionsProps) -> Element {
         };
         return rsx! {
             div { class: "text-center py-16 space-y-4",
-                div { class: "text-4xl", "📭" }
-                h3 { class: "text-lg font-semibold", "No recent episodes" }
+                div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center mx-auto text-muted-foreground",
+                    icons::PodcastIcon { class: "w-7 h-7" }
+                }
+                h3 { class: "text-lg font-semibold nb-font-editorial", "Your inbox is quiet" }
                 p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
-                    "Subscribe to {platform_msg} podcasts in the Discover tab to see their latest episodes here."
+                    "Subscribe to {platform_msg} podcasts in Discover or import an OPML file to populate your listening timeline."
                 }
             }
         };
     }
     rsx! {
-        div { class: "space-y-1",
+        div { class: "nb-path-timeline space-y-3",
             for ep in merged_episodes.iter().take(50) {
-                PodcastEpisodeCard {
-                    key: "{ep.id}",
-                    episode: ep.clone(),
-                    show_podcast_title: true,
+                div { key: "{ep.id}", class: "relative",
+                    div { class: "nb-path-timeline-node",
+                        if let Some(ref img) = ep.image.as_ref().or(ep.podcast_image.as_ref()) {
+                            img {
+                                src: "{img}",
+                                alt: "",
+                                class: "w-full h-full object-cover",
+                                loading: "lazy",
+                                referrerpolicy: "no-referrer",
+                            }
+                        } else {
+                            div { class: "w-full h-full flex items-center justify-center text-blue-500",
+                                icons::PodcastIcon { class: "w-3 h-3" }
+                            }
+                        }
+                    }
+                    div { class: "rounded-xl border border-border/70 bg-card/80 hover:border-border transition overflow-hidden",
+                        PodcastEpisodeCard {
+                            episode: ep.clone(),
+                            show_podcast_title: true,
+                        }
+                    }
                 }
             }
             if nostr_still_loading {
@@ -773,12 +1013,17 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
     let downloads_active = *show_downloads.read();
     if !is_authenticated {
         return rsx! {
-            div { class: "text-center py-16 space-y-4",
-                div { class: "text-4xl", "📚" }
-                h3 { class: "text-lg font-semibold", "Sign in to view your library" }
-                p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
-                    "Subscribe to podcasts and access them here."
+            div { class: "space-y-6",
+                div { class: "text-center py-12 rounded-2xl border border-border bg-card/60 space-y-3",
+                    div { class: "w-12 h-12 rounded-full nb-orb-surface flex items-center justify-center mx-auto text-blue-500",
+                        icons::PodcastIcon { class: "w-6 h-6" }
+                    }
+                    h3 { class: "text-lg font-semibold nb-font-editorial", "Sign in to sync your subscriptions" }
+                    p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
+                        "Sync follows across apps via Nostr (kind 30003 & kind 10333), or add local RSS feeds and view offline downloads below."
+                    }
                 }
+                crate::components::downloads::DownloadedShowsList {}
             }
         };
     }
@@ -805,24 +1050,34 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
             }
         };
     }
-    if subscriptions.is_empty() {
+    if subscriptions.is_empty() && !downloads_active {
         let platform_msg = match props.platform.as_str() {
             "rss" => "RSS/Podcast 2.0",
             "nostr" => "Nostr",
             _ => "",
         };
         return rsx! {
-            div { class: "text-center py-16 space-y-4",
-                div { class: "text-4xl", "🎙️" }
-                h3 { class: "text-lg font-semibold",
-                    if platform_msg.is_empty() {
-                        "Your library is empty"
-                    } else {
-                        "No {platform_msg} subscriptions"
+            div { class: "space-y-4",
+                div { class: "flex items-center justify-end",
+                    crate::components::downloads::DownloadedFilterChip {
+                        active: downloads_active,
+                        ontoggle: move |_| show_downloads.toggle(),
                     }
                 }
-                p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
-                    "Subscribe to podcasts from the Discover tab to build your library."
+                div { class: "text-center py-16 space-y-4",
+                    div { class: "w-12 h-12 rounded-full bg-muted flex items-center justify-center mx-auto text-muted-foreground",
+                        icons::PodcastIcon { class: "w-6 h-6" }
+                    }
+                    h3 { class: "text-lg font-semibold",
+                        if platform_msg.is_empty() {
+                            "Your library is empty"
+                        } else {
+                            "No {platform_msg} subscriptions"
+                        }
+                    }
+                    p { class: "text-muted-foreground text-sm max-w-sm mx-auto",
+                        "Subscribe to podcasts from the Discover tab to build your library."
+                    }
                 }
             }
         };
@@ -841,7 +1096,17 @@ fn LibraryTab(props: LibraryTabProps) -> Element {
             } else {
                 div { class: "space-y-2",
                     for sub in subscriptions {
-                        SubscribedPodcastRow { subscription: sub.clone() }
+                        {
+                            let sub_key = sub
+                                .podcast_guid
+                                .clone()
+                                .or_else(|| sub.podcast_id.map(|id| format!("id:{}", id)))
+                                .or_else(|| sub.nostr_coordinate.clone())
+                                .unwrap_or_else(|| sub.title.clone().unwrap_or_default());
+                            rsx! {
+                                SubscribedPodcastRow { key: "{sub_key}", subscription: sub.clone() }
+                            }
+                        }
                     }
                 }
             }
@@ -1309,482 +1574,7 @@ fn SearchResultRowSkeleton() -> Element {
         }
     }
 }
-/// Nostr podcast shows component
-#[derive(Props, Clone, PartialEq)]
-struct NostrPodcastShowsProps {
-    #[props(default)]
-    limit: Option<usize>,
-}
-#[component]
-fn NostrPodcastShows(props: NostrPodcastShowsProps) -> Element {
-    let mut shows = use_signal(|| None::<Vec<PodcastShow>>);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    use_effect(move || {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        loading.set(true);
-        error.set(None);
-        spawn(async move {
-            match fetch_nostr_podcast_shows().await {
-                Ok(podcast_shows) => {
-                    shows.set(Some(podcast_shows));
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    if !*nostr_client::CLIENT_INITIALIZED.read() || (*loading.read() && shows.read().is_none()) {
-        return rsx! {
-            div { class: "space-y-1",
-                for i in 0..5 {
-                    PodcastShowCardSkeleton { key: "{i}" }
-                }
-            }
-        };
-    }
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "text-center py-8 text-destructive", "Failed to load podcasts: {err}" }
-        };
-    }
-    let shows_read = shows.read();
-    if let Some(podcast_shows) = shows_read.as_ref() {
-        let display_shows: Vec<_> = if let Some(limit) = props.limit {
-            podcast_shows.iter().take(limit).cloned().collect()
-        } else {
-            podcast_shows.clone()
-        };
-        if display_shows.is_empty() {
-            rsx! {
-                div { class: "text-center py-8 text-muted-foreground",
-                    "No Nostr podcasts found. Be the first to publish one!"
-                }
-            }
-        } else {
-            rsx! {
-                div { class: "space-y-1",
-                    for show in display_shows {
-                        PodcastShowCard { key: "{show.id}", show: show.clone() }
-                    }
-                }
-            }
-        }
-    } else {
-        rsx! {
-            div { class: "space-y-1",
-                for i in 0..5 {
-                    PodcastShowCardSkeleton { key: "{i}" }
-                }
-            }
-        }
-    }
-}
-/// Recent Nostr episodes component
-#[derive(Props, Clone, PartialEq)]
-struct RecentNostrEpisodesProps {
-    #[props(default)]
-    limit: Option<usize>,
-}
-#[component]
-fn RecentNostrEpisodes(props: RecentNostrEpisodesProps) -> Element {
-    let mut episodes = use_signal(|| None::<Vec<DisplayEpisode>>);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
-    use_effect(move || {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        loading.set(true);
-        error.set(None);
-        spawn(async move {
-            match fetch_recent_nostr_episodes().await {
-                Ok(eps) => {
-                    episodes.set(Some(eps));
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    if !*nostr_client::CLIENT_INITIALIZED.read() || (*loading.read() && episodes.read().is_none()) {
-        return rsx! {
-            div { class: "space-y-1",
-                for i in 0..5 {
-                    PodcastEpisodeCardSkeleton { key: "{i}" }
-                }
-            }
-        };
-    }
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "text-center py-8 text-destructive", "Failed to load episodes: {err}" }
-        };
-    }
-    let episodes_read = episodes.read();
-    if let Some(eps) = episodes_read.as_ref() {
-        let display_eps: Vec<_> = if let Some(limit) = props.limit {
-            eps.iter().take(limit).cloned().collect()
-        } else {
-            eps.clone()
-        };
-        if display_eps.is_empty() {
-            rsx! {
-                div { class: "text-center py-8 text-muted-foreground", "No episodes found yet." }
-            }
-        } else {
-            rsx! {
-                div { class: "space-y-1",
-                    for ep in display_eps {
-                        PodcastEpisodeCard {
-                            key: "{ep.id}",
-                            episode: ep.clone(),
-                            show_podcast_title: true,
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        rsx! {
-            div { class: "space-y-1",
-                for i in 0..5 {
-                    PodcastEpisodeCardSkeleton { key: "{i}" }
-                }
-            }
-        }
-    }
-}
-/// Merged episodes component - fetches from both RSS and Nostr based on platform filter
-#[derive(Props, Clone, PartialEq)]
-struct RecentEpisodesMergedProps {
-    platform: String,
-    #[props(default)]
-    limit: Option<usize>,
-}
-#[component]
-fn RecentEpisodesMerged(props: RecentEpisodesMergedProps) -> Element {
-    let mut rss_episodes = use_signal(|| None::<Vec<DisplayEpisode>>);
-    let mut nostr_episodes = use_signal(|| None::<Vec<DisplayEpisode>>);
-    let mut rss_loading = use_signal(|| true);
-    let mut nostr_loading = use_signal(|| true);
-    let error = use_signal(|| None::<String>);
-    let platform = props.platform.clone();
-    {
-        let platform = platform.clone();
-        use_effect(move || {
-            let platform = platform.clone();
-            let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-            let has_signer = nostr_client::has_signer();
-            let should_fetch_rss = platform == "all" || platform == "rss";
-            if !should_fetch_rss {
-                rss_loading.set(false);
-                return;
-            }
-            if !client_initialized {
-                return;
-            }
-            if !has_signer {
-                rss_episodes.set(Some(Vec::new()));
-                rss_loading.set(false);
-                return;
-            }
-            rss_loading.set(true);
-            spawn(async move {
-                let subscriptions = podcast_subscription::get_rss_subscriptions();
-                let fetch_futures: Vec<_> = subscriptions
-                    .iter()
-                    .take(20)
-                    .map(|sub| {
-                        let guid = sub.podcast_guid.clone();
-                        let id = sub.numeric_id();
-                        async move {
-                            let feed_result = if let Some(id) = id {
-                                podcast_index::get_podcast_by_id(id).await
-                            } else if let Some(ref guid) = guid {
-                                podcast_index::get_podcast_by_guid(guid).await
-                            } else {
-                                return None;
-                            };
-                            let Ok(feed) = feed_result else {
-                                log::warn!("Failed to fetch podcast: {:?}/{:?}", guid, id);
-                                return None;
-                            };
-                            let episodes =
-                                podcast_index::get_episodes_by_feed_id(feed.id, Some(5), None)
-                                    .await
-                                    .unwrap_or_default();
-                            let display_episodes: Vec<DisplayEpisode> = episodes
-                                .iter()
-                                .map(|ep| DisplayEpisode::from_podcast_index_episode(ep, &feed))
-                                .collect();
-                            Some(display_episodes)
-                        }
-                    })
-                    .collect();
-                let results = futures::future::join_all(fetch_futures).await;
-                let all_episodes: Vec<DisplayEpisode> =
-                    results.into_iter().flatten().flatten().collect();
-                log::info!(
-                    "Fetched {} RSS episodes from subscriptions",
-                    all_episodes.len()
-                );
-                rss_episodes.set(Some(all_episodes));
-                rss_loading.set(false);
-            });
-        });
-    }
-    {
-        let platform = platform.clone();
-        use_effect(move || {
-            let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-            let platform = platform.clone();
-            let should_fetch_nostr = platform == "all" || platform == "nostr";
-            if !should_fetch_nostr {
-                nostr_loading.set(false);
-                return;
-            }
-            if !client_initialized {
-                return;
-            }
-            nostr_loading.set(true);
-            spawn(async move {
-                match fetch_recent_nostr_episodes().await {
-                    Ok(eps) => {
-                        log::info!("Fetched {} Nostr episodes", eps.len());
-                        nostr_episodes.set(Some(eps));
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to fetch Nostr episodes: {}", e);
-                        nostr_episodes.set(Some(Vec::new()));
-                    }
-                }
-                nostr_loading.set(false);
-            });
-        });
-    }
-    let sorted_episodes = use_memo(move || {
-        let mut all = Vec::new();
-        if let Some(ref eps) = *rss_episodes.read() {
-            all.extend(eps.iter().cloned());
-        }
-        if let Some(ref eps) = *nostr_episodes.read() {
-            all.extend(eps.iter().cloned());
-        }
-        all.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-        all
-    });
-    let has_rss_data = rss_episodes.read().is_some();
-    let has_nostr_data = nostr_episodes.read().is_some();
-    let has_any_data = has_rss_data || has_nostr_data;
-    let is_initial_loading = match props.platform.as_str() {
-        "rss" => *rss_loading.read() && !has_rss_data,
-        "nostr" => {
-            !*nostr_client::CLIENT_INITIALIZED.read() || (*nostr_loading.read() && !has_nostr_data)
-        }
-        _ => *rss_loading.read() && !has_any_data,
-    };
-    let nostr_still_loading = props.platform == "all"
-        && (!*nostr_client::CLIENT_INITIALIZED.read() || *nostr_loading.read());
-    if is_initial_loading {
-        return rsx! {
-            div { class: "space-y-1",
-                for i in 0..5 {
-                    PodcastEpisodeCardSkeleton { key: "{i}" }
-                }
-            }
-        };
-    }
-    if let Some(err) = error.read().as_ref() {
-        return rsx! {
-            div { class: "text-center py-8 text-destructive", "Failed to load episodes: {err}" }
-        };
-    }
-    let display_eps: Vec<_> = if let Some(limit) = props.limit {
-        sorted_episodes.read().iter().take(limit).cloned().collect()
-    } else {
-        sorted_episodes.read().clone()
-    };
-    if display_eps.is_empty() {
-        let platform_msg = match props.platform.as_str() {
-            "rss" => "No RSS episodes found. Try subscribing to a podcast feed!",
-            "nostr" => "No Nostr podcast episodes found yet.",
-            _ => "No episodes found. Subscribe to podcasts or check back later!",
-        };
-        rsx! {
-            div { class: "text-center py-8 text-muted-foreground space-y-3",
-                p { "{platform_msg}" }
-                if nostr_still_loading {
-                    div { class: "text-xs text-muted-foreground", "Loading Nostr episodes..." }
-                }
-            }
-        }
-    } else {
-        rsx! {
-            div { class: "space-y-1",
-                for ep in display_eps {
-                    PodcastEpisodeCard {
-                        key: "{ep.id}",
-                        episode: ep.clone(),
-                        show_podcast_title: true,
-                    }
-                }
-                if nostr_still_loading {
-                    div { class: "text-xs text-muted-foreground text-center py-2",
-                        "Loading Nostr episodes..."
-                    }
-                }
-            }
-        }
-    }
-}
-/// Section showing subscribed RSS feeds
-#[component]
-fn SubscribedFeedsSection() -> Element {
-    let subscriptions = podcast_subscription::get_subscriptions();
-    let rss_feed_ids: Vec<String> = subscriptions
-        .iter()
-        .filter(|s| s.is_rss())
-        .filter_map(|s| s.id())
-        .collect();
-    if rss_feed_ids.is_empty() {
-        return rsx! {
-            div { class: "bg-muted/30 rounded-lg p-4",
-                h3 { class: "font-semibold mb-2", "Your Subscriptions" }
-                p { class: "text-sm text-muted-foreground",
-                    "No podcast subscriptions yet. Search for podcasts or browse categories to find shows to subscribe to."
-                }
-            }
-        };
-    }
-    rsx! {
-        div { class: "space-y-3",
-            h3 { class: "font-semibold",
-                "Your Subscriptions"
-                span { class: "text-xs text-muted-foreground font-normal ml-2",
-                    "({rss_feed_ids.len()} feeds)"
-                }
-            }
-            div { class: "grid gap-2",
-                for podcast_id in rss_feed_ids {
-                    SubscribedFeedCard { podcast_id }
-                }
-            }
-        }
-    }
-}
-/// Card for a subscribed RSS feed
-#[derive(Props, Clone, PartialEq)]
-struct SubscribedFeedCardProps {
-    /// Podcast Index ID (not a URL)
-    podcast_id: String,
-}
-#[component]
-fn SubscribedFeedCard(props: SubscribedFeedCardProps) -> Element {
-    let mut podcast_info = use_signal(|| None::<(String, Option<String>, Option<String>)>);
-    let mut is_loading = use_signal(|| true);
-    let mut is_removing = use_signal(|| false);
-    let podcast_id = props.podcast_id.clone();
-    use_effect(move || {
-        let id_str = podcast_id.clone();
-        let has_signer = nostr_client::has_signer();
-        if !has_signer {
-            podcast_info.set(Some(("🔐 Sign in to load podcast".to_string(), None, None)));
-            is_loading.set(false);
-            return;
-        }
-        spawn(async move {
-            if let Ok(id) = id_str.parse::<u64>() {
-                match podcast_index::get_podcast_by_id(id).await {
-                    Ok(feed) => {
-                        let image = feed.artwork.or(feed.image);
-                        podcast_info.set(Some((feed.title, feed.author, image)));
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to fetch podcast info for ID {}: {}", id_str, e);
-                        podcast_info.set(Some((format!("Podcast #{}", id_str), None, None)));
-                    }
-                }
-            } else {
-                podcast_info.set(Some((id_str.clone(), None, None)));
-            }
-            is_loading.set(false);
-        });
-    });
-    let podcast_id_for_remove = props.podcast_id.clone();
-    let handle_remove = move |_| {
-        let id = podcast_id_for_remove.clone();
-        is_removing.set(true);
-        spawn(async move {
-            if let Err(e) = podcast_subscription::remove_subscription(&id).await {
-                log::error!("Failed to unsubscribe: {}", e);
-            }
-            is_removing.set(false);
-        });
-    };
-    if *is_loading.read() {
-        return rsx! {
-            div { class: "flex items-center gap-3 p-3 bg-muted/30 rounded-lg animate-pulse",
-                div { class: "w-12 h-12 bg-muted rounded-lg" }
-                div { class: "flex-1",
-                    div { class: "h-4 bg-muted rounded w-3/4 mb-2" }
-                    div { class: "h-3 bg-muted rounded w-1/2" }
-                }
-            }
-        };
-    }
-    let (title, author, image) = podcast_info
-        .read()
-        .clone()
-        .unwrap_or_else(|| (format!("Podcast #{}", props.podcast_id), None, None));
-    rsx! {
-        div { class: "flex items-center gap-3 p-3 bg-muted/30 rounded-lg hover:bg-muted/50 transition",
-            div { class: "w-12 h-12 rounded-lg overflow-hidden bg-muted shrink-0",
-                if let Some(ref img) = image {
-                    img {
-                        src: "{img}",
-                        alt: "{title}",
-                        class: "w-full h-full object-cover",
-                        referrerpolicy: "no-referrer",
-                    }
-                } else {
-                    div {
-                        class: "w-full h-full flex items-center justify-center text-muted-foreground",
-                        icons::PodcastIcon { class: "w-5 h-5" }
-                    }
-                }
-            }
-            div { class: "flex-1 min-w-0",
-                p { class: "font-medium truncate", "{title}" }
-                if let Some(ref auth) = author {
-                    p { class: "text-sm text-muted-foreground truncate", "{auth}" }
-                }
-            }
-            button {
-                class: "p-2 hover:bg-destructive/10 text-muted-foreground hover:text-destructive rounded-lg transition",
-                onclick: handle_remove,
-                disabled: *is_removing.read(),
-                title: "Unsubscribe",
-                if *is_removing.read() {
-                    span { class: "text-xs", "..." }
-                } else {
-                    crate::components::icons::XMarkAlt3Icon { class: "w-4 h-4".to_string() }
-                }
-            }
-        }
-    }
-}
-/// Fetch Nostr podcast shows (NIP-F4 10154 + legacy 30078 metadata).
+/// Fetch Nostr podcast shows (NIP-F4 10154 + legacy 30078 metadata), TTL-cached for 5 minutes.
 /// Falls back to inferring shows from episode events if no metadata is found.
 ///
 /// The two kinds travel as two filters in one REQ: kind 30078 is overloaded
@@ -1792,6 +1582,14 @@ fn SubscribedFeedCard(props: SubscribedFeedCardProps) -> Element {
 /// while kind 10154 stays unconstrained — merging them into one filter would
 /// either waste the limit on unrelated app-data events or match nothing.
 pub(crate) async fn fetch_nostr_podcast_shows() -> std::result::Result<Vec<PodcastShow>, String> {
+    {
+        let cache = NOSTR_SHOWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ref cached)) = *cache
+            && at.elapsed() < NOSTR_SHOWS_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+    }
     let meta_filter = Filter::new()
         .kind(Kind::from(podcast::KIND_F4_PODCAST_META))
         .limit(100);
@@ -1831,6 +1629,10 @@ pub(crate) async fn fetch_nostr_podcast_shows() -> std::result::Result<Vec<Podca
         shows = infer_shows_from_episodes().await?;
     }
     shows.sort_by(|a, b| b.id.cmp(&a.id));
+    if !shows.is_empty() {
+        let mut cache = NOSTR_SHOWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some((Instant::now(), shows.clone()));
+    }
     Ok(shows)
 }
 /// Infer podcast shows from episode events when no metadata is available.

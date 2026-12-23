@@ -34,6 +34,45 @@ pub mod urls {
     /// Dedicated Attestations & Trusted Lists relay (kinds 31871–31874, 11871, 30392–30395).
     /// Strict kind-allowlist write policy & 20-sub limit: MUST stay GOSSIP-only.
     pub const ATTESTATION: &str = "wss://relay.attestr.xyz";
+    /// Community calendar & geo-tagged NIP-52 event relay (kinds 31922–31925).
+    /// Added with `GOSSIP`-only capability so untargeted READ/WRITE broadcasts
+    /// never pollute home/notification feeds.
+    pub const EVENTS_COMMUNITY: &str = "wss://relay.satlantis.io";
+    /// Public NIP-52 calendar & scheduling relay preset (GOSSIP-only).
+    pub const EVENTS_CALENDAR: &str = "wss://relay.nostrcal.com";
+    /// Public NIP-34 git discovery relays (`GOSSIP`-only so untargeted social
+    /// REQs and public broadcasts never pollute code relays).
+    #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
+    pub const CODE_DISCOVERY: &[&str] = &[
+        "wss://relay.ngit.dev",
+        "wss://git.shakespeare.diy",
+        "wss://git.nostrhub.io",
+        "wss://gitnostr.com",
+    ];
+    /// Primary NKBIP & knowledge-base discovery relays (kinds 30040, 30041,
+    /// 30045, 30817, 30818). MUST stay `GOSSIP`-only so general social
+    /// READ/WRITE traffic never leaks onto specialty knowledge relays.
+    pub const KNOWLEDGE_BASE: &[&str] = &[
+        "wss://thecitadel.nostr1.com",
+        "wss://theforest.nostr1.com",
+    ];
+    /// Public NIP-54 wiki discovery relays (`GOSSIP`-only).
+    pub const WIKI_DISCOVERY: &[&str] = &[
+        "wss://relay.wikifreedia.xyz",
+        "wss://thecitadel.nostr1.com",
+        "wss://nostr.wine",
+    ];
+    /// Public NIP-53 Nests discovery fallback relays (`GOSSIP`-only).
+    #[cfg_attr(not(feature = "nests"), allow(dead_code))]
+    pub const NESTS_DISCOVERY: &[&str] = &[
+        "wss://relay.snort.social",
+        "wss://nos.lol",
+        "wss://relay.damus.io",
+        "wss://relay.primal.net",
+    ];
+    /// Gamestr gaming directory & high-score specialty relay (`GOSSIP`-only so
+    /// unrelated home/notification REQs never hit it).
+    pub const GAMES_GAMESTR: &str = "wss://relay.gamestr.io";
 }
 /// Returns `true` when E2E override mode is active and `relay_url` is NOT the
 /// active local E2E relay. Keeps E2E runs 100% isolated from external relays.
@@ -193,6 +232,23 @@ pub async fn ensure_connected_with_capabilities(
     relay_url: &str,
     caps: Option<RelayCapabilities>,
 ) -> bool {
+    ensure_connected_with_capabilities_bounded(
+        client,
+        relay_url,
+        caps,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// Bounded variant of [`ensure_connected_with_capabilities`] for specialty
+/// discovery relays where stalling 30s on an offline host degrades UX.
+pub async fn ensure_connected_with_capabilities_bounded(
+    client: &Client,
+    relay_url: &str,
+    caps: Option<RelayCapabilities>,
+    timeout: Duration,
+) -> bool {
     if is_blocked_by_e2e(relay_url) {
         log::debug!("E2E mode: skipping external specialty relay {}", relay_url);
         return false;
@@ -226,28 +282,141 @@ pub async fn ensure_connected_with_capabilities(
     }
     let relays = client.relays().all().await;
     if let Some(relay) = relays.get(&url) {
-        relay.wait_for_connection(Duration::from_secs(30)).await;
+        relay.wait_for_connection(timeout).await;
         if relay.status() == RelayStatus::Connected {
             log::info!("Specialty relay connected: {}", relay_url);
             return true;
         }
     }
-    log::warn!("Specialty relay connection timeout: {}", relay_url);
+    log::debug!("Specialty relay connection timeout: {}", relay_url);
     false
 }
-/// Ensure video relay is connected (session-persistent).
+
+/// Shared bounded parallel connector for `GOSSIP`-only specialty discovery relay sets.
+///
+/// Honors both E2E relay isolation and user relay blocklists (`is_relay_blocked`).
+pub async fn ensure_gossip_relays_connected_bounded(
+    client: &Client,
+    default_urls: &[&str],
+    extra_urls: &[String],
+    timeout: Duration,
+) -> Vec<RelayUrl> {
+    let mut seen = std::collections::HashSet::new();
+    let mut urls: Vec<String> = Vec::new();
+    for u in extra_urls
+        .iter()
+        .map(String::as_str)
+        .chain(default_urls.iter().copied())
+    {
+        let trimmed = u.trim();
+        if trimmed.is_empty()
+            || is_blocked_by_e2e(trimmed)
+            || super::is_relay_blocked(trimmed)
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen.insert(lower) {
+            urls.push(trimmed.to_string());
+        }
+    }
+    let futs: Vec<_> = urls
+        .into_iter()
+        .map(|u| async move {
+            let ok = ensure_connected_with_capabilities_bounded(
+                client,
+                &u,
+                Some(RelayCapabilities::GOSSIP),
+                timeout,
+            )
+            .await;
+            if ok {
+                RelayUrl::parse(&u).ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    futures::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Connect NIP-34 discovery relays in parallel with a bounded timeout (`GOSSIP`-only).
+#[cfg(feature = "code_hosting")]
+pub async fn ensure_code_discovery_relays_connected(
+    client: &Client,
+    extra_urls: &[String],
+    timeout: Duration,
+) -> Vec<RelayUrl> {
+    ensure_gossip_relays_connected_bounded(client, urls::CODE_DISCOVERY, extra_urls, timeout).await
+}
+
+/// Connect NKBIP / knowledge-base discovery relays in parallel (`GOSSIP`-only).
+pub async fn ensure_knowledge_relays_connected(
+    client: &Client,
+    extra_urls: &[String],
+    timeout: Duration,
+) -> Vec<RelayUrl> {
+    ensure_gossip_relays_connected_bounded(client, urls::KNOWLEDGE_BASE, extra_urls, timeout).await
+}
+
+/// Ensure the Gamestr games directory & leaderboard relay (`wss://relay.gamestr.io`)
+/// is registered (`GOSSIP`-only) and connecting, bounded to ~3s.
+pub async fn ensure_games_relay_connected(client: &Client) -> Option<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return Some(e2e_url);
+    }
+    if super::is_relay_blocked(urls::GAMES_GAMESTR) {
+        return None;
+    }
+    let connected = ensure_gossip_relays_connected_bounded(
+        client,
+        &[urls::GAMES_GAMESTR],
+        &[],
+        Duration::from_secs(3),
+    )
+    .await;
+    connected.into_iter().next().map(|u| u.to_string())
+}
+
+/// Connect NIP-54 wiki discovery relays in parallel (`GOSSIP`-only).
+#[allow(dead_code)]
+pub async fn ensure_wiki_relays_connected(
+    client: &Client,
+    extra_urls: &[String],
+    timeout: Duration,
+) -> Vec<RelayUrl> {
+    ensure_gossip_relays_connected_bounded(client, urls::WIKI_DISCOVERY, extra_urls, timeout).await
+}
+/// Ensure video relay is connected (session-persistent, `GOSSIP`-only).
+///
+/// Uses `RelayCapabilities::GOSSIP` so untargeted home/notification/article
+/// `READ` fan-outs never hit this dedicated video relay, while targeted video
+/// streams and deep-link lookups reach it directly.
 pub async fn ensure_video_relay(client: &Client) -> bool {
-    ensure_connected(client, urls::VIDEO).await
+    if is_blocked_by_e2e(urls::VIDEO) {
+        log::debug!("E2E mode: skipping external video relay {}", urls::VIDEO);
+        return false;
+    }
+    if super::is_relay_blocked(urls::VIDEO) {
+        log::debug!("Video relay {} is blocked by user; skipping", urls::VIDEO);
+        return false;
+    }
+    ensure_connected_with_capabilities(client, urls::VIDEO, Some(RelayCapabilities::GOSSIP)).await
 }
 /// Ensure video relay is connected, bounded by a timeout race.
 ///
-/// `ensure_connected` internally waits up to 30s for the connection, which
-/// would stall callers when the relay is unreachable. This races it against a
-/// plain sleep and gives up after `timeout`, returning whether the relay was
-/// confirmed connected in time. On timeout the connection attempt itself is
-/// unaffected: `Relay::connect` is fire-and-forget (the SDK owns the
-/// connection task), so the relay keeps retrying in the pool and later
-/// surfaces pick it up once it eventually connects.
+/// `ensure_connected_with_capabilities` internally waits up to 30s for the
+/// connection, which would stall callers when the relay is unreachable. This
+/// races it against a plain sleep and gives up after `timeout`, returning
+/// whether the relay was confirmed connected in time. On timeout the
+/// connection attempt itself is unaffected: `Relay::connect` is
+/// fire-and-forget (the SDK owns the connection task), so the relay keeps
+/// retrying in the pool and later surfaces pick it up once it eventually
+/// connects.
 pub async fn ensure_video_relay_connected_bounded(client: &Client, timeout: Duration) -> bool {
     use futures::future::{select, Either};
     use futures::pin_mut;
@@ -265,6 +434,61 @@ pub async fn ensure_video_relay_connected_bounded(client: &Client, timeout: Dura
             false
         }
     }
+}
+/// Ensure the dedicated video relay is registered (`GOSSIP`-only) and
+/// connecting, returning its URL for targeted video REQs.
+///
+/// Honors active E2E override (routing to the local E2E relay) and the user's
+/// NIP-51 `BLOCKED_RELAYS` list (returning `None` if blocked). Bounded by
+/// `timeout` so unreachable sockets never block video feeds.
+pub async fn ensure_video_relay_url(client: &Client, timeout: Duration) -> Option<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing video relay traffic to {}", e2e_url);
+        return Some(e2e_url);
+    }
+    if super::is_relay_blocked(urls::VIDEO) {
+        log::debug!("Video relay {} is blocked by user; skipping", urls::VIDEO);
+        return None;
+    }
+    let Ok(url) = RelayUrl::parse(urls::VIDEO) else {
+        log::warn!("Invalid video relay URL: {}", urls::VIDEO);
+        return None;
+    };
+    let already_in_pool = client.relays().all().await.contains_key(&url);
+    if !already_in_pool {
+        match add_specialty_relay(client, url.clone(), Some(RelayCapabilities::GOSSIP)).await {
+            Ok(true) => log::info!("Added GOSSIP-only video specialty relay: {}", urls::VIDEO),
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("Failed to add video relay {}: {}", urls::VIDEO, e);
+                return None;
+            }
+        }
+    }
+    if let Err(e) = client.connect_relay(url.clone()).await {
+        log::debug!("Video relay connect initiated (may be in-flight): {}", e);
+    }
+    let start = universal_time::Instant::now();
+    loop {
+        if client
+            .relays()
+            .all()
+            .await
+            .get(&url)
+            .is_some_and(|r| r.status().is_connected())
+        {
+            break;
+        }
+        if start.elapsed() >= timeout {
+            log::debug!(
+                "Video relay connection wait exceeded {:?}; proceeding with queued REQ",
+                timeout
+            );
+            break;
+        }
+        crate::platform::timer::sleep_ms(100).await;
+    }
+    Some(urls::VIDEO.to_string())
 }
 /// Ensure GIF relay is connected (session-persistent).
 pub async fn ensure_gif_relay(client: &Client) -> bool {
@@ -340,7 +564,7 @@ pub async fn ensure_radio_relay_connected(client: &Client) -> Option<String> {
     if let Err(e) = client.connect_relay(url.clone()).await {
         log::debug!("Radio relay connect initiated (may be in-flight): {}", e);
     }
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     let timeout = Duration::from_secs(3);
     loop {
         if client
@@ -454,40 +678,56 @@ pub async fn ensure_music_relays(client: &Client) -> bool {
         }
     }
 }
-/// Ensure the Livelier livestream bridge relay is in the pool and connecting.
+/// Ensure the Livelier livestream bridge relay is in the pool with `GOSSIP`-only
+/// capability and connecting.
 ///
 /// Non-blocking: the SDK's `connect_relay` is fire-and-forget (it early-returns
-/// for relays already Connecting/Connected), and `fetch_events_from` queues
-/// REQs for still-Connecting relays, so callers never wait on the socket.
-/// Once connected, the relay joins connected-pool snapshots automatically.
+/// for relays already Connecting/Connected), and targeted fetches queue REQs
+/// for still-Connecting relays, so callers never wait on the socket.
 ///
-/// Uses the default `specialty_relay_options()` (READ|WRITE|PING): the WRITE
-/// flag is required so pool-member `send_event_to` can deliver kind-1311 chat
-/// when a bridged 30311 event's `relays` tag points at this relay
-/// (`can_write()` = WRITE|GOSSIP).
-pub async fn ensure_livestream_relays_connected(client: &Client) {
-    if is_blocked_by_e2e(urls::LIVELIER) {
-        log::debug!("E2E mode: skipping external Livelier relay");
-        return;
+/// Uses `RelayCapabilities::GOSSIP` (matching radio, attestation, search, and
+/// calendar specialty relays): unrelated home/profile/notification READ fan-outs
+/// never hit Livelier, while all targeted kind-30311 reads, targeted live
+/// subscriptions, and targeted kind-1311 chat publishes succeed
+/// (`can_write()` = `WRITE | GOSSIP`).
+///
+/// Honors active E2E override (returning the local E2E relay) and the user's
+/// NIP-51 `BLOCKED_RELAYS` list (returning `None` if blocked).
+pub async fn ensure_livestream_relays_connected(client: &Client) -> Option<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::debug!("E2E mode: routing livestream relay traffic to {}", e2e_url);
+        return Some(e2e_url);
+    }
+    if super::is_relay_blocked(urls::LIVELIER) {
+        log::debug!(
+            "Livestream specialty relay {} is blocked by user; skipping",
+            urls::LIVELIER
+        );
+        return None;
     }
     let Ok(url) = RelayUrl::parse(urls::LIVELIER) else {
         log::warn!("Invalid Livelier relay URL: {}", urls::LIVELIER);
-        return;
+        return None;
     };
+    crate::services::admission_policy::record_relay_purpose(
+        urls::LIVELIER,
+        crate::services::admission_policy::AuthRelayPurpose::Livestream,
+    );
     let already_in_pool = client.relays().all().await.contains_key(&url);
     if !already_in_pool {
-        match add_specialty_relay(client, url.clone(), None).await {
-            Ok(true) => log::info!("Added Livelier livestream relay: {}", urls::LIVELIER),
+        match add_specialty_relay(client, url.clone(), Some(RelayCapabilities::GOSSIP)).await {
+            Ok(true) => log::info!("Added GOSSIP-only Livelier livestream relay: {}", urls::LIVELIER),
             Ok(false) => {}
             Err(e) => {
                 log::warn!("Failed to add Livelier relay {}: {}", urls::LIVELIER, e);
-                return;
+                return None;
             }
         }
     }
     if let Err(e) = client.connect_relay(url).await {
         log::debug!("Livelier relay connect initiated (may be in-flight): {}", e);
     }
+    Some(urls::LIVELIER.to_string())
 }
 /// Ensure DM inbox relays are connected with privacy-respecting fallback.
 ///
@@ -851,7 +1091,7 @@ pub async fn ensure_attestation_relay_connected(client: &Client) -> Option<Strin
     if let Err(e) = client.connect_relay(url.clone()).await {
         log::debug!("Attestation relay connect initiated (may be in-flight): {}", e);
     }
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     let timeout = Duration::from_secs(3);
     loop {
         if client
@@ -894,7 +1134,7 @@ pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
             crate::services::admission_policy::AuthRelayPurpose::P2p,
         );
         let relays = client.relays().all().await;
-        let already_in_pool = relays.iter().any(|(u, _)| u.as_str() == relay_url.as_str());
+        let already_in_pool = relays.contains_key(&url);
         if already_in_pool {
             log::debug!("P2P relay already in pool: {}", relay_url);
         } else {
@@ -940,6 +1180,55 @@ pub fn resolve_p2p_relay_urls() -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Ensure an event discovery relay is added with strict `RelayCapabilities::GOSSIP`
+/// (never polluting untargeted READ/WRITE pool traffic) and connected within
+/// `timeout`. Honors active E2E override and the user's NIP-51 `BLOCKED_RELAYS`.
+pub async fn ensure_event_relay_connected_bounded(
+    client: &Client,
+    relay_url: &str,
+    timeout: Duration,
+) -> Option<RelayUrl> {
+    use futures::future::{select, Either};
+    use futures::pin_mut;
+
+    if is_blocked_by_e2e(relay_url) {
+        log::debug!("E2E mode: skipping external event relay {}", relay_url);
+        return None;
+    }
+    if super::pool::is_relay_blocked(relay_url) {
+        log::debug!("Skipping user-blocked event relay {}", relay_url);
+        return None;
+    }
+    let normalized = crate::utils::relay::upgrade_to_secure_relay_url(relay_url);
+    if !super::coverage::is_connectable_relay_url(&normalized) {
+        log::warn!("Skipping unconnectable event relay {}", relay_url);
+        return None;
+    }
+    let url = RelayUrl::parse(&normalized).ok()?;
+    let ensure_fut = ensure_connected_with_capabilities(
+        client,
+        &normalized,
+        Some(RelayCapabilities::GOSSIP),
+    );
+    let sleep_fut = crate::platform::timer::sleep(timeout);
+    pin_mut!(ensure_fut, sleep_fut);
+    match select(ensure_fut, sleep_fut).await {
+        Either::Left((true, _)) => Some(url),
+        Either::Left((false, _)) => None,
+        Either::Right(_) => {
+            log::debug!(
+                "Event relay {} connection wait exceeded {:?}; continuing without waiting",
+                url,
+                timeout
+            );
+            // Return the parsed URL if it is already in the pool so targeted
+            // queries can still reuse it once connected, or None if not added.
+            let relays = client.relays().all().await;
+            relays.contains_key(&url).then_some(url)
+        }
+    }
 }
 
 #[cfg(test)]

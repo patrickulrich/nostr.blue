@@ -30,9 +30,15 @@ pub async fn open_payment_uri(uri: &str) -> Result<(), String> {
             .map_err(|error| format!("Failed to open payment URI: {error}"))
     }
 
-    #[cfg(feature = "mobile_platform")]
+    #[cfg(all(feature = "mobile_platform", feature = "external_payment_uris"))]
     {
         crate::mobile::open_uri(uri)
+    }
+
+    #[cfg(all(feature = "mobile_platform", not(feature = "external_payment_uris")))]
+    {
+        let _ = uri;
+        Err("External payment app handoff is disabled in this build — copy or scan the QR code instead".to_string())
     }
 
     #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]

@@ -18,7 +18,7 @@
 //! bookmarks.request_save(); // Called 10x per second = 1 write after 1s delay
 //! ```
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
-use gloo_timers::callback::Timeout;
+use crate::platform::timer::Timeout;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -49,10 +49,6 @@ impl Debouncer {
         F: FnOnce() + 'static,
     {
         *self.timeout.borrow_mut() = None;
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "a callback-style timer with no platform wrapper yet; a future timer would need a Dioxus runtime (see the native arm)"
-        )]
         let timeout = Timeout::new(self.delay_ms, callback);
         *self.timeout.borrow_mut() = Some(timeout);
     }

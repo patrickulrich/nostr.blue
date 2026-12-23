@@ -43,9 +43,42 @@ pub fn cant_do_message(reason: &mostro_core::prelude::CantDoReason) -> String {
         CantDoReason::InvalidMintUrl => "The mint URL is invalid.".to_string(),
         CantDoReason::CashuEscrowNotLocked => "The Cashu escrow is not locked.".to_string(),
         CantDoReason::CashuSignatureMissing => "The Cashu signature is missing.".to_string(),
-        // mostro-core 0.14.6+
+        // mostro-core 0.14.6+ / 0.18.0
         CantDoReason::MaintenanceMode => {
             "The Mostro daemon is in maintenance mode. Please try again later.".to_string()
+        }
+        CantDoReason::InvalidPaymentHash => {
+            "The payer declaration payment hash is invalid.".to_string()
+        }
+        CantDoReason::PayerNotDeclared => {
+            "This daemon requires a payer declaration before marking fiat sent.".to_string()
+        }
+        CantDoReason::ReputationIdentityRequired => {
+            "Reputation queries require identity mode (disabled in Privacy Mode).".to_string()
+        }
+        CantDoReason::NotEligibleForReputationExport => {
+            "Not yet eligible to export portable reputation (requires at least 10 trades and 5 ratings).".to_string()
+        }
+        CantDoReason::ReputationBoundToOtherIdentity => {
+            "This reputation is bound to another identity and needs a rebind authorization.".to_string()
+        }
+        CantDoReason::InvalidReputationRebind => {
+            "The reputation rebind authorization is invalid or expired.".to_string()
+        }
+        CantDoReason::InvalidReputationAttestation => {
+            "The reputation attestation is invalid or malformed.".to_string()
+        }
+        CantDoReason::UntrustedReputationIssuer => {
+            "This daemon does not trust the issuer of that reputation attestation.".to_string()
+        }
+        CantDoReason::ExpiredReputationAttestation => {
+            "This reputation attestation has expired.".to_string()
+        }
+        CantDoReason::ReputationIdentityMismatch => {
+            "This reputation attestation belongs to a different identity.".to_string()
+        }
+        CantDoReason::ReputationAlreadyImported => {
+            "Reputation from this source has already been imported.".to_string()
         }
         CantDoReason::Unknown => "The Mostro daemon refused this action.".to_string(),
         _ => {

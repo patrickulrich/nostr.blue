@@ -69,6 +69,7 @@ mod muting;
 mod notes;
 mod polls;
 mod profile;
+pub mod publish_options;
 mod reactions;
 mod relay_publishing;
 mod reposts;
@@ -86,8 +87,8 @@ pub use crate::stores::relay::{
 };
 pub use nostr_sdk::relay::RelayStatus;
 pub use articles::{
-    fetch_articles, fetch_event_by_coordinate_with_relays,
-    publish_article_tracked, ARTICLES_PAGINATION_WINDOW_SECS,
+    fetch_articles, fetch_articles_by_author, fetch_event_by_coordinate_with_relays,
+    publish_article_with_options_and_published_at,
 };
 pub use contacts::{
     fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch,
@@ -96,8 +97,9 @@ pub use contacts::{
     FollowedAuthors,
 };
 pub use custom_nips::{
-    fetch_custom_nip_by_naddr, fetch_custom_nips, generate_custom_nip_naddr, publish_custom_nip,
-    publish_custom_nip_tracked, search_custom_nips, KIND_CUSTOM_NIP,
+    fetch_custom_nip_by_naddr, fetch_custom_nips, fetch_live_spec_event_by_naddr,
+    generate_custom_nip_naddr, publish_custom_nip, publish_custom_nip_tracked,
+    publish_custom_nip_with_event, search_custom_nips, KIND_CUSTOM_NIP,
 };
 pub use edits::{publish_edit, EditPublishResult};
 pub use error::Error;
@@ -116,38 +118,49 @@ pub use fetching::{
     fetch_metadata_targeted,
     fetch_newest_with_quorum,
     fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
-    fetch_profile_events_targeted,
+    fetch_profile_events_targeted, fetch_profile_events_targeted_for,
     fetch_radio_events, fetch_radio_events_multi, fetch_radio_events_targeted_only,
     fetch_radio_search_events, fetch_nest_events, fetch_topic_events,
-    parse_metadata_content, query_nest_db_cache, RelayPageResult,
+    parse_metadata_content, query_db, query_db_multi, query_db_with_client, query_nest_db_cache,
+    RelayPageResult,
 };
 pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
 #[cfg(feature = "native")]
 pub use fetching::fetch_events_ndb_first;
 pub use media::{
-    publish_picture, publish_picture_tracked, publish_story_tracked, publish_video,
-    publish_video_tracked, publish_voice_message, publish_voice_message_reply,
-    publish_voice_message_reply_tracked, publish_voice_message_tracked,
+    publish_nip22_comment_tracked, publish_picture_moment, publish_picture_with_options,
+    publish_story_with_options, publish_video_with_options, publish_voice_message_reply,
+    publish_voice_message_reply_tracked, publish_voice_message_with_options, PicturePublishParams,
 };
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
     is_post_muted, is_post_muted_cached, is_user_blocked, is_user_blocked_cached,
-    mute_post, mute_word, report_post, set_blossom_servers_provider, unblock_user, unmute_post,
+    mute_post, mute_word, report_post, report_post_with_extra_tags, report_user,
+    set_blossom_servers_provider, unblock_user, unmute_post,
     unmute_word, MuteListData,
 };
-pub use notes::{publish_note, publish_note_tracked};
+pub use notes::publish_note_tracked;
 pub use polls::{
     get_cached_pubkey, publish_poll, publish_poll_tracked, publish_poll_vote,
-    publish_poll_vote_tracked, publish_zap_poll,
+    publish_poll_vote_tracked, publish_poll_with_options, publish_zap_poll,
+    publish_zap_poll_tracked, publish_zap_poll_with_options,
+};
+pub use publish_options::{
+    dedupe_p_tags, extract_text_enrichment_tags, normalize_hashtags, promote_event_to_feed,
+    PublishOptions,
 };
 pub use profile::{publish_metadata, publish_metadata_tracked};
-pub use reactions::{publish_reaction, publish_reaction_tracked};
+pub use reactions::{
+    publish_reaction, publish_reaction_for_event_tracked, publish_reaction_tracked,
+};
 pub use relay_publishing::{
     broadcast_presigned_event,
     publish_vanish_request_scoped, send_presigned_event_confirmed,
     send_presigned_event_to_relays,
 };
-pub use reposts::{delete_repost, publish_repost, publish_repost_tracked};
+pub use reposts::{
+    delete_repost, publish_repost, publish_repost_for_event_tracked, publish_repost_tracked,
+};
 pub use signals::{
     ensure_mute_list_hydrated, get_client, get_contacts_cache, invalidate_contacts_cache,
     invalidate_mute_block_cache, set_nostr_client, SharedMuteList, CLIENT_INITIALIZED,
@@ -299,7 +312,7 @@ pub async fn wait_for_readiness_gate(
         return true;
     }
     log::debug!("{context}: waiting on readiness gate (bounded by {timeout:?})...");
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     loop {
         let notified = READINESS_NOTIFY.notified();
         tokio::pin!(notified);
@@ -346,7 +359,7 @@ pub async fn wait_for_gate(
         return true;
     }
     log::debug!("{context}: waiting (bounded by {timeout:?})...");
-    let start = instant::Instant::now();
+    let start = universal_time::Instant::now();
     let step_cap = Duration::from_millis(poll_ms.max(50));
     loop {
         let notified = READINESS_NOTIFY.notified();
@@ -1545,4 +1558,15 @@ pub async fn get_relay_display_info() -> Vec<RelayDisplayInfo> {
         return vec![];
     };
     relay::get_relay_display_info(&client).await
+}
+
+/// A place or guide can open by its address immediately after signing. The
+/// queue's normal pre-broadcast DB write can happen after that first lookup.
+#[cfg(feature = "places")]
+pub async fn cache_queued_place_event(event: &nostr::event::Event) {
+    if let Some(client) = get_client()
+        && let Err(err) = client.database().save_event(event).await
+    {
+        log::warn!("Could not cache queued place event: {err}");
+    }
 }

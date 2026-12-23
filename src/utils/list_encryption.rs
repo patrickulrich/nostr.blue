@@ -166,6 +166,7 @@ pub async fn add_person_to_list(
     Ok(())
 }
 /// Remove a person from a list (checks both public and private members)
+#[allow(dead_code)]
 pub async fn remove_person_from_list(
     list_event: &Event,
     person_pubkey: &str,

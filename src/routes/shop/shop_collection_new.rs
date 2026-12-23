@@ -1,9 +1,15 @@
 //! Shop Collection New - Create a new product collection (NIP-99 Kind 30405)
+use crate::components::composer::{ComposerCard, ComposerField, ComposerShell, ComposerWidth};
+use crate::components::icons::{CheckIcon, ShoppingBagIcon};
+use crate::components::MediaUploader;
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
+use crate::stores::create_menu_store::CreateAction;
+use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::shop_store::{fetch_my_products, publish_collection, CollectionFormData};
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
+
 /// Collection creation form
 #[component]
 pub fn ShopCollectionNew() -> Element {
@@ -16,6 +22,7 @@ pub fn ShopCollectionNew() -> Element {
     let mut publishing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
+
     let content_hash = use_memo(move || {
         let selected = selected_products.read().join("\0");
         calculate_multi_hash(&[
@@ -26,7 +33,11 @@ pub fn ShopCollectionNew() -> Element {
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
+
     use_effect(move || {
+        if !*nostr_client::CLIENT_INITIALIZED.read() || !*HAS_SIGNER.read() {
+            return;
+        }
         spawn(async move {
             loading_products.set(true);
             match fetch_my_products().await {
@@ -36,35 +47,79 @@ pub fn ShopCollectionNew() -> Element {
             loading_products.set(false);
         });
     });
-    rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.go_back();
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold", "New Collection" }
+
+    let handle_submit = use_callback(move |_: ()| {
+        if *publishing.peek() || *success.peek() {
+            return;
+        }
+        publishing.set(true);
+        error.set(None);
+        let form_data = CollectionFormData {
+            title: title.read().clone(),
+            description: description.read().clone(),
+            image: if image_url.read().trim().is_empty() {
+                None
+            } else {
+                Some(image_url.read().clone())
+            },
+            products: selected_products.read().clone(),
+            shipping_options: vec![],
+        };
+        spawn(async move {
+            match publish_collection(form_data, None).await {
+                Ok(d_tag) => {
+                    log::info!("Collection published: {}", d_tag);
+                    unsaved.mark_saved(*content_hash.peek());
+                    success.set(true);
+                }
+                Err(e) => {
+                    error.set(Some(e));
                 }
             }
-            div { class: "max-w-2xl mx-auto p-4",
-                if *success.read() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "✅" }
-                        h2 { class: "text-xl font-semibold mb-2", "Collection Created!" }
-                        p { class: "text-muted-foreground mb-6", "Your collection is now live." }
-                        div { class: "space-y-3",
+            publishing.set(false);
+        });
+    });
+
+    let can_submit = !*success.read()
+        && !*publishing.read()
+        && !title.read().trim().is_empty()
+        && !selected_products.read().is_empty();
+
+    rsx! {
+        ComposerShell {
+            action: Some(CreateAction::Product),
+            title: "New Collection".to_string(),
+            subtitle: Some("NIP-99 Kind 30405 · Product collection".to_string()),
+            width: ComposerWidth::Compact,
+            back_route: Some(Route::ShopMerchant {}),
+            submit_label: "Create Collection".to_string(),
+            submitting_label: "Creating…".to_string(),
+            can_submit,
+            is_submitting: *publishing.read(),
+            on_submit: handle_submit,
+            error: error.read().clone(),
+            on_dismiss_error: move |_| error.set(None),
+            has_unsaved_changes: *unsaved.is_dirty.read(),
+
+            if *success.read() {
+                ComposerCard {
+                    div { class: "text-center py-8 space-y-4",
+                        div { class: "w-14 h-14 rounded-full bg-emerald-500/12 text-emerald-500 flex items-center justify-center mx-auto",
+                            CheckIcon { class: "w-7 h-7".to_string() }
+                        }
+                        div { class: "space-y-1",
+                            h2 { class: "text-lg font-bold", "Collection Created!" }
+                            p { class: "text-sm text-muted-foreground", "Your collection is now live." }
+                        }
+                        div { class: "flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-2",
                             Link {
                                 to: Route::ShopMerchant {},
-                                class: "block w-full py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
+                                class: "w-full sm:w-auto px-5 py-2.5 rounded-full text-sm font-semibold text-white bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 transition text-center",
                                 "View My Collections"
                             }
                             button {
-                                class: "block w-full py-3 border border-border hover:bg-accent rounded-lg font-medium transition",
+                                r#type: "button",
+                                class: "w-full sm:w-auto px-5 py-2.5 rounded-full border border-border hover:bg-accent text-sm font-medium transition cursor-pointer",
                                 onclick: move |_| {
                                     title.set(String::new());
                                     description.set(String::new());
@@ -77,148 +132,115 @@ pub fn ShopCollectionNew() -> Element {
                             }
                         }
                     }
-                } else {
-                    div { class: "space-y-6",
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Collection Title *" }
-                            input {
-                                r#type: "text",
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                                placeholder: "e.g., Summer Sale, Best Sellers",
-                                value: "{title}",
-                                oninput: move |e| title.set(e.value()),
-                            }
+                }
+            } else {
+                ComposerCard {
+                    title: Some("Collection Details".to_string()),
+
+                    ComposerField { label: "Collection Title".to_string(), required: true,
+                        input {
+                            r#type: "text",
+                            class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            placeholder: "e.g., Summer Sale, Best Sellers",
+                            value: "{title}",
+                            oninput: move |e| title.set(e.value()),
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Description" }
-                            textarea {
-                                class: "w-full h-24 px-4 py-3 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500 resize-none",
-                                placeholder: "Describe this collection...",
-                                value: "{description}",
-                                oninput: move |e| description.set(e.value()),
-                            }
+                    }
+                    ComposerField { label: "Description".to_string(),
+                        textarea {
+                            class: "w-full h-24 px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 resize-y",
+                            placeholder: "Describe this collection...",
+                            value: "{description}",
+                            oninput: move |e| description.set(e.value()),
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Cover Image URL" }
+                    }
+                    ComposerField { label: "Cover Image".to_string(),
+                        div { class: "space-y-2.5",
                             input {
                                 r#type: "url",
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                                placeholder: "https://example.com/collection-image.jpg",
+                                class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                                placeholder: "https://example.com/collection-image.jpg or upload below",
                                 value: "{image_url}",
                                 oninput: move |e| image_url.set(e.value()),
                             }
-                        }
-                        if !image_url.read().is_empty() {
-                            div { class: "aspect-video bg-muted rounded-lg overflow-hidden max-w-xs",
-                                img {
-                                    src: "{image_url}",
-                                    class: "w-full h-full object-cover",
-                                }
+                            MediaUploader {
+                                accept: "image/*",
+                                button_label: "Upload Cover to Blossom".to_string(),
+                                on_upload: move |url: String| image_url.set(url),
                             }
-                        }
-                        div {
-                            label { class: "block text-sm font-medium mb-2",
-                                "Select Products ({selected_products.read().len()} selected)"
-                            }
-                            if *loading_products.read() {
-                                div { class: "text-muted-foreground text-sm", "Loading products..." }
-                            } else if available_products.read().is_empty() {
-                                div { class: "bg-muted/50 rounded-lg p-4 text-center",
-                                    p { class: "text-muted-foreground mb-2", "No products available" }
-                                    Link {
-                                        to: Route::ShopProductNew {},
-                                        class: "text-blue-500 hover:underline text-sm",
-                                        "Create a product first"
+                            if !image_url.read().is_empty() {
+                                div { class: "aspect-video bg-muted rounded-xl overflow-hidden max-w-xs border border-border",
+                                    img {
+                                        src: "{image_url}",
+                                        class: "w-full h-full object-cover",
                                     }
                                 }
-                            } else {
-                                div { class: "border border-border rounded-lg max-h-64 overflow-y-auto",
-                                    for product in available_products.read().iter() {
-                                        {
-                                            let coord = product.coordinate.clone();
-                                            let is_selected = selected_products.read().contains(&coord);
-                                            let product_title = product.title.clone();
-                                            let product_img = product.images.first().map(|i| i.url.clone());
-                                            let coord_for_click = coord.clone();
-                                            rsx! {
-                                                button {
-                                                    key: "{coord}",
-                                                    r#type: "button",
-                                                    class: if is_selected { "w-full p-3 flex items-center gap-3 bg-blue-500/10 border-b border-border last:border-0 text-left" } else { "w-full p-3 flex items-center gap-3 hover:bg-accent border-b border-border last:border-0 text-left transition" },
-                                                    onclick: move |_| {
-                                                        let mut selected = selected_products.write();
-                                                        if selected.contains(&coord_for_click) {
-                                                            selected.retain(|c| c != &coord_for_click);
-                                                        } else {
-                                                            selected.push(coord_for_click.clone());
-                                                        }
-                                                    },
-                                                    div { class: if is_selected { "w-5 h-5 rounded border-2 border-blue-500 bg-blue-500 flex items-center justify-center" } else { "w-5 h-5 rounded border-2 border-border" },
-                                                        if is_selected {
-                                                            span { class: "text-white text-xs", "✓" }
-                                                        }
-                                                    }
-                                                    div { class: "w-10 h-10 bg-muted rounded overflow-hidden shrink-0",
-                                                        if let Some(ref img) = product_img {
-                                                            img { src: "{img}", class: "w-full h-full object-cover" }
-                                                        } else {
-                                                            div { class: "w-full h-full flex items-center justify-center text-sm", "📦" }
-                                                        }
-                                                    }
-                                                    span { class: "flex-1 truncate", "{product_title}" }
+                            }
+                        }
+                    }
+                }
+
+                ComposerCard {
+                    title: Some(format!("Select Products ({} selected)", selected_products.read().len())),
+                    description: Some("Pick at least one of your listed products to include in this collection.".to_string()),
+
+                    if *loading_products.read() {
+                        div { class: "text-muted-foreground text-sm py-4", "Loading products…" }
+                    } else if available_products.read().is_empty() {
+                        div { class: "bg-muted/40 rounded-xl p-5 text-center space-y-2",
+                            p { class: "text-sm text-muted-foreground", "No products available" }
+                            Link {
+                                to: Route::ShopProductNew {},
+                                class: "text-blue-500 hover:underline text-sm font-medium",
+                                "Create a product first"
+                            }
+                        }
+                    } else {
+                        div { class: "border border-border rounded-xl max-h-64 overflow-y-auto divide-y divide-border",
+                            for product in available_products.read().iter() {
+                                {
+                                    let coord = product.coordinate.clone();
+                                    let is_selected = selected_products.read().contains(&coord);
+                                    let product_title = product.title.clone();
+                                    let product_img = product.images.first().map(|i| i.url.clone());
+                                    let coord_for_click = coord.clone();
+                                    rsx! {
+                                        button {
+                                            key: "{coord}",
+                                            r#type: "button",
+                                            class: if is_selected {
+                                                "w-full p-3 flex items-center gap-3 bg-blue-500/10 text-left transition cursor-pointer"
+                                            } else {
+                                                "w-full p-3 flex items-center gap-3 hover:bg-accent text-left transition cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                let mut selected = selected_products.write();
+                                                if selected.contains(&coord_for_click) {
+                                                    selected.retain(|c| c != &coord_for_click);
+                                                } else {
+                                                    selected.push(coord_for_click.clone());
+                                                }
+                                            },
+                                            div { class: if is_selected {
+                                                "w-5 h-5 rounded border-2 border-blue-500 bg-blue-500 flex items-center justify-center shrink-0"
+                                            } else {
+                                                "w-5 h-5 rounded border-2 border-border shrink-0"
+                                            },
+                                                if is_selected {
+                                                    CheckIcon { class: "w-3 h-3 text-white".to_string() }
                                                 }
                                             }
+                                            div { class: "w-10 h-10 bg-muted rounded-lg overflow-hidden shrink-0 flex items-center justify-center",
+                                                if let Some(ref img) = product_img {
+                                                    img { src: "{img}", class: "w-full h-full object-cover" }
+                                                } else {
+                                                    ShoppingBagIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                                                }
+                                            }
+                                            span { class: "flex-1 text-sm font-medium truncate", "{product_title}" }
                                         }
                                     }
                                 }
-                            }
-                        }
-                        if let Some(err) = error.read().as_ref() {
-                            div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4",
-                                "{err}"
-                            }
-                        }
-                        button {
-                            class: "w-full py-4 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition disabled:opacity-50",
-                            disabled: *publishing.read() || title.read().trim().is_empty()
-                                || selected_products.read().is_empty(),
-                            onclick: move |_| {
-                                publishing.set(true);
-                                error.set(None);
-                                let form_data = CollectionFormData {
-                                    title: title.read().clone(),
-                                    description: description.read().clone(),
-                                    image: if image_url.read().trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(image_url.read().clone())
-                                    },
-                                    products: selected_products.read().clone(),
-                                    shipping_options: vec![],
-                                };
-                                spawn(async move {
-                                    match publish_collection(form_data, None).await {
-                                        Ok(d_tag) => {
-                                            log::info!("Collection published: {}", d_tag);
-                                            unsaved.mark_saved(*content_hash.peek());
-                                            success.set(true);
-                                        }
-                                        Err(e) => {
-                                            error.set(Some(e));
-                                        }
-                                    }
-                                    publishing.set(false);
-                                });
-                            },
-                            if *publishing.read() {
-                                "Creating..."
-                            } else {
-                                "Create Collection"
-                            }
-                        }
-                        if selected_products.read().is_empty() && !available_products.read().is_empty() {
-                            p { class: "text-sm text-muted-foreground text-center",
-                                "Select at least one product to create a collection"
                             }
                         }
                     }

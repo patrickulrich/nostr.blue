@@ -28,15 +28,21 @@ pub struct AndroidPlaybackSnapshot {
     pub duration: f64,
     #[serde(default)]
     pub playback_error: Option<String>,
+    #[serde(default)]
+    pub now_playing_title: Option<String>,
+    #[serde(default)]
+    pub now_playing_artist: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// What the native player is told about one track.
 ///
 /// The field names are the wire contract with `NativeAudioBridge.parseQueue`
-/// (Kotlin), which reads exactly these nine and nothing else. An absent
-/// optional is omitted rather than sent as `null`: the Kotlin reader treats a
-/// missing key as empty on every Android version, where a JSON `null` depends
-/// on how `optString` renders `JSONObject.NULL`.
+/// (Kotlin). Optional fields are omitted when absent/default so legacy parsers
+/// and tests stay strictly backwards-compatible.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NativeQueueItem {
     pub id: String,
@@ -53,6 +59,12 @@ pub struct NativeQueueItem {
     pub is_live_stream: bool,
     #[serde(default)]
     pub is_podcast: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_position_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_hls: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub content_type_speech: bool,
 }
 
 /// Attach, open a frame, look up `MainActivity`, and run `f` with the env,
@@ -174,6 +186,40 @@ pub fn set_playback_speed(speed: f64) -> Result<(), String> {
     expect_ok(result)
 }
 
+pub fn set_skip_silence(enabled: bool) -> Result<(), String> {
+    let result = with_activity_class(|env, context, class| {
+        let result = env
+            .call_static_method(
+                class,
+                "setNativeSkipSilence",
+                "(Landroid/content/Context;Z)Ljava/lang/String;",
+                &[JValue::Object(context), JValue::Bool(if enabled { 1 } else { 0 })],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        read_java_string(env, "setNativeSkipSilence", &result)
+    })?;
+    expect_ok(result)
+}
+
+pub fn set_voice_boost(enabled: bool) -> Result<(), String> {
+    let result = with_activity_class(|env, context, class| {
+        let result = env
+            .call_static_method(
+                class,
+                "setNativeVoiceBoost",
+                "(Landroid/content/Context;Z)Ljava/lang/String;",
+                &[JValue::Object(context), JValue::Bool(if enabled { 1 } else { 0 })],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        read_java_string(env, "setNativeVoiceBoost", &result)
+    })?;
+    expect_ok(result)
+}
+
 pub fn seek_to(position_seconds: f64) -> Result<(), String> {
     let result = with_activity_class(|env, context, class| {
         let result = env
@@ -265,6 +311,9 @@ mod tests {
             duration: Some(181),
             is_live_stream: false,
             is_podcast: true,
+            start_position_ms: Some(42_000),
+            is_hls: true,
+            content_type_speech: true,
         };
         let json = serde_json::to_value(&full).unwrap();
         // Compared as sets: a JSON object's key order is not part of the
@@ -281,23 +330,53 @@ mod tests {
             "duration",
             "is_live_stream",
             "is_podcast",
+            "start_position_ms",
+            "is_hls",
+            "content_type_speech",
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected);
         assert_eq!(json["duration"], 181);
         assert_eq!(json["is_podcast"], true);
+        assert_eq!(json["start_position_ms"], 42_000);
+        assert_eq!(json["is_hls"], true);
+        assert_eq!(json["content_type_speech"], true);
 
         let bare = NativeQueueItem {
             album: None,
             album_art_url: None,
             duration: None,
+            start_position_ms: None,
+            is_hls: false,
+            content_type_speech: false,
             ..full
         };
         let json = serde_json::to_value(&bare).unwrap();
-        for absent in ["album", "album_art_url", "duration"] {
+        for absent in [
+            "album",
+            "album_art_url",
+            "duration",
+            "start_position_ms",
+            "is_hls",
+            "content_type_speech",
+        ] {
             assert!(json.get(absent).is_none(), "{absent} must be omitted, not null");
         }
         assert_eq!(json["is_live_stream"], false);
         assert_eq!(json["is_podcast"], true);
+    }
+
+    #[test]
+    fn snapshot_deserializes_with_or_without_now_playing_fields() {
+        let legacy = r#"{"queue_len":1,"current_index":0,"is_playing":true,"is_buffering":false,"current_time":12.5,"duration":300.0}"#;
+        let parsed: AndroidPlaybackSnapshot = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.is_playing);
+        assert!(parsed.now_playing_title.is_none());
+        assert!(parsed.now_playing_artist.is_none());
+
+        let with_icy = r#"{"queue_len":1,"current_index":0,"is_playing":true,"is_buffering":false,"current_time":0.0,"duration":0.0,"now_playing_title":"Midnight","now_playing_artist":"DJ Blue"}"#;
+        let parsed_icy: AndroidPlaybackSnapshot = serde_json::from_str(with_icy).unwrap();
+        assert_eq!(parsed_icy.now_playing_title.as_deref(), Some("Midnight"));
+        assert_eq!(parsed_icy.now_playing_artist.as_deref(), Some("DJ Blue"));
     }
 }

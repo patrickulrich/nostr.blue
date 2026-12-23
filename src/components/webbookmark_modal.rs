@@ -1,403 +1,399 @@
-use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::stores::webbookmarks::{
-    add_webbookmark, get_hashtags, get_image, get_published_at, get_title, get_url,
-    update_webbookmark,
-};
-use crate::utils::url_metadata::fetch_url_metadata;
-use dioxus::prelude::*;
-use nostr::event::Event as NostrEvent;
-use crate::components::modal::DialogTitle;
+//! Add / Edit NIP-B0 Web Bookmark Modal (`kind 39701`).
+//!
+//! Guards auto-fetched OpenGraph metadata with `use_stale_guard()` and only
+//! fills blank fields so user edits are never clobbered. Provides interactive
+//! tag chips instead of raw comma-only text.
+use crate::components::icons::{LinkIcon, RefreshIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::components::modal::ModalSize;
-/// Mode for the bookmark modal (Add or Edit)
-#[derive(Clone, Copy, PartialEq)]
+use crate::hooks::use_stale_guard;
+use crate::stores::webbookmarks;
+use crate::utils::url_metadata::fetch_url_metadata;
+use crate::utils::validation::is_valid_http_url;
+use dioxus::prelude::*;
+use nostr_sdk::prelude::Event as NostrEvent;
+
+#[derive(Clone, PartialEq)]
 pub enum BookmarkModalMode {
     Add,
-    Edit,
+    Edit(NostrEvent),
 }
-/// Modal for adding or editing a web bookmark
+
 #[component]
 pub fn WebBookmarkModal(
-    /// Mode: Add or Edit
     mode: BookmarkModalMode,
-    /// Event to edit (only for Edit mode)
-    event: Option<NostrEvent>,
-    /// Handler to close the modal
     on_close: EventHandler<()>,
+    on_success: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
-    let mut url_input = use_signal(String::new);
-    let mut title_input = use_signal(String::new);
-    let mut description_input = use_signal(String::new);
-    let mut image_input = use_signal(String::new);
-    let mut tags_input = use_signal(String::new);
-    let mut published_at_input = use_signal(String::new);
-    let mut reserved_tags = use_signal(Vec::<String>::new);
-    let mut is_fetching_metadata = use_signal(|| false);
+    let is_edit = matches!(mode, BookmarkModalMode::Edit(_));
+
+    let (init_url, init_title, init_desc, init_img, init_tags) = match &mode {
+        BookmarkModalMode::Add => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ),
+        BookmarkModalMode::Edit(ev) => {
+            let raw = webbookmarks::get_url(ev).unwrap_or_default();
+            let display_url = webbookmarks::safe_full_url(&raw).unwrap_or(raw);
+            (
+                display_url,
+                webbookmarks::get_title(ev).unwrap_or_default(),
+                ev.content.clone(),
+                webbookmarks::get_image(ev).unwrap_or_default(),
+                webbookmarks::get_display_hashtags(ev),
+            )
+        }
+    };
+
+    let mut url = use_signal(|| init_url);
+    let mut title = use_signal(|| init_title);
+    let mut description = use_signal(|| init_desc);
+    let mut image_url = use_signal(|| init_img);
+    let mut tags = use_signal(|| init_tags);
+    let mut tag_input = use_signal(String::new);
+    let mut is_fetching_meta = use_signal(|| false);
     let mut is_saving = use_signal(|| false);
-    let mut error_msg = use_signal(|| Option::<String>::None);
-    let mut auto_fetched = use_signal(|| false);
-    let content_hash = use_memo(move || {
-        calculate_multi_hash(&[
-            &url_input.read(),
-            &title_input.read(),
-            &description_input.read(),
-            &image_input.read(),
-            &tags_input.read(),
-            &published_at_input.read(),
-        ])
-    });
-    let unsaved = use_unsaved_changes(content_hash);
-    use_effect(move || {
-        if mode == BookmarkModalMode::Edit
-            && let Some(ref evt) = event {
-                if let Some(url) = get_url(evt) {
-                    url_input.set(url);
+    let mut error = use_signal(|| None::<String>);
+    let meta_guard = use_stale_guard();
+
+    let mut add_tag_from_input = move || {
+        let raw = tag_input.read().clone();
+        let pieces: Vec<String> = raw
+            .split([',', ' '])
+            .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+            .filter(|s| !s.is_empty() && s != "favorite" && s != "archived")
+            .collect();
+        if !pieces.is_empty() {
+            let mut next = tags.read().clone();
+            for p in pieces {
+                if !next.contains(&p) {
+                    next.push(p);
                 }
-                if let Some(title) = get_title(evt) {
-                    title_input.set(title);
-                }
-                if !evt.content.is_empty() {
-                    description_input.set(evt.content.clone());
-                }
-                if let Some(image) = get_image(evt) {
-                    image_input.set(image);
-                }
-                let all_hashtags = get_hashtags(evt);
-                let reserved: Vec<String> = all_hashtags
-                    .iter()
-                    .filter(|tag| *tag == "favorite" || *tag == "archived")
-                    .cloned()
-                    .collect();
-                let user_tags: Vec<String> = all_hashtags
-                    .into_iter()
-                    .filter(|tag| tag != "favorite" && tag != "archived")
-                    .collect();
-                reserved_tags.set(reserved);
-                tags_input.set(user_tags.join(", "));
-                if let Some(published_ts) = get_published_at(evt) {
-                    use chrono::DateTime;
-                    if let Some(dt) = DateTime::from_timestamp(published_ts.as_secs() as i64, 0) {
-                        published_at_input.set(dt.format("%Y-%m-%d").to_string());
-                    }
-                }
-                auto_fetched.set(true);
-                let hydrated_hash = calculate_multi_hash(&[
-                    &url_input.peek(),
-                    &title_input.peek(),
-                    &description_input.peek(),
-                    &image_input.peek(),
-                    &tags_input.peek(),
-                    &published_at_input.peek(),
-                ]);
-                unsaved.mark_saved(hydrated_hash);
             }
-    });
-    let handle_fetch_metadata = move |_| {
-        let url = url_input.read().trim().to_string();
-        if url.is_empty() {
-            error_msg.set(Some("Please enter a URL first".to_string()));
+            tags.set(next);
+        }
+        tag_input.set(String::new());
+    };
+
+    let mut trigger_metadata_fetch = move |raw_url: String| {
+        let trimmed = raw_url.trim().to_string();
+        if trimmed.is_empty() {
             return;
         }
-        is_fetching_metadata.set(true);
-        error_msg.set(None);
+        let Some(valid_url) = webbookmarks::safe_full_url(&trimmed) else {
+            return;
+        };
+        let stamp = meta_guard.bump();
+        is_fetching_meta.set(true);
         spawn(async move {
-            match fetch_url_metadata(url).await {
-                Ok(metadata) => {
-                    log::info!("Fetched metadata successfully");
-                    if title_input.read().is_empty()
-                        && let Some(title) = metadata.title {
-                            title_input.set(title);
-                        }
-                    if description_input.read().is_empty()
-                        && let Some(desc) = metadata.description {
-                            description_input.set(desc);
-                        }
-                    if image_input.read().is_empty()
-                        && let Some(img) = metadata.image {
-                            image_input.set(img);
-                        }
-                    auto_fetched.set(true);
-                    is_fetching_metadata.set(false);
+            match fetch_url_metadata(valid_url).await {
+                Ok(meta) => {
+                    if meta_guard.is_stale(stamp) {
+                        return;
+                    }
+                    // Only populate BLANK fields so manual edits are preserved.
+                    if title.peek().trim().is_empty()
+                        && let Some(t) = meta.title.filter(|s| !s.trim().is_empty())
+                    {
+                        title.set(t);
+                    }
+                    if description.peek().trim().is_empty()
+                        && let Some(d) = meta.description.filter(|s| !s.trim().is_empty())
+                    {
+                        description.set(d);
+                    }
+                    if image_url.peek().trim().is_empty()
+                        && let Some(img) = meta.image.filter(|u| is_valid_http_url(u))
+                    {
+                        image_url.set(img);
+                    }
                 }
                 Err(e) => {
-                    log::error!("Failed to fetch metadata: {}", e);
-                    error_msg.set(Some(format!("Failed to fetch page metadata: {}", e)));
-                    is_fetching_metadata.set(false);
+                    log::debug!("Web bookmark metadata fetch skipped: {e}");
                 }
+            }
+            if !meta_guard.is_stale(stamp) {
+                is_fetching_meta.set(false);
             }
         });
     };
-    let handle_url_change = move |evt: Event<FormData>| {
-        let new_url = evt.value().clone();
-        url_input.set(new_url.clone());
-        auto_fetched.set(false);
-        if mode == BookmarkModalMode::Add
-            && !*auto_fetched.read()
-            && !new_url.trim().is_empty()
-            && new_url.contains('.')
-            && (new_url.starts_with("http") || !new_url.contains(' '))
-        {
-            spawn(async move {
-                crate::platform::timer::sleep_ms(500).await;
-                if url_input.read().trim() == new_url.trim() && !*auto_fetched.read() {
-                    is_fetching_metadata.set(true);
-                    error_msg.set(None);
-                    match fetch_url_metadata(new_url.clone()).await {
-                        Ok(metadata) => {
-                            if let Some(title) = metadata.title {
-                                title_input.set(title);
-                            }
-                            if let Some(desc) = metadata.description {
-                                description_input.set(desc);
-                            }
-                            if let Some(img) = metadata.image {
-                                image_input.set(img);
-                            }
-                            auto_fetched.set(true);
-                            is_fetching_metadata.set(false);
-                        }
-                        Err(e) => {
-                            log::warn!("Auto-fetch failed: {}", e);
-                            is_fetching_metadata.set(false);
-                        }
-                    }
-                }
-            });
-        }
+
+    let original_event_for_edit = match &mode {
+        BookmarkModalMode::Edit(ev) => Some(ev.clone()),
+        BookmarkModalMode::Add => None,
     };
-    let handle_save = move |_| {
-        let url = url_input.read().trim().to_string();
-        let title = title_input.read().trim().to_string();
-        let description = description_input.read().trim().to_string();
-        let image = image_input.read().trim().to_string();
-        let tags_str = tags_input.read().trim().to_string();
-        let published_date = published_at_input.read().trim().to_string();
-        if url.is_empty() {
-            error_msg.set(Some("URL is required".to_string()));
+
+    let handle_submit = move |e: FormEvent| {
+        e.prevent_default();
+        if *is_saving.peek() {
             return;
         }
-        let mut hashtags: Vec<String> = tags_str
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if mode == BookmarkModalMode::Edit {
-            for reserved_tag in reserved_tags.read().iter() {
-                if !hashtags.contains(reserved_tag) {
-                    hashtags.push(reserved_tag.clone());
-                }
+        add_tag_from_input();
+        let raw_u = url.read().trim().to_string();
+        if raw_u.is_empty() {
+            error.set(Some("URL is required".to_string()));
+            return;
+        }
+        if webbookmarks::safe_full_url(&raw_u).is_none() {
+            error.set(Some("Enter a valid http:// or https:// URL".to_string()));
+            return;
+        }
+        let img_str = image_url.read().trim().to_string();
+        if !img_str.is_empty() && !is_valid_http_url(&img_str) {
+            error.set(Some("Cover image must be a valid http:// or https:// URL".to_string()));
+            return;
+        }
+        error.set(None);
+        is_saving.set(true);
+
+        let title_opt = {
+            let s = title.read().trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let desc_opt = {
+            let s = description.read().trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let img_opt = (!img_str.is_empty()).then_some(img_str);
+        let mut final_tags = tags.read().clone();
+        // Preserve system hashtags (`favorite`, `archived`) on edit
+        if let Some(ref orig) = original_event_for_edit {
+            if webbookmarks::is_favorite(orig) && !final_tags.iter().any(|t| t == "favorite") {
+                final_tags.push("favorite".to_string());
+            }
+            if webbookmarks::is_archived(orig) && !final_tags.iter().any(|t| t == "archived") {
+                final_tags.push("archived".to_string());
             }
         }
-        hashtags.sort();
-        hashtags.dedup();
-        let published_ts = if !published_date.is_empty() {
-            use chrono::NaiveDate;
-            NaiveDate::parse_from_str(&published_date, "%Y-%m-%d")
-                .ok()
-                .and_then(|date| date.and_hms_opt(0, 0, 0))
-                .map(|dt| dt.and_utc().timestamp() as u64)
-        } else {
-            None
-        };
-        is_saving.set(true);
-        error_msg.set(None);
+
+        let published_at_opt = original_event_for_edit
+            .as_ref()
+            .and_then(webbookmarks::get_published_at)
+            .map(|ts| ts.as_secs());
+
         spawn(async move {
-            let result = match mode {
-                BookmarkModalMode::Add => {
-                    add_webbookmark(
-                        url,
-                        if title.is_empty() { None } else { Some(title) },
-                        if description.is_empty() {
-                            None
-                        } else {
-                            Some(description)
-                        },
-                        if image.is_empty() { None } else { Some(image) },
-                        published_ts,
-                        hashtags,
-                    )
-                    .await
-                }
-                BookmarkModalMode::Edit => {
-                    update_webbookmark(
-                        url,
-                        if title.is_empty() { None } else { Some(title) },
-                        if description.is_empty() {
-                            None
-                        } else {
-                            Some(description)
-                        },
-                        if image.is_empty() { None } else { Some(image) },
-                        published_ts,
-                        hashtags,
-                    )
-                    .await
-                }
+            let res = if is_edit {
+                webbookmarks::update_webbookmark(
+                    raw_u,
+                    title_opt,
+                    desc_opt,
+                    img_opt,
+                    published_at_opt,
+                    final_tags,
+                )
+                .await
+            } else {
+                webbookmarks::add_webbookmark(
+                    raw_u, title_opt, desc_opt, img_opt, None, final_tags,
+                )
+                .await
             };
-            match result {
-                Ok(_) => {
-                    log::info!("Bookmark saved successfully");
-                    unsaved.mark_saved(*content_hash.peek());
-                    is_saving.set(false);
+            is_saving.set(false);
+            match res {
+                Ok(()) => {
+                    on_success.call(());
                     on_close.call(());
                 }
-                Err(e) => {
-                    log::error!("Failed to save bookmark: {}", e);
-                    error_msg.set(Some(format!("Failed to save: {}", e)));
-                    is_saving.set(false);
+                Err(err) => {
+                    error.set(Some(err));
                 }
             }
         });
     };
-    let modal_title = match mode {
-        BookmarkModalMode::Add => "Add Web Bookmark",
-        BookmarkModalMode::Edit => "Edit Web Bookmark",
-    };
+
     rsx! {
         Modal {
-            open: open,
-            size: ModalSize::Xl,
-            class: "max-h-[90vh] overflow-y-auto".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                unsaved.reset();
-                on_close.call(());
-            })),
-            div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "text-xl font-bold", "{modal_title}" }
+            open,
+            size: ModalSize::Lg,
+            class: "max-h-[90vh] overflow-hidden flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            div { class: "px-5 py-4 border-b border-border flex items-center justify-between gap-2 shrink-0",
+                div { class: "flex items-center gap-2",
+                    LinkIcon { class: "w-5 h-5 text-blue-500".to_string() }
+                    DialogTitle { class: "text-base font-bold",
+                        if is_edit { "Edit Web Bookmark" } else { "Save Web Link" }
+                    }
+                }
                 button {
-                    class: "text-muted-foreground hover:text-foreground transition",
-                    onclick: move |_| {
-                        unsaved.reset();
-                        on_close.call(());
-                    },
-                    "✕"
+                    r#type: "button",
+                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                    aria_label: "Close",
+                    onclick: move |_| on_close.call(()),
+                    XIcon { class: "w-4 h-4".to_string() }
                 }
             }
-            div { class: "p-4 space-y-4",
-                if let Some(err) = error_msg.read().as_ref() {
-                    div { class: "p-3 bg-destructive/10 border border-destructive text-destructive rounded-lg text-sm",
+
+            form {
+                class: "p-5 space-y-4 overflow-y-auto scrollbar-styled",
+                onsubmit: handle_submit,
+                if let Some(err) = error.read().as_ref() {
+                    div { class: "p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-xs text-destructive",
                         "{err}"
                     }
                 }
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium", "URL *" }
+
+                div { class: "space-y-1.5",
+                    label { class: "text-xs font-semibold text-foreground", "URL" }
                     div { class: "flex gap-2",
                         input {
-                            class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "flex-1 px-3.5 py-2 rounded-xl bg-background border border-border text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 disabled:opacity-60",
                             r#type: "url",
                             placeholder: "https://example.com/article",
-                            value: "{url_input}",
-                            oninput: handle_url_change,
-                            disabled: mode == BookmarkModalMode::Edit,
+                            disabled: is_edit,
+                            value: "{url}",
+                            oninput: move |e| url.set(e.value()),
+                            onblur: move |_| {
+                                if !is_edit {
+                                    trigger_metadata_fetch(url.read().clone());
+                                }
+                            },
                         }
-                        if mode == BookmarkModalMode::Add {
-                            button {
-                                class: "px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/90 transition disabled:opacity-50",
-                                r#type: "button",
-                                onclick: handle_fetch_metadata,
-                                disabled: *is_fetching_metadata.read() || url_input.read().trim().is_empty(),
-                                if *is_fetching_metadata.read() {
-                                    "Fetching..."
+                        button {
+                            r#type: "button",
+                            class: "px-3 py-2 rounded-xl border border-border hover:bg-accent text-xs font-medium inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:opacity-50",
+                            disabled: *is_fetching_meta.read() || url.read().trim().is_empty(),
+                            onclick: move |_| trigger_metadata_fetch(url.read().clone()),
+                            RefreshIcon {
+                                class: if *is_fetching_meta.read() {
+                                    "w-3.5 h-3.5 animate-spin".to_string()
                                 } else {
-                                    "🔄 Fetch Metadata"
+                                    "w-3.5 h-3.5".to_string()
+                                },
+                            }
+                            "Fetch"
+                        }
+                    }
+                    if is_edit {
+                        p { class: "text-[11px] text-muted-foreground",
+                            "NIP-B0 identifies web bookmarks by their URL (`d` tag)."
+                        }
+                    }
+                }
+
+                div { class: "space-y-1.5",
+                    label { class: "text-xs font-semibold text-foreground", "Title" }
+                    input {
+                        class: "w-full px-3.5 py-2 rounded-xl bg-background border border-border text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                        r#type: "text",
+                        placeholder: "Page title",
+                        value: "{title}",
+                        oninput: move |e| title.set(e.value()),
+                    }
+                }
+
+                div { class: "space-y-1.5",
+                    label { class: "text-xs font-semibold text-foreground", "Notes / Description" }
+                    textarea {
+                        class: "w-full px-3.5 py-2 rounded-xl bg-background border border-border text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 resize-y",
+                        rows: "3",
+                        placeholder: "Why is this link worth saving?",
+                        value: "{description}",
+                        oninput: move |e| description.set(e.value()),
+                    }
+                }
+
+                div { class: "space-y-1.5",
+                    label { class: "text-xs font-semibold text-foreground", "Preview Image URL (optional)" }
+                    input {
+                        class: "w-full px-3.5 py-2 rounded-xl bg-background border border-border text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                        r#type: "url",
+                        placeholder: "https://example.com/og-image.png",
+                        value: "{image_url}",
+                        oninput: move |e| image_url.set(e.value()),
+                    }
+                    if !image_url.read().trim().is_empty() && is_valid_http_url(image_url.read().trim()) {
+                        div { class: "mt-2 rounded-xl overflow-hidden border border-border/60 max-h-36 bg-muted",
+                            img {
+                                src: "{image_url}",
+                                alt: "Link preview",
+                                class: "w-full h-36 object-cover",
+                            }
+                        }
+                    }
+                }
+
+                // Interactive tag chips
+                div { class: "space-y-2",
+                    label { class: "text-xs font-semibold text-foreground", "Tags" }
+                    if !tags.read().is_empty() {
+                        div { class: "flex flex-wrap gap-1.5",
+                            for tag in tags.read().iter().cloned() {
+                                {
+                                    let t_rm = tag.clone();
+                                    rsx! {
+                                        span {
+                                            key: "chip-{tag}",
+                                            class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-500/12 text-blue-600 dark:text-blue-400 text-xs font-medium",
+                                            "#{tag}"
+                                            button {
+                                                r#type: "button",
+                                                class: "hover:text-foreground cursor-pointer",
+                                                aria_label: "Remove tag {tag}",
+                                                onclick: move |_| {
+                                                    let mut next = tags.read().clone();
+                                                    next.retain(|x| x != &t_rm);
+                                                    tags.set(next);
+                                                },
+                                                XIcon { class: "w-3 h-3".to_string() }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    p { class: "text-xs text-muted-foreground",
-                        if mode == BookmarkModalMode::Add {
-                            "Paste a URL and we'll automatically fetch the title, description, and image"
+                    div { class: "flex gap-2",
+                        input {
+                            class: "flex-1 px-3.5 py-2 rounded-xl bg-background border border-border text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                            r#type: "text",
+                            placeholder: "Add tag (press Enter or comma)",
+                            value: "{tag_input}",
+                            oninput: move |e| {
+                                let val = e.value();
+                                if val.contains(',') {
+                                    tag_input.set(val);
+                                    add_tag_from_input();
+                                } else {
+                                    tag_input.set(val);
+                                }
+                            },
+                            onkeydown: move |e: KeyboardEvent| {
+                                if e.key() == Key::Enter {
+                                    e.prevent_default();
+                                    add_tag_from_input();
+                                }
+                            },
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-3.5 py-2 rounded-xl bg-muted hover:bg-accent text-xs font-medium transition cursor-pointer",
+                            onclick: move |_| add_tag_from_input(),
+                            "Add"
+                        }
+                    }
+                }
+
+                div { class: "flex items-center justify-end gap-2 pt-3 border-t border-border/60",
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 rounded-full border border-border text-xs font-medium hover:bg-accent transition cursor-pointer",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        r#type: "submit",
+                        class: "px-5 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 hover:opacity-95 transition disabled:opacity-50 cursor-pointer",
+                        disabled: *is_saving.read() || url.read().trim().is_empty(),
+                        if *is_saving.read() {
+                            "Saving..."
+                        } else if is_edit {
+                            "Save Changes"
                         } else {
-                            "URL cannot be changed when editing"
-                        }
-                    }
-                }
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium", "Title" }
-                    input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "Article title",
-                        value: "{title_input}",
-                        oninput: move |evt| title_input.set(evt.value().clone()),
-                    }
-                }
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium", "Description" }
-                    textarea {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                        rows: "3",
-                        placeholder: "Brief description or notes",
-                        value: "{description_input}",
-                        oninput: move |evt| description_input.set(evt.value().clone()),
-                    }
-                }
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium", "Image URL" }
-                    input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "url",
-                        placeholder: "https://example.com/image.jpg",
-                        value: "{image_input}",
-                        oninput: move |evt| image_input.set(evt.value().clone()),
-                    }
-                    if !image_input.read().is_empty() {
-                        div { class: "mt-2 border border-border rounded-lg overflow-hidden",
-                            img {
-                                src: "{image_input}",
-                                alt: "Preview",
-                                class: "w-full h-40 object-cover",
-                                loading: "lazy",
-                            }
-                        }
-                    }
-                }
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium", "Tags" }
-                    input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "text",
-                        placeholder: "javascript, tutorial, web development",
-                        value: "{tags_input}",
-                        oninput: move |evt| tags_input.set(evt.value().clone()),
-                    }
-                    p { class: "text-xs text-muted-foreground",
-                        "Comma-separated tags (e.g., tech, article, rust)"
-                    }
-                }
-                div { class: "space-y-2",
-                    label { class: "text-sm font-medium", "Published Date" }
-                    input {
-                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                        r#type: "date",
-                        value: "{published_at_input}",
-                        oninput: move |evt| published_at_input.set(evt.value().clone()),
-                    }
-                    p { class: "text-xs text-muted-foreground",
-                        "Optional: When was this content published?"
-                    }
-                }
-            }
-            div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
-                button {
-                    class: "px-4 py-2 text-sm rounded-lg hover:bg-accent transition",
-                    onclick: move |_| {
-                        unsaved.reset();
-                        on_close.call(());
-                    },
-                    "Cancel"
-                }
-                button {
-                    class: "px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
-                    onclick: handle_save,
-                    disabled: *is_saving.read() || url_input.read().trim().is_empty(),
-                    if *is_saving.read() {
-                        "Saving..."
-                    } else {
-                        match mode {
-                            BookmarkModalMode::Add => "Add Bookmark",
-                            BookmarkModalMode::Edit => "Save Changes",
+                            "Save Link"
                         }
                     }
                 }

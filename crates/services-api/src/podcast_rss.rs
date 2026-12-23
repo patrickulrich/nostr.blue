@@ -205,11 +205,10 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
     let mut current_channel_value: Option<ValueBlock> = None;
     let mut current_episode_value: Option<ValueBlock> = None;
     let mut current_episode: Option<RssEpisode> = None;
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 current_element = name.clone();
                 match name.as_str() {
                     "channel" => in_channel = true,
@@ -241,9 +240,9 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "enclosure" => {
                         if let Some(ref mut ep) = current_episode {
                             for attr in e.attributes().flatten() {
-                                let key = String::from_utf8_lossy(attr.key.as_ref());
-                                let value = String::from_utf8_lossy(&attr.value);
-                                match key.as_ref() {
+                                let key = attr.key.as_ref();
+                                let value = attr.value.as_ref();
+                                match key {
                                     "url" => ep.enclosure_url = value.to_string(),
                                     "type" => ep.enclosure_type = value.to_string(),
                                     "length" => ep.enclosure_length = value.parse().ok(),
@@ -274,10 +273,8 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     "podcast:chapters" => {
                         if let Some(ref mut ep) = current_episode {
                             for attr in e.attributes().flatten() {
-                                let key = String::from_utf8_lossy(attr.key.as_ref());
-                                if key == "url" {
-                                    ep.chapters_url =
-                                        Some(String::from_utf8_lossy(&attr.value).to_string());
+                                if attr.key.as_ref() == "url" {
+                                    ep.chapters_url = Some(attr.value.to_string());
                                 }
                             }
                         }
@@ -321,9 +318,8 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                             && alt.url.is_empty()
                         {
                             for attr in e.attributes().flatten() {
-                                let key = String::from_utf8_lossy(attr.key.as_ref());
-                                if key == "uri" {
-                                    let uri = String::from_utf8_lossy(&attr.value).trim().to_string();
+                                if attr.key.as_ref() == "uri" {
+                                    let uri = attr.value.trim().to_string();
                                     if !uri.is_empty() {
                                         alt.url = uri;
                                         break;
@@ -339,9 +335,9 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         let mut guid = String::new();
                         let mut remote_feed_url: Option<String> = None;
                         for attr in e.attributes().flatten() {
-                            let key = String::from_utf8_lossy(attr.key.as_ref());
-                            let value = String::from_utf8_lossy(&attr.value).trim().to_string();
-                            match key.as_ref() {
+                            let key = attr.key.as_ref();
+                            let value = attr.value.trim().to_string();
+                            match key {
                                 "feedGuid" => guid = value,
                                 "feedUrl" if !value.is_empty() => remote_feed_url = Some(value),
                                 _ => {}
@@ -356,9 +352,8 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     }
                     "itunes:category" if in_channel && !in_item => {
                         for attr in e.attributes().flatten() {
-                            let key = String::from_utf8_lossy(attr.key.as_ref());
-                            if key == "text" {
-                                let cat = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            if attr.key.as_ref() == "text" {
+                                let cat = attr.value.trim().to_string();
                                 if !cat.is_empty() && !podcast.categories.contains(&cat) {
                                     podcast.categories.push(cat);
                                 }
@@ -367,10 +362,9 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                     }
                     "itunes:image" => {
                         for attr in e.attributes().flatten() {
-                            let key = String::from_utf8_lossy(attr.key.as_ref());
+                            let key = attr.key.as_ref();
                             if key == "href" || key == "url" {
-                                let url =
-                                    upgrade_to_https(String::from_utf8_lossy(&attr.value).to_string());
+                                let url = upgrade_to_https(attr.value.to_string());
                                 if in_item {
                                     if let Some(ref mut ep) = current_episode {
                                         ep.image = Some(url);
@@ -398,8 +392,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                match name.as_str() {
+                match e.name().as_ref() {
                     "channel" => in_channel = false,
                     "image" => in_image = false,
                     "podcast:alternateEnclosure" => in_alt_enclosure = false,
@@ -431,7 +424,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                 current_element.clear();
             }
             Ok(Event::Text(ref e)) => {
-                let text = e.decode().unwrap_or_default().to_string();
+                let text = e.as_ref().to_string();
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -510,7 +503,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                 }
             }
             Ok(Event::CData(ref e)) => {
-                let text = String::from_utf8_lossy(e.as_ref()).to_string();
+                let text = e.as_ref().to_string();
                 if in_item {
                     if let Some(ref mut ep) = current_episode
                         && (current_element == "description" || current_element == "content:encoded")
@@ -527,7 +520,6 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
             Err(e) => return Err(format!("XML parsing error: {}", e)),
             _ => {}
         }
-        buf.clear();
     }
     if podcast.guid.is_empty() {
         podcast.guid = generate_guid(&podcast.title, feed_url);
@@ -610,9 +602,9 @@ fn generate_guid(title: &str, url: &str) -> String {
 fn parse_value_element(e: &quick_xml::events::BytesStart<'_>) -> ValueBlock {
     let mut block = ValueBlock::default();
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "type" => block.value_type = value.to_string(),
             "method" => block.method = value.to_string(),
             "suggested" => block.suggested = value.parse().ok(),
@@ -632,9 +624,9 @@ fn parse_value_recipient_element(e: &quick_xml::events::BytesStart<'_>) -> Value
         fee: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "name" => recipient.name = Some(value.to_string()),
             "type" => recipient.recipient_type = value.to_string(),
             "address" => recipient.address = value.to_string(),
@@ -655,9 +647,9 @@ fn parse_transcript_element(e: &quick_xml::events::BytesStart<'_>) -> Transcript
         rel: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "url" => transcript.url = value.to_string(),
             "type" => transcript.transcript_type = value.to_string(),
             "language" => transcript.language = Some(value.to_string()),
@@ -674,9 +666,9 @@ fn parse_soundbite_element(e: &quick_xml::events::BytesStart<'_>) -> Soundbite {
         title: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "startTime" => soundbite.start_time = value.parse().unwrap_or(0.0),
             "duration" => soundbite.duration = value.parse().unwrap_or(30.0),
             "title" => soundbite.title = Some(value.to_string()),
@@ -694,9 +686,9 @@ fn parse_person_element(e: &quick_xml::events::BytesStart<'_>) -> Person {
         href: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "role" => person.role = Some(value.to_string()),
             "group" => person.group = Some(value.to_string()),
             "img" => person.img = Some(value.to_string()),
@@ -712,10 +704,8 @@ fn parse_funding_element(e: &quick_xml::events::BytesStart<'_>) -> FundingLink {
         name: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        if key == "url" {
-            funding.url = value.to_string();
+        if attr.key.as_ref() == "url" {
+            funding.url = attr.value.to_string();
         }
     }
     funding
@@ -729,9 +719,9 @@ fn parse_trailer_element(e: &quick_xml::events::BytesStart<'_>) -> TrailerInfo {
         season: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "url" => trailer.url = value.to_string(),
             "pubdate" => trailer.pub_date = Some(value.to_string()),
             "length" => trailer.length = value.parse().ok(),
@@ -752,9 +742,9 @@ fn parse_alternate_enclosure_element(e: &quick_xml::events::BytesStart<'_>) -> A
         title: None,
     };
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value);
-        match key.as_ref() {
+        let key = attr.key.as_ref();
+        let value = attr.value.as_ref();
+        match key {
             "url" => enclosure.url = value.to_string(),
             "type" => enclosure.enclosure_type = value.to_string(),
             "length" => enclosure.length = value.parse().ok(),
@@ -790,12 +780,12 @@ fn parse_podcast_image_element(e: &quick_xml::events::BytesStart<'_>) -> Option<
     let mut media_type: Option<String> = None;
     let mut purpose: Option<String> = None;
     for attr in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(attr.key.as_ref());
-        let value = String::from_utf8_lossy(&attr.value).trim().to_string();
+        let key = attr.key.as_ref();
+        let value = attr.value.trim().to_string();
         if value.is_empty() {
             continue;
         }
-        match key.as_ref() {
+        match key {
             "href" | "url" => href = Some(value),
             "srcset" => srcset = Some(value),
             "type" => media_type = Some(value.to_ascii_lowercase()),

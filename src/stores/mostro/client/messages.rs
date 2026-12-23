@@ -8,24 +8,27 @@ use nostr_sdk::prelude::Kind as NostrKind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Send a Mostro `Message` to a daemon.
+/// Safe automatic NIP-13 PoW ceiling so a misconfigured or hostile daemon
+/// cannot hang the browser tab or grind past `mostro`'s 10-second freshness window.
+#[cfg(target_arch = "wasm32")]
+pub const AUTO_POW_CEILING: u8 = 16;
+#[cfg(not(target_arch = "wasm32"))]
+pub const AUTO_POW_CEILING: u8 = 20;
+
+/// Pure guard: reject PoW difficulties that exceed the safe client ceiling.
+pub fn validate_pow_ceiling(pow: u8) -> Result<(), String> {
+    if pow > AUTO_POW_CEILING {
+        return Err(format!(
+            "Daemon requires NIP-13 PoW difficulty {pow}, which exceeds the safe client ceiling ({AUTO_POW_CEILING}). Switch to another daemon or lower PoW on the node."
+        ));
+    }
+    Ok(())
+}
+
+/// Send a Mostro `Message` to a daemon over protocol v2 (NIP-44 direct, kind 14).
 ///
-/// The message is wrapped (NIP-59 gift-wrap for v1 daemons, NIP-44 direct
-/// for v2 daemons) using `mostro_core::transport::wrap_message_with`, which
-/// dispatches on the resolved [`Transport`]. The transport is looked up from
-/// the persisted `MOSTRO_NODE_CONFIG` for the given `node_pubkey`, defaulting
-/// to gift-wrap when the daemon's `protocol_version` is unknown or 1 — this
-/// preserves the pre-v2 behaviour for all existing daemons.
-///
-/// For NIP-44 direct (v2), a NIP-40 `expiration` tag is mandatory on the
-/// wire (mostro `TRANSPORT_V2_SPEC`); when the caller passes `None` we
-/// stamp the same 30-day default (`dm_days`) the daemon applies.
-///
-/// The wrapped event is enqueued in the publish queue with
-/// `QueueEventType::Mostro` (labeled "Mostro Sync" in the queue UI — it is
-/// daemon protocol traffic, not a user-authored DM). In privacy mode, the
-/// caller passes the SAME `Keys` for both `identity_keys` and `trade_keys`.
-#[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
+/// Enforces legacy v1 compatibility checks, [`AUTO_POW_CEILING`], mandatory
+/// 30-day NIP-40 expiration, and non-blocking native PoW mining (`spawn_blocking`).
 pub async fn send_mostro_message(
     message: &Message,
     identity_keys: &nostr::key::Keys,
@@ -34,33 +37,23 @@ pub async fn send_mostro_message(
     node_relays: &[String],
     pow: u8,
 ) -> Result<(), String> {
-    // Resolve the wire transport + per-action PoW from the current node
-    // config. The active daemon's pubkey must match `node_pubkey`; if it
-    // doesn't (e.g. mid switch), fall back to gift-wrap + the caller's `pow`
-    // so we never silently mis-pair a v2 daemon onto the v1 path.
     let (transport, effective_pow) = match super::super::node_config::try_get() {
-        Some(cfg)
-            if matches_pubkey(&cfg.pubkey, &node_pubkey) =>
-        {
-            // Phase 2d: per-action PoW policy. On a v2 transport, first-contact
-            // actions (NewOrder/TakeBuy/TakeSell) use max(pow, pow_first_contact)
-            // — matching the daemon's spam-gate lanes (mostro spam_gate.rs).
-            // The daemon doesn't advertise pow_first_contact today, so this
-            // falls back to `pow` in practice.
+        Some(cfg) if matches_pubkey(&cfg.pubkey, &node_pubkey) => {
+            if cfg.is_legacy_v1() {
+                return Err(
+                    "This daemon advertises legacy protocol v1 (NIP-59), which was removed in protocol v2. Switch to a protocol v2 daemon."
+                        .to_string(),
+                );
+            }
             let action = &message.get_inner_message_kind().action;
             (cfg.transport(), cfg.effective_pow_for_action(action))
         }
         _ => (Transport::Nip44Direct, pow),
     };
-    // The caller-resolved `pow` is the trusted baseline (it may have just
-    // fetched a fresh value via resolve_effective_pow). Use the action-aware
-    // value only when it exceeds the baseline — never grind less than the
-    // daemon's advertised base `pow`.
     let pow = effective_pow.max(pow);
+    validate_pow_ceiling(pow)?;
 
-    // For NIP-44 direct, NIP-40 expiration is mandatory. Default to 30 days
-    // (mostro `dm_days`) when the caller didn't specify one. Gift-wrap has
-    // no such requirement; leave it `None` to preserve existing behaviour.
+    // For NIP-44 direct, NIP-40 expiration is mandatory (30 days, matching daemon `dm_days`).
     let expiration = if transport == Transport::Nip44Direct {
         Some(default_dm_expiration())
     } else {
@@ -73,16 +66,22 @@ pub async fn send_mostro_message(
         signed: true,
     };
 
-    let event = mostro_core::transport::wrap_message_with(
+    let start_secs = crate::platform::timestamp::now_secs();
+    let event = wrap_mostro_message_async(
         transport,
-        message,
-        identity_keys,
-        trade_keys,
+        message.clone(),
+        identity_keys.clone(),
+        trade_keys.clone(),
         node_pubkey,
         opts,
     )
-    .await
-    .map_err(|e| format!("mostro {transport} wrap failed: {e}"))?;
+    .await?;
+    let elapsed_secs = crate::platform::timestamp::now_secs().saturating_sub(start_secs);
+    if pow > 0 && elapsed_secs >= 8 {
+        log::warn!(
+            "mostro: PoW {pow} mining took {elapsed_secs}s (close to daemon 10s freshness window); message may be dropped if delayed"
+        );
+    }
 
     publish_queue::enqueue_targeted(
         event,
@@ -92,6 +91,62 @@ pub async fn send_mostro_message(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wrap_mostro_message_async(
+    transport: Transport,
+    message: Message,
+    identity_keys: nostr::key::Keys,
+    trade_keys: nostr::key::Keys,
+    node_pubkey: PublicKey,
+    opts: WrapOptions,
+) -> Result<Event, String> {
+    if opts.pow > 0 && transport == Transport::Nip44Direct {
+        return tokio::task::spawn_blocking(move || {
+            mostro_core::transport::wrap_message_nip44(
+                &message,
+                &identity_keys,
+                &trade_keys,
+                node_pubkey,
+                opts,
+            )
+            .map_err(|e| format!("mostro {transport} wrap failed: {e}"))
+        })
+        .await
+        .map_err(|e| format!("mostro PoW worker failed: {e}"))?;
+    }
+    mostro_core::transport::wrap_message_with(
+        transport,
+        &message,
+        &identity_keys,
+        &trade_keys,
+        node_pubkey,
+        opts,
+    )
+    .await
+    .map_err(|e| format!("mostro {transport} wrap failed: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn wrap_mostro_message_async(
+    transport: Transport,
+    message: Message,
+    identity_keys: nostr::key::Keys,
+    trade_keys: nostr::key::Keys,
+    node_pubkey: PublicKey,
+    opts: WrapOptions,
+) -> Result<Event, String> {
+    mostro_core::transport::wrap_message_with(
+        transport,
+        &message,
+        &identity_keys,
+        &trade_keys,
+        node_pubkey,
+        opts,
+    )
+    .await
+    .map_err(|e| format!("mostro {transport} wrap failed: {e}"))
 }
 
 /// Default NIP-40 expiration stamped on v2 (kind-14) direct messages when
@@ -270,6 +325,18 @@ pub(super) fn current_transport_and_daemon() -> (Transport, Option<PublicKey>) {
             (transport, daemon_pk)
         }
         None => (Transport::Nip44Direct, None),
+    }
+}
+
+#[cfg(test)]
+mod pow_ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn validate_pow_ceiling_enforces_bound() {
+        assert!(validate_pow_ceiling(0).is_ok());
+        assert!(validate_pow_ceiling(AUTO_POW_CEILING).is_ok());
+        assert!(validate_pow_ceiling(AUTO_POW_CEILING + 1).is_err());
     }
 }
 

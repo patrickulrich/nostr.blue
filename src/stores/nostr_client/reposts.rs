@@ -70,6 +70,49 @@ pub async fn publish_repost_tracked(
     log::info!("Repost queued: {}", result.event_id);
     Ok(result)
 }
+/// Publish a repost directly against an in-hand [`Event`].
+///
+/// Automatically produces `Kind::GenericRepost` (16) for non-kind-1 events
+/// (such as NIP-71 videos `21/22/34235/34236`), emits `a`, `e`, `p`, and `k`
+/// tags, and honors NIP-70 protected events without requiring a DB round-trip.
+pub async fn publish_repost_for_event_tracked(
+    event: &Event,
+    relay_url: Option<String>,
+) -> std::result::Result<PublishResult, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    use nostr::types::url::RelayUrl;
+    let write_relay_urls: Vec<RelayUrl> = client
+        .relays()
+        .with_capabilities(RelayCapabilities::WRITE)
+        .await
+        .into_keys()
+        .collect();
+    let relay = relay_url
+        .as_deref()
+        .and_then(|u| RelayUrl::parse(u).ok())
+        .or_else(|| write_relay_urls.first().cloned());
+    let mut repost_builder = nostr::nips::nip18::RepostBuilder::new(event);
+    if let Some(relay_url) = relay {
+        repost_builder = repost_builder.relay_url(relay_url);
+    }
+    let builder = repost_builder.into_event_builder();
+    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign repost: {}", e))?;
+    let event_id = signed_event.id.to_hex();
+    let queue_id = crate::stores::publish_queue::enqueue(
+        signed_event,
+        crate::stores::publish_queue::types::QueueEventType::Repost,
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    Ok(PublishResult::queued(queue_id, event_id))
+}
+
 /// Publish a repost (kind 6 event) of another event
 /// For relay feedback, use publish_repost_tracked instead
 pub async fn publish_repost(

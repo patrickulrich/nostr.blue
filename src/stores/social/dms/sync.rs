@@ -7,7 +7,7 @@ use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-use instant::Instant;
+use universal_time::Instant;
 use lru::LruCache;
 use nostr::nips::nip17;
 use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};
@@ -37,6 +37,34 @@ pub async fn upsert_raw_event(
         // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
         if unwrapped.rumor.kind.as_u16() == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR {
             crate::stores::social::marmot_store::ingest_unwrapped_welcome(
+                event.id.to_hex(),
+                &unwrapped,
+            );
+            return Ok(None);
+        }
+
+        // Route Close Friends photos/stories, private media interactions, and
+        // story view receipts out of DM conversations on the shared kind-1059 stream.
+        if nostrblue_protocol::close_friends::is_close_friends_post_rumor(&unwrapped.rumor) {
+            crate::stores::close_friends_store::ingest_unwrapped_post(&unwrapped);
+            return Ok(None);
+        }
+        if nostrblue_protocol::close_friends::is_private_media_reaction_rumor(&unwrapped.rumor)
+            || nostrblue_protocol::close_friends::is_private_media_comment_rumor(&unwrapped.rumor)
+        {
+            crate::stores::close_friends_store::ingest_unwrapped_interaction(&unwrapped);
+            return Ok(None);
+        }
+        if nostrblue_protocol::close_friends::is_story_view_receipt_rumor(&unwrapped.rumor) {
+            crate::stores::stories_store::ingest_unwrapped_view_receipt(&unwrapped);
+            return Ok(None);
+        }
+
+        // Route NIP-99 / Open Markets encrypted orders (kind 16) and payment
+        // receipts (kind 17) out of plain DM conversations into shop_store.
+        #[cfg(feature = "marketplace")]
+        if nostrblue_protocol::nip99_commerce::is_commerce_rumor(&unwrapped.rumor) {
+            crate::stores::shop_store::ingest_unwrapped_commerce_rumor(
                 event.id.to_hex(),
                 &unwrapped,
             );
@@ -161,11 +189,20 @@ pub async fn handle_live_dm_event(
             upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
         }
     } else if is_inbound {
-        crate::platform::os_notify::send(
+        let sender_hex = upserted_msg.sender().to_hex();
+        crate::stores::ui::notifications::dispatch_category_os_alert(
+            nostrblue_protocol::notification_policy::AlertCategory::DirectMessage,
             crate::platform::os_notify::NotifyKind::DirectMessage,
+            &upserted_msg.id().to_hex(),
+            Some(&sender_hex),
+            Some(&partner),
+            upserted_msg.created_at().as_secs(),
+            None,
             "New direct message",
             "You received an encrypted message",
             Some("/dms"),
+            false,
+            false,
             false,
         );
     }
@@ -616,6 +653,28 @@ async fn ingest_dm_events_batch(
                             msg.id.to_hex(),
                             &unwrapped,
                         );
+                        continue;
+                    }
+                    if nostrblue_protocol::close_friends::is_close_friends_post_rumor(
+                        &unwrapped.rumor,
+                    ) {
+                        crate::stores::close_friends_store::ingest_unwrapped_post(&unwrapped);
+                        continue;
+                    }
+                    if nostrblue_protocol::close_friends::is_private_media_reaction_rumor(
+                        &unwrapped.rumor,
+                    ) || nostrblue_protocol::close_friends::is_private_media_comment_rumor(
+                        &unwrapped.rumor,
+                    ) {
+                        crate::stores::close_friends_store::ingest_unwrapped_interaction(
+                            &unwrapped,
+                        );
+                        continue;
+                    }
+                    if nostrblue_protocol::close_friends::is_story_view_receipt_rumor(
+                        &unwrapped.rumor,
+                    ) {
+                        crate::stores::stories_store::ingest_unwrapped_view_receipt(&unwrapped);
                         continue;
                     }
                     let Some((convo_key, participants, subject)) =

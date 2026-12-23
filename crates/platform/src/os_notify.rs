@@ -17,6 +17,9 @@ pub enum NotifyKind {
     DirectMessage,
     Zap,
     Trade,
+    Calendar,
+    Reaction,
+    Repost,
     General,
 }
 
@@ -28,9 +31,21 @@ impl NotifyKind {
             Self::DirectMessage => "nostr-dm",
             Self::Zap => "nostr-zap",
             Self::Trade => "mostro",
+            Self::Calendar => "nostr-calendar",
+            Self::Reaction => "nostr-reaction",
+            Self::Repost => "nostr-repost",
             Self::General => "nostr-general",
         }
     }
+}
+
+/// Cross-platform OS / browser notification permission state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPermissionState {
+    Granted,
+    Denied,
+    Default,
+    Unsupported,
 }
 
 /// Strip control characters / bidi overrides and clamp length for OS banners.
@@ -69,27 +84,92 @@ pub fn is_page_hidden() -> bool {
     }
 }
 
-/// Check whether OS / browser notification permission is currently granted.
-pub fn has_permission() -> bool {
-    #[cfg(feature = "web")]
+/// Query the current OS / browser notification permission state.
+pub fn permission_state() -> NotificationPermissionState {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         let Some(window) = web_sys::window() else {
-            return false;
+            return NotificationPermissionState::Unsupported;
         };
         let Ok(notification_ctor) = js_sys::Reflect::get(&window, &"Notification".into()) else {
-            return false;
+            return NotificationPermissionState::Unsupported;
         };
         if notification_ctor.is_undefined() {
-            return false;
+            return NotificationPermissionState::Unsupported;
         }
         let permission = js_sys::Reflect::get(&notification_ctor, &"permission".into())
             .ok()
             .and_then(|p| p.as_string());
-        permission.as_deref() == Some("granted")
+        match permission.as_deref() {
+            Some("granted") => NotificationPermissionState::Granted,
+            Some("denied") => NotificationPermissionState::Denied,
+            Some("default") => NotificationPermissionState::Default,
+            _ => NotificationPermissionState::Unsupported,
+        }
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        NotificationPermissionState::Default
     }
     #[cfg(not(feature = "web"))]
     {
-        true
+        NotificationPermissionState::Granted
+    }
+}
+
+/// Check whether OS / browser notification permission is currently granted.
+pub fn has_permission() -> bool {
+    permission_state() == NotificationPermissionState::Granted
+}
+
+/// Start the Android opt-in background relay notification foreground service
+/// (`NotificationRelayService` via `MainActivity.startNotificationRelayService`).
+/// No-op on non-Android platforms.
+pub fn start_background_relay_service() {
+    #[cfg(feature = "mobile_platform")]
+    {
+        use crate::android_jni;
+        use jni::objects::JValue;
+        let res = android_jni::with_attached_env(|env, context| {
+            let cls = android_jni::find_app_class(env, context, android_jni::MAIN_ACTIVITY_CLASS)
+                .ok_or_else(|| "MainActivity class not found".to_string())?;
+            env.call_static_method(
+                cls,
+                "startNotificationRelayService",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(context)],
+            )
+            .map_err(|e| android_jni::jni_err(env, e))?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            log::debug!("Android startNotificationRelayService skipped: {e}");
+        }
+    }
+}
+
+/// Stop the Android opt-in background relay notification foreground service.
+/// No-op on non-Android platforms.
+pub fn stop_background_relay_service() {
+    #[cfg(feature = "mobile_platform")]
+    {
+        use crate::android_jni;
+        use jni::objects::JValue;
+        let res = android_jni::with_attached_env(|env, context| {
+            let cls = android_jni::find_app_class(env, context, android_jni::MAIN_ACTIVITY_CLASS)
+                .ok_or_else(|| "MainActivity class not found".to_string())?;
+            env.call_static_method(
+                cls,
+                "stopNotificationRelayService",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(context)],
+            )
+            .map_err(|e| android_jni::jni_err(env, e))?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            log::debug!("Android stopNotificationRelayService skipped: {e}");
+        }
     }
 }
 
@@ -273,5 +353,6 @@ mod tests {
         assert_eq!(NotifyKind::Mention.tag(), "nostr-mention");
         assert_eq!(NotifyKind::DirectMessage.tag(), "nostr-dm");
         assert_eq!(NotifyKind::Trade.tag(), "mostro");
+        assert_eq!(NotifyKind::Calendar.tag(), "nostr-calendar");
     }
 }

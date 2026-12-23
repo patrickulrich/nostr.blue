@@ -11,6 +11,7 @@ pub mod topic_card;
 pub mod topic_info_card;
 pub mod topic_post_menu;
 pub mod topic_sidebar;
+pub mod topics_header;
 pub mod vote_column;
 
 pub use popular_sidebar::PopularSidebar;
@@ -22,4 +23,5 @@ pub use topic_card::TopicCard;
 pub use topic_info_card::TopicInfoCard;
 pub use topic_post_menu::TopicPostMenu;
 pub use topic_sidebar::TopicSidebar;
+pub use topics_header::{BoardViewMode, TopicCatalogCard, TopicTrustFilter, TopicsHeader};
 pub use vote_column::VoteColumn;

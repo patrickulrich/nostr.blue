@@ -8,7 +8,7 @@ use crate::components::{LinkPreview, RichContent, ZapModal};
 use crate::hooks::use_content_filter;
 use crate::routes::Route;
 use crate::stores::profiles::get_cached_profile_tracked;
-use crate::stores::topic_store::{TopicPost, VoteCounts};
+use crate::stores::topic_store::{TopicPost, TopicThreadSummary, VoteCounts};
 use crate::utils::format::format_relative_time_or;
 use crate::utils::nip36;
 use dioxus::prelude::*;
@@ -23,6 +23,7 @@ use dioxus::web::WebEventExt;
 pub fn TopicPostCard(
     post: TopicPost,
     #[props(default)] vote_counts: Option<VoteCounts>,
+    #[props(default)] summary: Option<TopicThreadSummary>,
     #[props(default = false)] show_topic_badge: bool,
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
@@ -52,13 +53,17 @@ pub fn TopicPostCard(
     let is_hidden = content_filter.hidden();
 
     let profile = get_cached_profile_tracked(&post.pubkey);
+    let has_named_profile = profile
+        .as_ref()
+        .and_then(|p| p.resolved_name())
+        .is_some();
+    let (anon_label, anon_tone) =
+        nostrblue_protocol::topics::compute_tripcode_badge(&post.pubkey, &post.id);
+    let short_id = nostrblue_protocol::topics::short_post_id(&post.id);
     let author_name = profile
         .as_ref()
         .and_then(|p| p.resolved_name())
-        .unwrap_or_else(|| {
-            let truncated: String = post.pubkey.chars().take(8).collect();
-            format!("{}...", truncated)
-        });
+        .unwrap_or_else(|| anon_label.clone());
     let author_picture = profile.as_ref().and_then(|p| p.picture.clone());
     let has_lightning = profile
         .as_ref()
@@ -115,13 +120,30 @@ pub fn TopicPostCard(
                         Link {
                             to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&post.pubkey) },
                             class: "flex items-center gap-1.5 hover:text-foreground transition",
-                            UserAvatar {
-                                picture: author_picture.clone(),
-                                name: author_name.clone(),
-                                class: "w-5 h-5 rounded-full".to_string(),
-                                alt: author_name.clone(),
+                            if has_named_profile {
+                                UserAvatar {
+                                    picture: author_picture.clone(),
+                                    name: author_name.clone(),
+                                    class: "w-5 h-5 rounded-full".to_string(),
+                                    alt: author_name.clone(),
+                                }
+                                span { class: "font-medium", "{author_name}" }
+                            } else {
+                                span { class: "px-2 py-0.5 rounded-full text-[11px] font-mono font-semibold border {anon_tone}",
+                                    "{anon_label}"
+                                }
                             }
-                            span { class: "font-medium", "{author_name}" }
+                        }
+                        span { class: "font-mono text-[11px] text-primary/80", ">>{short_id}" }
+                        if post.wire_kind == nostrblue_protocol::topics::KIND_NIP7D_THREAD {
+                            span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-muted text-muted-foreground",
+                                "NIP-7D"
+                            }
+                        }
+                        if post.pow_bits >= nostrblue_protocol::topics::DEFAULT_ANON_POW_BITS {
+                            span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/10 text-amber-600 dark:text-amber-400",
+                                "{post.pow_bits}b PoW"
+                            }
                         }
                         span { "\u{00B7}" }
                         span { "{time_ago}" }
@@ -188,6 +210,9 @@ pub fn TopicPostCard(
                             post_id: post_nevent_for_link.clone(),
                         });
                     },
+                    if let Some(ref subj) = post.subject {
+                        h3 { class: "text-base font-bold text-foreground mb-1", "{subj}" }
+                    }
                     div {
                         class: "prose prose-sm max-w-none text-foreground",
                         {
@@ -209,6 +234,14 @@ pub fn TopicPostCard(
                     {
                         let first_url = extract_first_link(&post.content);
                         first_url.map(|url| rsx! { LinkPreview { url } })
+                    }
+                    if let Some(ref sum) = summary {
+                        div { class: "flex items-center gap-3 mt-2 pt-2 border-t border-border/50 text-[11px] font-mono text-muted-foreground",
+                            span { "Replies: {sum.reply_count}" }
+                            if sum.image_count > 0 {
+                                span { "Images: {sum.image_count}" }
+                            }
+                        }
                     }
                 }
             }

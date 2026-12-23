@@ -9,7 +9,7 @@ use super::signals::{
 use super::types::PublishResult;
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,16 +28,16 @@ type FetchContactsResult = std::result::Result<Vec<String>, String>;
 type InFlightContactsMap =
     Arc<Mutex<HashMap<String, Arc<OnceCell<FetchContactsResult>>>>>;
 
-static IN_FLIGHT_CONTACTS: Lazy<InFlightContactsMap> =
-    Lazy::new(|| Arc::new(Mutex::new(HashMap::new())));
+static IN_FLIGHT_CONTACTS: LazyLock<InFlightContactsMap> =
+    LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
 
 /// Last follow-set broadcast through `CONTACTS_VERSION`, for change
 /// detection (pubkey + followed set). Ordinary refreshes with an unchanged
 /// set must NOT bump the version — reactive consumers re-key
 /// subscriptions on every bump (plan wave B3).
 type BroadcastFollowSet = (String, HashSet<String>);
-static LAST_BROADCAST_SET: Lazy<std::sync::Mutex<Option<BroadcastFollowSet>>> =
-    Lazy::new(|| std::sync::Mutex::new(None));
+static LAST_BROADCAST_SET: LazyLock<std::sync::Mutex<Option<BroadcastFollowSet>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
 
 /// Bump [`CONTACTS_VERSION`](super::signals::CONTACTS_VERSION) if the
 /// followed-pubkey set for `pubkey` differs from the last one broadcast
@@ -151,7 +151,7 @@ pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<Strin
                     .map(|t| t.elapsed() >= Duration::from_secs(BACKGROUND_REFRESH_COOLDOWN_SECS))
                     .unwrap_or(true);
                 if should_refresh {
-                    cached.last_refresh_spawned = Some(instant::Instant::now());
+                    cached.last_refresh_spawned = Some(universal_time::Instant::now());
                     drop(cache);
                     let start_gen = get_cache_generation();
                     let pk = normalized_pubkey.clone();
@@ -301,7 +301,7 @@ async fn fetch_enriched_contacts_from_relay_impl(
             *cache = Some(CachedContacts {
                 pubkey: normalized_pubkey.clone(),
                 contacts: contacts.clone(),
-                cached_at: instant::Instant::now(),
+                cached_at: universal_time::Instant::now(),
                 last_refresh_spawned: existing_refresh,
                 generation: current_gen,
             });
@@ -565,7 +565,7 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
     *cache = Some(CachedContacts {
         pubkey: pubkey.to_string(),
         contacts: enriched,
-        cached_at: instant::Instant::now(),
+        cached_at: universal_time::Instant::now(),
         last_refresh_spawned: None,
         generation: get_cache_generation(),
     });

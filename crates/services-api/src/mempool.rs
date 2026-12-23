@@ -132,6 +132,48 @@ pub async fn get_address(endpoint: &str, address: &str) -> Result<BitcoinAddress
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))
 }
+/// Fetch the block hash at a given Bitcoin height (used by pure-Rust NIP-03 OTS verification).
+pub async fn get_block_hash(endpoint: &str, height: u64) -> Result<String, String> {
+    let url = format!("{}/block-height/{}", endpoint.trim_end_matches('/'), height);
+    let response = http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Request failed: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response
+        .text()
+        .await
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("Failed to read block hash: {}", e))
+}
+
+/// Fetch the raw 80-byte Bitcoin block header hex for a block hash (used by NIP-03 OTS verification).
+pub async fn get_block_header_hex(endpoint: &str, block_hash: &str) -> Result<String, String> {
+    let url = format!(
+        "{}/block/{}/header",
+        endpoint.trim_end_matches('/'),
+        block_hash.trim()
+    );
+    let response = http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Request failed: {}", e))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response
+        .text()
+        .await
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("Failed to read block header: {}", e))
+}
+
 /// Truncate a txid or address for display
 pub fn truncate_bitcoin_id(id: &str) -> String {
     if id.len() > 16 {

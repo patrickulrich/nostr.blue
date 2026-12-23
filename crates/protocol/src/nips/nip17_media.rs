@@ -11,7 +11,7 @@
 //!   - `["x", "<hex sha256 of ciphertext>"]`
 //! - Optional tags: `ox` (plaintext sha256), `size`, `dim`, `blurhash`, `thumb`, `fallback`
 
-use aes_gcm::aead::consts::U16;
+use aes_gcm::aead::consts::{U12, U16};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, AesGcm, Nonce};
 use nostr::event::{Tag, Tags};
@@ -149,7 +149,7 @@ pub fn encrypt_nip17_file(plaintext: &[u8]) -> Result<EncryptedNip17File, String
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| format!("Failed to initialize AES-256-GCM: {e}"))?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .encrypt(&Nonce::<U12>::from(nonce_bytes), plaintext)
         .map_err(|e| format!("AES-256-GCM encryption failed: {e}"))?;
 
     let plaintext_sha256_hex = hex::encode(Sha256::digest(plaintext));
@@ -203,15 +203,21 @@ pub fn decrypt_nip17_file(
         12 => {
             let cipher = Aes256Gcm::new_from_slice(&key)
                 .map_err(|e| format!("Failed to initialize AES-256-GCM: {e}"))?;
+            let nonce_arr: [u8; 12] = nonce
+                .try_into()
+                .map_err(|_| "Invalid 12-byte AES-GCM nonce".to_string())?;
             cipher
-                .decrypt(Nonce::from_slice(&nonce), ciphertext)
+                .decrypt(&Nonce::<U12>::from(nonce_arr), ciphertext)
                 .map_err(|_| "AES-GCM decryption or authentication failed".to_string())?
         }
         16 => {
-            let cipher = AesGcm::<aes::Aes256, U16>::new_from_slice(&key)
+            let cipher = AesGcm::<aes_gcm::aes::Aes256, U16>::new_from_slice(&key)
                 .map_err(|e| format!("Failed to initialize AES-256-GCM (16B nonce): {e}"))?;
+            let nonce_arr: [u8; 16] = nonce
+                .try_into()
+                .map_err(|_| "Invalid 16-byte AES-GCM nonce".to_string())?;
             cipher
-                .decrypt(Nonce::<U16>::from_slice(&nonce), ciphertext)
+                .decrypt(&Nonce::<U16>::from(nonce_arr), ciphertext)
                 .map_err(|_| "AES-GCM (16B nonce) decryption or authentication failed".to_string())?
         }
         n => {
@@ -261,9 +267,9 @@ mod tests {
     fn decrypt_supports_16_byte_gcm_nonces() {
         let key = [0x42u8; 32];
         let nonce16 = [0x11u8; 16];
-        let cipher = AesGcm::<aes::Aes256, U16>::new_from_slice(&key).unwrap();
+        let cipher = AesGcm::<aes_gcm::aes::Aes256, U16>::new_from_slice(&key).unwrap();
         let ct = cipher
-            .encrypt(Nonce::<U16>::from_slice(&nonce16), b"hello 16B".as_ref())
+            .encrypt(&Nonce::<U16>::from(nonce16), b"hello 16B".as_ref())
             .unwrap();
         let meta = Nip17FileAttachment {
             url: "https://example.com/a".to_string(),

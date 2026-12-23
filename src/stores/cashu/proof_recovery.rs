@@ -140,7 +140,7 @@ fn hash_proof_id(secret: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(secret.as_bytes());
-    format!("{:x}", hasher.finalize())[..16].to_string()
+    hex::encode(hasher.finalize())[..16].to_string()
 }
 /// Health stats for UI display
 #[derive(Debug, Clone, Default, PartialEq)]

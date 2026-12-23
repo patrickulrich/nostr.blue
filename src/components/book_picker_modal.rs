@@ -89,6 +89,7 @@ fn is_safe_image_url(url: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct BookSelection {
     /// The book reference
+    #[allow(dead_code)]
     pub reference: BookReference,
     /// Generated markup to insert (e.g., "book::bible:genesis 2:4-9 | kjv")
     pub markup: String,

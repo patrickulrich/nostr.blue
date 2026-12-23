@@ -17,7 +17,7 @@ use crate::services::brainstorm::{
 };
 use crate::stores::relay::nip11_info;
 use dioxus::prelude::ReadableExt;
-use instant::Instant;
+use universal_time::Instant;
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::PublicKey;
 use std::collections::HashMap;

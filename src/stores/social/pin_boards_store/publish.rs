@@ -37,6 +37,43 @@ pub async fn publish_pinboard(
     for tag in &input.tags {
         tags.push(Tag::hashtag(tag));
     }
+    for &kind_hint in &input.kind_hints {
+        tags.push(Tag::custom("k", vec![kind_hint.to_string()]));
+    }
+    for attachment in &input.attachments {
+        match attachment {
+            BoardAttachment::Soundtrack {
+                coordinate,
+                relay_hint,
+            } => {
+                let canon =
+                    canonicalize_coordinate(coordinate).unwrap_or_else(|| coordinate.clone());
+                tags.push(Tag::custom(
+                    "a",
+                    vec![
+                        canon,
+                        relay_hint.clone().unwrap_or_default(),
+                        "soundtrack".to_string(),
+                    ],
+                ));
+            }
+            BoardAttachment::Event {
+                coordinate,
+                relay_hint,
+            } => {
+                let canon =
+                    canonicalize_coordinate(coordinate).unwrap_or_else(|| coordinate.clone());
+                tags.push(Tag::custom(
+                    "a",
+                    vec![
+                        canon,
+                        relay_hint.clone().unwrap_or_default(),
+                        "event".to_string(),
+                    ],
+                ));
+            }
+        }
+    }
     if input.collaborative {
         tags.push(Tag::custom("collaborative",
             Vec::<String>::new(),
@@ -57,39 +94,15 @@ pub async fn publish_pinboard(
     Ok(naddr)
 }
 
-/// Union new board addresses with an existing pin's boards, preserving order
-/// (new selections first) and removing duplicates.
-pub(crate) fn union_board_addresses(new: Vec<String>, existing: Vec<String>) -> Vec<String> {
-    let mut merged: Vec<String> = Vec::with_capacity(new.len() + existing.len());
-    for addr in new.into_iter().chain(existing) {
-        if !addr.is_empty() && !merged.contains(&addr) {
-            merged.push(addr);
-        }
-    }
-    merged
-}
-
 /// Find the current user's existing pin for the same content reference
 /// (same `d` coordinate). Pins are addressable (NIP-01), so re-pinning
 /// replaces the prior event; the caller merges board A tags to avoid
 /// silently removing the pin from earlier boards.
 ///
-/// Fails closed (`Err`) on relay fetch error so an additive merge never
-/// silently overwrites earlier board memberships with an empty set.
+/// Always checks local DB + relay lookup (never trusting a stale partial
+/// in-memory cache alone) and fails closed (`Err`) on read error so an
+/// additive merge never silently overwrites earlier board memberships.
 async fn fetch_my_existing_pin_boards(d_tag: &str) -> std::result::Result<Vec<String>, String> {
-    // Cache scan first (pins are keyed by event id, so scan values).
-    if let Some(pubkey) = crate::stores::auth_store::get_pubkey() {
-        let cached = PINS_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(_, pin)| pin.pubkey == pubkey && pin.d_tag == d_tag)
-            .map(|(_, pin)| pin.board_addresses.clone());
-        if let Some(boards) = cached {
-            return Ok(boards);
-        }
-    }
-    // Fall back to a relay lookup by coordinate.
     let pubkey = match crate::stores::auth_store::get_pubkey() {
         Some(p) => p,
         None => return Ok(Vec::new()),
@@ -100,22 +113,30 @@ async fn fetch_my_existing_pin_boards(d_tag: &str) -> std::result::Result<Vec<St
         .kind(Kind::Custom(KIND_PIN))
         .author(pubkey)
         .identifier(d_tag)
-        .limit(1);
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5))
+        .limit(5);
+    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5))
         .await
         .map_err(|e| format!("Failed to fetch existing pin boards before merging: {e}"))?;
-    Ok(events
+    // Pick the newest addressable version by `(created_at, Reverse(id))`.
+    let newest = events
         .iter()
-        .filter_map(|e| {
-            parse_pin_event(e).map(|pin| {
-                pin.board_addresses
-                    .into_iter()
-                    .filter(|a| a.starts_with("30067:"))
-                    .collect::<Vec<_>>()
-            })
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)));
+    let mut boards: Vec<String> = newest
+        .and_then(parse_pin_event)
+        .map(|pin| {
+            pin.board_addresses
+                .into_iter()
+                .filter(|a| a.starts_with("30067:"))
+                .collect()
         })
-        .flatten()
-        .collect())
+        .unwrap_or_default();
+    // Also fold in any newer local optimistic state recorded in USER_PINS_BY_TARGET.
+    if dioxus_core::Runtime::try_current().is_some()
+        && let Some(local_boards) = USER_PINS_BY_TARGET.resolve().peek_entry(d_tag)
+    {
+        boards = union_board_addresses(boards, local_boards);
+    }
+    Ok(boards)
 }
 
 /// Resolve the final board set for a pin publish. Additive intent
@@ -189,13 +210,14 @@ pub async fn publish_pin(input: PinInput) -> std::result::Result<String, String>
             address,
             relay_hint,
         } => {
-            let mut vals = vec![address.clone()];
+            // NBIP-01 v1.1: always emit canonical `<kind>:<hex_pubkey>:<d>` in `a` tags
+            // (never raw bech32 `naddr1...`).
+            let canonical = canonicalize_coordinate(address).unwrap_or_else(|| address.clone());
+            let mut vals = vec![canonical];
             if let Some(relay) = relay_hint {
                 vals.push(relay.clone());
             }
-            tags.push(Tag::custom('a',
-                vals,
-            ));
+            tags.push(Tag::custom('a', vals));
         }
         PinReference::External { content, hint } => {
             tags.push(Tag::from(nostr::nips::nip73::Nip73Tag::ExternalContent {
@@ -215,6 +237,15 @@ pub async fn publish_pin(input: PinInput) -> std::result::Result<String, String>
             vec![image.clone()],
         ));
     }
+    if let Some(geo) = input.geo {
+        tags.push(Tag::custom(
+            "location",
+            vec![format!("{:.6}", geo.lat), format!("{:.6}", geo.lon)],
+        ));
+        if let Some(hash) = geo.geohash(6) {
+            tags.push(Tag::custom("g", vec![hash]));
+        }
+    }
     for tag in &input.tags {
         tags.push(Tag::hashtag(tag));
     }
@@ -226,27 +257,132 @@ pub async fn publish_pin(input: PinInput) -> std::result::Result<String, String>
     .await
     .map_err(|e| format!("Failed to sign pin: {}", e))?;
     let event_id = event.id.to_hex();
+    if let Some(parsed) = parse_pin_event(&event) {
+        cache_pin(parsed);
+    }
+    record_user_pin(d_tag, board_addresses);
     log::info!("Pin published: {}", event_id);
     Ok(event_id)
 }
 
+/// Remove a pin from a single board without deleting it from other boards or Pin Inbox.
+///
+/// Republishes `kind 39067` with the same `d`, target ref, metadata, and `A` tags
+/// minus `board_a_tag`. Leaving zero `A` tags moves the pin into Pin Inbox.
+pub async fn remove_pin_from_board(pin: &Pin, board_a_tag: &str) -> std::result::Result<String, String> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot update pin.".to_string());
+    }
+    let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
+    if pin.pubkey != current_pubkey {
+        return Err("You can only remove your own pins from a board".to_string());
+    }
+    let d_tag = if pin.d_tag.is_empty() {
+        pin.reference.d_tag_value()
+    } else {
+        pin.d_tag.clone()
+    };
+    let latest_boards = fetch_my_existing_pin_boards(&d_tag)
+        .await
+        .unwrap_or_else(|_| pin.board_addresses.clone());
+    let remaining = remove_board_from_addresses(&latest_boards, board_a_tag);
+    let input = PinInput {
+        board_addresses: remaining,
+        merge_boards: false,
+        reference: pin.reference.clone(),
+        title: pin.title.clone(),
+        image: pin.image.clone(),
+        geo: pin.geo,
+        content: pin.content.clone(),
+        tags: pin.tags.clone(),
+    };
+    publish_pin(input).await
+}
+
+/// Delete a pin globally across ALL boards using NIP-09 (`a` + `e` + `k` tags).
 pub async fn delete_pin(pin_event_id: &str) -> std::result::Result<(), String> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached. Cannot delete pin.".to_string());
     }
     let event_id =
         EventId::from_hex(pin_event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    let deletion_request = EventDeletionRequest::new().id(event_id);
-    let builder = deletion_request.into_event_builder();
+    let cached_pin = PINS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(pin_event_id)
+        .cloned();
+    let mut deletion_request = EventDeletionRequest::new().id(event_id);
+    if let Some(ref pin) = cached_pin
+        && let Ok(pk) = PublicKey::from_hex(&pin.pubkey)
+        && !pin.d_tag.is_empty()
+    {
+        let coord = Coordinate::new(Kind::Custom(KIND_PIN), pk).identifier(&pin.d_tag);
+        deletion_request = deletion_request.coordinate(coord);
+    }
+    let builder = deletion_request
+        .into_event_builder()
+        .tag(Tag::custom("k", vec![KIND_PIN.to_string()]));
     crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::PinBoard,
     )
     .await
     .map_err(|e| format!("Failed to sign pin deletion: {}", e))?;
+    if let Some(ref pin) = cached_pin {
+        let d_tag = if pin.d_tag.is_empty() {
+            pin.reference.d_tag_value()
+        } else {
+            pin.d_tag.clone()
+        };
+        remove_user_pin_from_registry(&d_tag);
+    }
     remove_pin_from_cache(pin_event_id);
     log::info!("Pin deleted: {}", pin_event_id);
     Ok(())
+}
+
+/// Remix someone's (or your own) board: creates a new board under your key and
+/// pins the selected items to it as your own `kind 39067` pins.
+pub async fn remix_pinboard(
+    source_board: &Pinboard,
+    pins_to_copy: &[Pin],
+    new_title: String,
+    new_description: Option<String>,
+) -> std::result::Result<String, String> {
+    let board_input = PinboardInput {
+        title: new_title,
+        description: new_description.or_else(|| source_board.description.clone()),
+        image: source_board.image.clone(),
+        tags: source_board.tags.clone(),
+        kind_hints: source_board.kind_hints.clone(),
+        attachments: source_board.attachments.clone(),
+        collaborative: false,
+    };
+    let new_naddr = publish_pinboard(board_input, None).await?;
+    let new_board_a_tag = canonicalize_coordinate(&new_naddr)
+        .ok_or_else(|| format!("Failed to derive board coordinate from {new_naddr}"))?;
+    for pin in pins_to_copy {
+        // Guard against cyclic self-pinning when remixing nested boards.
+        if let PinReference::Coordinate { address, .. } = &pin.reference
+            && is_cyclic_board_pin(&new_board_a_tag, address)
+        {
+            continue;
+        }
+        let pin_input = PinInput {
+            board_addresses: vec![new_board_a_tag.clone()],
+            merge_boards: true,
+            reference: pin.reference.clone(),
+            title: pin.title.clone(),
+            image: pin.image.clone(),
+            geo: pin.geo,
+            content: pin.content.clone(),
+            tags: pin.tags.clone(),
+        };
+        if let Err(e) = publish_pin(pin_input).await {
+            log::warn!("Remix skipped pin {} due to error: {}", pin.event_id, e);
+        }
+    }
+    Ok(new_naddr)
 }
 
 pub async fn delete_pinboard(board: &Pinboard) -> std::result::Result<String, String> {
@@ -292,6 +428,8 @@ pub async fn update_pinboard_metadata(
         description: description.or(board.description.clone()),
         image: image.or(board.image.clone()),
         tags: tags.unwrap_or(board.tags.clone()),
+        kind_hints: board.kind_hints.clone(),
+        attachments: board.attachments.clone(),
         collaborative: board.collaborative,
     };
     publish_pinboard(input, Some(&board.d_tag)).await

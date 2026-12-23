@@ -4,7 +4,6 @@ use crate::components::{
 use super::{MusicExplore, MusicLibrarySection};
 use crate::services::podcast_index;
 use crate::services::wavlake::WavlakeAPI;
-use crate::stores::auth_store;
 use crate::stores::music_player::MusicTrack;
 use crate::stores::nostr_client;
 use crate::stores::nostr_music::{self, MusicFeedFilter, TrackSource};
@@ -13,7 +12,6 @@ use std::sync::Arc;
 #[component]
 pub fn MusicHome() -> Element {
     let navigator = navigator();
-    let is_authenticated = auth_store::is_authenticated();
     let mut search_query = use_signal(String::new);
     let mut discovery_tab = use_signal(|| DiscoveryTab::Trending);
     let mut selected_genre = use_signal(|| String::from("all"));
@@ -27,6 +25,8 @@ pub fn MusicHome() -> Element {
     let mut chart_error = use_signal(|| None::<String>);
     let mut chart_auth_required = use_signal(|| false);
     let mut show_login_modal = use_signal(|| false);
+    let feed_guard = crate::hooks::use_stale_guard();
+    let chart_guard = crate::hooks::use_stale_guard();
     use_effect(move || {
         if nostr_client::has_signer() && *show_login_modal.read() {
             show_login_modal.set(false);
@@ -62,6 +62,7 @@ pub fn MusicHome() -> Element {
         let has_signer = nostr_client::has_signer();
         let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
         let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let token = feed_guard.bump();
         loading.set(true);
         error_msg.set(None);
         spawn(async move {
@@ -122,7 +123,7 @@ pub fn MusicHome() -> Element {
                     Ok(nostr_tracks) => {
                         let coords: Vec<String> =
                             nostr_tracks.iter().map(|t| t.coordinate.clone()).collect();
-                        // Async zap merge into the rendered list.
+                        // Async zap merge into the rendered list (guarded against stale filter changes).
                         let tab_for_zaps = tab.clone();
                         spawn(async move {
                             let zap_totals = nostr_music::fetch_track_zap_totals(
@@ -131,7 +132,7 @@ pub fn MusicHome() -> Element {
                             )
                             .await
                             .unwrap_or_default();
-                            if zap_totals.is_empty() {
+                            if zap_totals.is_empty() || feed_guard.is_stale(token) {
                                 return;
                             }
                             let mut updated = unified_tracks.read().clone();
@@ -162,6 +163,9 @@ pub fn MusicHome() -> Element {
                 }
             };
             let (wavlake_tracks, nostr_tracks) = futures::join!(wavlake_branch, nostr_branch);
+            if feed_guard.is_stale(token) {
+                return;
+            }
             let mut all_tracks: Vec<MusicTrack> = wavlake_tracks;
             all_tracks.extend(nostr_tracks);
             match tab {
@@ -177,25 +181,21 @@ pub fn MusicHome() -> Element {
             }
             unified_tracks.set(all_tracks.clone());
             loading.set(false);
-            // Android Auto browse-cache mirror: deferred until after the
-            // list is committed so the (JNI) writes stay off the critical
-            // render path.
-            #[cfg(feature = "mobile_platform")]
+            // Android Auto browse-cache mirror: Play Store build only, unfiltered Trending only,
+            // single JSON write off the UI thread.
+            #[cfg(feature = "android_auto")]
+            if tab == DiscoveryTab::Trending
+                && genre == "all"
+                && platform == "all"
+                && !all_tracks.is_empty()
+                && let Ok(json) = serde_json::to_string(&all_tracks)
             {
-                spawn(async move {
-                    if let Ok(json) = serde_json::to_string(&all_tracks) {
-                        let _ = crate::platform::android_media::save_browse_cache(
-                            "trending_music",
-                            &json,
-                        );
-                    }
-                    for t in &all_tracks {
-                        let _ = crate::platform::android_media::save_browse_cache(
-                            &format!("item:{}", t.id),
-                            &serde_json::to_string(t).unwrap_or_default(),
-                        );
-                    }
-                });
+                std::mem::drop(tokio::task::spawn_blocking(move || {
+                    let _ = crate::platform::android_media::save_browse_cache(
+                        "trending_music",
+                        &json,
+                    );
+                }));
             }
         });
     });
@@ -217,6 +217,7 @@ pub fn MusicHome() -> Element {
         chart_auth_required.set(false);
         chart_loading.set(true);
         chart_error.set(None);
+        let token = chart_guard.bump();
         spawn(async move {
             match podcast_index::get_v4v_music_chart().await {
                 Ok(chart) => {
@@ -239,20 +240,10 @@ pub fn MusicHome() -> Element {
                                                 id: item.feed_id,
                                                 title: item.author.clone().unwrap_or_default(),
                                                 url: item.feed_url.clone(),
-                                                original_url: None,
-                                                link: None,
-                                                description: None,
                                                 author: item.author.clone(),
-                                                owner_name: None,
                                                 image: item.image.clone(),
-                                                artwork: None,
-                                                language: None,
-                                                itunes_id: None,
                                                 podcast_guid: Some(item.feed_guid.clone()),
-                                                episode_count: None,
-                                                categories: None,
-                                                trending_score: None,
-                                                value: None,
+                                                ..Default::default()
                                             }
                                         });
                                         let track =
@@ -272,24 +263,31 @@ pub fn MusicHome() -> Element {
                         })
                         .collect();
                     let results = futures::future::join_all(fetch_futures).await;
+                    if chart_guard.is_stale(token) {
+                        return;
+                    }
                     let tracks: Vec<(u32, String, MusicTrack)> =
                         results.into_iter().flatten().collect();
                     chart_tracks.set(tracks);
                     chart_error.set(None);
                 }
                 Err(e) => {
+                    if chart_guard.is_stale(token) {
+                        return;
+                    }
                     log::error!("Failed to fetch V4V music chart: {}", e);
                     chart_error.set(Some(e));
                 }
             }
-            chart_loading.set(false);
+            if !chart_guard.is_stale(token) {
+                chart_loading.set(false);
+            }
         });
     });
     let handle_search = move |_| {
         let query = search_query.read().trim().to_string();
         if !query.is_empty() {
-            let encoded_query = urlencoding::encode(&query).to_string();
-            navigator.push(crate::routes::Route::MusicSearch { q: encoded_query });
+            navigator.push(crate::routes::Route::MusicSearch { q: query });
         }
     };
     let current_tab = discovery_tab.read().clone();
@@ -298,57 +296,90 @@ pub fn MusicHome() -> Element {
         DiscoveryTab::Trending | DiscoveryTab::Following
     );
     rsx! {
-        div { class: "max-w-5xl mx-auto p-4 space-y-6",
-            div { class: "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4",
-                h1 { class: "text-3xl font-bold", "Music Discovery" }
-                div { class: "flex items-center gap-2 flex-wrap",
-                    if is_authenticated {
-                        Link {
-                            to: crate::routes::Route::MusicTrackNew {
+        div { class: "min-h-dynamic-screen pb-mobile-shell sm:pb-safe-player",
+            // Shared 56px Calm Frosted Audio Hub Header
+            div { class: "sticky top-0 z-20 nb-audio-header border-b border-border",
+                div { class: "max-w-6xl mx-auto px-4 py-2.5 flex items-center justify-between gap-3",
+                    h1 { class: "text-xl sm:text-2xl font-bold nb-font-editorial tracking-tight shrink-0",
+                        "Music"
+                    }
+                    div { class: "flex-1 max-w-md relative hidden sm:block",
+                        input {
+                            r#type: "text",
+                            placeholder: "Search tracks, artists, albums...",
+                            class: "w-full px-4 py-1.5 pl-9 pr-9 border border-border rounded-full text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 bg-muted/60",
+                            value: "{search_query}",
+                            oninput: move |evt| search_query.set(evt.value()),
+                            onkeydown: move |evt| {
+                                if evt.key() == Key::Enter {
+                                    handle_search(());
+                                }
                             },
-                            class: "px-3 py-2 bg-muted text-muted-foreground rounded-lg hover:bg-muted/80 transition text-sm font-medium",
-                            "+ Track"
                         }
-                        Link {
-                            to: crate::routes::Route::MusicPlaylistNew {
-                            },
-                            class: "px-3 py-2 bg-muted text-muted-foreground rounded-lg hover:bg-muted/80 transition text-sm font-medium",
-                            "+ Playlist"
+                        div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
+                            crate::components::icons::SearchIcon { class: "w-4 h-4" }
+                        }
+                        if !search_query.read().is_empty() {
+                            button {
+                                r#type: "button",
+                                class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground rounded-full transition",
+                                title: "Clear search",
+                                onclick: move |_| search_query.set(String::new()),
+                                crate::components::icons::XMarkAlt3Icon { class: "w-3.5 h-3.5".to_string() }
+                            }
                         }
                     }
-                    Link {
-                        to: crate::routes::Route::MusicRadio {
-                        },
-                        class: "px-3 py-2 bg-muted text-muted-foreground rounded-lg hover:bg-muted/80 transition text-sm font-medium",
-                        "Radio"
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        Link {
+                            to: crate::routes::Route::MusicRadio {},
+                            class: "px-3 py-1.5 bg-muted/80 text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition text-xs font-medium inline-flex items-center gap-1.5",
+                            crate::components::icons::ShuffleIcon { class: "w-3.5 h-3.5" }
+                            "Auto Mix"
+                        }
+                        Link {
+                            to: crate::routes::Route::RadioHome {},
+                            class: "px-3 py-1.5 bg-muted/80 text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition text-xs font-medium inline-flex items-center gap-1.5",
+                            crate::components::icons::RadioIcon { class: "w-3.5 h-3.5 text-red-500" }
+                            span { class: "hidden md:inline", "Live Radio" }
+                        }
+                        Link {
+                            to: crate::routes::Route::MusicLeaderboard {},
+                            class: "px-3 py-1.5 bg-muted/80 text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition text-xs font-medium",
+                            "Charts"
+                        }
                     }
-                    Link {
-                        to: crate::routes::Route::MusicLeaderboard {
-                        },
-                        class: "px-3 py-2 bg-muted text-muted-foreground rounded-lg hover:bg-muted/80 transition text-sm font-medium",
-                        "Leaderboard"
+                }
+                // Mobile search pill row
+                div { class: "px-4 pb-2.5 sm:hidden",
+                    div { class: "relative",
+                        input {
+                            r#type: "text",
+                            placeholder: "Search tracks, artists, albums...",
+                            class: "w-full px-4 py-2 pl-9 pr-9 border border-border rounded-full text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 bg-muted/60",
+                            value: "{search_query}",
+                            oninput: move |evt| search_query.set(evt.value()),
+                            onkeydown: move |evt| {
+                                if evt.key() == Key::Enter {
+                                    handle_search(());
+                                }
+                            },
+                        }
+                        div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
+                            crate::components::icons::SearchIcon { class: "w-4 h-4" }
+                        }
+                        if !search_query.read().is_empty() {
+                            button {
+                                r#type: "button",
+                                class: "absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-foreground hover:text-foreground rounded-full transition",
+                                title: "Clear search",
+                                onclick: move |_| search_query.set(String::new()),
+                                crate::components::icons::XMarkAlt3Icon { class: "w-3.5 h-3.5".to_string() }
+                            }
+                        }
                     }
                 }
             }
-            div { class: "relative",
-                input {
-                    r#type: "text",
-                    placeholder: "Search for tracks, artists, or albums...",
-                    class: "w-full px-4 py-3 pr-12 border border-border rounded-full focus:outline-hidden focus:ring-2 focus:ring-primary bg-background",
-                    value: "{search_query}",
-                    oninput: move |evt| search_query.set(evt.value()),
-                    onkeydown: move |evt| {
-                        if evt.key() == Key::Enter {
-                            handle_search(());
-                        }
-                    },
-                }
-                button {
-                    class: "absolute right-3 top-1/2 -translate-y-1/2 p-2 hover:bg-muted rounded-full transition text-muted-foreground",
-                    onclick: move |_| handle_search(()),
-                    crate::components::icons::SearchCircleIcon { class: "w-5 h-5".to_string() }
-                }
-            }
+            div { class: "max-w-6xl mx-auto px-4 py-5 space-y-6",
             DiscoveryTabs {
                 selected: discovery_tab.read().clone(),
                 on_change: move |tab: DiscoveryTab| {
@@ -557,6 +588,7 @@ pub fn MusicHome() -> Element {
                         }
                     }
                 }
+            }
             }
         }
         if *show_login_modal.read() {

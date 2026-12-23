@@ -2,19 +2,20 @@
 //!
 //! Uses reqwest for cross-platform HTTP (works on web, desktop, and mobile).
 pub use crate::bible_datasets::{
-    active_verse_for_time, date_parts_from_unix_secs, days_since_epoch,
-    fetch_audio_timings_by_link, fetch_chapter_audio_timings, fetch_chapter_entities,
-    fetch_entity_detail, fetch_history_globe_chapter, fetch_interlinear_chapter,
-    fetch_lexicon_entry, fetch_theographic_chapter, fetch_verse_categories, fetch_verse_category,
-    fetch_verse_of_the_day_dataset, format_biblical_year, hash_verse_of_the_day_key,
-    normalize_strongs_id, pick_verse_of_the_day, resolve_api_url, AudioTimingsResponse,
-    CategorizedVerse, ChapterEntitiesData, ChapterEntitiesResponse, ChapterEntityEvent,
-    ChapterEntityPerson, ChapterEntityPlace, DatasetEvent, DatasetPerson, DatasetPlace,
-    DatasetSummary, EntityDetail, EntityRef, EntityVerseRef, InterlinearChapterData,
-    InterlinearChapterResponse, InterlinearVerse, InterlinearWord, LexiconEntry,
-    LexiconEntryResponse, LexiconSense, VerseCategoriesResponse, VerseCategoryDetail,
-    VerseCategoryDetailResponse, VerseCategoryHoliday, VerseCategorySummary, VerseCategoryVerse,
-    VerseOfTheDayDataset, VerseOfTheDayHoliday, VerseOfTheDayPick,
+    active_verse_for_time, active_verse_for_time_with_numbers, date_parts_from_unix_secs,
+    days_since_epoch, fetch_audio_timings_by_link, fetch_chapter_audio_timings,
+    fetch_chapter_entities, fetch_entity_detail, fetch_history_globe_chapter,
+    fetch_interlinear_chapter, fetch_lexicon_entry, fetch_theographic_chapter,
+    fetch_verse_categories, fetch_verse_category, fetch_verse_of_the_day_dataset,
+    format_biblical_year, hash_verse_of_the_day_key, normalize_strongs_id, pick_verse_of_the_day,
+    resolve_api_url, start_time_for_verse, AudioTimingsResponse, CategorizedVerse,
+    ChapterEntitiesData, ChapterEntitiesResponse, ChapterEntityEvent, ChapterEntityPerson,
+    ChapterEntityPlace, DatasetEvent, DatasetPerson, DatasetPlace, DatasetSummary, EntityDetail,
+    EntityRef, EntityVerseRef, InterlinearChapterData, InterlinearChapterResponse,
+    InterlinearVerse, InterlinearWord, LexiconEntry, LexiconEntryResponse, LexiconSense,
+    VerseCategoriesResponse, VerseCategoryDetail, VerseCategoryDetailResponse,
+    VerseCategoryHoliday, VerseCategorySummary, VerseCategoryVerse, VerseOfTheDayDataset,
+    VerseOfTheDayHoliday, VerseOfTheDayPick,
 };
 pub use crate::scripture_ref::{
     bible_book_display_name, lookup_bible_book, normalize_bible_book_id, parse_bible_reference,
@@ -125,6 +126,32 @@ pub struct CompleteBook {
     pub is_apocryphal: Option<bool>,
     pub chapters: Vec<CompleteChapterData>,
 }
+/// Per-reader audio timings payload from Free Use Bible API:
+/// - Single-chapter endpoint (`chapter.json`) returns a relative API link (`String`).
+/// - Complete-translation bundle (`complete.json`) inlines verse start seconds (`Vec<f64>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum AudioTimingsSource {
+    Link(String),
+    Inline(Vec<f64>),
+}
+
+impl AudioTimingsSource {
+    pub fn as_link(&self) -> Option<&str> {
+        match self {
+            Self::Link(url) => Some(url.as_str()),
+            Self::Inline(_) => None,
+        }
+    }
+
+    pub fn as_inline(&self) -> Option<&[f64]> {
+        match self {
+            Self::Inline(verses) => Some(verses.as_slice()),
+            Self::Link(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteChapterData {
@@ -132,7 +159,7 @@ pub struct CompleteChapterData {
     #[serde(default)]
     pub this_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
-    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, String>>,
+    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
     pub chapter: ChapterData,
 }
 /// Full chapter response from the API
@@ -145,11 +172,15 @@ pub struct ChapterResponse {
     #[serde(default)]
     pub this_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
-    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, String>>,
+    pub this_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
     #[serde(default)]
     pub this_chapter_words_link: Option<String>,
     #[serde(default)]
     pub next_chapter_api_link: Option<String>,
+    #[serde(default)]
+    pub next_chapter_audio_links: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub next_chapter_audio_timings: Option<std::collections::HashMap<String, AudioTimingsSource>>,
     #[serde(default)]
     pub previous_chapter_api_link: Option<String>,
     pub number_of_verses: u32,
@@ -726,6 +757,8 @@ pub fn build_chapter_response_from_offline(
         this_chapter_audio_timings: chapter_data.this_chapter_audio_timings.clone(),
         this_chapter_words_link: None,
         next_chapter_api_link: next_link,
+        next_chapter_audio_links: None,
+        next_chapter_audio_timings: None,
         previous_chapter_api_link: prev_link,
         number_of_verses: chapter_data.number_of_verses,
         chapter: chapter_data.chapter.clone(),
@@ -971,6 +1004,25 @@ mod tests {
     fn returns_none_for_invalid_chapter() {
         let complete = make_test_translation();
         assert!(build_chapter_response_from_offline(&complete, "GEN", 51).is_none());
+    }
+
+    #[test]
+    fn audio_timings_source_deserializes_link_and_inline_arrays() {
+        let link_json = r#"{"gilbert": "/api/BSB/GEN/1.gilbert.audioTimings.json"}"#;
+        let link_map: std::collections::HashMap<String, AudioTimingsSource> =
+            serde_json::from_str(link_json).unwrap();
+        assert_eq!(
+            link_map.get("gilbert").and_then(|s| s.as_link()),
+            Some("/api/BSB/GEN/1.gilbert.audioTimings.json")
+        );
+
+        let inline_json = r#"{"gilbert": [0.0, 4.2, 9.8]}"#;
+        let inline_map: std::collections::HashMap<String, AudioTimingsSource> =
+            serde_json::from_str(inline_json).unwrap();
+        assert_eq!(
+            inline_map.get("gilbert").and_then(|s| s.as_inline()),
+            Some(&[0.0, 4.2, 9.8][..])
+        );
     }
 
     #[test]

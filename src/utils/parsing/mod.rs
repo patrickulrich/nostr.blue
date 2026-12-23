@@ -1,5 +1,5 @@
 pub use nostrblue_protocol::parsing::{
-    content_parser, markdown, mention_extractor, nostr_entities,
+    content_parser, djot, markdown, mention_extractor, nostr_entities,
 };
 #[allow(unused_imports)]
 pub use nostrblue_protocol::parsing::asciidoc_markdown;

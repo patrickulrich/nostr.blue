@@ -1,13 +1,13 @@
 use nostr::prelude::*;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use regex::Regex;
 use ::url::Url;
 /// Minimum length for naddr identifiers to be considered valid
 const MIN_NADDR_LENGTH: usize = 10;
 /// YouTube video IDs are exactly 11 characters
 const YOUTUBE_VIDEO_ID_LENGTH: usize = 11;
-static URL_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"https?://[^\s]+").expect("Failed to compile URL regex"));
+static URL_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https?://[^\s]+").expect("Failed to compile URL regex"));
 /// Clean trailing punctuation from URLs that may have been captured by regex
 use crate::parsing::nostr_entities::clean_url_trailing_punctuation;
 /// Extract every URL token from note content, applying the same
@@ -27,36 +27,36 @@ pub fn extract_content_urls(content: &str) -> Vec<String> {
         .collect()
 }
 use crate::parsing::nostr_entities::{BARE_BECH32_PATTERN, NOSTR_URI_PATTERN};
-static HASHTAG_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"#(\w+)").expect("Failed to compile hashtag regex"));
+static HASHTAG_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#(\w+)").expect("Failed to compile hashtag regex"));
 #[cfg(feature = "cashu")]
-static CASHU_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"cashu[AB][A-Za-z0-9_=-]+").expect("Failed to compile cashu regex"));
-static ISBN_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"isbn:[\dXx-]{10,17}").expect("Failed to compile ISBN regex"));
-static DOI_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"doi:10\.[^\s]+").expect("Failed to compile DOI regex"));
-static ISAN_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"isan:[0-9A-Fa-f-]{16,32}").expect("Failed to compile ISAN regex"));
-static PODCAST_FEED_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static CASHU_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"cashu[AB][A-Za-z0-9_=-]+").expect("Failed to compile cashu regex"));
+static ISBN_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"isbn:[\dXx-]{10,17}").expect("Failed to compile ISBN regex"));
+static DOI_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"doi:10\.[^\s]+").expect("Failed to compile DOI regex"));
+static ISAN_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"isan:[0-9A-Fa-f-]{16,32}").expect("Failed to compile ISAN regex"));
+static PODCAST_FEED_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"podcast:guid:[A-Za-z0-9_-]+").expect("Failed to compile podcast feed regex")
 });
-static PODCAST_EPISODE_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static PODCAST_EPISODE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"podcast:item:guid:[A-Za-z0-9_-]+")
         .expect("Failed to compile podcast episode regex")
 });
-static BITCOIN_TX_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static BITCOIN_TX_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"bitcoin:tx:[a-fA-F0-9]{64}").expect("Failed to compile bitcoin tx regex")
 });
-static BITCOIN_ADDRESS_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static BITCOIN_ADDRESS_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"bitcoin:address:(?:bc1[a-zA-HJ-NP-Z0-9]{39,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})")
         .expect("Failed to compile bitcoin address regex")
 });
-static GEOHASH_PATTERN: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"geo:[0-9a-z]{1,12}").expect("Failed to compile geohash regex"));
+static GEOHASH_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"geo:[0-9a-z]{1,12}").expect("Failed to compile geohash regex"));
 /// BUD-10 Blossom URI: `blossom:<sha256>.<ext>[?xs=…&as=…&sz=…]`
 /// <https://github.com/hzrd149/blossom/blob/master/buds/10.md>
-static BLOSSOM_URI_PATTERN: Lazy<Regex> = Lazy::new(|| {
+static BLOSSOM_URI_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bblossom:[0-9a-fA-F]{64}\.[A-Za-z0-9]{1,16}(?:\?[^\s]+)?")
         .expect("Failed to compile blossom URI regex")
 });
@@ -75,6 +75,7 @@ pub enum ContentToken {
     TwitchStream(String),
     TwitchClip(String),
     TwitchVod(String),
+    KickStream(String),
     Mention(String),
     EventMention(String),
     Hashtag(String),
@@ -122,6 +123,7 @@ pub enum ContentToken {
     NostrBlueCalendarEvent(String),
     NostrBlueWiki(String),
     NostrBluePublication(String),
+    NostrBlueNip(String),
     NostrBluePinboard(String),
     NostrBlueBadge(String),
     NostrBlueProduct(String),
@@ -130,9 +132,12 @@ pub enum ContentToken {
     NostrBlueChannel(String),
     NostrBlueRssPodcastEpisode(String, String),
     NostrBlueRssPodcastShow(String),
+    NostrBlueMap(String),
 }
-/// Parse note content into structured tokens
-pub fn parse_content(content: &str, _tags: &[Tag]) -> Vec<ContentToken> {
+/// Parse note content into structured tokens, also appending standalone NIP-18
+/// `q` tag quotes (events or coordinates referenced via `["q", ...]` tags that
+/// are not already linked inline in `content`).
+pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
     let mut tokens = Vec::new();
     let mut last_end = 0;
     let mut matches: Vec<(usize, usize, ContentToken)> = Vec::new();
@@ -162,6 +167,8 @@ pub fn parse_content(content: &str, _tags: &[Tag]) -> Vec<ContentToken> {
             ContentToken::TwitchVod(vod_id)
         } else if let Some(channel) = extract_twitch_channel(&url) {
             ContentToken::TwitchStream(channel)
+        } else if let Some(channel) = extract_kick_channel(&url) {
+            ContentToken::KickStream(channel)
         } else if let Some(spotify_token) = extract_spotify(&url) {
             spotify_token
         } else if let Some(soundcloud_url) = extract_soundcloud(&url) {
@@ -351,6 +358,86 @@ pub fn parse_content(content: &str, _tags: &[Tag]) -> Vec<ContentToken> {
         let text = content[last_end..].to_string();
         if !text.is_empty() {
             tokens.push(ContentToken::Text(text));
+        }
+    }
+    // Append standalone NIP-18 `q` tags that are not already embedded inline in `content`.
+    if tags.iter().any(|t| t.kind() == "q") {
+        let mut inline_event_ids: std::collections::HashSet<EventId> =
+            std::collections::HashSet::new();
+        let mut inline_coords: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for tok in &tokens {
+            if let ContentToken::EventMention(raw) = tok {
+                let lower = raw.to_lowercase();
+                let ident = lower.strip_prefix("nostr:").unwrap_or(&lower);
+                if let Ok(nip19) = Nip19::from_bech32(ident) {
+                    match nip19 {
+                        Nip19::EventId(id) => {
+                            inline_event_ids.insert(id);
+                        }
+                        Nip19::Event(ev) => {
+                            inline_event_ids.insert(ev.event_id);
+                        }
+                        Nip19::Coordinate(coord) => {
+                            inline_coords.insert(format!(
+                                "{}:{}:{}",
+                                coord.kind.as_u16(),
+                                coord.public_key.to_hex(),
+                                coord.identifier
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for tag in tags {
+            if tag.kind() != "q" {
+                continue;
+            }
+            let slice = tag.as_slice();
+            let Some(target) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let relay_hint = slice
+                .get(2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| RelayUrl::parse(s).ok());
+            if let Ok(event_id) = EventId::from_hex(target) {
+                if !inline_event_ids.insert(event_id) {
+                    continue;
+                }
+                let mut nevent = Nip19Event::new(event_id);
+                if let Some(relay) = relay_hint {
+                    nevent = nevent.relays([relay]);
+                }
+                if let Some(author) = slice
+                    .get(3)
+                    .map(|s| s.trim())
+                    .and_then(|s| PublicKey::from_hex(s).ok())
+                {
+                    nevent = nevent.author(author);
+                }
+                if let Ok(encoded) = nevent.to_bech32() {
+                    tokens.push(ContentToken::EventMention(format!("nostr:{encoded}")));
+                }
+            } else if let Ok(coord) = Coordinate::from_kpi_format(target) {
+                let canonical = format!(
+                    "{}:{}:{}",
+                    coord.kind.as_u16(),
+                    coord.public_key.to_hex(),
+                    coord.identifier
+                );
+                if !inline_coords.insert(canonical) {
+                    continue;
+                }
+                let relays: Vec<RelayUrl> = relay_hint.into_iter().collect();
+                let nip19_coord = Nip19Coordinate::new(coord, relays);
+                if let Ok(encoded) = nip19_coord.to_bech32() {
+                    tokens.push(ContentToken::EventMention(format!("nostr:{encoded}")));
+                }
+            }
         }
     }
     if tokens.is_empty() {
@@ -767,12 +854,47 @@ fn extract_tidal(url: &str) -> Option<String> {
     }
     None
 }
-/// Check if URL host is a valid zap.stream domain
+/// Extract channel name from Kick stream URLs
+/// Supports: kick.com/{channel}
+fn extract_kick_channel(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "kick.com" && host != "www.kick.com" {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    let channel = segments.next()?.trim();
+    if channel.is_empty()
+        || segments.next().is_some_and(|s| !s.is_empty())
+        || matches!(
+            channel.to_ascii_lowercase().as_str(),
+            "browse" | "categories" | "following" | "search" | "video" | "videos" | "clip"
+        )
+    {
+        return None;
+    }
+    if channel.len() >= 3
+        && channel.len() <= 30
+        && channel
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(channel.to_string())
+    } else {
+        None
+    }
+}
+/// Check if URL host is a recognized NIP-53 live-stream web host carrying an `naddr1` path.
 fn is_zapstream_host(url_str: &str) -> bool {
     Url::parse(url_str)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_lowercase()))
-        .map(|h| h == "zap.stream" || h.ends_with(".zap.stream"))
+        .map(|h| {
+            h == "zap.stream"
+                || h.ends_with(".zap.stream")
+                || h == "shosho.live"
+                || h.ends_with(".shosho.live")
+        })
         .unwrap_or(false)
 }
 /// Extract naddr from zap.stream URL
@@ -962,6 +1084,9 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
         return extract_id_from_path(path, "/publications/")
             .map(ContentToken::NostrBluePublication);
     }
+    if path.starts_with("/nips/") && !path.starts_with("/nips/new") {
+        return extract_id_from_path(path, "/nips/").map(ContentToken::NostrBlueNip);
+    }
     if path.starts_with("/pinboards/")
         && !path.starts_with("/pinboards/new")
         && !path.starts_with("/pinboards/pin")
@@ -996,6 +1121,11 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
                 .ok()
                 .map(|_| ContentToken::NostrBlueChannel(id))
         });
+    }
+    if path == "/maps" || path == "/map" {
+        return Some(ContentToken::NostrBlueMap(
+            parsed.query().unwrap_or_default().to_string(),
+        ));
     }
     None
 }
@@ -1397,5 +1527,56 @@ mod tests {
         let tokens = parse_content("Check https://github.com/image-rs/image and https://example.com/docker-images.mp4", &[]);
         assert!(tokens.iter().any(|t| matches!(t, ContentToken::Link(u) if u == "https://github.com/image-rs/image")));
         assert!(tokens.iter().any(|t| matches!(t, ContentToken::Video(u) if u == "https://example.com/docker-images.mp4")));
+    }
+
+    #[test]
+    fn test_nostr_blue_maps_links_parse_internally() {
+        let tokens = parse_content(
+            "Meet at https://nostr.blue/maps?lat=40.7&lon=-74.0&label=Cafe and https://nostr.blue/map?g=9q8yy",
+            &[],
+        );
+        assert!(tokens.iter().any(|t| matches!(
+            t,
+            ContentToken::NostrBlueMap(q) if q == "lat=40.7&lon=-74.0&label=Cafe"
+        )));
+        assert!(tokens.iter().any(|t| matches!(
+            t,
+            ContentToken::NostrBlueMap(q) if q == "g=9q8yy"
+        )));
+    }
+
+    #[test]
+    fn test_standalone_nip18_q_tags_append_event_and_coord_mentions_without_duplicating_inline() {
+        let keys = Keys::generate();
+        let eid = EventId::from_slice(&[0x11; 32]).unwrap();
+        let eid2 = EventId::from_slice(&[0x22; 32]).unwrap();
+        let inline_nevent = Nip19Event::new(eid).to_bech32().unwrap();
+        let coord = Coordinate::new(Kind::LongFormTextNote, keys.public_key()).identifier("essay");
+        let tags = vec![
+            Tag::custom("q", [eid.to_hex(), "wss://relay.example".to_string()]),
+            Tag::custom(
+                "q",
+                [
+                    eid2.to_hex(),
+                    "wss://relay2.example".to_string(),
+                    keys.public_key().to_hex(),
+                ],
+            ),
+            Tag::custom("q", [coord.to_string(), "wss://relay3.example".to_string()]),
+        ];
+        let content = format!("Look at nostr:{inline_nevent}!");
+        let tokens = parse_content(&content, &tags);
+        let mentions: Vec<&String> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                ContentToken::EventMention(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        // 1 inline (eid) + 1 standalone event q-tag (eid2) + 1 standalone coord q-tag = 3 (eid not duplicated!)
+        assert_eq!(mentions.len(), 3, "mentions: {mentions:?}");
+        assert!(mentions[0].contains(&inline_nevent));
+        assert!(mentions[1].starts_with("nostr:nevent1"));
+        assert!(mentions[2].starts_with("nostr:naddr1"));
     }
 }

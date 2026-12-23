@@ -157,6 +157,24 @@ pub fn ReaderDisplayModal(
                                 }
                             }
                         }
+                        {
+                            let p = prefs.clone();
+                            rsx! {
+                                label { class: "flex items-center justify-between gap-3 cursor-pointer",
+                                    span { "Auto-advance reader with audio" }
+                                    input {
+                                        r#type: "checkbox",
+                                        class: "rounded border-border",
+                                        checked: prefs.auto_advance_reader_with_audio,
+                                        onchange: move |evt| {
+                                            let mut next = p.clone();
+                                            next.auto_advance_reader_with_audio = evt.checked();
+                                            save(next);
+                                        },
+                                    }
+                                }
+                            }
+                        }
                     }
                     {
                         let p = prefs.clone();

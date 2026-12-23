@@ -4,8 +4,7 @@ use crate::{
     stores::{nostr_client, places_store as store},
 };
 use nostr_sdk::prelude::{Filter, Kind, SingleLetterTag};
-use nostrblue_services_api::btcmap::{Catalog, Client};
-use std::sync::Arc;
+use nostrblue_services_api::btcmap::Client;
 
 #[component]
 pub(super) fn PlacesLayer(
@@ -130,54 +129,8 @@ pub(super) fn PlacesLayer(
 
 #[component]
 pub(super) fn BitcoinLayer(handle: MapHandle, base: String) -> Element {
-    let mut catalog = use_signal(|| Arc::new(Catalog::default()));
-    let mut status = use_signal(|| "Loading merchants…".to_string());
+    let (catalog, status) = store::use_merchants(base);
     let mut filters = use_signal(Vec::<String>::new);
-    use_future(move || {
-        let base = base.clone();
-        async move {
-            let Ok(client) = Client::new(&base) else {
-                status.set("Check BTCMap URL in Settings".into());
-                return;
-            };
-            let key = format!("{}/places", client.base());
-            let mut data = cache::read::<Catalog>(key.clone()).await;
-            if data.is_none()
-                && base.trim().is_empty()
-                && let Ok(snapshot) = client.snapshot().await
-            {
-                let snapshot = Arc::new(snapshot);
-                catalog.set(snapshot.clone());
-                let _ = cache::write(key.clone(), snapshot.clone()).await;
-                data = Some(Arc::unwrap_or_clone(snapshot));
-            } else if let Some(cached) = &data {
-                catalog.set(Arc::new(cached.clone()));
-            }
-            let mut data = data.unwrap_or_default();
-            if client.sync(&mut data).await.is_err() {
-                status.set(
-                    if data.merchants.is_empty() {
-                        "Bitcoin pins unavailable"
-                    } else {
-                        "Showing cached merchants"
-                    }
-                    .into(),
-                );
-                return;
-            }
-            let data = Arc::new(data);
-            catalog.set(data.clone());
-            let enriched = data.enriched;
-            status.set(if cache::write(key, data).await.is_err() {
-                "Offline storage unavailable".into()
-            } else if !enriched {
-                "Some payment details are unavailable".into()
-            } else {
-                String::new()
-            });
-        }
-    });
-    use_effect(move || store::cross_ref_places_with_btcmap(catalog.read().merchants.values()));
     use_effect(move || {
         let now = crate::platform::timestamp::now_secs() as i64;
         let selected = filters();
@@ -234,10 +187,13 @@ pub(super) fn BitcoinLayer(handle: MapHandle, base: String) -> Element {
 
 #[component]
 pub(super) fn MerchantInfo(id: u64, point: Point) -> Element {
+    let cached = store::cached_merchant(id);
     let detail = use_resource(move || async move {
         let lang = crate::stores::ui::i18n::ACTIVE_LOCALE.read().code();
         let client = Client::new(&settings_store::SETTINGS.peek().maps.btcmap_url)?;
-        client.details(id, lang).await
+        let info = client.details(id, lang).await?;
+        store::merge_merchant_details(&info);
+        Ok::<_, String>(info)
     });
     let areas = use_resource(move || async move {
         let client = Client::new(&settings_store::SETTINGS.peek().maps.btcmap_url)?;
@@ -247,6 +203,13 @@ pub(super) fn MerchantInfo(id: u64, point: Point) -> Element {
         div { class: "text-sm space-y-2",
             match &*detail.read() {
                 Some(Ok(info)) => rsx! {
+                    if let Some(osm) = info.merchant.osm_id.as_deref().and_then(|v| v.parse().ok()) {
+                        Link {
+                            class: "block text-primary font-medium",
+                            to: crate::routes::places::osm_route(&osm),
+                            "Business details & reviews"
+                        }
+                    }
                     if let Some(name) = &info.merchant.name {
                         strong { "{name}" }
                     }
@@ -273,23 +236,65 @@ pub(super) fn MerchantInfo(id: u64, point: Point) -> Element {
                     {
                         p { "Boosted through {date.date_naive()}" }
                     }
-                    if let Some(contact) = &info.nostr {
+                    if let Some(pk) = info
+                        .nostr
+                        .as_deref()
+                        .and_then(crate::utils::nips::nip19::parse_pubkey)
+                    {
                         Link {
                             class: "text-primary",
                             to: Route::Profile {
-                                pubkey: contact.trim_start_matches("nostr:").to_string(),
+                                pubkey: pk.to_hex(),
                             },
                             "Merchant profile"
                         }
                     }
-                    if let Some(url) = info.required_app_url.as_ref().filter(|s| s.starts_with("https://")) {
+                    if let Some(url) = info
+                        .required_app_url
+                        .as_ref()
+                        .filter(|s| crate::utils::validation::is_valid_http_url(s))
+                    {
                         a { href: url.clone(), target: "_blank", rel: "noopener noreferrer",
                             "Required payment app ↗"
                         }
                     }
                 },
-                Some(Err(_)) => rsx! {
-                    p { "Merchant details unavailable" }
+                Some(Err(_)) => {
+                    if let Some(ref m) = cached {
+                        rsx! {
+                            p { class: "text-xs text-muted-foreground", "Showing cached merchant details (offline)" }
+                            if let Some(osm) = m.osm_id.as_deref().and_then(|v| v.parse().ok()) {
+                                Link {
+                                    class: "block text-primary font-medium",
+                                    to: crate::routes::places::osm_route(&osm),
+                                    "Business details & reviews"
+                                }
+                            }
+                            if let Some(name) = &m.name {
+                                strong { "{name}" }
+                            }
+                            div { class: "flex flex-wrap gap-1",
+                                for method in m.payments() {
+                                    span { class: "bg-orange-100 text-orange-900 rounded-full px-2 py-1 text-xs",
+                                        "{method}"
+                                    }
+                                }
+                            }
+                            if let Some(date) = m.verified_at {
+                                p { "Verified {date}" }
+                            }
+                            if let Some(date) = m
+                                .boosted_until
+                                .filter(|d| d.timestamp() > crate::platform::timestamp::now_secs() as i64)
+                            {
+                                p { "Boosted through {date.date_naive()}" }
+                            }
+                        }
+                    } else {
+                        rsx! {
+                            p { "Merchant details unavailable" }
+                        }
+                    }
                 },
                 None => rsx! {
                     p { "Loading merchant…" }

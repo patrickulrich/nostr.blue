@@ -15,22 +15,9 @@
 use crate::utils::radio::{FeaturedStationList, RadioStation, ResolvedStationChart};
 use std::collections::{HashMap, HashSet};
 
-/// Millisecond clock. Gated on target arch (not the `web` feature) so host
-/// unit tests with the default feature set don't hit wasm-bindgen panics —
-/// same pattern as `nostr_client::fetching::now_ms`.
-#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
+/// Millisecond clock delegated to the cross-platform timestamp wrapper.
 fn now_millis() -> u64 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        js_sys::Date::now() as u64
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
+    crate::platform::timestamp::now_millis()
 }
 
 /// How long a cached list is served without any network refresh.

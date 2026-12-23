@@ -6,6 +6,7 @@ use nostrblue_protocol::places::Point;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
+pub mod contributions;
 const PUBLIC: &str = "https://api.btcmap.org/v4";
 const SNAPSHOT: &str = "https://cdn.static.btcmap.org/api/v4/places.json";
 const PINS: &str = "id,lat,lon,icon,comments,boosted_until,updated_at,osm_id,name,verified_at,osm:payment:lightning,osm:payment:lightning_contactless,osm:payment:onchain,osm:payment:cashu";
@@ -28,6 +29,7 @@ pub struct Merchant {
 pub struct Metadata {
     pub name: Option<String>,
     pub osm_id: Option<String>,
+    #[serde(default, deserialize_with = "verified_date")]
     pub verified_at: Option<chrono::NaiveDate>,
     #[serde(rename = "osm:payment:lightning")]
     pub lightning: Option<String>,
@@ -39,12 +41,19 @@ pub struct Metadata {
     pub cashu: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Enrichment {
-    id: u64,
-    #[serde(flatten)]
-    metadata: Metadata,
+// Search sends RFC 3339 timestamps. The sync endpoint projects the OSM date.
+fn verified_date<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<chrono::NaiveDate>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|s| {
+            s.parse()
+                .or_else(|_| DateTime::parse_from_rfc3339(&s).map(|dt| dt.date_naive()))
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }
+
 impl std::ops::Deref for Merchant {
     type Target = Metadata;
     fn deref(&self) -> &Metadata {
@@ -74,6 +83,12 @@ pub struct Details {
     pub opening_hours: Option<String>,
     pub website: Option<String>,
     pub phone: Option<String>,
+    pub image: Option<String>,
+    pub email: Option<String>,
+    pub localized_name: Option<BTreeMap<String, String>>,
+    pub localized_opening_hours: Option<BTreeMap<String, String>>,
+    #[serde(rename = "osm:timezone")]
+    pub timezone: Option<String>,
     pub payment_provider: Option<String>,
     pub required_app_url: Option<String>,
     #[serde(rename = "osm:contact:nostr")]
@@ -82,6 +97,19 @@ pub struct Details {
     pub cuisine: Option<String>,
     #[serde(rename = "osm:wheelchair")]
     pub wheelchair: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RankedCommunity {
+    pub alias: String,
+    pub name: String,
+    pub places_total: u64,
+    pub places_verified_1y: u64,
+    pub grade: u8,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct LocalCommunity {
+    pub alias: String,
+    pub tags: BTreeMap<String, serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Community {
@@ -110,7 +138,8 @@ pub struct Meetup {
 pub struct Catalog {
     pub merchants: BTreeMap<u64, Merchant>,
     pub cursor: Option<DateTime<Utc>>,
-    // The CDN snapshot is deliberately sparse. Project payment fields once.
+    // Retained for serde backwards compatibility with cached catalogs.
+    #[serde(default)]
     pub enriched: bool,
 }
 impl Catalog {
@@ -135,6 +164,40 @@ impl Catalog {
         self.cursor = next;
         self.enriched |= replace;
         Ok(())
+    }
+    /// Merge hydrated detail metadata into the cached catalog without touching
+    /// the incremental sync cursor.
+    pub fn merge_details(&mut self, details: &Details) {
+        if Point::new(details.merchant.lat, details.merchant.lon).is_none() {
+            return;
+        }
+        self.merchants
+            .entry(details.merchant.id)
+            .and_modify(|existing| {
+                let m = &details.merchant.metadata;
+                if m.name.is_some() {
+                    existing.metadata.name.clone_from(&m.name);
+                }
+                if m.osm_id.is_some() {
+                    existing.metadata.osm_id.clone_from(&m.osm_id);
+                }
+                if m.verified_at.is_some() {
+                    existing.metadata.verified_at = m.verified_at;
+                }
+                if m.lightning.is_some() {
+                    existing.metadata.lightning.clone_from(&m.lightning);
+                }
+                if m.nfc.is_some() {
+                    existing.metadata.nfc.clone_from(&m.nfc);
+                }
+                if m.onchain.is_some() {
+                    existing.metadata.onchain.clone_from(&m.onchain);
+                }
+                if m.cashu.is_some() {
+                    existing.metadata.cashu.clone_from(&m.cashu);
+                }
+            })
+            .or_insert_with(|| details.merchant.clone());
     }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -192,7 +255,8 @@ impl Client {
     }
     pub async fn sync(&self, data: &mut Catalog) -> Result<(), String> {
         // Last-Modified is the initial cursor. Never download all coordinates
-        // again when the CDN supplied a usable timestamp.
+        // or the entire uncached origin table again when the CDN supplied a
+        // usable snapshot; viewport/detail lookups hydrate full metadata lazily.
         let since = data.cursor.map(|d| d.to_rfc3339());
         let fields = format!("{PINS},deleted_at");
         let mut params = vec![("fields", PINS)];
@@ -205,32 +269,96 @@ impl Client {
         }
         let rows = self.get("places", &params, 64 << 20).await?;
         data.apply(rows, since.is_none())?;
-        if !data.enriched {
-            // A separate one-time projection fills the snapshot's missing
-            // columns. It must never advance the coordinate/deletion cursor.
-            let fields = "id,osm_id,name,verified_at,osm:payment:lightning,osm:payment:lightning_contactless,osm:payment:onchain,osm:payment:cashu";
-            if let Ok(extra) = self
-                .get::<Vec<Enrichment>>("places", &[("fields", fields)], 32 << 20)
-                .await
-            {
-                for item in extra {
-                    if let Some(row) = data.merchants.get_mut(&item.id) {
-                        row.metadata = item.metadata
-                    }
-                }
-                data.enriched = true;
-            }
-        }
         Ok(())
     }
+    pub async fn viewport_search(
+        &self,
+        center: Point,
+        radius_km: f64,
+    ) -> Result<Vec<Details>, String> {
+        let radius = radius_km.clamp(1.0, 250.0);
+        self.get(
+            "places/search",
+            &[
+                ("lat", &center.lat.to_string()),
+                ("lon", &center.lon.to_string()),
+                ("radius_km", &radius.to_string()),
+            ],
+            4 << 20,
+        )
+        .await
+    }
+    pub async fn search(&self, q: &str, p: Point) -> Result<Vec<Details>, String> {
+        #[derive(Deserialize)]
+        struct Results {
+            results: Vec<Details>,
+        }
+        let data: Results = self
+            .get(
+                "search",
+                &[
+                    ("q", q),
+                    ("lat", &p.lat.to_string()),
+                    ("lon", &p.lon.to_string()),
+                    ("type_filter", "place"),
+                ],
+                2 << 20,
+            )
+            .await?;
+        Ok(data.results)
+    }
+    pub async fn images(&self, id: u64) -> Result<Vec<String>, String> {
+        #[derive(Deserialize)]
+        struct Image {
+            id: u64,
+        }
+        let path = format!("places/{id}/images");
+        let rows: Vec<Image> = self.get(&path, &[], 1 << 20).await?;
+        Ok(rows
+            .into_iter()
+            .take(12)
+            .map(|i| format!("{}/{path}/{}?w=400&h=300", self.base(), i.id))
+            .collect())
+    }
+    pub async fn comments(&self, id: u64) -> Result<Vec<String>, String> {
+        #[derive(Deserialize)]
+        struct Comment {
+            text: String,
+        }
+        let rows: Vec<Comment> = self
+            .get(&format!("places/{id}/comments"), &[], 2 << 20)
+            .await?;
+        Ok(rows.into_iter().map(|c| c.text).collect())
+    }
     pub async fn details(&self, id: u64, lang: &str) -> Result<Details, String> {
+        self.lookup(&id.to_string(), lang).await
+    }
+    pub async fn by_osm(
+        &self,
+        osm: &nostrblue_protocol::places::OsmId,
+        lang: &str,
+    ) -> Result<Details, String> {
+        self.lookup(&osm.to_string()[4..], lang).await
+    }
+    async fn lookup(&self, id: &str, lang: &str) -> Result<Details, String> {
         let fields = format!(
-            "{PINS},opening_hours,address,description,phone,website,payment_provider,required_app_url,osm:contact:nostr,osm:cuisine,osm:wheelchair"
+            "{PINS},opening_hours,localized_opening_hours,address,description,phone,website,image,email,osm:timezone,payment_provider,required_app_url,osm:contact:nostr,osm:cuisine,osm:wheelchair"
         );
         self.get(
             &format!("places/{id}"),
             &[("fields", &fields), ("lang", lang)],
             1 << 20,
+        )
+        .await
+    }
+    pub async fn top_communities(&self) -> Result<Vec<RankedCommunity>, String> {
+        self.get("communities/top", &[], 2 << 20).await
+    }
+    pub async fn place_communities(&self, id: u64) -> Result<Vec<LocalCommunity>, String> {
+        self.get(
+            &format!("places/{id}/areas"),
+            &[("type", "community")],
+            2 << 20,
         )
         .await
     }
@@ -311,19 +439,40 @@ mod tests {
     use serde_json::json;
     #[test]
     fn sparse_cdn_pin_and_payment_projection() {
-        let mut pin: Merchant =
+        let pin: Merchant =
             serde_json::from_value(json!({"id":7,"lat":1.2,"lon":-22.,"icon":"hotel"})).unwrap();
         assert!(pin.name.is_none());
-        let extra:Enrichment=serde_json::from_value(json!({"id":7,"osm_id":"node:29","osm:payment:lightning_contactless":"yes","verified_at":"2026-01-02"})).unwrap();
-        pin.metadata = extra.metadata;
-        assert_eq!(pin.payments().collect::<Vec<_>>(), vec!["NFC"]);
-        let info:Details=serde_json::from_value(json!({"id":7,"lat":1.2,"lon":-22.,"name":"Cafe","osm:payment:onchain":"yes","osm:contact:nostr":"merchant"})).unwrap();
-        assert_eq!(info.merchant.name.as_deref(), Some("Cafe"));
+        let info: Details = serde_json::from_value(json!({
+            "id": 7,
+            "lat": 1.2,
+            "lon": -22.,
+            "name": "Cafe",
+            "osm_id": "node:29",
+            "osm:payment:lightning_contactless": "yes",
+            "osm:payment:onchain": "yes",
+            "osm:contact:nostr": "merchant",
+            "verified_at": "2026-01-02"
+        }))
+        .unwrap();
+        let mut catalog = Catalog::default();
+        catalog.merchants.insert(pin.id, pin);
+        catalog.merge_details(&info);
+        let merged = &catalog.merchants[&7];
+        assert_eq!(merged.name.as_deref(), Some("Cafe"));
+        assert_eq!(merged.osm_id.as_deref(), Some("node:29"));
         assert_eq!(info.nostr.as_deref(), Some("merchant"));
         assert_eq!(
-            info.merchant.payments().collect::<Vec<_>>(),
-            vec!["On-chain"]
+            merged.payments().collect::<Vec<_>>(),
+            vec!["NFC", "On-chain"]
         );
+    }
+    #[test]
+    fn search_timestamp_matches_sync_date() {
+        let row: Merchant = serde_json::from_value(
+            json!({"id":42,"lat":1,"lon":2,"verified_at":"2026-01-02T00:00:00Z"}),
+        )
+        .unwrap();
+        assert_eq!(row.verified_at, chrono::NaiveDate::from_ymd_opt(2026, 1, 2));
     }
     #[test]
     fn tombstones_and_invalid_batches() {

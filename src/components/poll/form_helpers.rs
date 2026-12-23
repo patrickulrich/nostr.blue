@@ -5,7 +5,7 @@ use crate::stores::{auth_store, profiles, relay};
 use crate::utils::time::calculate_end_time;
 use dioxus::prelude::ReadableExt;
 use nostr::types::time::Timestamp;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +16,7 @@ pub enum PollFormat {
     Zap,
 }
 
-static HASHTAG_REGEX: Lazy<regex::Regex> = Lazy::new(|| {
+static HASHTAG_REGEX: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"#([A-Za-z0-9_]+)").expect("Failed to compile hashtag regex")
 });
 

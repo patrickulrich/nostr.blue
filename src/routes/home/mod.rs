@@ -12,17 +12,22 @@ mod realtime_sub;
 mod tests;
 mod wake_policy;
 
+use crate::components::icons::{AlertTriangleIcon, GlobeIcon, RefreshIcon, ShieldIcon, SparklesIcon, UsersIcon};
 use crate::components::note_composer::NoteMode;
-use crate::components::{ClientInitializing, NewItemsNotice, NoteCardSkeleton, NoteComposer};
+use crate::components::{
+    ClientInitializing, LoadMoreNotice, NewItemsNotice, NoteCardSkeleton, NoteComposer,
+};
 use crate::routes::Route;
 #[cfg(feature = "native")]
-use crate::feeds::classify::classify_event;
+use crate::feeds::classify::classify_event_dynamic;
+use crate::feeds::definition::{FeedDefinition, FeedSortOrder, HomeContentTypes};
+use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
 use crate::hooks::{
     use_infinite_scroll_with_generation, use_mute_block_cache, use_stale_guard, use_user_lists,
 };
 use crate::routes::home::feed_epoch::{
     cache_key_for_feed, cache_store_snapshot, paint_cached_feed, phase_with_settle,
-    read_cached_feed, waits_for_signer, Epoch, FeedPhaseCtx,
+    read_cached_feed, waits_for_signer, Epoch, FeedPhaseCtx, HomeEpochKey,
 };
 #[cfg(feature = "native")]
 use crate::routes::home::feed_epoch::buffer_new_item;
@@ -31,7 +36,7 @@ use crate::routes::home::feed_list::FeedListBody;
 use crate::routes::home::live_session::{Keep, Live};
 use crate::routes::home::pagination::{spawn_count_flush_round, trigger_home_load_more};
 use crate::routes::home::progressive_paint::{
-    accept_into_feed, paint_items_progressively, set_loaded_with_probe, PROGRESSIVE_MIN_BATCH,
+    accept_join_for, paint_items_progressively, set_loaded_with_probe, PROGRESSIVE_MIN_BATCH,
 };
 use crate::routes::home::realtime_sub::{realtime_since_floor, spawn_home_realtime_session};
 #[cfg(feature = "web")]
@@ -39,7 +44,7 @@ use crate::routes::home::wake_policy::{
     attempt_wake_reload, document_is_hidden, poll_drift_indicates_freeze, WAKE_POLL_INTERVAL_MS,
 };
 use crate::services::aggregation::InteractionStreamHandle;
-use crate::stores::feed_cache;
+use crate::feeds::cache as feed_cache;
 use crate::stores::relay;
 use crate::stores::ui::scroll_restore;
 use crate::stores::{auth_store, nostr_client, subscription_manager};
@@ -48,116 +53,16 @@ use crate::utils::pagination::{BackwardPageCursor, RelayCursorSet};
 use crate::utils::{DataState, FeedItem};
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
-use gloo_events::EventListener;
-use nostr_sdk::prelude::{EventId, Kind};
+use crate::platform::dom::EventListener;
+use nostr_sdk::prelude::EventId;
 use std::cell::Cell;
 use std::rc::Rc;
+#[cfg(not(feature = "web"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use types::FeedType;
 
-static NEXT_HOME_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
-
-const HOME_ENGAGEMENT_OBSERVER_JS: &str = r#"
-(function() {
-  const observerId = __OBSERVER_ID__;
-  window.__nbHomeEngagementCleanups = window.__nbHomeEngagementCleanups || {};
-  if (typeof window.__nbHomeEngagementCleanups[observerId] === 'function') {
-    window.__nbHomeEngagementCleanups[observerId]();
-  }
-  const seen = new Set();
-  let pending = [];
-  let flushTimer = null;
-  let disposed = false;
-
-  function flush() {
-    flushTimer = null;
-    if (disposed || pending.length === 0) return;
-    const batch = pending.splice(0, 30);
-    dioxus.send(batch);
-    if (pending.length > 0) {
-      flushTimer = setTimeout(flush, 150);
-    }
-  }
-
-  function queueId(id) {
-    if (!id || seen.has(id)) return;
-    seen.add(id);
-    pending.push(id);
-    if (pending.length >= 20) {
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-      flush();
-    } else if (!flushTimer) {
-      flushTimer = setTimeout(flush, 250);
-    }
-  }
-
-  const io = typeof IntersectionObserver !== 'undefined'
-    ? new IntersectionObserver((entries) => {
-        if (disposed) return;
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            const id = entry.target.getAttribute('data-event-id');
-            queueId(id);
-            io.unobserve(entry.target);
-          }
-        }
-      }, { rootMargin: '200px 0px' })
-    : null;
-
-  function observeElement(el) {
-    if (!el || !io) return;
-    const id = el.getAttribute && el.getAttribute('data-event-id');
-    if (id && !seen.has(id)) {
-      io.observe(el);
-    }
-  }
-
-  function scanExisting() {
-    if (!io) return;
-    const els = document.querySelectorAll('[data-event-id]');
-    for (const el of els) {
-      observeElement(el);
-    }
-  }
-
-  const mo = typeof MutationObserver !== 'undefined' && document.body
-    ? new MutationObserver((mutations) => {
-        if (disposed) return;
-        for (const m of mutations) {
-          for (const node of m.addedNodes) {
-            if (node.nodeType !== 1) continue;
-            if (node.hasAttribute && node.hasAttribute('data-event-id')) {
-              observeElement(node);
-            }
-            if (node.querySelectorAll) {
-              const nested = node.querySelectorAll('[data-event-id]');
-              for (const child of nested) {
-                observeElement(child);
-              }
-            }
-          }
-        }
-      })
-    : null;
-
-  if (mo && document.body) {
-    mo.observe(document.body, { childList: true, subtree: true });
-  }
-  scanExisting();
-
-  return new Promise((resolve) => {
-    window.__nbHomeEngagementCleanups[observerId] = () => {
-      if (disposed) return;
-      disposed = true;
-      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-      if (io) io.disconnect();
-      if (mo) mo.disconnect();
-      delete window.__nbHomeEngagementCleanups[observerId];
-      resolve();
-    };
-  });
-})();
-"#;
+#[cfg(not(feature = "web"))]
+static NEXT_HOME_SCROLL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(feature = "web"))]
 const HOME_SCROLL_TRACKER_JS: &str = r#"
@@ -206,8 +111,11 @@ const HOME_SCROLL_TRACKER_JS: &str = r#"
 pub fn Home(list: String) -> Element {
     let navigator = use_navigator();
     let mut feed_state = use_signal(|| DataState::<Rc<Vec<FeedItem>>>::Pending);
-    let mut refresh_trigger = use_signal(|| 0);
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut refresh_trigger = use_signal(|| 0u32);
+    // Session-persisted active feed & open-feed WoT filter so Back navigation
+    // preserves both feed selection and `HOME_SCROLL_ANCHOR`.
+    let mut feed_type = types::ACTIVE_HOME_FEED.signal();
+    let mut open_feed_wot_only = types::HOME_OPEN_FEED_WOT_ONLY.signal();
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut backward_cursor = use_signal(BackwardPageCursor::new);
@@ -216,6 +124,7 @@ pub fn Home(list: String) -> Element {
     let mut count_flush_failures = use_signal(|| 0u32);
     let count_flush_nonce = use_stale_guard();
     let mut pagination_loading = use_signal(|| false);
+    let mut pagination_error = use_signal(|| None::<String>);
     let mut interactions_loaded = use_signal(|| false);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let mut pending_posts = use_signal(Vec::<FeedItem>::new);
@@ -236,16 +145,19 @@ pub fn Home(list: String) -> Element {
     let realtime_guards = use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
     let interaction_stream_handle: Signal<Option<InteractionStreamHandle>> = use_signal(|| None);
     let stale = use_stale_guard();
+    let page_guard = use_stale_guard();
     let realtime_stale = use_stale_guard();
-    let mut last_loaded_trigger = use_signal(|| {
-        (
-            0u32,
-            FeedType::Following,
-            false,
-            false,
-            0u32,
-            auth_store::get_pubkey().unwrap_or_default(),
-        )
+    #[cfg(not(feature = "web"))]
+    let home_scroll_id = use_hook(|| NEXT_HOME_SCROLL_ID.fetch_add(1, Ordering::Relaxed));
+    let mut last_loaded_key = use_signal(|| HomeEpochKey {
+        refresh: 0,
+        feed_type: feed_type.peek().clone(),
+        signer_available: false,
+        relays_applied: false,
+        wake: 0,
+        pubkey: auth_store::get_pubkey().unwrap_or_default(),
+        content_types: HomeContentTypes::default(),
+        open_wot_only: *open_feed_wot_only.peek(),
     });
     let feed_reset_generation = use_stale_guard();
     let relay_feed_sub_id: Signal<Option<nostr::message::SubscriptionId>> = use_signal(|| None);
@@ -258,6 +170,12 @@ pub fn Home(list: String) -> Element {
         relay_feed_relays: relay_feed_ephemeral_urls,
     };
     let (all_lists, _lists_loading, _lists_error, _) = use_user_lists();
+    let mut show_custom_feeds_modal = use_signal(|| false);
+    let mut custom_feed_edit_target = use_signal(|| None::<FeedDefinition>);
+    let mut mobile_composer_expanded = use_signal(|| false);
+    let mut last_scroll_top_nonce = use_signal(|| {
+        *crate::stores::ui::back_navigation::HOME_SCROLL_TOP_NONCE.peek()
+    });
     let people_lists = use_memo(move || {
         all_lists
             .read()
@@ -274,6 +192,13 @@ pub fn Home(list: String) -> Element {
             .cloned()
             .collect::<Vec<_>>()
     });
+
+    // Shared viewport-aware engagement observer (IntersectionObserver + MutationObserver)
+    let engagement_observer = crate::hooks::use_viewport_engagement::use_viewport_engagement_observer(
+        None,
+        pending_count_flush,
+        count_flush_nonce,
+    );
 
     // Deep link: set feed type from ?list= parameter
     use_effect({
@@ -306,6 +231,7 @@ pub fn Home(list: String) -> Element {
         };
 
         let fs_for_wake = feed_state;
+        let pending_for_wake = pending_posts;
         let trig = wake_trigger;
         let bumped = wake_last_bumped;
         let streak = wake_unproductive_streak;
@@ -313,34 +239,37 @@ pub fn Home(list: String) -> Element {
 
         let visibility_listener = {
             let fs = fs_for_wake;
+            let p = pending_for_wake;
             let t = trig;
             let b = bumped;
             let s = streak;
             let tb = top_at_bump;
             EventListener::new(&document, "visibilitychange", move |_| {
                 if !document_is_hidden() {
-                    attempt_wake_reload("visibilitychange", fs, t, b, s, tb);
+                    attempt_wake_reload("visibilitychange", fs, p, t, b, s, tb);
                 }
             })
         };
         let focus_listener = {
             let fs = fs_for_wake;
+            let p = pending_for_wake;
             let t = trig;
             let b = bumped;
             let s = streak;
             let tb = top_at_bump;
             EventListener::new(&window, "focus", move |_| {
-                attempt_wake_reload("focus", fs, t, b, s, tb);
+                attempt_wake_reload("focus", fs, p, t, b, s, tb);
             })
         };
         let online_listener = {
             let fs = fs_for_wake;
+            let p = pending_for_wake;
             let t = trig;
             let b = bumped;
             let s = streak;
             let tb = top_at_bump;
             EventListener::new(&window, "online", move |_| {
-                attempt_wake_reload("online", fs, t, b, s, tb);
+                attempt_wake_reload("online", fs, p, t, b, s, tb);
             })
         };
         wake_listeners.set(Some((
@@ -354,6 +283,7 @@ pub fn Home(list: String) -> Element {
     #[cfg(feature = "web")]
     {
         let fs = feed_state;
+        let p = pending_posts;
         let t = wake_trigger;
         let b = wake_last_bumped;
         let s = wake_unproductive_streak;
@@ -370,7 +300,7 @@ pub fn Home(list: String) -> Element {
                         elapsed_ms,
                         WAKE_POLL_INTERVAL_MS
                     );
-                    attempt_wake_reload("freeze-detected-poll", fs, t, b, s, tb);
+                    attempt_wake_reload("freeze-detected-poll", fs, p, t, b, s, tb);
                 }
             }
         });
@@ -398,11 +328,16 @@ pub fn Home(list: String) -> Element {
         let _ = navigator.replace(Route::Welcome {});
     });
 
-    // Main feed loading effect
+    // Single consolidated Home Epoch Coordinator:
+    // teardown once -> paint versioned disk cache -> gate readiness ->
+    // fetch Page 1 (with in-place Following -> Global zero-double-fetch fallback) ->
+    // bump `realtime_epoch` to anchor & launch realtime subscription.
     use_effect(move || {
         let refresh = *refresh_trigger.read();
         let wake = *wake_trigger.read();
         let current_feed_type = feed_type.read().clone();
+        let current_content_types = SETTINGS.resolve().home_feed().read().content_types;
+        let current_open_wot = *open_feed_wot_only.read();
         let auth_state = auth_store::AUTH_STATE.read();
         let is_authenticated = auth_state.is_authenticated;
         let login_method = auth_state.login_method.clone();
@@ -420,28 +355,27 @@ pub fn Home(list: String) -> Element {
             .is_some_and(auth_store::LoginMethod::requires_signer);
         let signer_available = !requires_signer || has_signer;
         let cache_only = is_authenticated && requires_signer && !has_signer;
-        let (
-            last_refresh,
-            last_feed,
-            last_signer_available,
-            last_relays_applied,
-            last_wake,
-            last_pubkey,
-        ) = last_loaded_trigger.peek().clone();
+        let last_key = last_loaded_key.peek().clone();
         let (is_loading, has_data) = {
             let current_state = &*feed_state.peek();
             let loading = matches!(current_state, DataState::Loading);
             let data = matches!(current_state, DataState::Loaded(items) if !items.is_empty());
             (loading, data)
         };
-        let feed_type_changed = current_feed_type != last_feed;
+        let feed_type_changed = current_feed_type != last_key.feed_type;
+        let content_types_changed =
+            !current_feed_type.is_custom() && current_content_types != last_key.content_types;
+        let open_wot_changed =
+            current_feed_type.supports_wot_toggle() && current_open_wot != last_key.open_wot_only;
         let current_pubkey = auth_store::get_pubkey().unwrap_or_default();
-        let pubkey_changed = current_pubkey != last_pubkey;
-        let refresh_changed = refresh != last_refresh;
-        let signer_changed = signer_available != last_signer_available;
-        let readiness_changed = user_relays_applied != last_relays_applied;
-        let wake_changed = wake != last_wake;
+        let pubkey_changed = current_pubkey != last_key.pubkey;
+        let refresh_changed = refresh != last_key.refresh;
+        let signer_changed = signer_available != last_key.signer_available;
+        let readiness_changed = user_relays_applied != last_key.relays_applied;
+        let wake_changed = wake != last_key.wake;
         let any_change = feed_type_changed
+            || content_types_changed
+            || open_wot_changed
             || refresh_changed
             || signer_changed
             || readiness_changed
@@ -451,17 +385,24 @@ pub fn Home(list: String) -> Element {
             log::debug!("Skipping feed re-load: no intentional change");
             return;
         }
-        last_loaded_trigger.set((
+        last_loaded_key.set(HomeEpochKey {
             refresh,
-            current_feed_type.clone(),
+            feed_type: current_feed_type.clone(),
             signer_available,
-            user_relays_applied,
+            relays_applied: user_relays_applied,
             wake,
-            current_pubkey,
-        ));
+            pubkey: current_pubkey,
+            content_types: current_content_types,
+            open_wot_only: current_open_wot,
+        });
         let token = stale.bump();
+        let _ = page_guard.bump();
         let reload_reason = if feed_type_changed {
             "feed type change"
+        } else if content_types_changed {
+            "content settings change"
+        } else if open_wot_changed {
+            "WoT filter change"
         } else if refresh_changed {
             "manual refresh"
         } else if wake_changed {
@@ -473,7 +414,7 @@ pub fn Home(list: String) -> Element {
         } else {
             "epoch reload"
         };
-        if !has_data || feed_type_changed {
+        if !has_data || feed_type_changed || content_types_changed || open_wot_changed {
             feed_state.set(DataState::Loading);
             feed_reset_generation.bump();
         }
@@ -484,14 +425,21 @@ pub fn Home(list: String) -> Element {
         count_flush_failures.set(0);
         has_more.set(true);
         pagination_loading.set(false);
+        pagination_error.set(None);
 
         let _ = realtime_stale.bump();
+        let keep_policy = if feed_type_changed || content_types_changed || open_wot_changed {
+            Keep::NOTHING
+        } else {
+            Keep::EPOCH
+        };
         crate::platform::spawn::spawn_forever_catch_unwind(
             "home_live_close",
-            live.take(Keep::EPOCH).close(reload_reason),
+            live.take(keep_policy).close(reload_reason),
         );
         pending_posts.set(Vec::new());
         crate::hooks::use_viewport_engagement::clear_engaged();
+        engagement_observer.reset();
         realtime_started.set(false);
         let is_first_load = !*interactions_loaded.peek() || feed_type_changed;
         interactions_loaded.set(false);
@@ -506,9 +454,11 @@ pub fn Home(list: String) -> Element {
                 && let Some(client) = nostr_client::get_client() {
                     relay::connection::revive_stale_pool(&client).await;
                 }
-            let buffer_new_items = !refresh_changed;
+            let buffer_new_items =
+                !refresh_changed && !content_types_changed && !open_wot_changed;
             let base_ctx = FeedPhaseCtx {
                 feed_type,
+                last_loaded_key,
                 feed_state,
                 pending_posts,
                 feed_reset_generation,
@@ -523,43 +473,29 @@ pub fn Home(list: String) -> Element {
                 cached_count: 0,
                 pending_count_flush,
                 count_flush_nonce,
+                relay_feed_ephemeral_urls,
+                home_content_types: current_content_types,
+                open_wot_only: current_open_wot,
             };
             let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let cached =
-                read_cached_feed(&cache_key_for_feed(&current_feed_type, &pubkey_str)).await;
+            let cache_key = cache_key_for_feed(
+                &current_feed_type,
+                &pubkey_str,
+                current_content_types,
+                current_open_wot,
+            );
+            let cached = read_cached_feed(&cache_key, current_feed_type.sort_order()).await;
             if stale.is_stale(token) {
                 return;
             }
             let epoch = Epoch {
-                feed_type_changed,
+                feed_type_changed: feed_type_changed || open_wot_changed || content_types_changed,
                 pubkey_changed,
                 has_data,
                 buffer_new_items,
             };
             let cache_top = paint_cached_feed(&current_feed_type, &base_ctx, &epoch, &cached);
             if (cache_only && waits_for_signer(&current_feed_type)) || waiting_for_relays {
-                if cached.items.is_empty() {
-                    log::info!(
-                        "Phase 1 cache-only: no cached items for {}, waiting for {}",
-                        current_feed_type.label(),
-                        if waiting_for_relays {
-                            "user relays"
-                        } else {
-                            "signer restore"
-                        }
-                    );
-                } else {
-                    log::info!(
-                        "Phase 1 cache-only: showing {} cached items for {} while {} finishes",
-                        cached.items.len(),
-                        current_feed_type.label(),
-                        if waiting_for_relays {
-                            "relay setup"
-                        } else {
-                            "signer restore"
-                        }
-                    );
-                }
                 has_more.set(false);
                 return;
             }
@@ -576,44 +512,34 @@ pub fn Home(list: String) -> Element {
         });
     });
 
-    // Cleanup subscriptions on feed type change
+    // Real-time subscription starter — tracks ONLY `realtime_epoch` (bumped
+    // after Page 1 settles) and `CONTACTS_VERSION` (for live follow-set re-key),
+    // eliminating the race where realtime fired before Page 1 completed.
     use_effect(move || {
-        let _ = feed_type.read();
-        let _ = realtime_stale.bump();
-        crate::platform::spawn::spawn_forever_catch_unwind(
-            "home_live_close",
-            live.take(Keep::NOTHING).close("feed type change"),
-        );
-        realtime_started.set(false);
-    });
-
-    // Real-time subscriptions
-    use_effect(move || {
-        let _ = *realtime_epoch.read();
-        let current_feed_type = feed_type.read().clone();
-        let auth_state = auth_store::AUTH_STATE.read();
-        let is_authenticated = auth_state.is_authenticated;
-        let login_method = auth_state.login_method.clone();
-        drop(auth_state);
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = *nostr_client::HAS_SIGNER.read();
-
+        let rt_epoch = *realtime_epoch.read();
+        let contacts_version = *nostr_client::CONTACTS_VERSION.read();
+        if rt_epoch == 0 {
+            return;
+        }
+        let client_initialized = *nostr_client::CLIENT_INITIALIZED.peek();
         if !client_initialized {
             return;
         }
+        let auth_state = auth_store::AUTH_STATE.peek();
+        let is_authenticated = auth_state.is_authenticated;
+        let login_method = auth_state.login_method.clone();
+        drop(auth_state);
+        let has_signer = *nostr_client::HAS_SIGNER.peek();
         let requires_signer = login_method
             .as_ref()
             .is_some_and(auth_store::LoginMethod::requires_signer);
         if is_authenticated && requires_signer && !has_signer {
-            log::debug!("Waiting for signer restoration before starting realtime...");
             return;
         }
-        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.peek();
         if has_signer && !user_relays_applied {
-            log::debug!("Waiting for user relays before starting realtime subscription");
             return;
         }
-        let contacts_version = *nostr_client::CONTACTS_VERSION.read();
         if *realtime_started.peek() {
             if *realtime_contacts_version.peek() == Some(contacts_version) {
                 return;
@@ -629,6 +555,8 @@ pub fn Home(list: String) -> Element {
             );
             realtime_started.set(false);
         }
+        let current_feed_type = feed_type.peek().clone();
+        let current_open_wot = *open_feed_wot_only.peek();
         let since_timestamp = match &*feed_state.peek() {
             DataState::Loaded(items) => items
                 .first()
@@ -641,12 +569,12 @@ pub fn Home(list: String) -> Element {
         let rt_token = realtime_stale.bump();
         spawn_home_realtime_session(
             current_feed_type,
+            current_open_wot,
             since_timestamp,
             realtime_stale,
             rt_token,
             pending_posts,
             feed_state,
-            subscription_ids,
             realtime_guards,
             relay_feed_sub_id,
             relay_feed_ephemeral_urls,
@@ -659,6 +587,7 @@ pub fn Home(list: String) -> Element {
         let ndb_pending = pending_posts;
         let fstate = feed_state;
         let ftype = feed_type;
+        let open_wot = open_feed_wot_only;
         use_future(move || async move {
             loop {
                 crate::platform::timer::sleep_ms(500).await;
@@ -667,8 +596,14 @@ pub fn Home(list: String) -> Element {
                     continue;
                 }
                 log::debug!("NDB live: {} new events", events.len());
-                let rules = ftype.read().feed_rules();
-                for item in events.iter().filter_map(|event| classify_event(event, rules)) {
+                let rules = ftype.peek().dynamic_rules_with_wot(
+                    SETTINGS.peek().home_feed.content_types,
+                    *open_wot.peek(),
+                );
+                for item in events
+                    .iter()
+                    .filter_map(|event| classify_event_dynamic(event, &rules))
+                {
                     buffer_new_item(item, ndb_pending, fstate);
                 }
             }
@@ -678,7 +613,6 @@ pub fn Home(list: String) -> Element {
     // Passive event-driven scroll position tracking (zero idle polling;
     // updates even when scrolling back to y == 0.0).
     let last_scroll_y: Rc<Cell<f64>> = use_hook(|| Rc::new(Cell::new(0.0)));
-    let home_observer_id = use_hook(|| NEXT_HOME_OBSERVER_ID.fetch_add(1, Ordering::Relaxed));
     #[cfg(feature = "web")]
     {
         let mut scroll_listener: Signal<Option<EventListener>> = use_signal(|| None);
@@ -703,7 +637,7 @@ pub fn Home(list: String) -> Element {
             async move {
                 scroll_restore::setup_scroll_tracker().await;
                 let script = HOME_SCROLL_TRACKER_JS
-                    .replace("__OBSERVER_ID__", &home_observer_id.to_string());
+                    .replace("__OBSERVER_ID__", &home_scroll_id.to_string());
                 let mut eval = document::eval(&script);
                 while let Ok(y) = eval.recv::<f64>().await {
                     sy.set(y.max(0.0));
@@ -712,7 +646,7 @@ pub fn Home(list: String) -> Element {
         });
     }
 
-    // Save scroll position + teardown live subscriptions & DOM observers on unmount
+    // Save scroll position + teardown live subscriptions & scroll tracker on unmount
     let scroll_y_for_drop = Rc::clone(&last_scroll_y);
     use_drop(move || {
         #[cfg(feature = "web")]
@@ -732,11 +666,14 @@ pub fn Home(list: String) -> Element {
             anchor.scroll_y = 0.0;
             anchor.is_set = false;
         }
-        let id_js = serde_json::to_string(&home_observer_id).unwrap_or_else(|_| "0".to_string());
-        let _ = document::eval(&format!(
-            "if (window.__nbHomeEngagementCleanups && typeof window.__nbHomeEngagementCleanups[{id_js}] === 'function') {{ window.__nbHomeEngagementCleanups[{id_js}](); }} \
-             if (window.__nbHomeScrollCleanups && typeof window.__nbHomeScrollCleanups[{id_js}] === 'function') {{ window.__nbHomeScrollCleanups[{id_js}](); }}"
-        ));
+        #[cfg(not(feature = "web"))]
+        {
+            let id_js =
+                serde_json::to_string(&home_scroll_id).unwrap_or_else(|_| "0".to_string());
+            let _ = document::eval(&format!(
+                "if (window.__nbHomeScrollCleanups && typeof window.__nbHomeScrollCleanups[{id_js}] === 'function') {{ window.__nbHomeScrollCleanups[{id_js}](); }}"
+            ));
+        }
         crate::platform::spawn::spawn_forever_catch_unwind(
             "home_unmount",
             live.take(Keep::NOTHING).close("unmount"),
@@ -767,47 +704,10 @@ pub fn Home(list: String) -> Element {
             }
     });
 
-    // Viewport-aware engagement via IntersectionObserver + MutationObserver
-    // (zero periodic getBoundingClientRect reflow polls when idle).
-    {
-        use crate::hooks::use_viewport_engagement;
-        let viewport_pending = pending_count_flush;
-        let viewport_nonce = count_flush_nonce;
-        use_future(move || async move {
-            let script = HOME_ENGAGEMENT_OBSERVER_JS
-                .replace("__OBSERVER_ID__", &home_observer_id.to_string());
-            let mut eval = document::eval(&script);
-            while let Ok(visible_ids) = eval.recv::<Vec<String>>().await {
-                let unengaged: Vec<String> = {
-                    let engaged = use_viewport_engagement::ENGAGED_IDS.peek();
-                    visible_ids
-                        .into_iter()
-                        .filter(|id| !engaged.contains(id))
-                        .collect()
-                };
-                if unengaged.is_empty() {
-                    continue;
-                }
-                use_viewport_engagement::ENGAGED_IDS
-                    .write()
-                    .extend(unengaged.iter().cloned());
-                log::debug!(
-                    "Viewport engagement (IntersectionObserver): enqueue for {} events",
-                    unengaged.len()
-                );
-                use_viewport_engagement::enqueue_counts_for_visible(
-                    unengaged,
-                    viewport_pending,
-                    viewport_nonce,
-                )
-                .await;
-            }
-        });
-    }
-
     let load_more = move || {
         trigger_home_load_more(
             feed_type,
+            open_feed_wot_only,
             feed_state,
             has_more,
             oldest_timestamp,
@@ -816,8 +716,11 @@ pub fn Home(list: String) -> Element {
             pending_count_flush,
             count_flush_nonce,
             pagination_loading,
+            pagination_error,
             stale,
+            page_guard,
             feed_reset_generation,
+            relay_feed_ephemeral_urls,
         );
     };
 
@@ -829,25 +732,100 @@ pub fn Home(list: String) -> Element {
     );
 
     // Track `count_flush_nonce` INSIDE the effect so bumps never re-render `Home`.
+    let scroll_y_for_rerank = Rc::clone(&last_scroll_y);
     use_effect(move || {
         let nonce = count_flush_nonce.track();
+        let sy = Rc::clone(&scroll_y_for_rerank);
+        let rerank_cb: Rc<dyn Fn()> = Rc::new(move || {
+            // Re-rank Engagement-sorted custom feeds once live counts arrive,
+            // ONLY when near the top (`y <= 120px`) so mid-scroll readers never jump.
+            if feed_type.peek().sort_order() != FeedSortOrder::Engagement {
+                return;
+            }
+            if sy.get() > 120.0 {
+                return;
+            }
+            if let DataState::Loaded(ref current) = *feed_state.peek() {
+                let mut reordered = current.to_vec();
+                crate::feeds::planner::sort_custom_feed_items(
+                    &mut reordered,
+                    FeedSortOrder::Engagement,
+                );
+                let order_changed = reordered
+                    .iter()
+                    .zip(current.iter())
+                    .any(|(a, b)| a.event().id != b.event().id);
+                if order_changed {
+                    let mut fs = feed_state;
+                    fs.set(DataState::Loaded(Rc::new(reordered)));
+                }
+            }
+        });
         spawn_count_flush_round(
             nonce,
             count_flush_nonce,
             pending_count_flush,
             count_flush_failures,
+            Some(rerank_cb),
         );
+        // Re-arm Home's interaction stream on pagination growth or after its
+        // 10-minute lifetime cap expires so counts stay live during long sessions.
+        if *interactions_loaded.peek()
+            && let DataState::Loaded(ref items) = *feed_state.peek()
+        {
+            let snapshot = items.clone();
+            let token = stale.current();
+            spawn(async move {
+                engagement::rearm_interaction_stream_if_needed(
+                    &snapshot,
+                    stale,
+                    token,
+                    interaction_stream_handle,
+                )
+                .await;
+            });
+        }
     });
 
+    // Immediately prepend compatible newly published own posts directly into
+    // `feed_state` (never trapped behind "Show 1 new post", never leaking into
+    // unrelated Custom/List/Relay feeds).
     use_effect(move || {
         let optimistic = feed_cache::OPTIMISTIC_FEED_INSERTS.read().clone();
         if optimistic.is_empty() {
             return;
         }
+        let current_ft = feed_type.peek().clone();
+        let home_types = SETTINGS.peek().home_feed.content_types;
+        let viewer_pk = auth_store::get_pubkey().unwrap_or_default();
         let drained = feed_cache::drain_optimistic_feed_items_matching(|item| {
-            !matches!(item, FeedItem::OriginalPost(e) if e.kind == Kind::LongFormTextNote)
+            current_ft.accepts_own_optimistic_post(item.event(), home_types, &viewer_pk)
         });
-        if !drained.is_empty() {
+        if drained.is_empty() {
+            return;
+        }
+        let sort_order = current_ft.sort_order();
+        let current_loaded = match &*feed_state.peek() {
+            DataState::Loaded(items) => Some(items.to_vec()),
+            _ => None,
+        };
+        if let Some(current) = current_loaded {
+            let mut list = crate::feeds::list::FeedList::from_sorted_items(current);
+            let (landed, mutated) = list.insert_batch_with_sort(drained, sort_order);
+            if !landed.is_empty() || mutated {
+                {
+                    let mut queue = pending_count_flush.write();
+                    for item in &landed {
+                        if !queue.contains(&item.event().id) {
+                            queue.push(item.event().id);
+                        }
+                    }
+                }
+                count_flush_nonce.bump();
+                list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
+                set_loaded_with_probe(&mut feed_state, feed_reset_generation, list.into_items());
+            }
+        } else {
             pending_posts.write().extend(drained);
         }
     });
@@ -869,8 +847,9 @@ pub fn Home(list: String) -> Element {
         if pending.is_empty() {
             return;
         }
+        let sort_order = feed_type.peek().sort_order();
         let mut list = crate::feeds::list::FeedList::from_sorted_items(current);
-        let (landed_items, existing_mutated) = list.insert_batch_with_mutation(pending);
+        let (landed_items, existing_mutated) = list.insert_batch_with_sort(pending, sort_order);
         if landed_items.is_empty() && !existing_mutated {
             return;
         }
@@ -888,8 +867,15 @@ pub fn Home(list: String) -> Element {
         });
         {
             let feed_type_at_accept = feed_type.read().clone();
+            let open_wot_at_accept = *open_feed_wot_only.peek();
+            let home_types_at_accept = SETTINGS.peek().home_feed.content_types;
             let pubkey_at_accept = auth_store::get_pubkey().unwrap_or_default();
-            let cache_key = cache_key_for_feed(&feed_type_at_accept, &pubkey_at_accept);
+            let cache_key = cache_key_for_feed(
+                &feed_type_at_accept,
+                &pubkey_at_accept,
+                home_types_at_accept,
+                open_wot_at_accept,
+            );
             let generation_at_accept = feed_reset_generation.current();
             let store_fs = feed_state;
             let store_pending = pending_posts;
@@ -904,16 +890,14 @@ pub fn Home(list: String) -> Element {
                     log::debug!("Accept-store skipped: feed epoch or account changed");
                     return;
                 }
-                let snapshot = cache_store_snapshot(store_fs, store_pending, Vec::new());
+                let snapshot =
+                    cache_store_snapshot(store_fs, store_pending, Vec::new(), sort_order);
                 if let Err(e) = feed_cache::store_feed_items(&cache_key, &snapshot).await {
                     log::warn!("Failed to store accepted posts to cache: {}", e);
                 }
-                if let Err(e) = feed_cache::run_eviction_if_needed().await {
-                    log::warn!("Failed to run cache eviction: {}", e);
-                }
             });
         }
-        if landed_items.len() < PROGRESSIVE_MIN_BATCH {
+        if landed_items.len() < PROGRESSIVE_MIN_BATCH || existing_mutated {
             list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
             set_loaded_with_probe(&mut feed_state, feed_reset_generation, list.into_items());
             return;
@@ -922,14 +906,33 @@ pub fn Home(list: String) -> Element {
             &mut feed_state,
             feed_reset_generation,
             landed_items,
-            accept_into_feed,
+            accept_join_for(sort_order),
         );
     };
+
+    // Re-tapping `Home` in sidebar, tablet rail, or mobile bottom bar scrolls
+    // smoothly to top and reveals any buffered pending posts.
+    use_effect(move || {
+        let nonce = *crate::stores::ui::back_navigation::HOME_SCROLL_TOP_NONCE.read();
+        if nonce == 0 || *last_scroll_top_nonce.peek() == nonce {
+            return;
+        }
+        last_scroll_top_nonce.set(nonce);
+        if !pending_posts.peek().is_empty() {
+            accept_pending_posts();
+        } else {
+            spawn(async move {
+                scroll_restore::set_scroll_y(0.0).await;
+            });
+        }
+    });
 
     let auth = auth_store::AUTH_STATE.read();
     let is_authenticated = auth.is_authenticated;
     let has_session = is_authenticated || auth.pubkey.is_some();
     let feed_loading = feed_state.read().is_loading();
+    let active_feed = feed_type.read().clone();
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
 
     if !has_session {
         return rsx! {
@@ -942,16 +945,99 @@ pub fn Home(list: String) -> Element {
             HomeFeedHeader {
                 is_authenticated: has_session,
                 feed_type,
+                open_feed_wot_only,
                 feed_loading,
                 people_lists,
                 relay_lists,
                 on_refresh: move |_| refresh_and_scroll_to_top(),
+                on_manage_custom_feeds: Some(EventHandler::new(move |_| {
+                    custom_feed_edit_target.set(None);
+                    show_custom_feeds_modal.set(true);
+                })),
+                on_edit_custom_feed: Some(EventHandler::new(move |def| {
+                    custom_feed_edit_target.set(Some(def));
+                    show_custom_feeds_modal.set(true);
+                })),
+            }
+            if *show_custom_feeds_modal.read() {
+                {
+                    let active_custom_id = match &active_feed {
+                        FeedType::Custom(def) => Some(def.id.clone()),
+                        _ => None,
+                    };
+                    let initial_edit = custom_feed_edit_target.read().clone();
+                    rsx! {
+                        crate::components::CustomFeedManagerModal {
+                            open: show_custom_feeds_modal,
+                            all_lists,
+                            active_custom_feed_id: active_custom_id,
+                            initial_edit_feed: initial_edit,
+                            on_open_feed: move |def| {
+                                feed_type.set(FeedType::Custom(Box::new(def)));
+                                custom_feed_edit_target.set(None);
+                                show_custom_feeds_modal.set(false);
+                            },
+                            on_active_updated: Some(EventHandler::new(move |def| {
+                                feed_type.set(FeedType::Custom(Box::new(def)));
+                            })),
+                            on_active_deleted: Some(EventHandler::new(move |_| {
+                                feed_type.set(FeedType::Following);
+                            })),
+                            on_close: move |_| {
+                                custom_feed_edit_target.set(None);
+                                show_custom_feeds_modal.set(false);
+                            },
+                        }
+                    }
+                }
             }
             if is_authenticated {
-                NoteComposer { mode: NoteMode::Inline }
+                // On phones (< 640px), show a sleek 1-line tap-to-expand strip so
+                // the first post is visible immediately above the fold; on tablet/desktop
+                // keep the inline composer ready.
+                div { class: "hidden sm:block",
+                    NoteComposer { mode: NoteMode::Inline }
+                }
+                div { class: "sm:hidden",
+                    if *mobile_composer_expanded.read() {
+                        div { class: "relative",
+                            div { class: "flex items-center justify-between px-4 pt-2.5 bg-background",
+                                span { class: "text-xs font-semibold text-muted-foreground", "Quick note" }
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                                    onclick: move |_| mobile_composer_expanded.set(false),
+                                    "Collapse"
+                                }
+                            }
+                            NoteComposer { mode: NoteMode::Inline }
+                        }
+                    } else {
+                        div { class: "px-3 py-2.5 border-b border-border bg-background",
+                            button {
+                                r#type: "button",
+                                class: "w-full flex items-center gap-2.5 px-3 py-2 rounded-full bg-card border border-border hover:border-blue-500/45 text-left transition cursor-pointer",
+                                onclick: move |_| mobile_composer_expanded.set(true),
+                                crate::routes::sidebar::CurrentUserAvatar { class: "w-6 h-6 rounded-full shrink-0".to_string() }
+                                span { class: "text-xs text-muted-foreground flex-1 truncate",
+                                    "What's on your mind?"
+                                }
+                                span { class: "text-xs font-semibold text-blue-500 shrink-0",
+                                    "Quick note"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Live-now discovery rail lives outside empty/loading feed branches
+            // so streams remain discoverable even while a feed loads or is quiet
+            // (collapses to 0px when nobody is live; Stories stay on /photos & /profile).
+            if client_initialized {
+                crate::components::HomeLiveNowRail {}
             }
             div {
-                if !*nostr_client::CLIENT_INITIALIZED.read() {
+                if !client_initialized {
                     ClientInitializing {}
                 } else if feed_state.read().is_pending() || feed_state.read().is_loading() {
                     div { class: "divide-y divide-border",
@@ -960,21 +1046,110 @@ pub fn Home(list: String) -> Element {
                         }
                     }
                 } else if let Some(err) = feed_state.read().error() {
-                    div { class: "p-6 text-center",
-                        div { class: "max-w-md mx-auto",
-                            div { class: "text-4xl mb-2", "⚠️" }
-                            p { class: "text-red-600 dark:text-red-400", "Error loading feed: {err}" }
+                    div { class: "py-14 px-6 text-center",
+                        div { class: "max-w-sm mx-auto space-y-4",
+                            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-destructive",
+                                AlertTriangleIcon { class: "w-7 h-7".to_string() }
+                            }
+                            div { class: "space-y-1.5",
+                                h3 { class: "text-base font-semibold text-foreground",
+                                    "Couldn't load feed"
+                                }
+                                p { class: "text-xs text-muted-foreground", "{err}" }
+                            }
+                            div { class: "flex flex-wrap items-center justify-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| refresh_and_scroll_to_top(),
+                                    RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                    span { "Retry" }
+                                }
+                                if active_feed != FeedType::Global {
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-border hover:bg-accent text-xs font-medium transition cursor-pointer",
+                                        onclick: move |_| feed_type.set(FeedType::Global),
+                                        GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                                        span { "Explore Global" }
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if let Some(feed_items) = feed_state.read().data() {
                     if feed_items.is_empty() {
-                        div { class: "p-6 text-center text-gray-500 dark:text-gray-400",
-                            div { class: "max-w-md mx-auto space-y-4",
-                                div { class: "text-4xl mb-2", "📝" }
-                                h3 { class: "text-lg font-semibold text-gray-700 dark:text-gray-300",
-                                    "No posts yet"
+                        div { class: "py-14 px-6 text-center",
+                            div { class: "max-w-sm mx-auto space-y-4",
+                                div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
+                                    if active_feed.supports_wot_toggle() && *open_feed_wot_only.read() {
+                                        ShieldIcon { class: "w-7 h-7".to_string() }
+                                    } else if active_feed.is_custom() {
+                                        SparklesIcon { class: "w-7 h-7".to_string() }
+                                    } else {
+                                        UsersIcon { class: "w-7 h-7".to_string() }
+                                    }
                                 }
-                                p { class: "text-sm", "Posts from the network will appear here" }
+                                div { class: "space-y-1.5",
+                                    h3 { class: "text-base font-semibold text-foreground",
+                                        if active_feed.supports_wot_toggle() && *open_feed_wot_only.read() {
+                                            "No Web of Trust posts yet"
+                                        } else {
+                                            "No posts yet"
+                                        }
+                                    }
+                                    p { class: "text-xs text-muted-foreground",
+                                        if active_feed.supports_wot_toggle() && *open_feed_wot_only.read() {
+                                            "None of the recent posts on this feed matched your Web of Trust threshold."
+                                        } else if active_feed.is_custom() {
+                                            "Try broadening your custom feed sources, content types, or filters."
+                                        } else {
+                                            "Follow a few accounts or browse the Global feed to see activity here."
+                                        }
+                                    }
+                                }
+                                div { class: "flex flex-wrap items-center justify-center gap-2",
+                                    if active_feed.supports_wot_toggle() && *open_feed_wot_only.read() {
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                            onclick: move |_| open_feed_wot_only.set(false),
+                                            ShieldIcon { class: "w-3.5 h-3.5".to_string() }
+                                            span { "Show all posts" }
+                                        }
+                                    } else if let FeedType::Custom(ref def) = active_feed {
+                                        {
+                                            let def_for_edit = (**def).clone();
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        custom_feed_edit_target.set(Some(def_for_edit.clone()));
+                                                        show_custom_feeds_modal.set(true);
+                                                    },
+                                                    SparklesIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    span { "Edit custom feed" }
+                                                }
+                                            }
+                                        }
+                                    } else if active_feed != FeedType::Global {
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                            onclick: move |_| feed_type.set(FeedType::Global),
+                                            GlobeIcon { class: "w-3.5 h-3.5".to_string() }
+                                            span { "Explore Global" }
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-border hover:bg-accent text-xs font-medium transition cursor-pointer",
+                                        onclick: move |_| refresh_and_scroll_to_top(),
+                                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                        span { "Refresh" }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -987,20 +1162,26 @@ pub fn Home(list: String) -> Element {
                             cached_muted_posts: cached_muted_posts.read().clone(),
                             cached_blocked_users: cached_blocked_users.read().clone(),
                             cached_muted_words: cached_muted_words.read().clone(),
+                            show_reply_context: active_feed.shows_reply_context(),
+                            show_wot_cue: active_feed.is_open_feed(),
                         }
-                        if *has_more.read() {
+                        if pagination_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| load_more(),
+                            }
+                        } else if *has_more.read() {
                             div {
                                 id: "{sentinel_id}",
                                 class: "p-8 flex justify-center",
                                 if *pagination_loading.read() {
-                                    span { class: "flex items-center gap-2 text-muted-foreground",
-                                        span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                    span { class: "flex items-center gap-2 text-xs text-muted-foreground",
+                                        span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
                                         "Loading more..."
                                     }
                                 }
                             }
                         } else {
-                            div { class: "p-8 text-center text-muted-foreground",
+                            div { class: "p-8 text-center text-xs text-muted-foreground",
                                 "You've reached the end"
                             }
                         }
@@ -1024,7 +1205,7 @@ fn PendingPostsBanner(
             count,
             singular: "post",
             plural: "posts",
-            sticky_top_class: Some("top-[57px]"),
+            sticky_top_class: Some("top-[calc(var(--safe-area-top)+96px)] lg:top-[96px]"),
             on_show,
         }
     }

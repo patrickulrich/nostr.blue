@@ -1,7 +1,7 @@
 use crate::services::payments::lnurl::{self, LnurlPubkeyLookup};
 use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
 use futures::FutureExt;
-use instant::Duration;
+use std::time::Duration;
 use nostr::nips::nip01::Coordinate;
 use nostr::prelude::{Event, EventId, Kind, PublicKey};
 use std::collections::HashSet;
@@ -122,6 +122,22 @@ pub fn verified_zap_for_coordinate_recipients(
         }
         Err(_) => None,
     }
+}
+
+/// Verify a kind-9735 zap receipt for an addressable coordinate (`a` tag) and
+/// return `(VerifiedZap, coordinate, comment)` from the verified zap request.
+pub fn verified_zap_with_comment_for_coordinate(
+    receipt: &Event,
+    target_coordinate: Option<&str>,
+    allowed_recipients: Option<&[PublicKey]>,
+) -> Option<(VerifiedZap, String, Option<String>)> {
+    let (zap, coordinate) =
+        verified_zap_for_coordinate_recipients(receipt, target_coordinate, allowed_recipients)?;
+    let comment = nip57_verify::zap_request_from_receipt(receipt)
+        .ok()
+        .map(|req| req.content.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((zap, coordinate, comment))
 }
 
 /// Verify a kind-9735 zap receipt and pair it with the addressable event

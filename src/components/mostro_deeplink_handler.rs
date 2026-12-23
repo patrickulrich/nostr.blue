@@ -24,28 +24,56 @@ pub fn MostroDeepLinkHandler() -> Element {
     let mut switch_error = use_signal(|| None::<String>);
     let open = use_signal(|| true);
 
-    // Phase 11.2: on mount, check window.location.hash for a `mostro:`
-    // deep link and listen for hashchange events.
-    use_future(move || async move {
-        #[cfg(feature = "web")]
-        {
-            // Check initial hash.
-            check_hash_for_deep_link();
+    // Phase 11.2: on mount, check window.location.hash for a `mostro:` deep
+    // link and subscribe to `hashchange` events, cleaning up the listener on
+    // unmount instead of leaking via `Closure::forget()`.
+    #[cfg(feature = "web")]
+    {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::JsCast;
 
-            // Listen for hashchange events.
-            loop {
-                crate::platform::timer::sleep(std::time::Duration::from_millis(500)).await;
-                check_hash_for_deep_link();
+        type HashChangeSlot = std::rc::Rc<std::cell::RefCell<Option<Closure<dyn FnMut()>>>>;
+
+        let hash_cb_holder: HashChangeSlot =
+            use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let holder_for_effect = hash_cb_holder.clone();
+        use_effect(move || {
+            check_hash_for_deep_link();
+            if holder_for_effect.borrow().is_some() {
+                return;
             }
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            loop {
-                crate::platform::timer::sleep(std::time::Duration::from_secs(1)).await;
-                if let Ok(Some(url)) = crate::platform::storage::get::<Option<String>>("mostro_pending_deeplink") {
-                    let _ = crate::platform::storage::delete("mostro_pending_deeplink");
-                    process_mostro_url(&url).await;
-                }
+            if let Some(window) = web_sys::window() {
+                let cb = Closure::<dyn FnMut()>::new(move || {
+                    check_hash_for_deep_link();
+                });
+                let _ = window.add_event_listener_with_callback(
+                    "hashchange",
+                    cb.as_ref().unchecked_ref(),
+                );
+                *holder_for_effect.borrow_mut() = Some(cb);
+            }
+        });
+        use_drop(move || {
+            if let Some(cb) = hash_cb_holder.borrow_mut().take()
+                && let Some(window) = web_sys::window()
+            {
+                let _ = window.remove_event_listener_with_callback(
+                    "hashchange",
+                    cb.as_ref().unchecked_ref(),
+                );
+            }
+        });
+    }
+
+    #[cfg(not(feature = "web"))]
+    use_future(move || async move {
+        loop {
+            crate::platform::timer::sleep(std::time::Duration::from_secs(2)).await;
+            if let Ok(Some(url)) =
+                crate::platform::storage::get::<Option<String>>("mostro_pending_deeplink")
+            {
+                let _ = crate::platform::storage::delete("mostro_pending_deeplink");
+                process_mostro_url(&url).await;
             }
         }
     });
@@ -134,7 +162,11 @@ pub fn MostroDeepLinkHandler() -> Element {
                                     return;
                                 }
                             };
-                            match crate::stores::mostro::node_config::save_config(cfg).await {
+                            match crate::stores::mostro::discovery::switch_active_daemon(
+                                cfg, None, false,
+                            )
+                            .await
+                            {
                                 Ok(()) => {
                                     crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
                                     crate::stores::mostro::deeplink::set_pending_deep_link(p.naddr);
@@ -186,9 +218,15 @@ fn check_hash_for_deep_link() {
     let hash = window.location().hash().unwrap_or_default();
     let hash = hash.strip_prefix('#').unwrap_or(&hash);
     if hash.starts_with("mostro:") {
-        // Clear the hash so we don't re-trigger on every poll.
+        // Clear the hash by passing `pathname + search` (passing `None` to
+        // `replace_state_with_url` leaves `window.location.hash` intact!).
+        let clean_url = format!(
+            "{}{}",
+            window.location().pathname().unwrap_or_else(|_| "/".to_string()),
+            window.location().search().unwrap_or_default(),
+        );
         if let Ok(h) = window.history() {
-            let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", None);
+            let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&clean_url));
         }
         let url = hash.to_string();
         spawn(async move {

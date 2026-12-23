@@ -1,7 +1,9 @@
 //! Shop Merchant Orders — the seller's incoming orders.
+use crate::components::icons::{MailIcon, SendIcon};
 use crate::components::{OrderCard, OrderDetailsModal, OrdersPage, OrderSide, use_shop_orders};
+use crate::routes::shop::header::{ShopHeader, ShopHubTab};
 use crate::routes::Route;
-use crate::stores::shop_store::update_order_status;
+use crate::stores::shop_store::{send_seller_payment_request, update_order_status};
 use crate::utils::format::truncate_id;
 use crate::utils::nip99::{OrderStatus, ShippingStatus, ShopOrder};
 use dioxus::prelude::*;
@@ -41,12 +43,15 @@ impl OrderFilter {
 /// Merchant orders page
 #[component]
 pub fn ShopMerchantOrders() -> Element {
+    let navigator = use_navigator();
     let shop_orders = use_shop_orders(OrderSide::Seller);
     let mut filter = use_signal(|| OrderFilter::All);
     let mut selected_order = use_signal(|| None::<ShopOrder>);
     let updating = use_signal(|| false);
     let mut tracking_number = use_signal(String::new);
     let mut carrier = use_signal(String::new);
+    let mut payment_req_input = use_signal(String::new);
+    let mut sending_payment_req = use_signal(|| false);
 
     let shown: Vec<ShopOrder> = shop_orders
         .orders
@@ -97,6 +102,8 @@ pub fn ShopMerchantOrders() -> Element {
     };
 
     rsx! {
+        div { class: "min-h-screen bg-background pb-24",
+            ShopHeader { active_tab: ShopHubTab::Seller }
         if crate::stores::auth_store::is_authenticated() {
             OrdersPage {
                 title: "My Shop".to_string(),
@@ -179,9 +186,77 @@ pub fn ShopMerchantOrders() -> Element {
                     let on_close = move |_| selected_order.set(None);
                     rsx! {
                         OrderDetailsModal { order: order.clone(), on_close,
-                            div { class: "border-t border-border pt-4",
-                                h3 { class: "font-medium mb-2", "Buyer" }
-                                p { class: "text-sm font-mono text-muted-foreground", "{order.buyer_pubkey}" }
+                            div { class: "border-t border-border pt-4 flex items-center justify-between gap-2",
+                                div { class: "min-w-0",
+                                    h3 { class: "font-medium mb-1", "Buyer" }
+                                    p { class: "text-xs font-mono text-muted-foreground truncate", "{order.buyer_pubkey}" }
+                                }
+                                {
+                                    let buyer_pk = order.buyer_pubkey.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-border hover:bg-accent transition shrink-0 cursor-pointer",
+                                            onclick: move |_| {
+                                                selected_order.set(None);
+                                                crate::stores::dms::open_conversation_with(buyer_pk.clone());
+                                                navigator.push(Route::DMs {});
+                                            },
+                                            MailIcon { class: "w-3.5 h-3.5" }
+                                            "Chat with Buyer"
+                                        }
+                                    }
+                                }
+                            }
+                            if order.paid_at.is_none() && order.status == OrderStatus::Pending {
+                                {
+                                    let oid_for_req = order.order_id.clone();
+                                    let reload_cb = shop_orders.reload;
+                                    rsx! {
+                                        div { class: "border-t border-border pt-4 space-y-2",
+                                            h3 { class: "font-medium text-sm", "Send Payment Request (Kind 16)" }
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Paste a BOLT11 Lightning invoice or Cashu payment request for this Pay-Later order."
+                                            }
+                                            div { class: "flex gap-2",
+                                                input {
+                                                    r#type: "text",
+                                                    class: "flex-1 px-3 py-2 rounded-lg border border-border bg-background text-xs font-mono",
+                                                    placeholder: "lnbc1... or creq...",
+                                                    value: "{payment_req_input}",
+                                                    oninput: move |e| payment_req_input.set(e.value()),
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *sending_payment_req.read() || payment_req_input.read().trim().is_empty(),
+                                                    class: "inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer shrink-0",
+                                                    onclick: move |_| {
+                                                        let req = payment_req_input.read().trim().to_string();
+                                                        if req.is_empty() {
+                                                            return;
+                                                        }
+                                                        let method = if req.to_ascii_lowercase().starts_with("creq") {
+                                                            "cashu"
+                                                        } else {
+                                                            "lightning"
+                                                        };
+                                                        let oid = oid_for_req.clone();
+                                                        sending_payment_req.set(true);
+                                                        spawn(async move {
+                                                            if send_seller_payment_request(&oid, method, &req).await.is_ok() {
+                                                                payment_req_input.set(String::new());
+                                                                reload_cb.call(());
+                                                            }
+                                                            sending_payment_req.set(false);
+                                                        });
+                                                    },
+                                                    SendIcon { class: "w-3.5 h-3.5" }
+                                                    if *sending_payment_req.read() { "Sending..." } else { "Send" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             div { class: "border-t border-border pt-4 space-y-4",
                                 h3 { class: "font-medium", "Update Status" }
@@ -257,6 +332,7 @@ pub fn ShopMerchantOrders() -> Element {
                 back_to: Some(Route::ShopMerchant {}),
                 back_label: "Back to My Shop".to_string(),
             }
+        }
         }
     }
 }

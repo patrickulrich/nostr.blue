@@ -23,40 +23,33 @@ pub fn AttestationStatusBadge(
     validity: EffectiveValidity,
     #[props(default = false)] compact: bool,
 ) -> Element {
-    let (classes, icon, label) = match validity {
+    let (classes, label) = match validity {
         EffectiveValidity::Valid => (
             "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
-            "✓",
             "Valid",
         ),
         EffectiveValidity::Verifying => (
             "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30",
-            "⏳",
             "Verifying",
         ),
         EffectiveValidity::NotYetValid { .. } => (
             "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
-            "🕒",
             "Scheduled",
         ),
         EffectiveValidity::Expired { .. } => (
             "bg-muted text-muted-foreground border-border",
-            "⌛",
             "Expired",
         ),
         EffectiveValidity::Invalid => (
             "bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30",
-            "✕",
             "Invalid",
         ),
         EffectiveValidity::Revoked => (
             "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30",
-            "⊘",
             "Revoked",
         ),
         EffectiveValidity::Unknown => (
             "bg-muted text-muted-foreground border-border",
-            "?",
             "Unknown",
         ),
     };
@@ -68,7 +61,18 @@ pub fn AttestationStatusBadge(
     rsx! {
         span {
             class: "inline-flex items-center gap-1 rounded-full border font-medium {size_cls} {classes}",
-            span { "{icon}" }
+            match validity {
+                EffectiveValidity::Valid => rsx! { crate::components::icons::CheckIcon { class: "w-3 h-3".to_string() } },
+                EffectiveValidity::Verifying | EffectiveValidity::NotYetValid { .. } | EffectiveValidity::Expired { .. } => rsx! {
+                    crate::components::icons::ClockIcon { class: "w-3 h-3".to_string() }
+                },
+                EffectiveValidity::Invalid | EffectiveValidity::Revoked => rsx! {
+                    crate::components::icons::XIcon { class: "w-3 h-3".to_string() }
+                },
+                EffectiveValidity::Unknown => rsx! {
+                    crate::components::icons::ShieldIcon { class: "w-3 h-3".to_string() }
+                },
+            }
             span { "{label}" }
         }
     }
@@ -87,20 +91,23 @@ pub fn format_validity_window(valid_from: Option<u64>, valid_to: Option<u64>) ->
 
 /// O(1) reactive summary badge subscribing only to `assertion_ref.canonical_key()`.
 ///
-/// Set `fetch_on_mount = true` on detail viewers (`NoteViewer`, `ArticleViewer`,
+/// Renders nothing when no attestations exist; publishing and requesting
+/// attestations belong in the item's overflow action menu (`NoteMenu` /
+/// `ContentMenu`).
+///
+/// Set `fetch_on_mount = true` on detail viewers (`ArticleViewer`,
 /// `ShopProductViewer`) so they lazily fetch kind-31871 attestations on mount.
-/// Leave `fetch_on_mount = false` on feed cards (`NoteCard`) so feed scrolling
-/// incurs zero extra relay queries and displays badges only when already cached.
+/// Leave `fetch_on_mount = false` on feed cards (`NoteCard`, `VoiceMessageCard`)
+/// so feed scrolling incurs zero extra relay queries and displays badges only
+/// when already cached.
 #[component]
 pub fn AttestationSummaryPill(
     assertion_ref: AssertionRef,
     assertion_kind: u16,
     #[props(default = false)] fetch_on_mount: bool,
     #[props(default = false)] compact: bool,
-    #[props(default = false)] show_empty_action: bool,
 ) -> Element {
     let mut show_detail = use_signal(|| false);
-    let mut show_attest = use_signal(|| false);
     let guard = use_stale_guard();
 
     let key_for_effect = assertion_ref.canonical_key();
@@ -119,6 +126,9 @@ pub fn AttestationSummaryPill(
 
     let records = attestation_store::get_cached_attestations_tracked(&assertion_ref)
         .unwrap_or_default();
+    if records.is_empty() {
+        return rsx! {};
+    }
     let now = crate::platform::timestamp::now_secs();
 
     let mut valid_count = 0usize;
@@ -135,30 +145,6 @@ pub fn AttestationSummaryPill(
             EffectiveValidity::Revoked => revoked_count += 1,
             EffectiveValidity::Expired { .. } | EffectiveValidity::Unknown => {}
         }
-    }
-
-    if records.is_empty() {
-        if !show_empty_action || !*HAS_SIGNER.read() {
-            return rsx! {};
-        }
-        return rsx! {
-            button {
-                r#type: "button",
-                class: "inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-full border border-border text-muted-foreground hover:text-foreground hover:bg-accent/50 transition",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    show_attest.set(true);
-                },
-                title: "Publish a Nostr attestation for this item",
-                "🛡 Attest"
-            }
-            if *show_attest.read() {
-                AttestModal {
-                    assertion_ref: assertion_ref.clone(),
-                    on_close: move |_| show_attest.set(false),
-                }
-            }
-        };
     }
 
     let (pill_cls, icon, label) = if valid_count > 0 && invalid_count == 0 {

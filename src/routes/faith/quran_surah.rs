@@ -18,7 +18,7 @@ use crate::components::{HighlightCard, ShareKind, ShareTarget};
 use crate::hooks::{use_passage_actions, use_stale_guard};
 use crate::routes::Route;
 use crate::services::quran_api::{format_ayah_reference, get_audio_url};
-use crate::stores::audio::music_player::{self, MusicTrack};
+use crate::stores::audio::music_player::{self, MusicPlayerStateStoreExt, MusicTrack};
 use crate::stores::audio::nostr_music::TrackSource;
 use crate::stores::quran_store::{self, CachedSurah};
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
@@ -36,13 +36,23 @@ fn build_quran_track(
     surah: u32,
     surah_name: &str,
     reciter: &str,
-    ayah_number: u32,
-    ayah_in_surah: u32,
+    ayah: &crate::services::quran_api::Ayah,
 ) -> MusicTrack {
-    let url = get_audio_url(reciter, ayah_number);
+    let url = ayah
+        .audio
+        .as_deref()
+        .filter(|u| !u.is_empty() && u.contains(reciter))
+        .map(String::from)
+        .or_else(|| {
+            ayah.audio_secondary
+                .as_ref()
+                .and_then(|list| list.iter().find(|u| !u.is_empty() && u.contains(reciter)))
+                .cloned()
+        })
+        .unwrap_or_else(|| get_audio_url(reciter, ayah.number));
     MusicTrack {
-        id: format!("quran-{surah}-{reciter}-{ayah_number}"),
-        title: format!("{surah_name} {surah}:{ayah_in_surah}"),
+        id: format!("quran-{surah}-{reciter}-{}", ayah.number),
+        title: format!("{surah_name} {surah}:{}", ayah.number_in_surah),
         artist: reciter.to_string(),
         album: Some(format!("Surah {surah_name}")),
         media_url: url,
@@ -55,6 +65,7 @@ fn build_quran_track(
         source: TrackSource::Quran {
             reciter: reciter.to_string(),
             surah,
+            ayah: Some(ayah.number_in_surah),
         },
         msat_total: None,
         created_at: None,
@@ -63,6 +74,8 @@ fn build_quran_track(
         value_block: None,
         chapters_url: None,
         transcripts: Vec::new(),
+        description: None,
+        alternate_enclosures: Vec::new(),
     }
 }
 
@@ -72,36 +85,69 @@ fn play_quran_surah_audio(
     reciter: &str,
     ayahs: &[crate::services::quran_api::Ayah],
 ) {
+    play_quran_surah_from_ayah(surah, surah_name, reciter, ayahs, 0);
+}
+
+fn play_quran_surah_from_ayah(
+    surah: u32,
+    surah_name: &str,
+    reciter: &str,
+    ayahs: &[crate::services::quran_api::Ayah],
+    start_index: usize,
+) {
     if ayahs.is_empty() {
         return;
     }
-    let first = &ayahs[0];
-    let track = build_quran_track(surah, surah_name, reciter, first.number, first.number_in_surah);
-    let mut state = music_player::MUSIC_PLAYER.write();
-    state.stop_at_end = true;
-    drop(state);
-    music_player::play_or_toggle_track(track, None, None);
-
-    if ayahs.len() > 1 {
-        let rest: Vec<MusicTrack> = ayahs[1..]
-            .iter()
-            .map(|a| build_quran_track(surah, surah_name, reciter, a.number, a.number_in_surah))
-            .collect();
-        music_player::append_to_playlist(rest);
+    let idx = start_index.min(ayahs.len() - 1);
+    let queue: Vec<MusicTrack> = ayahs
+        .iter()
+        .map(|a| build_quran_track(surah, surah_name, reciter, a))
+        .collect();
+    let target = queue[idx].clone();
+    {
+        let mut state = music_player::MUSIC_PLAYER.write();
+        state.stop_at_end = true;
+    }
+    if idx == 0 {
+        music_player::play_or_toggle_track(target, Some(queue), Some(0));
+    } else {
+        music_player::play_track(target, Some(queue), Some(idx));
     }
 }
 
+const POPULAR_RECITERS: &[&str] = &[
+    "ar.alafasy",
+    "ar.husary",
+    "ar.minshawi",
+    "ar.abdurrahmaansudais",
+    "ar.abdulbasitmurattal",
+    "ar.mahermuaiqly",
+    "ar.shaatree",
+    "ar.ahmedajamy",
+];
+
 fn reciter_voices() -> Vec<ReadingVoice> {
-    quran_store::AUDIO_EDITIONS
+    let mut voices: Vec<ReadingVoice> = quran_store::AUDIO_EDITIONS
         .read()
         .iter()
         .filter(|edition| edition.edition_type == "versebyverse")
-        .take(8)
         .map(|edition| ReadingVoice {
             id: edition.identifier.clone(),
             label: edition.english_name.clone(),
         })
-        .collect()
+        .collect();
+    voices.sort_by(|a, b| {
+        let rank_a = POPULAR_RECITERS
+            .iter()
+            .position(|&p| p == a.id)
+            .unwrap_or(usize::MAX);
+        let rank_b = POPULAR_RECITERS
+            .iter()
+            .position(|&p| p == b.id)
+            .unwrap_or(usize::MAX);
+        rank_a.cmp(&rank_b).then_with(|| a.label.cmp(&b.label))
+    });
+    voices
 }
 
 fn play_cached_surah(surah: u32, surah_name: &str, reciter: &str) {
@@ -244,18 +290,51 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
     let reader_prefs = SETTINGS.resolve().faith().cloned().reader;
     let typography_classes = reader_typography_classes(&reader_prefs);
     let edition_label = quran_store::CURRENT_TRANSLATION.read().clone();
+
+    // Active recited ayah highlight & auto-follow (subscribes only to track switches, never 4 Hz time).
+    let player_store = music_player::MUSIC_PLAYER.resolve();
+    let current_track = player_store.current_track().cloned();
+    let is_playing_audio = *player_store.is_playing().read();
+    let active_audio_ayah: Option<u32> = current_track.as_ref().and_then(|t| {
+        if let TrackSource::Quran {
+            surah: s, ayah: a, ..
+        } = &t.source
+            && *s == surah
+        {
+            *a
+        } else {
+            None
+        }
+    });
+    let mut last_auto_scrolled_ayah = use_signal(|| None::<u32>);
+    use_effect(use_reactive(
+        (&active_audio_ayah, &reader_prefs.auto_follow_audio, &is_playing_audio),
+        move |(ayah_opt, auto_follow, playing)| {
+            if playing
+                && auto_follow
+                && let Some(a) = ayah_opt
+                && *last_auto_scrolled_ayah.peek() != Some(a)
+            {
+                last_auto_scrolled_ayah.set(Some(a));
+                scroll_to_ayah(a);
+            }
+        },
+    ));
+    let surah_name_for_listen = surah_name.clone();
     let chapter_key = nip84::quran_surah_i_tag(surah);
     let followed_pubkeys = followed_pubkeys_sig.read().clone();
     let surah_highlights_list = quran_store::CURRENT_SURAH_HIGHLIGHTS.read().clone();
 
     let surah_name_for_play = surah_name.clone();
     let surah_name_for_copy = surah_name.clone();
+    #[cfg(feature = "ai_chat")]
     let surah_name_for_ai = surah_name.clone();
     let surah_name_for_hl = surah_name.clone();
     let surah_name_for_share = surah_name.clone();
     let surah_name_for_card = surah_name.clone();
     let surah_name_for_refl = surah_name.clone();
     let edition_for_copy = edition_label.clone();
+    #[cfg(feature = "ai_chat")]
     let edition_for_ai = edition_label.clone();
     let edition_for_hl = edition_label.clone();
     let edition_for_share = edition_label.clone();
@@ -367,6 +446,14 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                 heading: "Audio Reciters".to_string(),
                                 voices: reciter_voices(),
                                 on_pick: move |reciter: String| {
+                                    let r_save = reciter.clone();
+                                    let mut next = SETTINGS.resolve().faith().peek().reader.clone();
+                                    if next.preferred_quran_reciter.as_deref() != Some(r_save.as_str()) {
+                                        next.preferred_quran_reciter = Some(r_save);
+                                        spawn(async move {
+                                            settings_store::update_faith_reader_prefs(next).await;
+                                        });
+                                    }
                                     play_cached_surah(surah, &surah_name_for_play, &reciter);
                                 },
                             }
@@ -508,6 +595,7 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                                 let ayah_num = ayah_item.number_in_surah;
                                                 let is_selected = selected_ayahs.read().contains(&ayah_num);
                                                 let is_jump_target = *highlighted_jump_ayah.read() == Some(ayah_num);
+                                                let is_spoken_ayah = active_audio_ayah == Some(ayah_num);
                                                 let translation_text = data.translation.as_ref().and_then(|t| {
                                                     t.ayahs
                                                         .iter()
@@ -524,6 +612,8 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                                 let sajda = ayah_item.sajda.is_sajda();
                                                 let ayah_bg = if is_selected {
                                                     "bg-primary/15 ring-2 ring-primary/70"
+                                                } else if is_spoken_ayah {
+                                                    "bg-emerald-500/15 ring-1 ring-emerald-500/60"
                                                 } else if is_jump_target {
                                                     "bg-emerald-200/45 dark:bg-emerald-500/20 ring-2 ring-emerald-500/70"
                                                 } else if let Some((color, _)) = user_hl_style {
@@ -662,20 +752,81 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                     count: selected_count,
                     unit: "ayahs",
                     on_copy: copy_ayahs,
-                    on_ask_ai: move |_| {
-                        if let Some(Ok(data)) = surah_data.read().as_ref() {
-                            let selected: Vec<u32> = selected_ayahs.read().iter().copied().collect();
-                            if selected.is_empty() {
-                                return;
-                            }
-                            let reference = format_selected_ayahs_reference(
-                                &surah_name_for_ai,
-                                &selected,
-                                &edition_for_ai,
-                            );
-                            let text = build_selected_text(data, &selected, &surah_name_for_ai);
-                            let message = format!("Quran passage: {reference}\n\n{text}");
-                            actions.ask_ai("quran", reference, message);
+                    on_ask_ai: {
+                        #[cfg(feature = "ai_chat")]
+                        {
+                            let surah_name_ai = surah_name_for_ai.clone();
+                            let edition_ai = edition_for_ai.clone();
+                            Some(EventHandler::new(move |_| {
+                                if let Some(Ok(data)) = surah_data.read().as_ref() {
+                                    let selected: Vec<u32> =
+                                        selected_ayahs.read().iter().copied().collect();
+                                    if selected.is_empty() {
+                                        return;
+                                    }
+                                    let reference = format_selected_ayahs_reference(
+                                        &surah_name_ai,
+                                        &selected,
+                                        &edition_ai,
+                                    );
+                                    let text = build_selected_text(data, &selected, &surah_name_ai);
+                                    let min_a = selected.iter().copied().min().unwrap_or(1);
+                                    let max_a = selected.iter().copied().max().unwrap_or(min_a);
+                                    let surrounding_nums: Vec<u32> = (min_a.saturating_sub(2)..=max_a.saturating_add(2))
+                                        .filter(|n| *n > 0 && !selected.contains(n))
+                                        .collect();
+                                    let surrounding_text = if surrounding_nums.is_empty() {
+                                        String::new()
+                                    } else {
+                                        build_selected_text(data, &surrounding_nums, &surah_name_ai)
+                                    };
+                                    let mut system_context =
+                                        format!("Quran passage: {reference}\n\n{text}");
+                                    if !surrounding_text.trim().is_empty() {
+                                        system_context.push_str("\n\nSurrounding ayahs for context:\n");
+                                        system_context.push_str(&surrounding_text);
+                                    }
+                                    let payload = crate::stores::ai_chat_seed_store::AiContextPayload {
+                                        kind: crate::stores::ai_chat_seed_store::AiContextKind::Quran,
+                                        title: reference,
+                                        subtitle: Some(format!("Surah {surah} · {edition_ai}")),
+                                        excerpt: if text.chars().count() > 280 {
+                                            format!("{}…", text.chars().take(280).collect::<String>())
+                                        } else {
+                                            text
+                                        },
+                                        system_context,
+                                        source_route: Some(Route::FaithQuranSurah {
+                                            surah,
+                                            ayah: selected.first().copied(),
+                                        }),
+                                        suggested_prompts: vec![
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Tafsir & context",
+                                                "Summarize the classical tafsir and context of revelation for these ayahs.",
+                                            ),
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Key themes",
+                                                "Explain the main themes and spiritual lessons in these ayahs.",
+                                            ),
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Arabic roots",
+                                                "Explain key Arabic terms and root words appearing in these ayahs.",
+                                            ),
+                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                                                "Related ayahs",
+                                                "Reference other closely related ayahs across the Quran.",
+                                            ),
+                                        ],
+                                        auto_prompt: None,
+                                    };
+                                    actions.ask_ai_context(payload);
+                                }
+                            }))
+                        }
+                        #[cfg(not(feature = "ai_chat"))]
+                        {
+                            None
                         }
                     },
                     on_highlight: Some(EventHandler::new(move |_| {
@@ -721,6 +872,36 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                 );
                                 social_sheet_ayah.set(Some((first, reference, text)));
                             }
+                        }
+                    })),
+                    on_listen_here: Some(EventHandler::new(move |_| {
+                        let first_ayah_opt = selected_ayahs.read().iter().next().copied();
+                        if let Some(Ok(data)) = surah_data.read().as_ref()
+                            && let Some(first_ayah) = first_ayah_opt
+                        {
+                            let start_idx = data
+                                .arabic
+                                .ayahs
+                                .iter()
+                                .position(|a| a.number_in_surah == first_ayah)
+                                .unwrap_or(0);
+                            let reciter = SETTINGS
+                                .resolve()
+                                .faith()
+                                .peek()
+                                .reader
+                                .preferred_quran_reciter
+                                .clone()
+                                .unwrap_or_else(|| "ar.alafasy".to_string());
+                            play_quran_surah_from_ayah(
+                                surah,
+                                &surah_name_for_listen,
+                                &reciter,
+                                &data.arabic.ayahs,
+                                start_idx,
+                            );
+                            selected_ayahs.set(Selection::new());
+                            show_toolbar.set(false);
                         }
                     })),
                     on_verse_card: Some(EventHandler::new(move |_| {

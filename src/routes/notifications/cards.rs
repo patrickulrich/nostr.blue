@@ -1,18 +1,28 @@
 use super::grouping::{
-    ActorSummary, MultiSetKind, NotificationDisplayItem, NotificationMultiSet, ProfileZapGroup,
+    ActorSummary, NotificationDisplayItem, ProfileZapGroup, UnifiedMultiSet,
 };
 use super::NotificationType;
-use crate::components::icons::LockIcon;
+use crate::components::icons::{
+    AlertTriangleIcon, AtSignIcon, AwardIcon, BoltIcon, CalendarIcon, ChevronDownIcon,
+    ChevronUpIcon, GitMergeIcon, HeartIcon, HighlighterIcon, LockIcon, MessageCircleIcon,
+    QuoteIcon, Repeat2Icon, ShieldIcon,
+};
+use crate::components::note_card::NoteFollowReportBanner;
 use crate::components::{
     ArticleCard, NoteCard, PhotoCard, PollCard, UserAvatar, VideoCard, VoiceMessageCard,
+    WotAuthorCue,
 };
 use crate::routes::Route;
 use crate::services::payments::lnurl;
 use crate::stores::{auth_store, notification_event_cache, profiles};
+use crate::utils::format::{format_relative_time_or, truncate_pubkey};
+use crate::utils::is_valid_http_url;
 use crate::utils::nips::dip03;
 use crate::utils::nips::nip57_verify::{self, ZapError, ZapExpectation};
+use crate::utils::route_for_kind::content_label_for_event;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::Event as NostrEvent;
+use nostr_sdk::prelude::{Event as NostrEvent, Kind};
+use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -32,7 +42,168 @@ fn display_name_for_tracked(pubkey: &str, meta: Option<&nostr::nips::nip01::Meta
             return n.to_string();
         }
     }
-    crate::utils::format::truncate_pubkey(pubkey)
+    truncate_pubkey(pubkey)
+}
+
+fn first_e_tag_validated(event: &NostrEvent) -> Option<String> {
+    event
+        .tags
+        .iter()
+        .find(|tag| matches!(tag.kind(), "e" | "E"))
+        .and_then(|tag| tag.content())
+        .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
+        .map(str::to_string)
+}
+
+fn extract_preview_thumbnail(event: &NostrEvent) -> Option<String> {
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        let kind = slice.first().map(String::as_str).unwrap_or("");
+        match kind {
+            "image" | "thumb" => {
+                if let Some(url) = slice.get(1)
+                    && is_valid_http_url(url)
+                {
+                    return Some(url.clone());
+                }
+            }
+            "imeta" => {
+                for field in slice.iter().skip(1) {
+                    if let Some(url) = field.strip_prefix("url ") {
+                        let url = url.trim();
+                        if is_valid_http_url(url) {
+                            return Some(url.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_preview_text(event: &NostrEvent) -> String {
+    if let Some(title) = event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "title")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return title.to_string();
+    }
+    let compact: String = event
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !compact.is_empty() {
+        return compact;
+    }
+    if let Some(alt) = event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "alt")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return alt.to_string();
+    }
+    format!("View {}", content_label_for_event(event))
+}
+
+fn summarize_actor_names(actors: &[ActorSummary]) -> String {
+    let first_actor = actors.first();
+    let second_actor = actors.get(1);
+    let first_meta = first_actor
+        .filter(|a| !a.pubkey.is_empty())
+        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
+    let second_meta = second_actor
+        .filter(|a| !a.pubkey.is_empty())
+        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
+    let first_name = first_actor
+        .map(|a| display_name_for_tracked(&a.pubkey, first_meta.as_ref()))
+        .unwrap_or_else(|| "Someone".to_string());
+    let second_name = second_actor
+        .map(|a| display_name_for_tracked(&a.pubkey, second_meta.as_ref()));
+
+    match (actors.len(), second_name) {
+        (0, _) => "Someone".to_string(),
+        (1, _) => first_name,
+        (2, Some(second)) => format!("{first_name} and {second}"),
+        (n, Some(second)) => {
+            let others = n.saturating_sub(2);
+            if others == 1 {
+                format!("{first_name}, {second} and 1 other")
+            } else {
+                format!("{first_name}, {second} and {others} others")
+            }
+        }
+        (n, None) => format!("{first_name} and {} others", n.saturating_sub(1)),
+    }
+}
+
+/// Geometry-matched skeleton row for initial loading before frame-0 cache or
+/// network events arrive.
+#[component]
+pub(super) fn NotificationCardSkeleton() -> Element {
+    rsx! {
+        div { class: "px-4 py-3.5 flex gap-3 animate-pulse",
+            div { class: "w-9 h-9 rounded-full bg-muted shrink-0" }
+            div { class: "flex-1 min-w-0 space-y-2.5",
+                div { class: "flex items-center justify-between gap-2",
+                    div { class: "h-3.5 w-44 rounded bg-muted" }
+                    div { class: "h-3 w-10 rounded bg-muted" }
+                }
+                div { class: "h-3 w-3/4 rounded bg-muted/80" }
+                div { class: "h-14 w-full rounded-xl bg-muted/50 border border-border/40" }
+            }
+        }
+    }
+}
+
+/// Compact clickable quoted preview for secondary engagement cards (Reactions,
+/// Reposts, Zaps, Nutzaps, Highlights, Unified activity bundles) replacing
+/// heavyweight nested full `EventCard`s.
+#[component]
+fn NotificationTargetPreview(event: NostrEvent) -> Element {
+    let target_route = route_for_event(&event);
+    let kind_label = content_label_for_event(&event);
+    let excerpt = extract_preview_text(&event);
+    let thumb = extract_preview_thumbnail(&event);
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "");
+
+    rsx! {
+        Link {
+            to: target_route,
+            class: "mt-2 flex items-start justify-between gap-3 rounded-xl border border-border/70 bg-muted/30 hover:bg-muted/55 px-3 py-2.5 transition-colors group",
+            div { class: "min-w-0 flex-1 space-y-1",
+                div { class: "flex items-center gap-1.5 text-[11px] text-muted-foreground",
+                    span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-background/80 border border-border/60 font-medium text-foreground/80",
+                        "{kind_label}"
+                    }
+                    if !rel_time.is_empty() {
+                        span { "·" }
+                        span { class: "tabular-nums", "{rel_time}" }
+                    }
+                }
+                p { class: "text-xs sm:text-sm text-muted-foreground group-hover:text-foreground/90 line-clamp-2 break-words leading-relaxed transition-colors",
+                    "{excerpt}"
+                }
+            }
+            if let Some(url) = thumb {
+                img {
+                    src: "{url}",
+                    alt: "{kind_label} preview",
+                    loading: "lazy",
+                    class: "w-12 h-12 rounded-lg object-cover shrink-0 border border-border/50 bg-muted",
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -45,7 +216,7 @@ fn EventCard(
 ) -> Element {
     match event.kind.as_u16() {
         20 => rsx! { PhotoCard { event } },
-        21 | 22 => rsx! { VideoCard { event } },
+        21 | 22 | 34235 | 34236 => rsx! { VideoCard { event } },
         1222 | 1244 => rsx! { VoiceMessageCard { event } },
         1068 => rsx! { PollCard { event } },
         30023 => rsx! { ArticleCard { event } },
@@ -69,9 +240,9 @@ pub(super) fn render_notification_item(
     cached_muted_words: Option<Rc<HashSet<String>>>,
 ) -> Element {
     let unread_class = if is_unread {
-        "bg-primary/5 border-l-2 border-l-primary"
+        "bg-blue-500/[0.045] border-l-2 border-l-blue-500"
     } else {
-        ""
+        "border-l-2 border-l-transparent"
     };
     let inner = match item {
         NotificationDisplayItem::Single(notif) => render_notification(
@@ -80,13 +251,10 @@ pub(super) fn render_notification_item(
             cached_blocked_users,
             cached_muted_words,
         ),
-        NotificationDisplayItem::MultiSet(group) => rsx! {
-            MultiSetCard {
+        NotificationDisplayItem::UnifiedSet(group) => rsx! {
+            UnifiedMultiSetCard {
                 key: "{group.key}",
                 group: group.clone(),
-                cached_muted_posts,
-                cached_blocked_users,
-                cached_muted_words,
             }
         },
         NotificationDisplayItem::ProfileZapSet(group) => rsx! {
@@ -97,7 +265,7 @@ pub(super) fn render_notification_item(
         },
     };
     rsx! {
-        div { class: "{unread_class}",
+        div { class: "{unread_class} transition-colors",
             {inner}
         }
     }
@@ -111,19 +279,45 @@ fn render_notification(
 ) -> Element {
     match notification {
         NotificationType::Mention(event) | NotificationType::Reply(event) => {
+            let is_mention = matches!(notification, NotificationType::Mention(_));
+            let is_nip22_comment = event.kind == Kind::Comment;
+            let parent_kind_label = if is_nip22_comment {
+                first_e_tag_validated(event)
+                    .as_deref()
+                    .and_then(notification_event_cache::get_cached_referenced_event_tracked)
+                    .map(|p| content_label_for_event(&p).to_lowercase())
+            } else {
+                None
+            };
+            let action_label = if is_mention {
+                "mentioned you".to_string()
+            } else if is_nip22_comment {
+                match parent_kind_label {
+                    Some(lbl) => format!("commented on your {lbl}"),
+                    None => "commented on your post".to_string(),
+                }
+            } else {
+                "replied to you".to_string()
+            };
+            let author_pk = event.pubkey.to_hex();
+            let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
             rsx! {
                 div {
                     key: "{event.id}",
-                    class: "p-4 hover:bg-accent/50 transition",
-                    div { class: "flex items-center gap-2 mb-2 text-sm text-muted-foreground",
-                        span {
-                            if matches!(notification, NotificationType::Mention(_)) {
-                                "💬 mentioned you"
+                    class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+                    div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                        div { class: "flex items-center gap-1.5 min-w-0",
+                            if is_mention {
+                                AtSignIcon { class: "w-3.5 h-3.5 text-violet-500 shrink-0".to_string() }
                             } else {
-                                "↩️ replied to you"
+                                MessageCircleIcon { class: "w-3.5 h-3.5 text-blue-500 shrink-0".to_string() }
                             }
+                            span { class: "font-medium truncate", "{action_label}" }
+                            WotAuthorCue { author_pubkey: author_pk }
                         }
+                        span { class: "text-[11px] tabular-nums shrink-0", "{rel_time}" }
                     }
+                    NoteFollowReportBanner { event_id: event.id.to_hex() }
                     EventCard {
                         event: event.clone(),
                         collapsible: true,
@@ -134,60 +328,151 @@ fn render_notification(
                 }
             }
         }
-        NotificationType::Reaction(event) => {
-            rsx! {
-                ReactionNotification {
-                    key: "{event.id}",
-                    event: event.clone(),
-                    cached_muted_posts: cached_muted_posts.clone(),
-                    cached_blocked_users: cached_blocked_users.clone(),
-                    cached_muted_words: cached_muted_words.clone(),
-                }
+        NotificationType::Reaction(event) => rsx! {
+            ReactionNotification {
+                key: "{event.id}",
+                event: event.clone(),
             }
-        }
-        NotificationType::Repost(event) => {
-            rsx! {
-                RepostNotification {
-                    key: "{event.id}",
-                    event: event.clone(),
-                    cached_muted_posts: cached_muted_posts.clone(),
-                    cached_blocked_users: cached_blocked_users.clone(),
-                    cached_muted_words: cached_muted_words.clone(),
-                }
+        },
+        NotificationType::Repost(event) => rsx! {
+            RepostNotification {
+                key: "{event.id}",
+                event: event.clone(),
             }
-        }
-        NotificationType::Quote(event) => {
-            rsx! {
-                QuoteNotification {
-                    key: "{event.id}",
-                    event: event.clone(),
-                    cached_muted_posts: cached_muted_posts.clone(),
-                    cached_blocked_users: cached_blocked_users.clone(),
-                    cached_muted_words: cached_muted_words.clone(),
-                }
+        },
+        NotificationType::Quote(event) => rsx! {
+            QuoteNotification {
+                key: "{event.id}",
+                event: event.clone(),
+                cached_muted_posts: cached_muted_posts.clone(),
+                cached_blocked_users: cached_blocked_users.clone(),
+                cached_muted_words: cached_muted_words.clone(),
             }
-        }
-        NotificationType::Zap(event) => {
-            rsx! {
-                ZapNotification {
-                    key: "{event.id}",
-                    event: event.clone(),
-                    cached_muted_posts: cached_muted_posts.clone(),
-                    cached_blocked_users: cached_blocked_users.clone(),
-                    cached_muted_words: cached_muted_words.clone(),
-                }
+        },
+        NotificationType::Zap(event) => rsx! {
+            ZapNotification {
+                key: "{event.id}",
+                event: event.clone(),
             }
-        }
+        },
+        #[cfg(feature = "cashu")]
+        NotificationType::Nutzap(event) => rsx! {
+            NutzapNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        NotificationType::BadgeAward(event) => rsx! {
+            BadgeAwardNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        NotificationType::Highlight(event) => rsx! {
+            HighlightNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
+        NotificationType::WikiMergeRequest(event) => rsx! {
+            WikiMergeRequestNotification {
+                key: "{event.id}",
+                event: event.clone(),
+            }
+        },
         NotificationType::AttestationRequest(event) => {
+            let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
             rsx! {
                 div {
                     key: "{event.id}",
-                    class: "p-4 hover:bg-accent/50 transition",
-                    div { class: "flex items-center gap-2 mb-2 text-sm text-muted-foreground",
-                        span { "🛡 requested your attestation" }
+                    class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+                    div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                        div { class: "flex items-center gap-1.5",
+                            ShieldIcon { class: "w-3.5 h-3.5 text-blue-500 shrink-0".to_string() }
+                            span { class: "font-medium", "requested your attestation" }
+                            WotAuthorCue { author_pubkey: event.pubkey.to_hex() }
+                        }
+                        span { class: "text-[11px] tabular-nums shrink-0", "{rel_time}" }
                     }
                     crate::components::attestations::AttestationInlineCard {
                         event: event.clone(),
+                    }
+                }
+            }
+        }
+        NotificationType::EventInvite(event) => {
+            let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+            rsx! {
+                div {
+                    key: "{event.id}",
+                    class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+                    div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                        div { class: "flex items-center gap-1.5",
+                            CalendarIcon { class: "w-3.5 h-3.5 text-sky-500 shrink-0".to_string() }
+                            span { class: "font-medium", "invited you to an event" }
+                            WotAuthorCue { author_pubkey: event.pubkey.to_hex() }
+                        }
+                        span { class: "text-[11px] tabular-nums shrink-0", "{rel_time}" }
+                    }
+                    if let Ok(cal) = crate::utils::nip52::parse_calendar_event(event) {
+                        crate::components::calendar::CalendarEventEmbedCard {
+                            event: cal,
+                            compact: false,
+                            show_rsvp_row: true,
+                            show_save: true,
+                        }
+                    }
+                }
+            }
+        }
+        NotificationType::EventUpdate(event) => {
+            let parsed = crate::utils::nip52::parse_calendar_event(event).ok();
+            let is_cancelled = parsed.as_ref().is_some_and(|c| c.is_cancelled());
+            let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+            rsx! {
+                div {
+                    key: "{event.id}",
+                    class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+                    div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                        div { class: "flex items-center gap-1.5",
+                            if is_cancelled {
+                                AlertTriangleIcon { class: "w-3.5 h-3.5 text-destructive shrink-0".to_string() }
+                                span { class: "text-destructive font-medium", "cancelled an event" }
+                            } else {
+                                CalendarIcon { class: "w-3.5 h-3.5 text-sky-500 shrink-0".to_string() }
+                                span { class: "font-medium", "updated an event" }
+                            }
+                            WotAuthorCue { author_pubkey: event.pubkey.to_hex() }
+                        }
+                        span { class: "text-[11px] tabular-nums shrink-0", "{rel_time}" }
+                    }
+                    if let Some(cal) = parsed {
+                        crate::components::calendar::CalendarEventEmbedCard {
+                            event: cal,
+                            compact: false,
+                            show_rsvp_row: !is_cancelled,
+                            show_save: true,
+                        }
+                    }
+                }
+            }
+        }
+        NotificationType::EventRsvp(event) => {
+            let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+            rsx! {
+                div {
+                    key: "{event.id}",
+                    class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+                    div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                        div { class: "flex items-center gap-1.5",
+                            CalendarIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
+                            span { class: "font-medium", "RSVP'd to your event" }
+                            WotAuthorCue { author_pubkey: event.pubkey.to_hex() }
+                        }
+                        span { class: "text-[11px] tabular-nums shrink-0", "{rel_time}" }
+                    }
+                    if let Ok(rsvp) = crate::utils::nip52::parse_calendar_rsvp(event) {
+                        crate::components::calendar::CalendarRsvpCard { rsvp }
                     }
                 }
             }
@@ -208,7 +493,7 @@ fn ActorAvatarChip(actor: ActorSummary) -> Element {
     if pk.is_empty() {
         rsx! {
             div {
-                class: "w-8 h-8 rounded-full bg-muted border-2 border-background flex items-center justify-center text-xs font-bold text-muted-foreground",
+                class: "w-7 h-7 rounded-full bg-muted border-2 border-background flex items-center justify-center text-[11px] font-bold text-muted-foreground",
                 title: "Anonymous",
                 "?"
             }
@@ -224,8 +509,8 @@ fn ActorAvatarChip(actor: ActorSummary) -> Element {
                 UserAvatar {
                     picture,
                     name,
-                    class: "w-8 h-8 rounded-full border-2 border-background".to_string(),
-                    disc_class: "bg-accent text-foreground text-xs font-bold".to_string(),
+                    class: "w-7 h-7 rounded-full border-2 border-background".to_string(),
+                    disc_class: "bg-accent text-foreground text-[11px] font-bold".to_string(),
                     alt: "Actor avatar".to_string(),
                     author_pubkey: Some(pk),
                 }
@@ -235,192 +520,381 @@ fn ActorAvatarChip(actor: ActorSummary) -> Element {
 }
 
 #[component]
-fn MultiSetCard(
-    group: NotificationMultiSet,
-    #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
-) -> Element {
+fn ExpandedActorChip(actor: ActorSummary, detail: String, accent_detail: bool) -> Element {
+    let pk = actor.pubkey.clone();
+    let meta = if pk.is_empty() {
+        None
+    } else {
+        profiles::get_profile_tracked(&pk)
+    };
+    let name = display_name_for_tracked(&pk, meta.as_ref());
+    let detail_cls = if accent_detail {
+        "text-amber-600 dark:text-amber-400 font-semibold tabular-nums"
+    } else {
+        "text-muted-foreground"
+    };
+    rsx! {
+        div { class: "inline-flex items-center gap-1.5 rounded-full bg-background border border-border/70 px-2.5 py-1 text-xs",
+            if pk.is_empty() {
+                span { class: "font-medium", "{name}" }
+            } else {
+                Link {
+                    to: Route::AddressViewer {
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&pk),
+                    },
+                    onclick: move |e: MouseEvent| e.stop_propagation(),
+                    class: "font-medium hover:underline",
+                    "{name}"
+                }
+                WotAuthorCue { author_pubkey: pk }
+            }
+            if let Some(ref emoji_url) = actor.custom_emoji_url {
+                if is_valid_http_url(emoji_url) {
+                    img {
+                        src: "{emoji_url}",
+                        alt: "{detail}",
+                        class: "w-3.5 h-3.5 inline-block",
+                    }
+                }
+            } else if !detail.is_empty() {
+                span { class: "{detail_cls}", "{detail}" }
+            }
+        }
+    }
+}
+
+/// Unified activity bundle card: combines Zaps/Nutzaps, Reposts, and Reactions
+/// (or Calendar RSVPs) targeting the same post on the same local calendar day
+/// under a single compact target preview.
+#[component]
+fn UnifiedMultiSetCard(group: UnifiedMultiSet) -> Element {
     let mut expanded = use_signal(|| false);
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
 
-    // Queue any missing actor profiles once via the shared batching queue.
     let actor_pubkeys: Vec<String> = group
-        .actors
-        .iter()
-        .map(|a| a.pubkey.clone())
+        .unique_actors(12)
+        .into_iter()
+        .map(|a| a.pubkey)
         .filter(|pk| !pk.is_empty())
         .collect();
     use_effect(use_reactive!(|actor_pubkeys| {
-        for pk in actor_pubkeys.iter().take(12) {
+        for pk in actor_pubkeys.iter() {
             if profiles::get_profile(pk).is_none() {
                 profiles::queue_profile_request(pk.clone());
             }
         }
     }));
 
-    // O(1) tracked lookup of the batch-prefetched target post.
-    let target_post = notification_event_cache::get_cached_referenced_event_tracked(&group.target_event_id);
+    let target_post = if group.is_calendar_rsvp {
+        None
+    } else {
+        notification_event_cache::get_cached_referenced_event_tracked(&group.target_event_id)
+    };
     if let Some(ref post) = target_post
-        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
-            return rsx! {};
-        }
+        && !my_pk.is_empty()
+        && post.pubkey.to_hex() != my_pk
+    {
+        return rsx! {};
+    }
 
-    let first_actor = group.actors.first();
-    let second_actor = group.actors.get(1);
-    let first_meta = first_actor
-        .filter(|a| !a.pubkey.is_empty())
-        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
-    let second_meta = second_actor
-        .filter(|a| !a.pubkey.is_empty())
-        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
-    let first_name = first_actor
-        .map(|a| display_name_for_tracked(&a.pubkey, first_meta.as_ref()))
-        .unwrap_or_else(|| "Someone".to_string());
-    let second_name = second_actor
-        .map(|a| display_name_for_tracked(&a.pubkey, second_meta.as_ref()));
+    let rsvp_target_event = if group.is_calendar_rsvp {
+        crate::stores::calendar_store::get_event_tracked(&group.target_event_id)
+    } else {
+        None
+    };
 
-    let total_actors = group.actors.len();
-    let actor_summary_text = match (total_actors, second_name) {
-        (1, _) => first_name,
-        (2, Some(second)) => format!("{first_name} and {second}"),
-        (n, Some(second)) => {
-            let others = n.saturating_sub(2);
-            if others == 1 {
-                format!("{first_name}, {second} and 1 other")
-            } else {
-                format!("{first_name}, {second} and {others} others")
+    let target_label = if let Some(ref cal) = rsvp_target_event {
+        format!("\"{}\"", cal.title)
+    } else if group.is_calendar_rsvp {
+        "your event".to_string()
+    } else if let Some(ref post) = target_post {
+        format!("your {}", content_label_for_event(post).to_lowercase())
+    } else {
+        "your post".to_string()
+    };
+
+    let post_route = if let Some(ref cal) = rsvp_target_event {
+        (!cal.naddr.is_empty()).then(|| Route::AddressViewer {
+            address: cal.naddr.clone(),
+        })
+    } else {
+        target_post.as_ref().map(route_for_event)
+    };
+
+    let total_entries = group.total_actor_count();
+    let visible_avatars = group.unique_actors(7);
+    let overflow_count = total_entries.saturating_sub(visible_avatars.len());
+    let rel_time = format_relative_time_or(group.latest_timestamp, "just now");
+
+    let unique_reaction_tokens: Vec<(String, Option<String>)> = {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for a in &group.reactions {
+            if let Some(ref em) = a.emoji
+                && em != "Like"
+                && seen.insert(em.clone())
+            {
+                out.push((em.clone(), a.custom_emoji_url.clone()));
+                if out.len() >= 4 {
+                    break;
+                }
             }
         }
-        (n, None) => format!("{first_name} and {} others", n.saturating_sub(1)),
+        out
     };
-
-    let (badge_icon, verb) = match group.kind {
-        MultiSetKind::Reaction => (
-            first_actor
-                .and_then(|a| a.emoji.clone())
-                .unwrap_or_else(|| "❤️".to_string()),
-            "reacted to",
-        ),
-        MultiSetKind::Repost => ("🔁".to_string(), "reposted"),
-        MultiSetKind::Zap => ("⚡".to_string(), "zapped"),
-    };
-
-    let post_route = target_post.as_ref().map(route_for_event);
-    let visible_avatars = group.actors.iter().take(8).cloned().collect::<Vec<_>>();
-    let overflow_count = total_actors.saturating_sub(8);
 
     rsx! {
-        div { class: "p-4 hover:bg-accent/50 transition",
-            div { class: "flex items-center justify-between gap-2 mb-2",
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            // Top bar: stacked avatars + timestamp + View all disclosure
+            div { class: "flex items-center justify-between gap-2 mb-2.5",
                 div { class: "flex items-center gap-2 min-w-0",
-                    span { class: "text-xl shrink-0", "{badge_icon}" }
                     div { class: "flex -space-x-2 overflow-hidden",
                         for (idx, actor) in visible_avatars.into_iter().enumerate() {
-                            div { key: "av-{idx}-{actor.pubkey}",
+                            div { key: "uav-{idx}-{actor.pubkey}",
                                 ActorAvatarChip { actor }
                             }
                         }
                         if overflow_count > 0 {
-                            div { class: "w-8 h-8 rounded-full bg-muted border-2 border-background flex items-center justify-center text-xs font-semibold text-muted-foreground",
+                            div { class: "w-7 h-7 rounded-full bg-muted border-2 border-background flex items-center justify-center text-[11px] font-semibold text-muted-foreground tabular-nums",
                                 "+{overflow_count}"
                             }
                         }
                     }
                 }
-                button {
-                    r#type: "button",
-                    class: "text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-accent transition shrink-0",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        let cur = *expanded.peek();
-                        expanded.set(!cur);
-                    },
-                    if *expanded.read() { "Hide" } else { "View all ({total_actors})" }
-                }
-            }
-            div { class: "flex items-center gap-1.5 text-sm flex-wrap mb-2",
-                span { class: "font-semibold", "{actor_summary_text}" }
-                span { class: "text-muted-foreground", "{verb}" }
-                if let Some(route) = post_route {
-                    Link {
-                        to: route,
-                        class: "text-muted-foreground hover:underline",
-                        "your post"
-                    }
-                } else {
-                    Link {
-                        to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::note_route_id(
-                                &group.target_event_id,
-                                None,
-                            ),
+                div { class: "flex items-center gap-2 shrink-0",
+                    span { class: "text-[11px] text-muted-foreground tabular-nums", "{rel_time}" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded-lg hover:bg-accent transition cursor-pointer",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let cur = *expanded.peek();
+                            expanded.set(!cur);
                         },
-                        class: "text-muted-foreground hover:underline",
-                        "your post"
-                    }
-                }
-                if group.kind == MultiSetKind::Zap && group.total_zap_sats > 0 {
-                    span { class: "text-yellow-600 dark:text-yellow-400 font-bold",
-                        "· {group.total_zap_sats} sats"
+                        if *expanded.read() {
+                            span { "Hide" }
+                            ChevronUpIcon { class: "w-3.5 h-3.5".to_string() }
+                        } else {
+                            span { "View all ({total_entries})" }
+                            ChevronDownIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
                     }
                 }
             }
-            if *expanded.read() {
-                div { class: "mb-2 flex flex-wrap gap-2 rounded-lg bg-muted/40 p-2",
-                    for (idx, actor) in group.actors.iter().enumerate() {
-                        {
-                            let pk = actor.pubkey.clone();
-                            let meta = if pk.is_empty() {
-                                None
-                            } else {
-                                profiles::get_profile_tracked(&pk)
-                            };
-                            let name = display_name_for_tracked(&pk, meta.as_ref());
-                            let detail = match group.kind {
-                                MultiSetKind::Reaction => actor.emoji.clone().unwrap_or_default(),
-                                MultiSetKind::Zap => actor
-                                    .zap_sats
-                                    .map(|s| format!("⚡ {s}"))
-                                    .unwrap_or_default(),
-                                MultiSetKind::Repost => String::new(),
-                            };
-                            rsx! {
-                                div {
-                                    key: "exp-{idx}-{pk}",
-                                    class: "inline-flex items-center gap-1.5 rounded-full bg-background border border-border px-2.5 py-1 text-xs",
-                                    if pk.is_empty() {
-                                        span { "{name}" }
-                                    } else {
-                                        Link {
-                                            to: Route::AddressViewer {
-                                                address: crate::utils::nips::nip19_urls::profile_route_id(&pk),
-                                            },
-                                            onclick: move |e: MouseEvent| e.stop_propagation(),
-                                            class: "font-medium hover:underline",
-                                            "{name}"
-                                        }
-                                    }
-                                    if !detail.is_empty() {
-                                        span { class: "text-muted-foreground", "{detail}" }
+
+            // Semantic sub-rows (Zaps → Reposts → Reactions → Calendar RSVPs)
+            div { class: "space-y-1.5 text-sm",
+                if !group.zaps.is_empty() {
+                    {
+                        let summary = summarize_actor_names(&group.zaps);
+                        rsx! {
+                            div { class: "flex items-center gap-1.5 flex-wrap",
+                                BoltIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                                span { class: "font-semibold", "{summary}" }
+                                span { class: "text-muted-foreground", "zapped" }
+                                TargetInlineLink {
+                                    label: target_label.clone(),
+                                    route: post_route.clone(),
+                                    target_event_id: group.target_event_id.clone(),
+                                    is_calendar: group.is_calendar_rsvp,
+                                }
+                                if group.total_zap_sats > 0 {
+                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-semibold tabular-nums",
+                                        "{format_sats_exact(group.total_zap_sats)} sats"
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if let Some(post) = target_post {
-                div { class: "mt-2",
-                    EventCard {
-                        event: post,
-                        collapsible: true,
-                        cached_muted_posts: cached_muted_posts.clone(),
-                        cached_blocked_users: cached_blocked_users.clone(),
-                        cached_muted_words: cached_muted_words.clone(),
+                if !group.reposts.is_empty() {
+                    {
+                        let summary = summarize_actor_names(&group.reposts);
+                        rsx! {
+                            div { class: "flex items-center gap-1.5 flex-wrap",
+                                Repeat2Icon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
+                                span { class: "font-semibold", "{summary}" }
+                                span { class: "text-muted-foreground", "reposted" }
+                                TargetInlineLink {
+                                    label: target_label.clone(),
+                                    route: post_route.clone(),
+                                    target_event_id: group.target_event_id.clone(),
+                                    is_calendar: group.is_calendar_rsvp,
+                                }
+                            }
+                        }
+                    }
+                }
+                if !group.reactions.is_empty() {
+                    {
+                        let summary = summarize_actor_names(&group.reactions);
+                        rsx! {
+                            div { class: "flex items-center gap-1.5 flex-wrap",
+                                HeartIcon { class: "w-4 h-4 text-rose-500 shrink-0".to_string() }
+                                span { class: "font-semibold", "{summary}" }
+                                span { class: "text-muted-foreground", "reacted to" }
+                                TargetInlineLink {
+                                    label: target_label.clone(),
+                                    route: post_route.clone(),
+                                    target_event_id: group.target_event_id.clone(),
+                                    is_calendar: group.is_calendar_rsvp,
+                                }
+                                for (idx, (em, url)) in unique_reaction_tokens.iter().enumerate() {
+                                    span {
+                                        key: "rx-{idx}",
+                                        class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-muted/70 text-xs",
+                                        if let Some(img_url) = url.as_ref().filter(|u| is_valid_http_url(u)) {
+                                            img { src: "{img_url}", alt: "{em}", class: "w-3.5 h-3.5" }
+                                        } else {
+                                            "{em}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !group.rsvps.is_empty() {
+                    {
+                        let summary = summarize_actor_names(&group.rsvps);
+                        rsx! {
+                            div { class: "flex items-center gap-1.5 flex-wrap",
+                                CalendarIcon { class: "w-4 h-4 text-sky-500 shrink-0".to_string() }
+                                span { class: "font-semibold", "{summary}" }
+                                span { class: "text-muted-foreground", "RSVP'd to" }
+                                TargetInlineLink {
+                                    label: target_label.clone(),
+                                    route: post_route.clone(),
+                                    target_event_id: group.target_event_id.clone(),
+                                    is_calendar: true,
+                                }
+                            }
+                        }
                     }
                 }
             }
+
+            // Expanded actor chip tray grouped by bucket
+            if *expanded.read() {
+                div { class: "mt-2.5 space-y-2 rounded-xl bg-muted/40 border border-border/60 p-2.5",
+                    if !group.zaps.is_empty() {
+                        div { class: "flex flex-wrap items-center gap-1.5",
+                            span { class: "text-[11px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400 mr-1",
+                                "Zaps"
+                            }
+                            for (idx, actor) in group.zaps.iter().enumerate() {
+                                {
+                                    let detail = match (actor.zap_sats, actor.is_nutzap) {
+                                        (Some(s), true) => format!("{} sats · Cashu", format_sats_exact(s)),
+                                        (Some(s), false) => format!("{} sats", format_sats_exact(s)),
+                                        (None, true) => "Cashu".to_string(),
+                                        (None, false) => String::new(),
+                                    };
+                                    rsx! {
+                                        ExpandedActorChip {
+                                            key: "ez-{idx}-{actor.pubkey}",
+                                            actor: actor.clone(),
+                                            detail,
+                                            accent_detail: true,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !group.reposts.is_empty() {
+                        div { class: "flex flex-wrap items-center gap-1.5",
+                            span { class: "text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mr-1",
+                                "Reposts"
+                            }
+                            for (idx, actor) in group.reposts.iter().enumerate() {
+                                ExpandedActorChip {
+                                    key: "er-{idx}-{actor.pubkey}",
+                                    actor: actor.clone(),
+                                    detail: String::new(),
+                                    accent_detail: false,
+                                }
+                            }
+                        }
+                    }
+                    if !group.reactions.is_empty() {
+                        div { class: "flex flex-wrap items-center gap-1.5",
+                            span { class: "text-[11px] font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400 mr-1",
+                                "Reactions"
+                            }
+                            for (idx, actor) in group.reactions.iter().enumerate() {
+                                {
+                                    let detail = actor
+                                        .emoji
+                                        .clone()
+                                        .filter(|e| e != "Like")
+                                        .unwrap_or_default();
+                                    rsx! {
+                                        ExpandedActorChip {
+                                            key: "ex-{idx}-{actor.pubkey}",
+                                            actor: actor.clone(),
+                                            detail,
+                                            accent_detail: false,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !group.rsvps.is_empty() {
+                        div { class: "flex flex-wrap items-center gap-1.5",
+                            span { class: "text-[11px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400 mr-1",
+                                "RSVPs"
+                            }
+                            for (idx, actor) in group.rsvps.iter().enumerate() {
+                                ExpandedActorChip {
+                                    key: "ev-{idx}-{actor.pubkey}",
+                                    actor: actor.clone(),
+                                    detail: actor.emoji.clone().unwrap_or_default(),
+                                    accent_detail: false,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compact clickable target preview
+            if let Some(post) = target_post {
+                NotificationTargetPreview { event: post }
+            }
+        }
+    }
+}
+
+#[component]
+fn TargetInlineLink(
+    label: String,
+    route: Option<Route>,
+    target_event_id: String,
+    is_calendar: bool,
+) -> Element {
+    if let Some(r) = route {
+        rsx! {
+            Link {
+                to: r,
+                class: "text-muted-foreground hover:text-foreground hover:underline transition-colors",
+                "{label}"
+            }
+        }
+    } else if !is_calendar && nostr::event::EventId::from_hex(&target_event_id).is_ok() {
+        rsx! {
+            Link {
+                to: Route::AddressViewer {
+                    address: crate::utils::nips::nip19_urls::note_route_id(&target_event_id, None),
+                },
+                class: "text-muted-foreground hover:text-foreground hover:underline transition-colors",
+                "{label}"
+            }
+        }
+    } else {
+        rsx! {
+            span { class: "text-muted-foreground", "{label}" }
         }
     }
 }
@@ -442,41 +916,17 @@ fn ProfileZapSetCard(group: ProfileZapGroup) -> Element {
         }
     }));
 
-    let first_actor = group.actors.first();
-    let second_actor = group.actors.get(1);
-    let first_meta = first_actor
-        .filter(|a| !a.pubkey.is_empty())
-        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
-    let second_meta = second_actor
-        .filter(|a| !a.pubkey.is_empty())
-        .and_then(|a| profiles::get_profile_tracked(&a.pubkey));
-    let first_name = first_actor
-        .map(|a| display_name_for_tracked(&a.pubkey, first_meta.as_ref()))
-        .unwrap_or_else(|| "Someone".to_string());
-    let second_name = second_actor
-        .map(|a| display_name_for_tracked(&a.pubkey, second_meta.as_ref()));
+    let summary = summarize_actor_names(&group.actors);
     let total_actors = group.actors.len();
-    let summary = match (total_actors, second_name) {
-        (1, _) => first_name,
-        (2, Some(second)) => format!("{first_name} and {second}"),
-        (n, Some(second)) => {
-            let others = n.saturating_sub(2);
-            if others == 1 {
-                format!("{first_name}, {second} and 1 other")
-            } else {
-                format!("{first_name}, {second} and {others} others")
-            }
-        }
-        (n, None) => format!("{first_name} and {} others", n.saturating_sub(1)),
-    };
-    let visible_avatars = group.actors.iter().take(8).cloned().collect::<Vec<_>>();
-    let overflow_count = total_actors.saturating_sub(8);
+    let visible_avatars = group.actors.iter().take(7).cloned().collect::<Vec<_>>();
+    let overflow_count = total_actors.saturating_sub(7);
+    let rel_time = format_relative_time_or(group.latest_timestamp, "just now");
 
     rsx! {
-        div { class: "p-4 hover:bg-accent/50 transition",
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
             div { class: "flex items-center justify-between gap-2 mb-2",
                 div { class: "flex items-center gap-2 min-w-0",
-                    span { class: "text-yellow-500 text-2xl shrink-0", "⚡" }
+                    BoltIcon { class: "w-5 h-5 text-amber-500 shrink-0".to_string() }
                     div { class: "flex -space-x-2 overflow-hidden",
                         for (idx, actor) in visible_avatars.into_iter().enumerate() {
                             div { key: "pz-av-{idx}-{actor.pubkey}",
@@ -484,66 +934,55 @@ fn ProfileZapSetCard(group: ProfileZapGroup) -> Element {
                             }
                         }
                         if overflow_count > 0 {
-                            div { class: "w-8 h-8 rounded-full bg-muted border-2 border-background flex items-center justify-center text-xs font-semibold text-muted-foreground",
+                            div { class: "w-7 h-7 rounded-full bg-muted border-2 border-background flex items-center justify-center text-[11px] font-semibold text-muted-foreground tabular-nums",
                                 "+{overflow_count}"
                             }
                         }
                     }
                 }
-                button {
-                    r#type: "button",
-                    class: "text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-accent transition shrink-0",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        let cur = *expanded.peek();
-                        expanded.set(!cur);
-                    },
-                    if *expanded.read() { "Hide" } else { "View all ({total_actors})" }
+                div { class: "flex items-center gap-2 shrink-0",
+                    span { class: "text-[11px] text-muted-foreground tabular-nums", "{rel_time}" }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded-lg hover:bg-accent transition cursor-pointer",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            let cur = *expanded.peek();
+                            expanded.set(!cur);
+                        },
+                        if *expanded.read() {
+                            span { "Hide" }
+                            ChevronUpIcon { class: "w-3.5 h-3.5".to_string() }
+                        } else {
+                            span { "View all ({total_actors})" }
+                            ChevronDownIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
+                    }
                 }
             }
             div { class: "flex items-center gap-1.5 text-sm flex-wrap",
                 span { class: "font-semibold", "{summary}" }
                 span { class: "text-muted-foreground", "zapped your profile" }
                 if group.total_zap_sats > 0 {
-                    span { class: "text-yellow-600 dark:text-yellow-400 font-bold",
-                        "· {group.total_zap_sats} sats"
+                    span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-semibold tabular-nums",
+                        "{format_sats_exact(group.total_zap_sats)} sats"
                     }
                 }
             }
             if *expanded.read() {
-                div { class: "mt-2 flex flex-wrap gap-2 rounded-lg bg-muted/40 p-2",
+                div { class: "mt-2.5 flex flex-wrap gap-1.5 rounded-xl bg-muted/40 border border-border/60 p-2.5",
                     for (idx, actor) in group.actors.iter().enumerate() {
                         {
-                            let pk = actor.pubkey.clone();
-                            let meta = if pk.is_empty() {
-                                None
-                            } else {
-                                profiles::get_profile_tracked(&pk)
-                            };
-                            let name = display_name_for_tracked(&pk, meta.as_ref());
-                            let sats_label = actor
+                            let detail = actor
                                 .zap_sats
-                                .map(|s| format!("⚡ {s}"))
+                                .map(|s| format!("{} sats", format_sats_exact(s)))
                                 .unwrap_or_default();
                             rsx! {
-                                div {
-                                    key: "pz-exp-{idx}-{pk}",
-                                    class: "inline-flex items-center gap-1.5 rounded-full bg-background border border-border px-2.5 py-1 text-xs",
-                                    if pk.is_empty() {
-                                        span { "{name}" }
-                                    } else {
-                                        Link {
-                                            to: Route::AddressViewer {
-                                                address: crate::utils::nips::nip19_urls::profile_route_id(&pk),
-                                            },
-                                            onclick: move |e: MouseEvent| e.stop_propagation(),
-                                            class: "font-medium hover:underline",
-                                            "{name}"
-                                        }
-                                    }
-                                    if !sats_label.is_empty() {
-                                        span { class: "text-yellow-600 dark:text-yellow-400 font-semibold", "{sats_label}" }
-                                    }
+                                ExpandedActorChip {
+                                    key: "pz-exp-{idx}-{actor.pubkey}",
+                                    actor: actor.clone(),
+                                    detail,
+                                    accent_detail: true,
                                 }
                             }
                         }
@@ -555,51 +994,12 @@ fn ProfileZapSetCard(group: ProfileZapGroup) -> Element {
 }
 
 #[component]
-fn ReactionNotification(
-    event: NostrEvent,
-    #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
-) -> Element {
+fn ReactionNotification(event: NostrEvent) -> Element {
     let reactor_pubkey = event.pubkey.to_hex();
-    let custom_emoji_url = if event.content.starts_with(':') && event.content.ends_with(':') {
-        let shortcode = event.content.trim_matches(':');
-        event.tags.iter().find_map(|tag| {
-            let slice = tag.as_slice();
-            if slice.first().map(|k| k == "emoji").unwrap_or(false)
-                && slice.get(1).map(|s| s == shortcode).unwrap_or(false)
-            {
-                slice.get(2).cloned()
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-    let reaction_emoji = if event.content.is_empty() || event.content == "+" {
-        "❤️".to_string()
-    } else if event.content == "-" {
-        "👎".to_string()
-    } else {
-        event.content.clone()
-    };
-    let reacted_event_id = event
-        .tags
-        .iter()
-        .find(|tag| {
-            tag.single_letter_tag()
-                == nostr::filter::SingleLetterTag::from_char('e').ok()
-        })
-        .and_then(|tag| tag.content())
-        .map(|s| s.to_string());
-    let validated_reacted_eid = reacted_event_id
-        .as_ref()
-        .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
-        .cloned();
+    let (reaction_label, custom_emoji_url) = super::grouping::extract_reaction_emoji(&event);
+    let validated_reacted_eid = first_e_tag_validated(&event);
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
 
-    // O(1) tracked profile lookup + batched prefetch queue (zero per-card REQ!).
     let meta = profiles::get_profile_tracked(&reactor_pubkey);
     let pk_for_queue = reactor_pubkey.clone();
     use_effect(use_reactive!(|pk_for_queue| {
@@ -608,82 +1008,81 @@ fn ReactionNotification(
         }
     }));
 
-    // O(1) tracked target post lookup populated by batch prefetch_notification_posts.
     let reacted_post = validated_reacted_eid
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
     if let Some(ref post) = reacted_post
-        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
-            return rsx! {};
-        }
+        && !my_pk.is_empty()
+        && post.pubkey.to_hex() != my_pk
+    {
+        return rsx! {};
+    }
 
     let display_name = display_name_for_tracked(&reactor_pubkey, meta.as_ref());
     let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
     let post_route = reacted_post.as_ref().map(route_for_event);
+    let target_label = reacted_post
+        .as_ref()
+        .map(|p| format!("your {}", content_label_for_event(p).to_lowercase()))
+        .unwrap_or_else(|| "your post".to_string());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
 
     rsx! {
-        div { class: "p-4 hover:bg-accent/50 transition",
-            div { class: "flex items-center gap-3 mb-2",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey),
-                    },
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    UserAvatar {
-                        picture: avatar_picture,
-                        name: display_name.clone(),
-                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
-                        alt: display_name.clone(),
-                        author_pubkey: Some(reactor_pubkey.clone()),
-                    }
-                }
-                div { class: "flex items-center gap-2 text-sm flex-wrap",
-                    if let Some(emoji_url) = custom_emoji_url {
-                        img {
-                            src: "{emoji_url}",
-                            alt: "{reaction_emoji}",
-                            class: "w-6 h-6 inline-block",
-                        }
-                    } else {
-                        span { class: "text-2xl", "{reaction_emoji}" }
-                    }
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
                     Link {
                         to: Route::AddressViewer {
                             address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
-                        class: "font-semibold hover:underline",
-                        "{display_name}"
-                    }
-                    span { class: "text-muted-foreground", "reacted to" }
-                    if let Some(route) = post_route {
-                        Link {
-                            to: route,
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(reactor_pubkey.clone()),
                         }
-                    } else if let Some(ref eid) = validated_reacted_eid {
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        if let Some(emoji_url) = custom_emoji_url.as_ref().filter(|u| is_valid_http_url(u)) {
+                            img {
+                                src: "{emoji_url}",
+                                alt: "{reaction_label}",
+                                class: "w-5 h-5 inline-block shrink-0",
+                            }
+                        } else if reaction_label == "Like" {
+                            HeartIcon { class: "w-4 h-4 text-rose-500 shrink-0".to_string() }
+                        } else {
+                            span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-muted text-xs font-medium",
+                                "{reaction_label}"
+                            }
+                        }
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey),
                             },
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
                         }
-                    } else {
-                        span { class: "text-muted-foreground", "your post" }
+                        WotAuthorCue { author_pubkey: reactor_pubkey.clone() }
+                        span { class: "text-muted-foreground", "reacted to" }
+                        TargetInlineLink {
+                            label: target_label,
+                            route: post_route,
+                            target_event_id: validated_reacted_eid.unwrap_or_default(),
+                            is_calendar: false,
+                        }
                     }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
                 }
             }
             if let Some(post) = reacted_post {
-                div { class: "ml-13 mt-2",
-                    EventCard {
-                        event: post,
-                        collapsible: true,
-                        cached_muted_posts: cached_muted_posts.clone(),
-                        cached_blocked_users: cached_blocked_users.clone(),
-                        cached_muted_words: cached_muted_words.clone(),
-                    }
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
                 }
             }
         }
@@ -691,26 +1090,9 @@ fn ReactionNotification(
 }
 
 #[component]
-fn RepostNotification(
-    event: NostrEvent,
-    #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
-) -> Element {
+fn RepostNotification(event: NostrEvent) -> Element {
     let reposter_pubkey = event.pubkey.to_hex();
-    let reposted_event_id = event
-        .tags
-        .iter()
-        .find(|tag| {
-            tag.single_letter_tag()
-                == nostr::filter::SingleLetterTag::from_char('e').ok()
-        })
-        .and_then(|tag| tag.content())
-        .map(|s| s.to_string());
-    let validated_reposted_eid = reposted_event_id
-        .as_ref()
-        .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
-        .cloned();
+    let validated_reposted_eid = first_e_tag_validated(&event);
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
 
     let meta = profiles::get_profile_tracked(&reposter_pubkey);
@@ -725,69 +1107,65 @@ fn RepostNotification(
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
     if let Some(ref post) = reposted_post
-        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
-            return rsx! {};
-        }
+        && !my_pk.is_empty()
+        && post.pubkey.to_hex() != my_pk
+    {
+        return rsx! {};
+    }
 
     let display_name = display_name_for_tracked(&reposter_pubkey, meta.as_ref());
     let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
     let post_route = reposted_post.as_ref().map(route_for_event);
+    let target_label = reposted_post
+        .as_ref()
+        .map(|p| format!("your {}", content_label_for_event(p).to_lowercase()))
+        .unwrap_or_else(|| "your post".to_string());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
 
     rsx! {
-        div { class: "p-4 hover:bg-accent/50 transition",
-            div { class: "flex items-center gap-3 mb-2",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey),
-                    },
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    UserAvatar {
-                        picture: avatar_picture,
-                        name: display_name.clone(),
-                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
-                        alt: display_name.clone(),
-                        author_pubkey: Some(reposter_pubkey.clone()),
-                    }
-                }
-                div { class: "flex items-center gap-2 text-sm flex-wrap",
-                    span { class: "text-green-500 text-2xl", "🔁" }
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
                     Link {
                         to: Route::AddressViewer {
                             address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
-                        class: "font-semibold hover:underline",
-                        "{display_name}"
-                    }
-                    span { class: "text-muted-foreground", "reposted" }
-                    if let Some(route) = post_route {
-                        Link {
-                            to: route,
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(reposter_pubkey.clone()),
                         }
-                    } else if let Some(ref eid) = validated_reposted_eid {
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        Repeat2Icon { class: "w-4 h-4 text-emerald-500 shrink-0".to_string() }
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey),
                             },
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
                         }
-                    } else {
-                        span { class: "text-muted-foreground", "your post" }
+                        WotAuthorCue { author_pubkey: reposter_pubkey.clone() }
+                        span { class: "text-muted-foreground", "reposted" }
+                        TargetInlineLink {
+                            label: target_label,
+                            route: post_route,
+                            target_event_id: validated_reposted_eid.unwrap_or_default(),
+                            is_calendar: false,
+                        }
                     }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
                 }
             }
             if let Some(post) = reposted_post {
-                div { class: "ml-13 mt-2",
-                    EventCard {
-                        event: post,
-                        collapsible: true,
-                        cached_muted_posts: cached_muted_posts.clone(),
-                        cached_blocked_users: cached_blocked_users.clone(),
-                        cached_muted_words: cached_muted_words.clone(),
-                    }
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
                 }
             }
         }
@@ -795,12 +1173,7 @@ fn RepostNotification(
 }
 
 #[component]
-fn ZapNotification(
-    event: NostrEvent,
-    #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
-    #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
-) -> Element {
+fn ZapNotification(event: NostrEvent) -> Element {
     let _lnurl_keys = lnurl::LNURL_PUBKEY_VERSION();
     let my_pubkey = auth_store::get_pubkey()
         .and_then(|hex| nostr::key::PublicKey::from_hex(&hex).ok());
@@ -810,9 +1183,10 @@ fn ZapNotification(
     };
     let verification = nip57_verify::verify_zap_receipt(&event, &expected);
     if let Err(ZapError::UnboundSigner) = &verification
-        && let Some(recipient) = nip57_verify::zap_receipt_recipient(&event) {
-            lnurl::request_lnurl_pubkey_resolution(&recipient);
-        }
+        && let Some(recipient) = nip57_verify::zap_receipt_recipient(&event)
+    {
+        lnurl::request_lnurl_pubkey_resolution(&recipient);
+    }
     let forged = matches!(&verification, Err(e) if *e != ZapError::UnboundSigner);
     if forged {
         return rsx! {};
@@ -838,20 +1212,12 @@ fn ZapNotification(
             .unwrap_or_default()
     };
     let zap_amount_sats = verified.as_ref().map(|zap| zap.amount_sats());
-    let zapped_event_id = event
-        .tags
-        .iter()
-        .find(|tag| {
-            tag.single_letter_tag()
-                == nostr::filter::SingleLetterTag::from_char('e').ok()
-        })
-        .and_then(|tag| tag.content())
-        .map(|s| s.to_string());
-    let is_profile_zap = zapped_event_id.is_none();
-    let validated_zapped_eid = zapped_event_id
+    let zap_comment = zap_request_event
         .as_ref()
-        .filter(|eid| nostr::event::EventId::from_hex(eid).is_ok())
-        .cloned();
+        .map(|req| req.content.trim().to_string())
+        .filter(|s| !s.is_empty() && !is_private_zap);
+    let validated_zapped_eid = first_e_tag_validated(&event);
+    let is_profile_zap = validated_zapped_eid.is_none();
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
 
     // DIP-03 private zap decryption (runs once per private zap card).
@@ -909,9 +1275,11 @@ fn ZapNotification(
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
     if let Some(ref post) = zapped_post
-        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
-            return rsx! {};
-        }
+        && !my_pk.is_empty()
+        && post.pubkey.to_hex() != my_pk
+    {
+        return rsx! {};
+    }
 
     let meta = if zapper_link_pubkey.is_empty() {
         None
@@ -935,43 +1303,16 @@ fn ZapNotification(
     let display_name = display_name_for_tracked(&zapper_link_pubkey, meta.as_ref());
     let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
     let post_route = zapped_post.as_ref().map(route_for_event);
+    let target_label = zapped_post
+        .as_ref()
+        .map(|p| format!("your {}", content_label_for_event(p).to_lowercase()))
+        .unwrap_or_else(|| "your post".to_string());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
 
     rsx! {
-        div { class: "p-4 hover:bg-accent/50 transition",
-            div { class: "flex items-center gap-3 mb-2",
-                {
-                    match display_mode {
-                        ZapperDisplay::Named => rsx! {
-                            Link {
-                                to: Route::AddressViewer {
-                                    address: crate::utils::nips::nip19_urls::profile_route_id(&zapper_link_pubkey),
-                                },
-                                onclick: move |e: MouseEvent| e.stop_propagation(),
-                                UserAvatar {
-                                    picture: avatar_picture,
-                                    name: display_name.clone(),
-                                    class: "w-10 h-10 rounded-full shrink-0".to_string(),
-                                    alt: display_name.clone(),
-                                    author_pubkey: Some(zapper_link_pubkey.clone()),
-                                }
-                            }
-                        },
-                        ZapperDisplay::PendingPrivate => rsx! {
-                            div {
-                                class: "w-10 h-10 rounded-full bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
-                                LockIcon { class: "w-5 h-5".to_string() }
-                            }
-                        },
-                        ZapperDisplay::Anonymous => rsx! {
-                            div {
-                                class: "w-10 h-10 rounded-full bg-muted flex items-center justify-center shrink-0 text-sm font-bold text-muted-foreground",
-                                "?"
-                            }
-                        },
-                    }
-                }
-                div { class: "flex items-center gap-2 text-sm flex-wrap",
-                    span { class: "text-yellow-500 text-2xl", "⚡" }
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
                     {
                         match display_mode {
                             ZapperDisplay::Named => rsx! {
@@ -980,76 +1321,423 @@ fn ZapNotification(
                                         address: crate::utils::nips::nip19_urls::profile_route_id(&zapper_link_pubkey),
                                     },
                                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                                    class: "font-semibold hover:underline",
-                                    "{display_name}"
-                                }
-                            },
-                            ZapperDisplay::PendingPrivate => rsx! {
-                                span { class: "font-semibold", "Private zap" }
-                                span {
-                                    class: "inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded bg-accent text-muted-foreground",
-                                    LockIcon { class: "w-3 h-3".to_string() }
-                                    "Decrypting..."
-                                }
-                            },
-                            ZapperDisplay::Anonymous => rsx! {
-                                span { class: "font-semibold", "Anonymous" }
-                                if is_private_zap {
-                                    span {
-                                        class: "inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded bg-accent text-muted-foreground",
-                                        LockIcon { class: "w-3 h-3".to_string() }
-                                        "Private"
+                                    UserAvatar {
+                                        picture: avatar_picture,
+                                        name: display_name.clone(),
+                                        class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                                        alt: display_name.clone(),
+                                        author_pubkey: Some(zapper_link_pubkey.clone()),
                                     }
                                 }
                             },
-                        }
-                    }
-                    span { class: "text-muted-foreground", "zapped" }
-                    if is_profile_zap {
-                        span { class: "text-muted-foreground", "you" }
-                    } else if let Some(route) = post_route {
-                        Link {
-                            to: route,
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
-                        }
-                    } else if let Some(ref eid) = validated_zapped_eid {
-                        Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
+                            ZapperDisplay::PendingPrivate => rsx! {
+                                div {
+                                    class: "w-9 h-9 rounded-full bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
+                                    LockIcon { class: "w-4 h-4".to_string() }
+                                }
                             },
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
+                            ZapperDisplay::Anonymous => rsx! {
+                                div {
+                                    class: "w-9 h-9 rounded-full bg-muted flex items-center justify-center shrink-0 text-sm font-bold text-muted-foreground",
+                                    "?"
+                                }
+                            },
                         }
-                    } else {
-                        span { class: "text-muted-foreground", "your post" }
                     }
-                    if let Some(amount) = zap_amount_sats {
-                        span { class: "text-yellow-600 dark:text-yellow-400 font-bold",
-                            "{amount} sats"
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        BoltIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                        {
+                            match display_mode {
+                                ZapperDisplay::Named => rsx! {
+                                    Link {
+                                        to: Route::AddressViewer {
+                                            address: crate::utils::nips::nip19_urls::profile_route_id(&zapper_link_pubkey),
+                                        },
+                                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                                        class: "font-semibold hover:underline truncate",
+                                        "{display_name}"
+                                    }
+                                    WotAuthorCue { author_pubkey: zapper_link_pubkey.clone() }
+                                },
+                                ZapperDisplay::PendingPrivate => rsx! {
+                                    span { class: "font-semibold", "Private zap" }
+                                    span {
+                                        class: "inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded-md bg-muted text-muted-foreground",
+                                        LockIcon { class: "w-3 h-3".to_string() }
+                                        "Decrypting..."
+                                    }
+                                },
+                                ZapperDisplay::Anonymous => rsx! {
+                                    span { class: "font-semibold", "Anonymous" }
+                                    if is_private_zap {
+                                        span {
+                                            class: "inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded-md bg-muted text-muted-foreground",
+                                            LockIcon { class: "w-3 h-3".to_string() }
+                                            "Private"
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        span { class: "text-muted-foreground", "zapped" }
+                        if is_profile_zap {
+                            span { class: "text-muted-foreground", "you" }
+                        } else {
+                            TargetInlineLink {
+                                label: target_label,
+                                route: post_route,
+                                target_event_id: validated_zapped_eid.unwrap_or_default(),
+                                is_calendar: false,
+                            }
+                        }
+                        if let Some(amount) = zap_amount_sats {
+                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-semibold tabular-nums",
+                                "{format_sats_exact(amount)} sats"
+                            }
                         }
                     }
                 }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
             }
-            if let Some(decrypted) = private_zap_resolved.read().as_ref() {
-                if let Some(message) = &decrypted.message {
-                    div {
-                        class: "ml-13 mt-1 text-sm text-muted-foreground border-l-2 border-border pl-2",
+            if let Some(msg) = zap_comment {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-amber-500/50 pl-2.5",
+                        "{msg}"
+                    }
+                }
+            }
+            if let Some(decrypted) = private_zap_resolved.read().as_ref()
+                && let Some(message) = &decrypted.message
+                && !message.trim().is_empty()
+            {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-amber-500/50 pl-2.5",
                         "{message}"
                     }
                 }
             }
-            if !is_profile_zap {
-                if let Some(post) = zapped_post {
-                    div { class: "ml-13 mt-2",
-                        EventCard {
-                            event: post,
-                            collapsible: true,
-                            cached_muted_posts: cached_muted_posts.clone(),
-                            cached_blocked_users: cached_blocked_users.clone(),
-                            cached_muted_words: cached_muted_words.clone(),
+            if !is_profile_zap
+                && let Some(post) = zapped_post
+            {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cashu")]
+#[component]
+fn NutzapNotification(event: NostrEvent) -> Element {
+    let sender_pk = event.pubkey.to_hex();
+    let sats = super::loader::extract_nutzap_amount(&event);
+    let validated_eid = first_e_tag_validated(&event);
+    let meta = profiles::get_profile_tracked(&sender_pk);
+    let pk_for_queue = sender_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+    let target_post = validated_eid
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    let display_name = display_name_for_tracked(&sender_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+    let comment = event.content.trim();
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                        },
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(sender_pk.clone()),
                         }
                     }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        BoltIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&sender_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
+                        }
+                        WotAuthorCue { author_pubkey: sender_pk.clone() }
+                        span { class: "text-muted-foreground", "sent you a Nutzap" }
+                        if let Some(amount) = sats {
+                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-semibold tabular-nums",
+                                "{format_sats_exact(amount)} sats"
+                            }
+                        }
+                        span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium",
+                            "Cashu"
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !comment.is_empty() {
+                div { class: "pl-11 mt-1.5",
+                    p { class: "text-sm text-foreground/90 border-l-2 border-emerald-500/50 pl-2.5",
+                        "{comment}"
+                    }
+                }
+            }
+            if let Some(post) = target_post {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+            div { class: "pl-11 mt-2",
+                Link {
+                    to: Route::CashuWallet {},
+                    class: "inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline",
+                    "View in Cashu Wallet"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn BadgeAwardNotification(event: NostrEvent) -> Element {
+    let issuer_pk = event.pubkey.to_hex();
+    let meta = profiles::get_profile_tracked(&issuer_pk);
+    let pk_for_queue = issuer_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+    let display_name = display_name_for_tracked(&issuer_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let parsed = crate::utils::nip58::parse_badge_award(&event).ok();
+    let badge_slug = parsed
+        .as_ref()
+        .and_then(|a| a.definition_coordinate.split(':').nth(2))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace(['-', '_'], " "))
+        .unwrap_or_else(|| "a badge".to_string());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&issuer_pk),
+                        },
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(issuer_pk.clone()),
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        AwardIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&issuer_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
+                        }
+                        WotAuthorCue { author_pubkey: issuer_pk.clone() }
+                        span { class: "text-muted-foreground", "awarded you" }
+                        span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 text-xs font-semibold",
+                            "{badge_slug}"
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            div { class: "pl-11 mt-2",
+                Link {
+                    to: Route::BadgesHome {},
+                    class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-muted hover:bg-accent text-foreground transition",
+                    AwardIcon { class: "w-3.5 h-3.5 text-amber-500".to_string() }
+                    "View Badges"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn HighlightNotification(event: NostrEvent) -> Element {
+    let author_pk = event.pubkey.to_hex();
+    let meta = profiles::get_profile_tracked(&author_pk);
+    let pk_for_queue = author_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+    let display_name = display_name_for_tracked(&author_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+    let target_post = first_e_tag_validated(&event)
+        .as_deref()
+        .and_then(notification_event_cache::get_cached_referenced_event_tracked);
+    let comment_note = event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "comment")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let quote_text = event.content.trim();
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
+                        },
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(author_pk.clone()),
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        HighlighterIcon { class: "w-4 h-4 text-amber-500 shrink-0".to_string() }
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
+                        }
+                        WotAuthorCue { author_pubkey: author_pk.clone() }
+                        span { class: "text-muted-foreground", "highlighted your content" }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !quote_text.is_empty() {
+                div { class: "pl-11 mt-2",
+                    blockquote { class: "border-l-2 border-amber-500/70 bg-amber-500/[0.06] px-3 py-2 rounded-r-lg text-sm text-foreground/90 italic line-clamp-3",
+                        "\"{quote_text}\""
+                    }
+                }
+            }
+            if let Some(note) = comment_note {
+                div { class: "pl-11 mt-1.5 text-xs text-muted-foreground", "{note}" }
+            }
+            if let Some(post) = target_post {
+                div { class: "pl-11",
+                    NotificationTargetPreview { event: post }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn WikiMergeRequestNotification(event: NostrEvent) -> Element {
+    let author_pk = event.pubkey.to_hex();
+    let meta = profiles::get_profile_tracked(&author_pk);
+    let pk_for_queue = author_pk.clone();
+    use_effect(use_reactive!(|pk_for_queue| {
+        if profiles::get_profile(&pk_for_queue).is_none() {
+            profiles::queue_profile_request(pk_for_queue.clone());
+        }
+    }));
+    let display_name = display_name_for_tracked(&author_pk, meta.as_ref());
+    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
+    let topic_slug = event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "d")
+        .and_then(|t| t.content())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let summary = event.content.trim();
+
+    rsx! {
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-start justify-between gap-2",
+                div { class: "flex items-center gap-2.5 min-w-0",
+                    Link {
+                        to: Route::AddressViewer {
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
+                        },
+                        onclick: move |e: MouseEvent| e.stop_propagation(),
+                        UserAvatar {
+                            picture: avatar_picture,
+                            name: display_name.clone(),
+                            class: "w-9 h-9 rounded-full shrink-0".to_string(),
+                            alt: display_name.clone(),
+                            author_pubkey: Some(author_pk.clone()),
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 text-sm flex-wrap min-w-0",
+                        GitMergeIcon { class: "w-4 h-4 text-indigo-500 shrink-0".to_string() }
+                        Link {
+                            to: Route::AddressViewer {
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk),
+                            },
+                            onclick: move |e: MouseEvent| e.stop_propagation(),
+                            class: "font-semibold hover:underline truncate",
+                            "{display_name}"
+                        }
+                        WotAuthorCue { author_pubkey: author_pk.clone() }
+                        span { class: "text-muted-foreground", "proposed a wiki merge" }
+                        if let Some(ref slug) = topic_slug {
+                            Link {
+                                to: Route::WikiSlug {
+                                    slug: slug.clone(),
+                                    prefer: None,
+                                },
+                                class: "inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 text-xs font-medium hover:underline",
+                                "{slug}"
+                            }
+                        }
+                    }
+                }
+                span { class: "text-[11px] text-muted-foreground tabular-nums shrink-0 mt-1",
+                    "{rel_time}"
+                }
+            }
+            if !summary.is_empty() {
+                div { class: "pl-11 mt-1.5 text-sm text-muted-foreground line-clamp-2",
+                    "{summary}"
                 }
             }
         }
@@ -1091,79 +1779,54 @@ fn QuoteNotification(
         .as_deref()
         .and_then(notification_event_cache::get_cached_referenced_event_tracked);
     if let Some(ref post) = quoted_post
-        && !my_pk.is_empty() && post.pubkey.to_hex() != my_pk {
-            return rsx! {};
-        }
+        && !my_pk.is_empty()
+        && post.pubkey.to_hex() != my_pk
+    {
+        return rsx! {};
+    }
 
     let display_name = display_name_for_tracked(&quoter_pubkey, meta.as_ref());
-    let avatar_picture = meta.as_ref().and_then(|m| m.picture.clone());
     let post_route = quoted_post.as_ref().map(route_for_event);
+    let target_label = quoted_post
+        .as_ref()
+        .map(|p| format!("your {}", content_label_for_event(p).to_lowercase()))
+        .unwrap_or_else(|| "your post".to_string());
+    let rel_time = format_relative_time_or(event.created_at.as_secs(), "just now");
 
     rsx! {
-        div { class: "p-4 hover:bg-accent/50 transition",
-            div { class: "flex items-center gap-3 mb-2",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey),
-                    },
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    UserAvatar {
-                        picture: avatar_picture,
-                        name: display_name.clone(),
-                        class: "w-10 h-10 rounded-full shrink-0".to_string(),
-                        alt: display_name.clone(),
-                        author_pubkey: Some(quoter_pubkey.clone()),
-                    }
-                }
-                div { class: "flex items-center gap-2 text-sm flex-wrap",
-                    span { class: "text-blue-500 text-2xl", "📝" }
+        div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",
+            div { class: "flex items-center justify-between gap-2 mb-2 text-xs text-muted-foreground",
+                div { class: "flex items-center gap-1.5 flex-wrap min-w-0",
+                    QuoteIcon { class: "w-3.5 h-3.5 text-sky-500 shrink-0".to_string() }
                     Link {
                         to: Route::AddressViewer {
                             address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
-                        class: "font-semibold hover:underline",
+                        class: "font-semibold text-foreground hover:underline truncate",
                         "{display_name}"
                     }
-                    span { class: "text-muted-foreground", "quoted" }
-                    if let Some(route) = post_route {
-                        Link {
-                            to: route,
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
-                        }
-                    } else if let Some(ref eid) = validated_quoted_eid {
-                        Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
-                            },
-                            class: "text-muted-foreground hover:underline",
-                            "your post"
-                        }
-                    } else {
-                        span { class: "text-muted-foreground", "your post" }
+                    WotAuthorCue { author_pubkey: quoter_pubkey.clone() }
+                    span { "quoted" }
+                    TargetInlineLink {
+                        label: target_label,
+                        route: post_route,
+                        target_event_id: validated_quoted_eid.unwrap_or_default(),
+                        is_calendar: false,
                     }
                 }
+                span { class: "text-[11px] tabular-nums shrink-0", "{rel_time}" }
             }
-            div { class: "ml-13 mt-2",
-                NoteCard {
-                    event: event.clone(),
-                    collapsible: true,
-                    cached_muted_posts: cached_muted_posts.clone(),
-                    cached_blocked_users: cached_blocked_users.clone(),
-                    cached_muted_words: cached_muted_words.clone(),
-                }
+            NoteFollowReportBanner { event_id: event.id.to_hex() }
+            NoteCard {
+                event: event.clone(),
+                collapsible: true,
+                cached_muted_posts: cached_muted_posts.clone(),
+                cached_blocked_users: cached_blocked_users.clone(),
+                cached_muted_words: cached_muted_words.clone(),
             }
             if let Some(post) = quoted_post {
-                div { class: "ml-13 mt-2",
-                    EventCard {
-                        event: post,
-                        collapsible: true,
-                        cached_muted_posts: cached_muted_posts.clone(),
-                        cached_blocked_users: cached_blocked_users.clone(),
-                        cached_muted_words: cached_muted_words.clone(),
-                    }
-                }
+                NotificationTargetPreview { event: post }
             }
         }
     }

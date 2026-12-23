@@ -30,6 +30,25 @@ impl std::ops::Deref for MapQuery {
     }
 }
 impl MapQuery {
+    #[cfg(feature = "scripture")]
+    pub fn scripture(
+        translation: &str,
+        book: &str,
+        chapter: u32,
+        place: Option<(Point, &str)>,
+    ) -> Self {
+        let mut q = Self::layers(vec![MapLayer::Scripture]);
+        q.0.tr = Some(translation.into());
+        q.0.book = Some(book.into());
+        q.0.ch = Some(chapter);
+        if let Some((p, label)) = place {
+            q.0.point = Some(p);
+            q.0.label = Some(label.into());
+            q.0.z = Some(10);
+        }
+        q
+    }
+
     pub fn layers(layer: Vec<MapLayer>) -> Self {
         Self(Box::new(Parameters {
             layer: Some(layer),
@@ -42,6 +61,38 @@ impl MapQuery {
             label: Some(label),
             ..Default::default()
         }))
+    }
+    pub fn geohash(g: impl Into<String>) -> Self {
+        let g = g.into();
+        let valid = Bounds::decode(&g).is_some();
+        Self(Box::new(Parameters {
+            g: valid.then_some(g),
+            ..Default::default()
+        }))
+    }
+    pub fn search(q: impl Into<String>) -> Self {
+        Self(Box::new(Parameters {
+            q: Some(q.into()),
+            ..Default::default()
+        }))
+    }
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        if !label.trim().is_empty() {
+            self.0.label = Some(label);
+        }
+        self
+    }
+    pub fn with_naddr(mut self, naddr: impl Into<String>) -> Self {
+        let naddr = naddr.into();
+        if !naddr.trim().is_empty() {
+            self.0.naddr = Some(naddr);
+        }
+        self
+    }
+    pub fn with_directions(mut self) -> Self {
+        self.0.dir = true;
+        self
     }
 }
 impl dioxus::router::FromQuery for MapQuery {
@@ -143,6 +194,18 @@ impl fmt::Display for MapQuery {
 mod tests {
     use super::*;
     use crate::routes::Route;
+    #[cfg(feature = "scripture")]
+    #[test]
+    fn scripture_links_preserve_context_and_coordinates() {
+        for place in [
+            None,
+            Some((Point::new(40.7, 24.3).unwrap(), "Macedonia & Philippi")),
+        ] {
+            let query = MapQuery::scripture("eng_web", "ACT", 16, place);
+            let route = Route::Maps { query };
+            assert_eq!(route.to_string().parse::<Route>().unwrap(), route);
+        }
+    }
     #[test]
     fn map_links() {
         let r = Route::Maps {
@@ -158,5 +221,18 @@ mod tests {
         assert!(query.point.is_none() && query.g.is_none());
         assert_eq!(query.z, Some(19));
         assert_eq!(query.layer.as_ref().unwrap().len(), 2);
+        let geo = Route::Maps {
+            query: MapQuery::geohash("9q8yy")
+                .with_label("San Francisco & Bay")
+                .with_naddr("naddr1example")
+                .with_directions(),
+        };
+        assert_eq!(geo.to_string().parse::<Route>().unwrap(), geo);
+        let bad_geo = MapQuery::geohash("invalid!");
+        assert!(bad_geo.g.is_none());
+        let search = Route::Maps {
+            query: MapQuery::search("123 Main St").with_label("HQ"),
+        };
+        assert_eq!(search.to_string().parse::<Route>().unwrap(), search);
     }
 }

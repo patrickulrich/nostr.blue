@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
-// `instant::Instant` is `performance.now()` on wasm — `std::time::Instant`
+// `universal_time::Instant` is `performance.now()` on wasm — `std::time::Instant`
 // panics at runtime there ("time not implemented on this platform").
-use instant::Instant;
+use universal_time::Instant;
 
 /// Short TTL cache for rankings — genre/day filter toggles on /music all hit
 /// the same endpoint; 60s collapses rapid toggling into one HTTP round trip.

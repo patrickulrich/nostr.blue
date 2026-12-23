@@ -93,7 +93,7 @@ pub(super) async fn fetch_parents_with_hints(
         .filter(|id| !fetched_ids.contains(id))
         .collect();
 
-    let client = nostr_client::get_client().unwrap();
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
 
     for _ in 0..max_depth {
         if ids_to_fetch.is_empty() {
@@ -152,32 +152,42 @@ pub(super) async fn fetch_parents_with_hints(
         if !hinted_grouped.is_empty() {
             let hint_urls: Vec<String> = hinted_grouped.keys().cloned().collect();
             let ephemeral =
-                relay::coverage::connect_ephemeral_relays(&client, &hint_urls).await;
+                relay::coverage::connect_ephemeral_relays_guarded(&client, &hint_urls).await;
             if !ephemeral.connected.is_empty() {
-                for (relay_url, ids) in &hinted_grouped {
-                    if !ephemeral.connected.contains(relay_url) {
-                        continue;
-                    }
-                    let filter = Filter::new().ids(ids.clone()).kinds(vec![
-                        Kind::TextNote,
-                        Kind::VoiceMessage,
-                        Kind::VoiceMessageReply,
-                        Kind::Comment,
-                    ]);
-                    match relay::connection::fetch_events_from_relays(
-                        &client,
-                        filter,
-                        vec![relay_url.clone()],
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    {
+                let connected_set: HashSet<&str> =
+                    ephemeral.connected.iter().map(String::as_str).collect();
+                let futs: Vec<_> = hinted_grouped
+                    .iter()
+                    .filter(|(relay_url, _)| connected_set.contains(relay_url.as_str()))
+                    .map(|(relay_url, ids)| {
+                        let client = client.clone();
+                        let relay_url = relay_url.clone();
+                        let filter = Filter::new().ids(ids.clone()).kinds(vec![
+                            Kind::TextNote,
+                            Kind::VoiceMessage,
+                            Kind::VoiceMessageReply,
+                            Kind::Comment,
+                        ]);
+                        async move {
+                            let res = relay::connection::fetch_events_from_relays(
+                                &client,
+                                filter,
+                                vec![relay_url.clone()],
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                            (relay_url, res)
+                        }
+                    })
+                    .collect();
+                for (relay_url, res) in futures::future::join_all(futs).await {
+                    match res {
                         Ok(events) => new_events.extend(events),
                         Err(e) => log::warn!("Hinted relay fetch failed for {}: {}", relay_url, e),
                     }
                 }
             }
-            relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
+            ephemeral.cleanup().await;
 
             let fetched_ids_this_round: HashSet<EventId> =
                 new_events.iter().map(|e| e.id).collect();
@@ -217,26 +227,36 @@ pub(super) async fn fetch_parents_with_hints(
             if !author_targeted.is_empty() {
                 let author_urls: Vec<String> = author_targeted.keys().cloned().collect();
                 let ephemeral =
-                    relay::coverage::connect_ephemeral_relays(&client, &author_urls).await;
+                    relay::coverage::connect_ephemeral_relays_guarded(&client, &author_urls).await;
                 if !ephemeral.connected.is_empty() {
-                    for (relay_url, ids) in &author_targeted {
-                        if !ephemeral.connected.contains(relay_url) {
-                            continue;
-                        }
-                        let filter = Filter::new().ids(ids.clone()).kinds(vec![
-                            Kind::TextNote,
-                            Kind::VoiceMessage,
-                            Kind::VoiceMessageReply,
-                            Kind::Comment,
-                        ]);
-                        match relay::connection::fetch_events_from_relays(
-                            &client,
-                            filter,
-                            vec![relay_url.clone()],
-                            Duration::from_secs(5),
-                        )
-                        .await
-                        {
+                    let connected_set: HashSet<&str> =
+                        ephemeral.connected.iter().map(String::as_str).collect();
+                    let futs: Vec<_> = author_targeted
+                        .iter()
+                        .filter(|(relay_url, _)| connected_set.contains(relay_url.as_str()))
+                        .map(|(relay_url, ids)| {
+                            let client = client.clone();
+                            let relay_url = relay_url.clone();
+                            let filter = Filter::new().ids(ids.clone()).kinds(vec![
+                                Kind::TextNote,
+                                Kind::VoiceMessage,
+                                Kind::VoiceMessageReply,
+                                Kind::Comment,
+                            ]);
+                            async move {
+                                let res = relay::connection::fetch_events_from_relays(
+                                    &client,
+                                    filter,
+                                    vec![relay_url.clone()],
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                                (relay_url, res)
+                            }
+                        })
+                        .collect();
+                    for (relay_url, res) in futures::future::join_all(futs).await {
+                        match res {
                             Ok(events) => new_events.extend(events),
                             Err(e) => {
                                 log::warn!("Author relay fetch failed for {}: {}", relay_url, e)
@@ -244,7 +264,7 @@ pub(super) async fn fetch_parents_with_hints(
                         }
                     }
                 }
-                relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
+                ephemeral.cleanup().await;
             }
 
             let still_missing: Vec<EventId> = remaining_unhinted
@@ -261,7 +281,8 @@ pub(super) async fn fetch_parents_with_hints(
                 .await;
                 if !clicked_relays.is_empty() {
                     let ephemeral =
-                        relay::coverage::connect_ephemeral_relays(&client, &clicked_relays).await;
+                        relay::coverage::connect_ephemeral_relays_guarded(&client, &clicked_relays)
+                            .await;
                     if !ephemeral.connected.is_empty() {
                         let filter = Filter::new().ids(still_missing.clone()).kinds(vec![
                             Kind::TextNote,
@@ -283,8 +304,7 @@ pub(super) async fn fetch_parents_with_hints(
                             }
                         }
                     }
-                    relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added)
-                        .await;
+                    ephemeral.cleanup().await;
                 }
             }
 
@@ -302,8 +322,7 @@ pub(super) async fn fetch_parents_with_hints(
                     Kind::Comment,
                 ]);
                 if let Ok(events) =
-                    nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10))
-                        .await
+                    nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await
                 {
                     new_events.extend(events);
                 }
@@ -422,7 +441,7 @@ pub(super) async fn retry_missing_parents(
             Kind::Comment,
         ]);
 
-        let found = match nostr_client::fetch_events_aggregated_outbox(
+        let found = match nostr_client::fetch_events_db_merge(
             filter,
             Duration::from_secs(10),
         )

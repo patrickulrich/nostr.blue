@@ -267,6 +267,86 @@ pub async fn enqueue_builder(
     Ok(event)
 }
 
+/// Collect `extra_relays ∪ current_user_write_relays` (deduplicated, trimmed,
+/// valid `ws://`/`wss://` URLs). Returns `None` when `extra_relays` contributes
+/// zero valid URLs so callers fall back cleanly to normal pool WRITE routing.
+async fn merge_extra_relays_with_write_outbox(extra_relays: &[String]) -> Option<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    let mut added_extra = false;
+
+    for raw in extra_relays {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() || nostr::types::url::RelayUrl::parse(trimmed).is_err() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            merged.push(trimmed.to_string());
+            added_extra = true;
+        }
+    }
+
+    if !added_extra {
+        return None;
+    }
+
+    if let Some(client) = crate::stores::nostr_client::get_client() {
+        let write_relays = client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::WRITE)
+            .await;
+        for url in write_relays.keys() {
+            let normalized = url.as_str().trim().trim_end_matches('/');
+            if seen.insert(normalized.to_ascii_lowercase()) {
+                merged.push(normalized.to_string());
+            }
+        }
+    }
+
+    Some(merged)
+}
+
+/// Enqueue a pre-signed public event for delivery to `extra_relays` **and** the
+/// user's current NIP-65 WRITE outbox relays, with `ALLOW_WRITE_FALLBACK = "1"`
+/// so unreachable room/community relays never silently drop the publish.
+pub async fn enqueue_to_relays_and_outbox(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> String {
+    match merge_extra_relays_with_write_outbox(extra_relays).await {
+        Some(targets) => {
+            let mut metadata = HashMap::new();
+            metadata.insert(processor::ALLOW_WRITE_FALLBACK.to_string(), "1".to_string());
+            enqueue(event, event_type, Some(targets), metadata).await
+        }
+        None => enqueue(event, event_type, None, HashMap::new()).await,
+    }
+}
+
+/// Sign `builder` with the attached signer (session-generation guarded) and
+/// enqueue it to `extra_relays ∪ user_write_relays` with `ALLOW_WRITE_FALLBACK`.
+///
+/// Use for room-scoped or community-scoped public events (NIP-53 Nests
+/// 30312/10312/1311/4312/7, NIP-72 Communities 34550..34554/4550..4554/1111/1984)
+/// that must reach both the room/community relays and the author's outbox.
+pub async fn enqueue_builder_to_relays_and_outbox(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    extra_relays: &[String],
+) -> StdResult<nostr::event::Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
+    enqueue_to_relays_and_outbox(event.clone(), event_type, extra_relays).await;
+    Ok(event)
+}
+
 /// [`enqueue_builder`], with the queue entry's id too — for a caller that
 /// reports the entry.
 pub async fn enqueue_builder_tracked(
@@ -320,6 +400,26 @@ pub async fn enqueue_targeted(
     };
     kick_processor();
     Ok(queue_id)
+}
+
+/// Sign `builder` with the attached signer (session-generation guarded) and
+/// enqueue it strictly to `relays` (`STRICT_TARGET = "1"`), never widening to
+/// public broadcast relays. Ideal for `kind 10013` Private Outbox storage.
+pub async fn enqueue_builder_targeted(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+    relays: Vec<String>,
+) -> StdResult<nostr::event::Event, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let expected_pk = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok());
+    let event =
+        signing::sign_event_builder_for_session(builder, expected_pk, Some(session_gen)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Session changed before enqueueing signed event".to_string());
+    }
+    enqueue_targeted(event.clone(), event_type, relays, HashMap::new()).await?;
+    Ok(event)
 }
 
 /// Enqueue `event` and return the `EventId` that will be published: the
@@ -487,7 +587,7 @@ pub fn pending_count() -> usize {
 pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
     use futures::FutureExt;
     processor::stop_processor();
-    let started = instant::Instant::now();
+    let started = universal_time::Instant::now();
     let notify = processor::queue_state_notify();
     loop {
         let notified = notify.notified();
@@ -660,7 +760,7 @@ pub async fn enqueue_and_await(
 
     use futures::FutureExt;
     let deadline = std::time::Duration::from_secs(20);
-    let started = instant::Instant::now();
+    let started = universal_time::Instant::now();
     let notify = processor::queue_state_notify();
     loop {
         let notified = notify.notified();

@@ -1,20 +1,23 @@
-//! Citation Editor Modal
-//! Create and edit NKBIP-03 citations (kinds 30-33)
-use crate::components::icons::{BookOpenIcon, GlobeIcon, Link2Icon, SettingsIcon, XIcon};
-use crate::stores::auth_store;
+//! Citation Editor Modal — NKBIP-03 Regular Kinds 30–33
+//!
+//! Creates canonical immutable NKBIP-03 citation events (`nevent1…`):
+//! - Kind 30 (Internal Nostr reference — normalizes `naddr1`/`nevent1`/`note1` into `c` tag)
+//! - Kind 31 (External Web — validates HTTP(S) `u` URL)
+//! - Kind 32 (Hardcopy — title, author, publisher, page range, DOI)
+//! - Kind 33 (AI Prompt — model `llm`, model `version`, optional URL & summary)
+use crate::components::icons::{BookOpenIcon, GlobeIcon, Link2Icon, SparklesIcon, XIcon};
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::Modal;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::citation_store::{
-    fetch_citations_by_author, publish_external_citation, publish_hardcopy_citation,
-    publish_internal_citation, publish_prompt_citation, CachedCitation,
+    publish_external_citation, publish_hardcopy_citation, publish_internal_citation,
+    publish_prompt_citation, CachedCitation,
 };
 use crate::utils::is_valid_http_url;
 use crate::utils::nkbip03::Citation;
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
-/// Tab for citation type selection
+
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum CitationEditorTab {
     #[default]
@@ -23,6 +26,7 @@ pub enum CitationEditorTab {
     Hardcopy,
     Prompt,
 }
+
 impl CitationEditorTab {
     fn label(&self) -> &'static str {
         match self {
@@ -32,26 +36,27 @@ impl CitationEditorTab {
             CitationEditorTab::Prompt => "AI",
         }
     }
+
     fn description(&self) -> &'static str {
         match self {
-            CitationEditorTab::Internal => "Reference another Nostr event",
-            CitationEditorTab::External => "Cite a web page or article",
-            CitationEditorTab::Hardcopy => "Cite a book or journal",
-            CitationEditorTab::Prompt => "Cite an AI conversation",
+            CitationEditorTab::Internal => "Kind 30 — Reference another Nostr event (naddr, nevent, or coordinate)",
+            CitationEditorTab::External => "Kind 31 — Cite an external web page or article",
+            CitationEditorTab::Hardcopy => "Kind 32 — Cite a physical book, paper, or journal",
+            CitationEditorTab::Prompt => "Kind 33 — Cite an AI / LLM prompt and response",
         }
     }
 }
+
 #[derive(Props, Clone, PartialEq)]
 pub struct CitationEditorModalProps {
-    /// Signal controlling modal visibility
     pub show: Signal<bool>,
-    /// Optional citation to edit (None = create new)
     #[props(default = None)]
     pub citation_to_edit: Option<CachedCitation>,
-    /// Callback when citation is saved (returns naddr)
+    /// Callback invoked with the canonical `nevent1…` of the published citation.
     #[props(default = None)]
     pub on_save: Option<EventHandler<String>>,
 }
+
 #[component]
 pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     let open = use_signal(|| true);
@@ -65,13 +70,15 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     let mut publisher = use_signal(String::new);
     let mut doi = use_signal(String::new);
     let mut llm = use_signal(String::new);
+    let mut llm_version = use_signal(String::new);
     let mut conversation_summary = use_signal(String::new);
     let mut prompt_url = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let session_token = use_stale_guard();
     let save_request_id = use_stale_guard();
-    let is_editing = props.citation_to_edit.is_some();
+    let is_cloning = props.citation_to_edit.is_some();
+
     let content_hash = use_memo(move || {
         calculate_multi_hash(&[
             active_tab.read().label(),
@@ -84,16 +91,17 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
             &publisher.read(),
             &doi.read(),
             &llm.read(),
+            &llm_version.read(),
             &conversation_summary.read(),
             &prompt_url.read(),
         ])
     });
     let unsaved = use_unsaved_changes(content_hash);
+
     use_effect(use_reactive(
         (&*props.show.read(), &props.citation_to_edit),
         move |(is_shown, citation)| {
             if is_shown {
-                // Clear all fields first to prevent stale data when switching tabs
                 title.set(String::new());
                 author.set(String::new());
                 cited_text.set(String::new());
@@ -103,11 +111,11 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                 publisher.set(String::new());
                 doi.set(String::new());
                 llm.set(String::new());
+                llm_version.set(String::new());
                 conversation_summary.set(String::new());
                 prompt_url.set(String::new());
 
                 if let Some(ref cached) = citation {
-                    // Populate fields for the specific citation type being edited
                     match &cached.citation {
                         Citation::Internal(c) => {
                             active_tab.set(CitationEditorTab::Internal);
@@ -135,6 +143,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                         Citation::Prompt(c) => {
                             active_tab.set(CitationEditorTab::Prompt);
                             llm.set(c.llm.clone());
+                            llm_version.set(c.version.clone().unwrap_or_default());
                             title.set(c.base.title.clone());
                             author.set(c.base.author.clone());
                             cited_text.set(c.base.content.clone());
@@ -146,39 +155,19 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     active_tab.set(CitationEditorTab::Internal);
                 }
                 error.set(None);
-                let hydrated_hash = calculate_multi_hash(&[
-                    active_tab.peek().label(),
-                    &title.peek(),
-                    &author.peek(),
-                    &cited_text.peek(),
-                    &coordinate.peek(),
-                    &url.peek(),
-                    &page_range.peek(),
-                    &publisher.peek(),
-                    &doi.peek(),
-                    &llm.peek(),
-                    &conversation_summary.peek(),
-                    &prompt_url.peek(),
-                ]);
-                unsaved.mark_saved(hydrated_hash);
+                session_token.bump();
+                unsaved.mark_saved(*content_hash.peek());
             } else {
                 unsaved.mark_saved(*content_hash.peek());
             }
         },
     ));
-    use_effect(use_reactive(&*props.show.read(), move |is_shown| {
-        if is_shown {
-            session_token.bump();
-        }
-    }));
-    use_effect(use_reactive(&props.citation_to_edit, move |_citation| {
-        // Increment session_token when citation_to_edit changes to prevent stale saves
-        session_token.bump();
-    }));
+
     let close_modal = move |_| {
         unsaved.mark_saved(*content_hash.peek());
         props.show.set(false);
     };
+
     let is_valid = use_memo(move || {
         let has_cited_text = !cited_text.read().trim().is_empty();
         match *active_tab.read() {
@@ -197,6 +186,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
             }
         }
     });
+
     let handle_save = move |_| {
         if !*is_valid.read() {
             return;
@@ -213,35 +203,25 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
         let publisher_val = publisher.read().trim().to_string();
         let doi_val = doi.read().trim().to_string();
         let llm_val = llm.read().trim().to_string();
+        let llm_ver_val = llm_version.read().trim().to_string();
         let summary_val = conversation_summary.read().trim().to_string();
         let prompt_url_val = prompt_url.read().trim().to_string();
         let on_save = props.on_save;
         let mut show = props.show;
         let save_request = save_request_id.bump();
-        // Compute fresh from current props
-        let existing_d_tag = props
-            .citation_to_edit
-            .as_ref()
-            .and_then(|c| c.event.tags.identifier().map(|s| s.to_string()));
         let my_token = session_token.current();
-        let captured_pubkey = auth_store::get_pubkey();
+
         spawn(async move {
+            fn opt(s: &str) -> Option<&str> {
+                (!s.is_empty()).then_some(s)
+            }
             let result = match current_tab {
                 CitationEditorTab::Internal => {
                     publish_internal_citation(
                         &coordinate_val,
                         &cited_text_val,
-                        if title_val.is_empty() {
-                            None
-                        } else {
-                            Some(&title_val)
-                        },
-                        if author_val.is_empty() {
-                            None
-                        } else {
-                            Some(&author_val)
-                        },
-                        existing_d_tag.as_deref(),
+                        opt(&title_val),
+                        opt(&author_val),
                     )
                     .await
                 }
@@ -249,17 +229,8 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     publish_external_citation(
                         &url_val,
                         &cited_text_val,
-                        if title_val.is_empty() {
-                            None
-                        } else {
-                            Some(&title_val)
-                        },
-                        if author_val.is_empty() {
-                            None
-                        } else {
-                            Some(&author_val)
-                        },
-                        existing_d_tag.as_deref(),
+                        opt(&title_val),
+                        opt(&author_val),
                     )
                     .await
                 }
@@ -268,50 +239,21 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                         &title_val,
                         &author_val,
                         &cited_text_val,
-                        if page_range_val.is_empty() {
-                            None
-                        } else {
-                            Some(&page_range_val)
-                        },
-                        if publisher_val.is_empty() {
-                            None
-                        } else {
-                            Some(&publisher_val)
-                        },
-                        if doi_val.is_empty() {
-                            None
-                        } else {
-                            Some(&doi_val)
-                        },
-                        existing_d_tag.as_deref(),
+                        opt(&page_range_val),
+                        opt(&publisher_val),
+                        opt(&doi_val),
                     )
                     .await
                 }
                 CitationEditorTab::Prompt => {
                     publish_prompt_citation(
                         &llm_val,
+                        opt(&llm_ver_val),
                         &cited_text_val,
-                        if summary_val.is_empty() {
-                            None
-                        } else {
-                            Some(&summary_val)
-                        },
-                        if prompt_url_val.is_empty() {
-                            None
-                        } else {
-                            Some(&prompt_url_val)
-                        },
-                        if title_val.is_empty() {
-                            None
-                        } else {
-                            Some(&title_val)
-                        },
-                        if author_val.is_empty() {
-                            None
-                        } else {
-                            Some(&author_val)
-                        },
-                        existing_d_tag.as_deref(),
+                        opt(&summary_val),
+                        opt(&prompt_url_val),
+                        opt(&title_val),
+                        opt(&author_val),
                     )
                     .await
                 }
@@ -323,23 +265,14 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                 return;
             }
             match result {
-                Ok(event_id) => {
-                    log::info!("Citation published: {}", event_id);
+                Ok(nevent) => {
                     unsaved.mark_saved(*content_hash.peek());
                     if let Some(ref handler) = on_save {
-                        handler.call(event_id);
+                        handler.call(nevent);
                     }
                     show.set(false);
-                    if let Some(pk) = captured_pubkey {
-                        spawn(async move {
-                            if let Err(e) = fetch_citations_by_author(&pk, 200).await {
-                                crate::utils::log_fetch_error("citations refresh", e);
-                            }
-                        });
-                    }
                 }
                 Err(e) => {
-                    log::error!("Failed to publish citation: {}", e);
                     error.set(Some(e));
                 }
             }
@@ -348,101 +281,88 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
             }
         });
     };
+
     if !*props.show.read() {
         return rsx! {};
     }
+
     rsx! {
         Modal {
-            open: open,
+            open,
             size: ModalSize::Lg,
-            class: "bg-background rounded-xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
+            class: "bg-background rounded-2xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
             on_close: Some(EventHandler::new(move |_| {
                 unsaved.mark_saved(*content_hash.peek());
                 props.show.set(false);
             })),
             div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
                 DialogTitle { class: "text-lg font-semibold",
-                    if is_editing {
-                        "Edit Citation"
-                    } else {
-                        "New Citation"
-                    }
+                    if is_cloning { "Publish Revised Citation" } else { "New Citation" }
                 }
                 button {
-                    class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
                     r#type: "button",
+                    class: "p-2 text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition cursor-pointer",
                     onclick: close_modal,
                     aria_label: "Close",
-                    title: "Close",
                     XIcon { class: "w-5 h-5".to_string() }
                 }
             }
-            div { class: "flex border-b border-border px-4",
-                {
-                    [
-                        CitationEditorTab::Internal,
-                        CitationEditorTab::External,
-                        CitationEditorTab::Hardcopy,
-                        CitationEditorTab::Prompt,
-                    ]
-                        .iter()
-                        .map(|tab| {
-                            let is_active = *active_tab.read() == *tab;
-                            let tab_clone = *tab;
-                            rsx! {
-                                button {
-                                    key: "{tab.label()}",
-                                    class: if is_active { "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-primary text-primary" } else { "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-transparent text-muted-foreground hover:text-foreground transition-colors" },
-                                    onclick: move |_| active_tab.set(tab_clone),
-                                    {
-                                        match tab {
-                                            CitationEditorTab::Internal => rsx! {
-                                                Link2Icon { class: "w-4 h-4".to_string() }
-                                            },
-                                            CitationEditorTab::External => rsx! {
-                                                GlobeIcon { class: "w-4 h-4".to_string() }
-                                            },
-                                            CitationEditorTab::Hardcopy => rsx! {
-                                                BookOpenIcon { class: "w-4 h-4".to_string() }
-                                            },
-                                            CitationEditorTab::Prompt => rsx! {
-                                                SettingsIcon { class: "w-4 h-4".to_string() }
-                                            },
-                                        }
-                                    }
-                                    "{tab.label()}"
+            div { class: "flex border-b border-border px-4 overflow-x-auto scrollbar-hide",
+                for tab in [
+                    CitationEditorTab::Internal,
+                    CitationEditorTab::External,
+                    CitationEditorTab::Hardcopy,
+                    CitationEditorTab::Prompt,
+                ] {
+                    {
+                        let is_active = *active_tab.read() == tab;
+                        rsx! {
+                            button {
+                                key: "{tab.label()}",
+                                r#type: "button",
+                                class: if is_active {
+                                    "flex items-center gap-2 px-4 py-3 text-sm font-semibold border-b-2 border-primary text-primary shrink-0 cursor-pointer"
+                                } else {
+                                    "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-transparent text-muted-foreground hover:text-foreground transition shrink-0 cursor-pointer"
+                                },
+                                onclick: move |_| active_tab.set(tab),
+                                match tab {
+                                    CitationEditorTab::Internal => rsx! { Link2Icon { class: "w-4 h-4".to_string() } },
+                                    CitationEditorTab::External => rsx! { GlobeIcon { class: "w-4 h-4".to_string() } },
+                                    CitationEditorTab::Hardcopy => rsx! { BookOpenIcon { class: "w-4 h-4".to_string() } },
+                                    CitationEditorTab::Prompt => rsx! { SparklesIcon { class: "w-4 h-4".to_string() } },
                                 }
+                                "{tab.label()}"
                             }
-                        })
+                        }
+                    }
                 }
             }
-            div { class: "flex-1 overflow-y-auto p-6 space-y-4",
-                p { class: "text-sm text-muted-foreground mb-4",
-                    "{active_tab.read().description()}"
-                }
+            div { class: "flex-1 overflow-y-auto scrollbar-styled p-6 space-y-4",
+                p { class: "text-xs text-muted-foreground", "{active_tab.read().description()}" }
                 match *active_tab.read() {
                     CitationEditorTab::Internal => rsx! {
                         div { class: "space-y-1.5",
-                            label { class: "text-sm font-medium", "Nostr Address *" }
+                            label { class: "text-sm font-medium", "Nostr Reference *" }
                             input {
                                 r#type: "text",
-                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "naddr1... or nevent1...",
+                                class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "naddr1…, nevent1…, note1…, or kind:pubkey:id",
                                 value: "{coordinate}",
                                 oninput: move |e| coordinate.set(e.value()),
                             }
                             p { class: "text-xs text-muted-foreground",
-                                "The Nostr event you're citing (naddr, nevent, or note)"
+                                "Automatically normalized into the canonical NKBIP-03 `c` tag with relay hint."
                             }
                         }
                     },
                     CitationEditorTab::External => rsx! {
                         div { class: "space-y-1.5",
-                            label { class: "text-sm font-medium", "URL *" }
+                            label { class: "text-sm font-medium", "Web URL *" }
                             input {
                                 r#type: "url",
-                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "https://...",
+                                class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "https://…",
                                 value: "{url}",
                                 oninput: move |e| url.set(e.value()),
                             }
@@ -453,18 +373,18 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                             label { class: "text-sm font-medium", "Publisher" }
                             input {
                                 r#type: "text",
-                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                                 placeholder: "Publisher name",
                                 value: "{publisher}",
                                 oninput: move |e| publisher.set(e.value()),
                             }
                         }
-                        div { class: "grid grid-cols-2 gap-3",
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                             div { class: "space-y-1.5",
                                 label { class: "text-sm font-medium", "Page Range" }
                                 input {
                                     r#type: "text",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                                     placeholder: "pp. 42-56",
                                     value: "{page_range}",
                                     oninput: move |e| page_range.set(e.value()),
@@ -474,8 +394,8 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                                 label { class: "text-sm font-medium", "DOI" }
                                 input {
                                     r#type: "text",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "10.1234/...",
+                                    class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    placeholder: "10.1234/…",
                                     value: "{doi}",
                                     oninput: move |e| doi.set(e.value()),
                                 }
@@ -483,22 +403,34 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                         }
                     },
                     CitationEditorTab::Prompt => rsx! {
-                        div { class: "space-y-1.5",
-                            label { class: "text-sm font-medium", "AI Model *" }
-                            input {
-                                r#type: "text",
-                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "e.g., Claude, GPT-4, Llama",
-                                value: "{llm}",
-                                oninput: move |e| llm.set(e.value()),
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                            div { class: "space-y-1.5",
+                                label { class: "text-sm font-medium", "AI Model *" }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    placeholder: "e.g., Gemini, Claude, Llama",
+                                    value: "{llm}",
+                                    oninput: move |e| llm.set(e.value()),
+                                }
+                            }
+                            div { class: "space-y-1.5",
+                                label { class: "text-sm font-medium", "Model Version" }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    placeholder: "e.g., 2.5-pro, 3.7-sonnet",
+                                    value: "{llm_version}",
+                                    oninput: move |e| llm_version.set(e.value()),
+                                }
                             }
                         }
                         div { class: "space-y-1.5",
                             label { class: "text-sm font-medium", "Conversation URL" }
                             input {
                                 r#type: "url",
-                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "Link to shared conversation (optional)",
+                                class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "Optional link to shared conversation",
                                 value: "{prompt_url}",
                                 oninput: move |e| prompt_url.set(e.value()),
                             }
@@ -506,26 +438,22 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                         div { class: "space-y-1.5",
                             label { class: "text-sm font-medium", "Conversation Summary" }
                             textarea {
-                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 min-h-[80px] resize-y",
-                                placeholder: "Brief summary of the conversation context (optional)",
+                                class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm min-h-[76px] resize-y focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "Optional context summary",
                                 value: "{conversation_summary}",
                                 oninput: move |e| conversation_summary.set(e.value()),
                             }
                         }
                     },
                 }
-                div { class: "grid grid-cols-2 gap-3",
+                div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
                     div { class: "space-y-1.5",
                         label { class: "text-sm font-medium",
-                            if *active_tab.read() == CitationEditorTab::Hardcopy {
-                                "Title *"
-                            } else {
-                                "Title"
-                            }
+                            if *active_tab.read() == CitationEditorTab::Hardcopy { "Title *" } else { "Title" }
                         }
                         input {
                             r#type: "text",
-                            class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                             placeholder: "Source title",
                             value: "{title}",
                             oninput: move |e| title.set(e.value()),
@@ -533,15 +461,11 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     }
                     div { class: "space-y-1.5",
                         label { class: "text-sm font-medium",
-                            if *active_tab.read() == CitationEditorTab::Hardcopy {
-                                "Author *"
-                            } else {
-                                "Author"
-                            }
+                            if *active_tab.read() == CitationEditorTab::Hardcopy { "Author *" } else { "Author" }
                         }
                         input {
                             r#type: "text",
-                            class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
                             placeholder: "Author name",
                             value: "{author}",
                             oninput: move |e| author.set(e.value()),
@@ -551,37 +475,36 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                 div { class: "space-y-1.5",
                     label { class: "text-sm font-medium", "Cited Text *" }
                     textarea {
-                        class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 min-h-[120px] resize-y",
-                        placeholder: "The quoted or cited content...",
+                        class: "w-full px-3.5 py-2 bg-muted/50 border border-border rounded-xl text-sm min-h-[120px] resize-y focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                        placeholder: "The quoted or cited passage…",
                         value: "{cited_text}",
                         oninput: move |e| cited_text.set(e.value()),
                     }
-                    p { class: "text-xs text-muted-foreground",
-                        "The text you're quoting or summarizing from the source"
-                    }
                 }
                 if let Some(err) = error.read().as_ref() {
-                    div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg",
+                    div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-xl",
                         p { class: "text-sm text-destructive", "{err}" }
                     }
                 }
             }
-            div { class: "flex items-center justify-end gap-3 px-6 py-4 border-t border-border bg-muted/30",
+            div { class: "flex items-center justify-end gap-2.5 px-6 py-4 border-t border-border bg-muted/20",
                 button {
-                    class: "px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition-colors",
+                    r#type: "button",
+                    class: "px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground rounded-full hover:bg-accent transition cursor-pointer",
                     onclick: close_modal,
                     "Cancel"
                 }
                 button {
-                    class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                    r#type: "button",
+                    class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-full hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
                     disabled: !*is_valid.read() || *saving.read(),
                     onclick: handle_save,
                     if *saving.read() {
-                        "Saving..."
-                    } else if is_editing {
-                        "Update Citation"
+                        "Publishing…"
+                    } else if is_cloning {
+                        "Publish Revision"
                     } else {
-                        "Create Citation"
+                        "Publish Citation"
                     }
                 }
             }

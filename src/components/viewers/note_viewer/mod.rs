@@ -651,6 +651,28 @@ pub fn NoteViewer(
         }
     });
 
+    // Lazily fetch attestations for the viewed note so the reactive summary
+    // badge inside `NoteCard` / `VoiceMessageCard` populates when real
+    // attestations exist, without rendering an empty-state CTA bar.
+    let viewed_assertion_ref = use_memo(move || {
+        note_data
+            .read()
+            .as_ref()
+            .map(nostrblue_protocol::attestations::assertion_ref_for_event)
+    });
+    let attestation_guard = use_stale_guard();
+    use_effect(move || {
+        let Some(target) = viewed_assertion_ref.read().clone() else {
+            return;
+        };
+        let stamp = attestation_guard.bump();
+        spawn(async move {
+            let _ = crate::stores::social::attestation_store::fetch_attestations_for_ref(&target)
+                .await;
+            let _ = stamp;
+        });
+    });
+
     use_drop(move || {
         back_navigation::clear_active_note_back_context(&note_id);
         if let Some(handle) = interaction_stream_handle.write().take() {
@@ -784,14 +806,7 @@ pub fn NoteViewer(
                         }
                     }
                 }
-                div { class: "px-4 py-2 border-b border-border flex items-center gap-2 flex-wrap",
-                    crate::components::attestations::AttestationSummaryPill {
-                        assertion_ref: nostrblue_protocol::attestations::assertion_ref_for_event(event),
-                        assertion_kind: event.kind.as_u16(),
-                        fetch_on_mount: true,
-                        show_empty_action: true,
-                    }
-                }
+                div { class: "border-b border-border" }
                 if *loading_replies.read() && parent_events.read().is_empty() && replies.read().is_empty() {
                     div { class: "flex items-center justify-center py-10",
                         div { class: "text-center",

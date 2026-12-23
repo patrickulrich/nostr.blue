@@ -210,6 +210,79 @@ pub fn is_user_denied_always(relay_url: &RelayUrl) -> bool {
     state.persisted.get(&key) == Some(&PersistedAuthDecision::Never)
 }
 
+/// Sorted snapshot of persisted per-account NIP-42 AUTH decisions (`Always` / `Never`).
+pub fn list_persisted_decisions() -> Vec<(String, PersistedAuthDecision)> {
+    let state = STATE.read().unwrap_or_else(|p| p.into_inner());
+    let mut entries: Vec<(String, PersistedAuthDecision)> = state
+        .persisted
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// Update (or insert) a persisted NIP-42 AUTH decision for `relay_url_or_key`.
+pub fn set_persisted_decision(relay_url_or_key: &str, decision: PersistedAuthDecision) {
+    let key = relay_key(relay_url_or_key);
+    let to_persist = {
+        let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
+        match decision {
+            PersistedAuthDecision::Always => {
+                state.session_denied.remove(&key);
+                state.session_once.insert(key.clone());
+            }
+            PersistedAuthDecision::Never => {
+                state.session_once.remove(&key);
+                state.session_denied.insert(key.clone());
+            }
+        }
+        state.persisted.insert(key, decision);
+        state
+            .active_pubkey
+            .clone()
+            .map(|pk| (pk, state.persisted.clone()))
+    };
+    if let Some((pk, map)) = to_persist {
+        persist_map(&pk, &map);
+    }
+}
+
+/// Remove a persisted NIP-42 AUTH decision so the relay reverts to interactive prompting.
+pub fn clear_persisted_decision(relay_url_or_key: &str) {
+    let key = relay_key(relay_url_or_key);
+    let to_persist = {
+        let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
+        state.persisted.remove(&key);
+        state.session_once.remove(&key);
+        state.session_denied.remove(&key);
+        state
+            .active_pubkey
+            .clone()
+            .map(|pk| (pk, state.persisted.clone()))
+    };
+    if let Some((pk, map)) = to_persist {
+        persist_map(&pk, &map);
+    }
+}
+
+/// Remove every persisted NIP-42 AUTH decision for the signed-in account.
+pub fn clear_all_persisted_decisions() {
+    let to_persist = {
+        let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
+        state.persisted.clear();
+        state.session_once.clear();
+        state.session_denied.clear();
+        state
+            .active_pubkey
+            .clone()
+            .map(|pk| (pk, state.persisted.clone()))
+    };
+    if let Some((pk, map)) = to_persist {
+        persist_map(&pk, &map);
+    }
+}
+
 /// Evaluate the 3-tier NIP-42 AUTH policy for `relay_url`.
 ///
 /// Called from `NostrBlueAdmissionPolicy::admit_auth`.

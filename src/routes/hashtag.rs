@@ -1,5 +1,8 @@
-use crate::components::{ClientInitializing, LoadMoreNotice, NoteCard};
-use crate::hooks::{use_mute_block_cache, use_paginated_feed, FeedPage, Paint};
+use crate::components::{ClientInitializing, LoadMoreNotice, NewItemsNotice, NoteCard};
+use crate::hooks::{
+    use_mute_block_cache, use_new_feed_items, use_paginated_feed_with_local_cache, FeedPage,
+    LiveSubscriptionFilter, PagingMode, Paint,
+};
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, Timestamp};
@@ -9,10 +12,19 @@ use std::time::Duration;
 pub fn Hashtag(tag: String) -> Element {
     let tag_display = tag.clone();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
-    // The feed of `#tag`: the next page starts at the last post's time.
-    let feed = use_paginated_feed(
+    // The feed of `#tag`: instant local DB paint + quorum relay refresh.
+    let feed = use_paginated_feed_with_local_cache(
         tag.clone(),
         || true,
+        |tag: String| async move {
+            let filter = Filter::new()
+                .kind(Kind::TextNote)
+                .hashtag(tag.to_lowercase())
+                .limit(50);
+            let mut events = nostr_client::query_db(filter).await.unwrap_or_default();
+            events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            events
+        },
         |tag: String, until: Option<u64>, _paint: Paint<Event>| async move {
             Ok(FeedPage::until_empty(
                 load_hashtag_feed(&tag, until).await?,
@@ -20,8 +32,40 @@ pub fn Hashtag(tag: String) -> Element {
             ))
         },
         |event: &Event| event.id,
+        PagingMode::Sentinel,
+    );
+    let normalized_tag_live = tag.to_lowercase();
+    let tag_for_accept = normalized_tag_live.clone();
+    let live_filter = Some(LiveSubscriptionFilter::Global(
+        Filter::new()
+            .kind(Kind::TextNote)
+            .hashtag(normalized_tag_live),
+    ));
+    let new_items = use_new_feed_items(
+        &feed,
+        live_filter,
+        tag.to_lowercase(),
+        |event: &Event| event.id,
+        move |event: &Event| {
+            event.kind == Kind::TextNote
+                && event.tags.iter().any(|t| {
+                    t.kind() == "t"
+                        && t.content()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&tag_for_accept))
+                })
+        },
     );
 
+    let tag_list_id = use_hook(|| format!("nb-hashtag-list-{}", uuid::Uuid::new_v4()));
+    let tag_snapshot = feed.items.read().clone();
+    let tag_head_key = tag_snapshot.first().map(|e| e.id.to_hex());
+    let tag_window = crate::hooks::use_windowed_list_scoped(
+        tag_snapshot.len(),
+        tag_head_key,
+        Some(tag_list_id.clone()),
+        crate::hooks::WindowConfig::FEED,
+    );
+    let visible_tag_events = &tag_snapshot[tag_window.range()];
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -68,15 +112,39 @@ pub fn Hashtag(tag: String) -> Element {
                 ClientInitializing {}
             }
             if !feed.items.read().is_empty() {
-                div { class: "divide-y divide-border",
-                    for event in feed.items.read().iter() {
-                        NoteCard {
+                NewItemsNotice {
+                    count: *new_items.count.read(),
+                    singular: "post",
+                    plural: "posts",
+                    sticky_top_class: Some("top-[88px]"),
+                    on_show: move |_| new_items.show.call(()),
+                }
+                div { id: "{tag_list_id}", class: "divide-y divide-border",
+                    if tag_window.top_spacer_px > 0.0 {
+                        div {
+                            aria_hidden: "true",
+                            style: "height: {tag_window.top_spacer_px:.0}px;",
+                        }
+                    }
+                    for (offset, event) in visible_tag_events.iter().enumerate() {
+                        div {
                             key: "{event.id}",
-                            event: event.clone(),
-                            collapsible: true,
-                            cached_muted_posts: cached_muted_posts.read().clone(),
-                            cached_blocked_users: cached_blocked_users.read().clone(),
-                            cached_muted_words: cached_muted_words.read().clone(),
+                            class: "nb-virtual-item",
+                            "data-virtual-index": "{tag_window.start + offset}",
+                            NoteCard {
+                                event: event.clone(),
+                                collapsible: true,
+                                show_reply_context: true,
+                                cached_muted_posts: cached_muted_posts.read().clone(),
+                                cached_blocked_users: cached_blocked_users.read().clone(),
+                                cached_muted_words: cached_muted_words.read().clone(),
+                            }
+                        }
+                    }
+                    if tag_window.bottom_spacer_px > 0.0 {
+                        div {
+                            aria_hidden: "true",
+                            style: "height: {tag_window.bottom_spacer_px:.0}px;",
                         }
                     }
                 }
@@ -126,7 +194,7 @@ async fn load_hashtag_feed(tag: &str, until: Option<u64>) -> Result<Vec<Event>, 
         filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
     }
     log::info!("Fetching events with filter: {:?}", filter);
-    match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
+    match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             log::info!("Loaded {} events for #{}", events.len(), tag);
             let mut event_vec: Vec<Event> = events.into_iter().collect();

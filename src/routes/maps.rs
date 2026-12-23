@@ -1,10 +1,12 @@
 #[cfg(feature = "places")]
-mod cache;
+use crate::stores::map_cache as cache;
 #[cfg(feature = "places")]
 mod cameras;
 mod events;
 #[cfg(feature = "places")]
 mod places;
+#[cfg(feature = "scripture")]
+mod scripture;
 use super::{MapQuery, Route};
 use crate::{
     components::map::*,
@@ -33,6 +35,8 @@ struct Pin {
     name: String,
     address: Option<String>,
     feature: Option<(String, String)>,
+    website: Option<String>,
+    venue_osm: Option<nostrblue_protocol::places::OsmId>,
 }
 impl Pin {
     fn new(point: Point, name: &str) -> Self {
@@ -41,8 +45,64 @@ impl Pin {
             name: name.into(),
             address: None,
             feature: None,
+            website: None,
+            venue_osm: None,
         }
     }
+}
+async fn resolve_naddr_pin(naddr: &str) -> Result<Pin, String> {
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
+    let event = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
+        parsed.kind,
+        parsed.pubkey,
+        parsed.identifier,
+        parsed.relay_hints,
+    )
+    .await?
+    .ok_or_else(|| "Location event not found".to_string())?;
+    let name = crate::utils::event::tag_value(&event, "name")
+        .or_else(|| crate::utils::event::tag_value(&event, "title"))
+        .unwrap_or_else(|| "Nostr location".into());
+    #[cfg(feature = "places")]
+    if event.kind.as_u16() == 37515
+        && let Some(place) = crate::services::places::parse_place(&event)
+    {
+        let mut pin = Pin::new(place.point(), &place.name);
+        let addr = place.street_address();
+        if !addr.is_empty() {
+            pin.address = Some(addr);
+        }
+        pin.feature = Some(("places".into(), naddr.into()));
+        return Ok(pin);
+    }
+    let layer = match event.kind.as_u16() {
+        31922 | 31923 | 30313 => "events",
+        30402 => "shop",
+        _ => "places",
+    };
+    if let Some(p) = event
+        .tags
+        .iter()
+        .filter(|t| t.as_slice().first().map(String::as_str) == Some("g"))
+        .filter_map(|t| t.content())
+        .max_by_key(|g| g.len())
+        .and_then(Bounds::decode)
+        .map(|b| b.center())
+    {
+        let mut pin = Pin::new(p, &name);
+        pin.address = crate::utils::event::tag_value(&event, "location");
+        pin.feature = Some((layer.into(), naddr.into()));
+        return Ok(pin);
+    }
+    if let Some(loc) = crate::utils::event::tag_value(&event, "location")
+        .filter(|l| !l.trim().is_empty() && !crate::utils::nips::nip52::is_online_location(l))
+    {
+        let mut pin = lookup(loc).await?;
+        pin.name = name;
+        pin.feature = Some((layer.into(), naddr.into()));
+        return Ok(pin);
+    }
+    Err("No map coordinates on this event".into())
 }
 async fn lookup(s: String) -> Result<Pin, String> {
     let s = s.trim();
@@ -58,6 +118,8 @@ async fn lookup(s: String) -> Result<Pin, String> {
         point: Point::new(loc.lat, loc.lon).ok_or("Invalid location")?,
         name: loc.display_name.clone(),
         address: Some(loc.display_name),
+        website: None,
+        venue_osm: None,
         feature: None,
     })
 }
@@ -109,6 +171,10 @@ fn MapPage(query: MapQuery) -> Element {
                 && let Some(node) = id.to_string().strip_prefix("osm:node:")
             {
                 pin.feature = Some(("deflock".into(), node.into()));
+            } else if let Some(id) = &query.osm {
+                pin.feature = Some(("osm".into(), id.to_string()));
+            } else if let Some(addr) = &query.naddr {
+                pin.feature = Some(("places".into(), addr.clone()));
             }
             pin
         })
@@ -121,15 +187,19 @@ fn MapPage(query: MapQuery) -> Element {
     let mut adding =
         use_signal(|| cfg!(feature = "places") && query.mode.as_deref() == Some("add"));
     let mut editing = use_signal(|| None::<Point>);
+    let mut show_offline = use_signal(|| false);
     let mut ready = use_signal(|| false);
     // App startup restores cached settings after the initial render. Only
     // explicit links own a temporary layer selection independent of that store.
     let saved = settings_store::SETTINGS.resolve().maps().read().clone();
     let layers = use_signal(|| {
-        query
-            .layer
-            .clone()
-            .unwrap_or_else(|| saved.active_layers.clone())
+        query.layer.clone().unwrap_or_else(|| {
+            if query.list.is_some() {
+                vec![]
+            } else {
+                saved.active_layers.clone()
+            }
+        })
     });
     let profile = query.profile.unwrap_or(saved.profile);
     let guard = use_stale_guard();
@@ -177,6 +247,72 @@ fn MapPage(query: MapQuery) -> Element {
                 }
                 if focus.is_some() {
                     handle.set_pin(focus)
+                } else if let Some(naddr) = initial.naddr.clone() {
+                    let stamp = guard.bump();
+                    let label = initial.label.clone();
+                    let dir = initial.dir;
+                    notice.set("Loading location…".into());
+                    spawn(async move {
+                        let found = resolve_naddr_pin(&naddr).await;
+                        if guard.is_stale(stamp) {
+                            return;
+                        }
+                        match found {
+                            Ok(mut pin) => {
+                                if let Some(l) = label {
+                                    pin.name = l;
+                                }
+                                handle.set_view(pin.point, 16);
+                                choose(Some(pin));
+                                directions.set(dir);
+                            }
+                            Err(e) => notice.set(e),
+                        }
+                    });
+                } else if let Some(osm) = initial.osm.clone() {
+                    #[cfg(feature = "places")]
+                    {
+                        let stamp = guard.bump();
+                        let label = initial.label.clone();
+                        let dir = initial.dir;
+                        let is_deflock = initial
+                            .layer
+                            .as_ref()
+                            .is_some_and(|ls| ls.contains(&MapLayer::Deflock));
+                        notice.set("Loading OpenStreetMap place…".into());
+                        spawn(async move {
+                            let found = crate::services::places_directory::lookup(&osm).await;
+                            if guard.is_stale(stamp) {
+                                return;
+                            }
+                            if let Some(place) = found {
+                                let mut pin = Pin::new(place.point(), &place.name);
+                                if let Some(l) = label {
+                                    pin.name = l;
+                                }
+                                let addr = place.street_address();
+                                if !addr.is_empty() {
+                                    pin.address = Some(addr);
+                                }
+                                pin.feature = if is_deflock
+                                    && let Some(node) = osm.to_string().strip_prefix("osm:node:")
+                                {
+                                    Some(("deflock".into(), node.into()))
+                                } else {
+                                    Some(("osm".into(), osm.to_string()))
+                                };
+                                handle.set_view(pin.point, 16);
+                                choose(Some(pin));
+                                directions.set(dir);
+                            } else {
+                                notice.set("OpenStreetMap place unavailable".into());
+                            }
+                        });
+                    }
+                    #[cfg(not(feature = "places"))]
+                    {
+                        let _ = osm;
+                    }
                 } else if let Some(q) = initial.q.clone() {
                     search(q, initial.dir, initial.label.clone())
                 }
@@ -203,6 +339,13 @@ fn MapPage(query: MapQuery) -> Element {
                 .and_then(|(a, b)| Point::new(a, b))
             {
                 let mut pin = Pin::new(p, props["name"].as_str().unwrap_or("Place"));
+                pin.website = props["website"]
+                    .as_str()
+                    .filter(|s| crate::utils::validation::is_valid_http_url(s))
+                    .map(String::from);
+                pin.venue_osm = props["place_osm_id"]
+                    .as_str()
+                    .and_then(|s| s.replace('/', ":").parse().ok());
                 pin.feature = Some((layer, id));
                 choose(Some(pin))
             }
@@ -268,9 +411,54 @@ fn MapPage(query: MapQuery) -> Element {
                         ready,
                         viewport,
                         adding,
+                        chapter: query.ch.is_some() && query.book.is_some() && query.tr.is_some(),
                         personal: query.scope.as_deref() == Some("my"),
                         deep,
                         notice,
+                    }
+                    button {
+                        class: BUTTON,
+                        onclick: move |_| show_offline.toggle(),
+                        {
+                            let pack_count = crate::stores::downloads::maps::MAP_PACKS.read().len();
+                            if pack_count > 0 {
+                                format!("Offline ({pack_count})")
+                            } else {
+                                "Offline".to_string()
+                            }
+                        }
+                    }
+                }
+                if show_offline() {
+                    OfflineMapsDrawer {
+                        handle,
+                        viewport,
+                        on_close: move |_| show_offline.set(false),
+                    }
+                }
+                {
+                    #[cfg(feature = "scripture")]
+                    rsx! {
+                        if ready() && layers.read().contains(&MapLayer::Scripture)
+                            && let (Some(tr), Some(book), Some(ch)) = (&query.tr, &query.book, query.ch)
+                        {
+                            scripture::ChapterLayer {
+                                handle,
+                                translation: tr.clone(),
+                                book: book.clone(),
+                                chapter: ch,
+                                fit: focus.is_none(),
+                                selection,
+                                on_select: move |p: Pin| {
+                                    handle.set_view(p.point, 10);
+                                    choose(Some(p));
+                                },
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "scripture"))]
+                    {
+                        rsx! {}
                     }
                 }
                 if adding() {
@@ -283,8 +471,11 @@ fn MapPage(query: MapQuery) -> Element {
                 {
                     #[cfg(feature = "places")]
                     rsx! {
+                        if ready() && let Some(naddr) = &query.list {
+                            crate::routes::places::guides::GuideLayer { handle, naddr: naddr.clone() }
+                        }
                         if let Some(p) = editing() {
-                            crate::components::places::editor::PlaceCreateModal {
+                            crate::components::places::editor::PlaceEditorModal {
                                 lat: p.lat,
                                 lng: p.lon,
                                 on_close: move |_| editing.set(None),
@@ -402,16 +593,34 @@ fn MapInspectorSheet(
                 }
             }
             if let Some((layer, id)) = &pin.feature {
-                if layer == "meetups" && id.starts_with("https://") {
-                    a {
-                        class: "block text-primary",
-                        href: id.clone(),
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        "Meetup details ↗"
+                if layer == "meetups" {
+                    if let Some(ref site) = pin.website {
+                        a {
+                            class: "block text-primary",
+                            href: site.clone(),
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            "Meetup details ↗"
+                        }
+                    }
+                    {
+                        #[cfg(feature = "places")]
+                        rsx! {
+                            if let Some(ref venue) = pin.venue_osm {
+                                Link {
+                                    class: "block text-primary",
+                                    to: crate::routes::places::osm_route(venue),
+                                    "Venue details"
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "places"))]
+                        {
+                            rsx! {}
+                        }
                     }
                 }
-                if matches!(layer.as_str(), "places" | "events") {
+                if matches!(layer.as_str(), "places" | "events" | "shop") {
                     Link {
                         class: "block text-primary",
                         to: Route::AddressViewer {
@@ -423,6 +632,16 @@ fn MapInspectorSheet(
                 {
                     #[cfg(feature = "places")]
                     rsx! {
+                        if layer == "osm" && let Ok(osm_id) = id.parse::<nostrblue_protocol::places::OsmId>() {
+                            Link {
+                                class: "block text-primary font-medium",
+                                to: crate::routes::places::osm_route(&osm_id),
+                                "Business details & reviews"
+                            }
+                        }
+                        if layer == "guide" {
+                            Link { class: "text-primary", to: crate::routes::places::guides::route(id), "View place" }
+                        }
                         if layer == "deflock" && let Ok(node) = id.parse::<u64>() {
                             cameras::CameraNotes { key: "{node}", node, point: pin.point }
                         }
@@ -441,13 +660,25 @@ fn MapInspectorSheet(
                 to: Route::CalendarEventNew {
                     edit_naddr: None,
                     g: pin.point.hash(8),
+                    date: None,
+                    time: None,
+                    duplicate: None,
                 },
                 "Create event here"
             }
             if !directions {
                 button { class: PRIMARY, onclick: move |_| on_directions.call(()), "Directions" }
             }
-            ExternalNavMenu { point: pin.point, label: pin.name, address: pin.address }
+            ExternalNavMenu {
+                point: pin.point,
+                label: pin.name,
+                address: pin.address,
+                naddr: pin
+                    .feature
+                    .as_ref()
+                    .filter(|(layer, _)| matches!(layer.as_str(), "places" | "events" | "shop"))
+                    .map(|(_, id)| id.clone()),
+            }
         }
     }
 }
@@ -587,6 +818,7 @@ fn MapLayerControls(
     ready: Signal<bool>,
     viewport: Signal<Option<MapViewport>>,
     adding: Signal<bool>,
+    chapter: bool,
     personal: bool,
     mut layers: Signal<Vec<MapLayer>>,
     deep: bool,
@@ -634,9 +866,10 @@ fn MapLayerControls(
                     (MapLayer::Deflock, "DeFlock"),
                     (MapLayer::Events, "Events"),
                     (MapLayer::Radar, "Radar"),
+                    (MapLayer::Scripture, "Chapter places"),
                 ]
                 {
-                    if l.available() {
+                    if l.available() && (l != MapLayer::Scripture || chapter) {
                         label { class: "flex items-center gap-2",
                             input {
                                 r#type: "checkbox",
@@ -675,7 +908,7 @@ fn MapLayerControls(
                     }
                 }
                 if enabled(MapLayer::Events) {
-                    events::EventsLayer { handle, personal }
+                    events::EventsLayer { handle, personal, viewport }
                 }
                 if deep {
                     button {
@@ -697,6 +930,204 @@ fn MapLayerControls(
                     }
                 }
                 Link { class: "text-primary", to: Route::Settings {}, "Settings" }
+            }
+        }
+    }
+}
+
+#[component]
+fn OfflineMapsDrawer(
+    handle: MapHandle,
+    viewport: Signal<Option<MapViewport>>,
+    on_close: EventHandler<()>,
+) -> Element {
+    use crate::platform::map::BasemapStyle;
+    use crate::stores::downloads::maps as offline_maps;
+    use nostrblue_services_api::pmtiles_extract::ExtractPlan;
+
+    let saved_custom = match &settings_store::SETTINGS.resolve().maps().read().basemap {
+        BasemapStyle::Custom(u) if u.contains(".pmtiles") => u.clone(),
+        _ => String::new(),
+    };
+    let mut source_url = use_signal(move || saved_custom);
+    let mut pack_name = use_signal(|| "Offline area".to_string());
+    let mut max_zoom = use_signal(|| 12u8);
+    let mut plan = use_signal(|| None::<ExtractPlan>);
+    let mut planning = use_signal(|| false);
+    let mut status = use_signal(String::new);
+
+    let packs = offline_maps::MAP_PACKS.read().clone();
+    let progress = offline_maps::MAP_DOWNLOAD_PROGRESS.read().clone();
+    let active_basemap = settings_store::SETTINGS
+        .resolve()
+        .maps()
+        .read()
+        .basemap
+        .clone();
+    let busy = planning() || progress.is_some();
+
+    rsx! {
+        div { class: "{PANEL} p-3 space-y-3 text-sm pointer-events-auto max-h-[65dvh] overflow-y-auto",
+            div { class: "flex items-center justify-between gap-2",
+                h3 { class: "font-semibold", "Offline Maps" }
+                button {
+                    class: "text-xs text-muted-foreground hover:text-foreground",
+                    onclick: move |_| on_close.call(()),
+                    "Close"
+                }
+            }
+            if let Some(prog) = progress {
+                div { class: "space-y-1",
+                    div { class: "text-xs font-medium", "{prog.label}" }
+                    if let Some(tot) = prog.total_bytes.filter(|&t| t > 0) {
+                        {
+                            let pct = ((prog.fetched_bytes.min(tot) as f64 / tot as f64) * 100.0) as u32;
+                            rsx! {
+                                div { class: "h-1.5 bg-muted rounded-full overflow-hidden",
+                                    div { class: "h-full bg-primary rounded-full transition-all", style: "width: {pct}%" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "space-y-2 border-b border-border pb-3",
+                div { class: "text-xs font-medium text-muted-foreground", "Download current map view" }
+                if let Some(view) = viewport() {
+                    div { class: "text-xs text-muted-foreground font-mono",
+                        "{view.bounds.south:.3},{view.bounds.west:.3} → {view.bounds.north:.3},{view.bounds.east:.3}"
+                    }
+                } else {
+                    div { class: "text-xs text-muted-foreground", "Waiting for map viewport…" }
+                }
+                input {
+                    class: "w-full rounded-lg bg-background border border-border px-2.5 py-1.5 text-xs",
+                    placeholder: "Area name",
+                    value: "{pack_name}",
+                    oninput: move |e| pack_name.set(e.value()),
+                }
+                input {
+                    class: "w-full rounded-lg bg-background border border-border px-2.5 py-1.5 text-xs",
+                    placeholder: "Source .pmtiles URL (e.g. regional/planet PMTiles v3)",
+                    value: "{source_url}",
+                    oninput: move |e| {
+                        source_url.set(e.value());
+                        plan.set(None);
+                    },
+                }
+                div { class: "flex items-center gap-2 flex-wrap",
+                    select {
+                        class: "rounded-lg bg-background border border-border px-2 py-1.5 text-xs",
+                        aria_label: "Maximum zoom detail",
+                        value: "{max_zoom}",
+                        onchange: move |e| {
+                            if let Ok(z) = e.value().parse::<u8>() {
+                                max_zoom.set(z.clamp(6, 15));
+                                plan.set(None);
+                            }
+                        },
+                        option { value: "10", "Regional (z0–10)" }
+                        option { value: "12", "City (z0–12)" }
+                        option { value: "14", "Street (z0–14)" }
+                    }
+                    button {
+                        class: BUTTON,
+                        disabled: busy || viewport().is_none() || source_url().trim().is_empty(),
+                        onclick: move |_| {
+                            let Some(view) = viewport() else { return };
+                            let url = source_url().trim().to_string();
+                            let mz = max_zoom();
+                            planning.set(true);
+                            plan.set(None);
+                            status.set("Calculating tile size…".into());
+                            spawn(async move {
+                                match offline_maps::plan_area_extract(url, view.bounds, 0, mz).await {
+                                    Ok(p) => {
+                                        let mb = p.estimated_bytes as f64 / (1024.0 * 1024.0);
+                                        status.set(format!(
+                                            "{} tiles ({} unique) · ~{mb:.1} MB",
+                                            p.tiles.len(),
+                                            p.unique_blob_count,
+                                        ));
+                                        plan.set(Some(p));
+                                    }
+                                    Err(e) => status.set(e),
+                                }
+                                planning.set(false);
+                            });
+                        },
+                        if planning() { "Estimating…" } else { "Estimate size" }
+                    }
+                    if let Some(current_plan) = plan() {
+                        button {
+                            class: "rounded-xl bg-primary text-primary-foreground px-3 py-2 text-xs font-semibold disabled:opacity-50",
+                            disabled: busy,
+                            onclick: move |_| {
+                                let p = current_plan.clone();
+                                let name = pack_name().trim().to_string();
+                                status.set(String::new());
+                                spawn(async move {
+                                    match offline_maps::download_area_extract(name, p).await {
+                                        Ok(saved) => {
+                                            plan.set(None);
+                                            let _ = offline_maps::use_pack_as_basemap(saved.id.clone()).await;
+                                            status.set(format!("Saved & activated \"{}\".", saved.name));
+                                        }
+                                        Err(e) => status.set(e),
+                                    }
+                                });
+                            },
+                            "Download area"
+                        }
+                    }
+                }
+                if !status().is_empty() {
+                    p { role: "status", class: "text-xs text-muted-foreground", "{status}" }
+                }
+            }
+            if !packs.is_empty() {
+                div { class: "space-y-1.5",
+                    div { class: "text-xs font-medium text-muted-foreground", "Saved packs" }
+                    for pack in packs {
+                        {
+                            let is_active = matches!(&active_basemap, BasemapStyle::OfflinePack(id) if id == &pack.id);
+                            let id_use = pack.id.clone();
+                            let bounds = pack.bounds;
+                            let mz = pack.max_zoom;
+                            rsx! {
+                                div { key: "{pack.id}", class: "flex items-center justify-between gap-2 text-xs",
+                                    span { class: "truncate font-medium", "{pack.name}" }
+                                    div { class: "flex items-center gap-1.5 shrink-0",
+                                        if is_active {
+                                            span { class: "px-2 py-0.5 rounded-full bg-primary/15 text-primary font-semibold", "Active" }
+                                        } else {
+                                            button {
+                                                class: "px-2 py-1 rounded-lg bg-secondary hover:bg-accent",
+                                                onclick: move |_| {
+                                                    let id = id_use.clone();
+                                                    if let Some(b) = bounds {
+                                                        handle.set_view(b.center(), mz.clamp(4, 14));
+                                                    }
+                                                    spawn(async move {
+                                                        let _ = offline_maps::use_pack_as_basemap(id).await;
+                                                    });
+                                                },
+                                                "Use"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "pt-1 flex justify-between items-center text-xs",
+                Link {
+                    to: Route::SettingsDownloads {},
+                    class: "text-primary hover:underline",
+                    "Import / Manage packs →"
+                }
             }
         }
     }

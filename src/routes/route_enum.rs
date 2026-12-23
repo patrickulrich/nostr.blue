@@ -1,10 +1,17 @@
 use super::*;
 
-/// App routes
-#[derive(Clone, Routable, Debug, PartialEq)]
-#[rustfmt::skip]
-#[allow(clippy::upper_case_acronyms)]
-pub enum Route {
+// dioxus-router-macro 0.7.10 expands `#[derive(Routable)]` to sibling impls
+// containing an unreachable call (e.g. `Infallible::to_string`) flagged by
+// Rust 1.100+. Keep the allow scoped strictly to `Route`'s derive expansion.
+#[allow(unreachable_code)]
+mod route_def {
+    use super::*;
+
+    /// App routes
+    #[derive(Clone, Routable, Debug, PartialEq)]
+    #[rustfmt::skip]
+    #[allow(clippy::upper_case_acronyms)]
+    pub enum Route {
     #[layout(Layout)]
     #[route("/?:list")]
     Home { list: String },
@@ -14,8 +21,8 @@ pub enum Route {
     Maps { query: MapQuery },
     #[route("/map?:..query")]
     MapAlias { query: MapQuery },
-    #[route("/explore")]
-    Explore {},
+    #[route("/explore?:dvm")]
+    Explore { dvm: Option<String> },
     #[route("/trending?:source")]
     Trending { source: Option<String> },
     #[route("/search?:q")]
@@ -77,6 +84,9 @@ pub enum Route {
     #[route("/podcast/trending")]
     PodcastTrending {},
     #[cfg(feature = "podcasts")]
+    #[route("/podcast/episode/new")]
+    PodcastEpisodeNew {},
+    #[cfg(feature = "podcasts")]
     #[route("/podcast/nostr/:naddr")]
     PodcastNostrDetail { naddr: String },
     #[cfg(feature = "podcasts")]
@@ -108,16 +118,16 @@ pub enum Route {
     NestDetail { naddr: String },
     #[route("/nips")]
     NipsHome {},
-    #[route("/nips/new")]
-    NipNew {},
+    #[route("/nips/new?:edit")]
+    NipNew { edit: Option<String> },
     #[route("/nips/:nip_id")]
     NipDetail { nip_id: String },
     #[route("/badges")]
     BadgesHome {},
     #[route("/attestations?:author")]
     Attestations { author: Option<String> },
-    #[route("/badges/new")]
-    BadgeNew {},
+    #[route("/badges/new?:edit")]
+    BadgeNew { edit: Option<String> },
     #[route("/badges/:naddr")]
     BadgeDetail { naddr: String },
     #[route("/packs")]
@@ -277,6 +287,10 @@ pub enum Route {
     #[route("/mostro/trades")]
     MostroMyTrades {},
     #[cfg(feature = "mostro")]
+    #[redirect("/p2p/node", || Route::MostroNodeInfo {})]
+    #[route("/mostro/node")]
+    MostroNodeInfo {},
+    #[cfg(feature = "mostro")]
     #[redirect("/p2p/notifications", || Route::MostroNotifications {})]
     #[route("/mostro/notifications")]
     MostroNotifications {},
@@ -300,14 +314,25 @@ pub enum Route {
     ChatDetail { channel_id: String },
     #[route("/communities")]
     Communities {},
-    #[route("/communities/new")]
-    CommunityNew {},
+    #[route("/communities/new?:naddr")]
+    CommunityNew { naddr: Option<String> },
     #[route("/community/:naddr")]
     CommunityPage { naddr: String },
+    #[route("/community/:naddr/post/:event_id")]
+    CommunityPostDetail { naddr: String, event_id: String },
     #[route("/groups")]
     Groups {},
-    #[route("/group/:encoded_relay/:group_id")]
-    GroupDetail { encoded_relay: String, group_id: String },
+    #[route("/groups/new?:relay&:parent")]
+    GroupNew {
+        relay: Option<String>,
+        parent: Option<String>,
+    },
+    #[route("/group/:encoded_relay/:group_id?:invite")]
+    GroupDetail {
+        encoded_relay: String,
+        group_id: String,
+        invite: Option<String>,
+    },
     #[route("/topics")]
     TopicsHome {},
     #[route("/topics/popular")]
@@ -330,6 +355,10 @@ pub enum Route {
     RecipesHome {},
     #[route("/recipes/all")]
     RecipesAll {},
+    #[route("/recipes/kitchen")]
+    RecipeKitchen {},
+    #[route("/recipes/cook/:naddr")]
+    RecipeCookMode { naddr: String },
     #[route("/recipes/new")]
     RecipeNew {},
     #[route("/recipes/fork/:naddr")]
@@ -354,18 +383,22 @@ pub enum Route {
     PinBoardEdit { naddr: String },
     #[route("/wiki")]
     WikiHome {},
-    #[route("/wiki/new")]
-    WikiNew {},
+    #[route("/wiki/new?:edit&:fork&:topic")]
+    WikiNew {
+        edit: Option<String>,
+        fork: Option<String>,
+        topic: Option<String>,
+    },
     #[route("/wiki/:npub/:identifier")]
     WikiDetail { npub: String, identifier: String },
-    #[route("/wiki/:slug")]
-    WikiSlug { slug: String },
+    #[route("/wiki/:slug?:prefer")]
+    WikiSlug { slug: String, prefer: Option<String> },
     #[route("/wiki/author/:pubkey")]
     WikiAuthor { pubkey: String },
     #[route("/publications")]
     PublicationsHome {},
-    #[route("/publications/new")]
-    PublicationNew {},
+    #[route("/publications/new?:edit")]
+    PublicationNew { edit: Option<String> },
     #[route("/publications/search?:query")]
     PublicationSearch { query: String },
     #[route("/publications/:naddr")]
@@ -376,8 +409,14 @@ pub enum Route {
     CalendarEventDetail { naddr: String, from: Option<String> },
     #[route("/calendar")]
     Calendar {},
-    #[route("/calendar/new?:edit_naddr&:g")]
-    CalendarEventNew { edit_naddr: Option<String>, g:Option<String> },
+    #[route("/calendar/new?:edit_naddr&:g&:date&:time&:duplicate")]
+    CalendarEventNew {
+        edit_naddr: Option<String>,
+        g: Option<String>,
+        date: Option<String>,
+        time: Option<String>,
+        duplicate: Option<String>,
+    },
     #[cfg(feature = "marketplace")]
     #[route("/marketplace")]
     ShopHome {},
@@ -417,6 +456,27 @@ pub enum Route {
     #[cfg(feature = "marketplace")]
     #[route("/marketplace/search?:q")]
     ShopSearch { q: String },
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/merchants")]
+    ShopMerchants {},
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/store/:npub")]
+    ShopStorefront { npub: String },
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/collections")]
+    ShopCollections {},
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/events")]
+    ShopEvents {},
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/events/:naddr")]
+    ShopEventDetail { naddr: String },
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/legacy")]
+    ShopLegacy {},
+    #[cfg(feature = "marketplace")]
+    #[route("/marketplace/legacy/stall/:naddr")]
+    ShopLegacyStall { naddr: String },
     #[route("/notifications")]
     Notifications {},
     #[route("/pending")]
@@ -454,8 +514,8 @@ pub enum Route {
     CashuWallet {},
     #[route("/notes/new?:quote")]
     NoteNew { quote: Option<String> },
-    #[route("/articles/new")]
-    ArticleNew {},
+    #[route("/articles/new?:edit")]
+    ArticleNew { edit: Option<String> },
     #[route("/photos/new")]
     PhotoNew {},
     #[route("/story/new")]
@@ -466,6 +526,8 @@ pub enum Route {
     VideoNewPortrait {},
     #[route("/lists")]
     Lists {},
+    #[route("/lists/quiet-follows")]
+    ListsQuietFollows {},
     #[route("/lists/:identifier")]
     ListDetail { identifier: String },
     #[route("/dvm")]
@@ -480,6 +542,12 @@ pub enum Route {
     Nip19Handler { identifier: String },
     #[route("/blossom")]
     BlossomPage {},
+    #[route("/sites")]
+    SitesHome {},
+    #[route("/sites/new")]
+    SiteNew {},
+    #[route("/sites/open/:address")]
+    SiteBrowser { address: String },
     #[cfg(feature = "scripture")]
     #[route("/faith?:tab")]
     FaithHome { tab: Option<String> },
@@ -519,13 +587,39 @@ pub enum Route {
     #[cfg(feature = "scripture")]
     #[route("/quran/:surah")]
     QuranSurah { surah: u32 },
-    #[route("/highlights")]
-    Highlights {},
+    #[route("/highlights?:source&:tag")]
+    Highlights {
+        source: Option<String>,
+        tag: Option<String>,
+    },
+    #[route("/highlights/new?:url&:quote&:source_addr&:source_event")]
+    HighlightNew {
+        url: Option<String>,
+        quote: Option<String>,
+        source_addr: Option<String>,
+        source_event: Option<String>,
+    },
     #[cfg(feature = "ai_chat")]
     #[route("/ai-chat")]
     AIChat {},
     #[route("/settings")]
     Settings {},
+    #[route("/settings/account")]
+    SettingsAccount {},
+    #[route("/settings/appearance")]
+    SettingsAppearance {},
+    #[route("/settings/notifications")]
+    SettingsNotifications {},
+    #[route("/settings/trust")]
+    SettingsTrust {},
+    #[route("/settings/safety")]
+    SettingsSafety {},
+    #[route("/settings/privacy")]
+    SettingsPrivacy {},
+    #[route("/settings/apps")]
+    SettingsApps {},
+    #[route("/settings/system")]
+    SettingsSystem {},
     #[cfg(feature = "ai_chat")]
     #[route("/settings/ai")]
     SettingsAi {},
@@ -535,6 +629,8 @@ pub enum Route {
     SettingsDownloads {},
     #[route("/settings/muted")]
     SettingsMuted {},
+    #[route("/settings/payments")]
+    SettingsPayments {},
     #[cfg(feature = "mostro")]
     #[redirect("/settings/p2p", || Route::SettingsMostro {})]
     #[route("/settings/mostro")]
@@ -574,14 +670,23 @@ pub enum Route {
     #[route("/places")]
     PlacesHome {},
     #[cfg(feature = "places")]
+    #[route("/places/osm/:osm_type/:osm_id")]
+    OsmPlace { osm_type: String, osm_id: u64 },
+    #[cfg(feature = "places")]
+    #[route("/places/list/:naddr")]
+    PlaceGuide { naddr: String },
+    #[cfg(feature = "places")]
     #[route("/places/map")]
     PlacesMap {},
     #[cfg(feature = "places")]
     #[route("/deflock")]
     DeflockHome {},
-    #[cfg(feature = "chess")]
     #[route("/games")]
     GamesHub {},
+    #[route("/games/view/:naddr")]
+    GameDetail { naddr: String },
+    #[route("/games/submit")]
+    GameSubmit {},
     #[cfg(feature = "chess")]
     #[route("/games/chess")]
     ChessHome {},
@@ -597,15 +702,19 @@ pub enum Route {
     #[route("/:address")]
     AddressViewer { address: String },
 }
+}
+
+pub use route_def::Route;
 
 #[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
 fn note_back_target(current_route: &Route) -> Option<Route> {
-    let Route::Note {
-        note_id,
-        from_voice,
-    } = current_route
-    else {
-        return None;
+    let (note_id, from_voice) = match current_route {
+        Route::Note {
+            note_id,
+            from_voice,
+        } => (note_id.as_str(), from_voice.as_deref()),
+        Route::AddressViewer { address } => (address.as_str(), None),
+        _ => return None,
     };
 
     let note_context = crate::stores::back_navigation::ACTIVE_NOTE_BACK_CONTEXT.read();
@@ -625,7 +734,11 @@ fn note_back_target(current_route: &Route) -> Option<Route> {
         }
     }
 
-    if from_voice.as_deref() == Some("true") {
+    if matches!(current_route, Route::AddressViewer { .. }) {
+        return None;
+    }
+
+    if from_voice == Some("true") {
         Some(Route::VoiceMessages {})
     } else {
         Some(Route::Home {
@@ -645,6 +758,34 @@ fn is_nest_naddr(address: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Maps a NIP-19 `naddr` or kind-hinted `nevent` on `Route::AddressViewer` to its
+/// owning [`Section`] so sidebar highlight, `+` keystone, and Back fallback preserve
+/// vertical context across knowledge-base and code entities.
+fn section_for_address(address: &str) -> Section {
+    use nostr_sdk::prelude::{FromBech32, Nip19};
+    let clean = address.strip_prefix("nostr:").unwrap_or(address);
+    let kind_opt = match Nip19::from_bech32(clean) {
+        Ok(Nip19::Coordinate(coord)) => Some(coord.coordinate.kind.as_u16()),
+        Ok(Nip19::Event(ev)) => ev.kind.map(|k| k.as_u16()),
+        _ => crate::utils::nips::nip19::parse_naddr(clean)
+            .ok()
+            .map(|p| p.kind),
+    };
+    match kind_opt {
+        Some(30818) => Section::Wiki,
+        Some(30040 | 30041 | 30045) => Section::Publications,
+        Some(30817) => Section::Nips,
+        Some(30..=33) => Section::Citations,
+        Some(34550) => Section::Communities,
+        Some(15128 | 35128 | 5128 | 15129 | 35129 | 5129) => Section::Sites,
+        #[cfg(feature = "nests")]
+        Some(30312) => Section::Nests,
+        #[cfg(feature = "code_hosting")]
+        Some(1337 | 1617 | 1618 | 1619 | 1621 | 9805 | 30617 | 30618) => Section::Code,
+        _ => Section::Home,
+    }
+}
+
 /// The part of the app a route belongs to: the unit the layout, the sidebar
 /// and the system back button treat as one place. Every route is in exactly
 /// one — [`Route::section`] matches every variant and has no rest arm, so a
@@ -654,9 +795,11 @@ pub enum Section {
     /// The home feed, and the pages that open over it: search, a profile, a
     /// note, the legal pages.
     Home,
-    /// Explore, with the two map pages.
+    /// Explore.
     Explore,
     Maps,
+    #[cfg_attr(not(feature = "places"), allow(dead_code))]
+    Places,
     Trending,
     Articles,
     Videos,
@@ -692,6 +835,17 @@ pub enum Section {
     Shop,
     /// Pages with nothing under them.
     Standalone,
+    /// Saved Nostr event bookmarks and NIP-51 collections.
+    Bookmarks,
+    /// NIP-84 Highlights social reading & discovery hub.
+    Highlights,
+    /// NIP-B0 web link bookmarks library.
+    WebBookmarks,
+    /// General NIP-89/NIP-90 DVM discovery hub.
+    Dvm,
+    /// AI chat workspace.
+    #[cfg_attr(not(feature = "ai_chat"), allow(dead_code))]
+    AIChat,
     DMs,
     Photos,
     VoiceMessages,
@@ -702,6 +856,7 @@ pub enum Section {
     Wallet,
     Lists,
     Blossom,
+    Sites,
     #[cfg_attr(not(feature = "scripture"), allow(dead_code))]
     Faith,
     Settings,
@@ -725,6 +880,8 @@ impl Section {
         matches!(
             self,
             Self::Maps
+                | Self::Places
+                | Self::Articles
                 | Self::DMs
                 | Self::Videos
                 | Self::VideosLive
@@ -732,6 +889,7 @@ impl Section {
                 | Self::Music
                 | Self::Podcast
                 | Self::Radio
+                | Self::Nests
                 | Self::Nips
                 | Self::Badges
                 | Self::Attestations
@@ -749,10 +907,20 @@ impl Section {
                 | Self::Publications
                 | Self::Shop
                 | Self::Blossom
+                | Self::Sites
+                | Self::Games
                 | Self::Faith
                 | Self::Weather
                 | Self::Topics
                 | Self::ZapGoals
+                | Self::WebBookmarks
+                | Self::Highlights
+                | Self::Workouts
+                | Self::Lists
+                | Self::Dvm
+                | Self::AIChat
+                | Self::Settings
+                | Self::Relays
         )
     }
 }
@@ -764,11 +932,14 @@ impl Route {
         Route::Home { .. } | Route::Search { .. } | Route::NoteNew { .. } | Route::Profile { .. }
             | Route::Note { .. } | Route::Hashtag { .. } | Route::Nip19Handler { .. }
             | Route::Terms { .. } | Route::Privacy { .. } | Route::Cookies { .. } | Route::Csae { .. }
-            | Route::About { .. } | Route::Welcome { .. } | Route::AddressViewer { .. } => Section::Home,
+            | Route::About { .. } | Route::Welcome { .. } => Section::Home,
+        Route::AddressViewer { address } => section_for_address(address),
         Route::Maps { .. } | Route::MapAlias { .. } => Section::Maps,
         Route::Explore { .. } => Section::Explore,
         #[cfg(feature = "places")]
-        Route::PlacesHome { .. } | Route::PlacesMap { .. } | Route::DeflockHome { .. } => Section::Explore,
+        Route::PlacesHome { .. } | Route::OsmPlace { .. } | Route::PlaceGuide { .. } => Section::Places,
+        #[cfg(feature = "places")]
+        Route::PlacesMap { .. } | Route::DeflockHome { .. } => Section::Maps,
         Route::Trending { .. } => Section::Trending,
         Route::Articles { .. } | Route::ArticleDetail { .. } | Route::ArticleNew { .. } => Section::Articles,
         Route::Videos { .. } | Route::VideosVerts { .. } | Route::VideoDetail { .. }
@@ -783,7 +954,8 @@ impl Route {
             | Route::MusicRssAlbum { .. } | Route::MusicRssArtist { .. }
             | Route::MusicTrackDetail { .. } => Section::Music,
         #[cfg(feature = "podcasts")]
-        Route::PodcastHome { .. } | Route::PodcastTrending { .. } | Route::PodcastNostrDetail { .. }
+        Route::PodcastHome { .. } | Route::PodcastTrending { .. } | Route::PodcastEpisodeNew { .. }
+            | Route::PodcastNostrDetail { .. }
             | Route::PodcastRssFeedDetail { .. } | Route::PodcastNostrEpisodeDetail { .. }
             | Route::PodcastRssEpisodeDetail { .. } => Section::Podcast,
         Route::RadioHome { .. } | Route::RadioStationNew { .. } | Route::RadioStation { .. } => Section::Radio,
@@ -818,15 +990,20 @@ impl Route {
         #[cfg(feature = "mostro")]
         Route::MostroHome { .. } | Route::MostroOrderDetail { .. } | Route::MostroTradeDetail { .. }
             | Route::MostroCreateOrder { .. } | Route::MostroMyTrades { .. }
-            | Route::MostroNotifications { .. } | Route::MostroAdminDisputes { .. }
-            | Route::MostroAdminSolvers { .. } | Route::MostroAdminDisputeDetail { .. } => Section::Mostro,
+            | Route::MostroNodeInfo { .. } | Route::MostroNotifications { .. }
+            | Route::MostroAdminDisputes { .. } | Route::MostroAdminSolvers { .. }
+            | Route::MostroAdminDisputeDetail { .. } => Section::Mostro,
         Route::Chats { .. } | Route::ChatNew { .. } | Route::ChatDetail { .. } => Section::Chats,
-        Route::Communities { .. } | Route::CommunityNew { .. } | Route::CommunityPage { .. } => Section::Communities,
-        Route::Groups { .. } | Route::GroupDetail { .. } => Section::Groups,
+        Route::Communities { .. }
+        | Route::CommunityNew { .. }
+        | Route::CommunityPage { .. }
+        | Route::CommunityPostDetail { .. } => Section::Communities,
+        Route::Groups { .. } | Route::GroupNew { .. } | Route::GroupDetail { .. } => Section::Groups,
         Route::TopicsHome { .. } | Route::TopicsPopular { .. } | Route::TopicsBrowse { .. }
             | Route::TopicNewPost { .. } | Route::TopicCreate { .. } | Route::TopicSearch { .. }
             | Route::TopicDiscover { .. } | Route::TopicFeed { .. } | Route::TopicPostDetail { .. } => Section::Topics,
-        Route::RecipesHome { .. } | Route::RecipesAll { .. } | Route::RecipeNew { .. }
+        Route::RecipesHome { .. } | Route::RecipesAll { .. } | Route::RecipeKitchen { .. }
+            | Route::RecipeCookMode { .. } | Route::RecipeNew { .. }
             | Route::RecipeFork { .. } | Route::RecipesByTag { .. } | Route::RecipeChef { .. }
             | Route::RecipeDetail { .. } => Section::Recipes,
         Route::PinBoardsHome { .. } | Route::PinBoardNew { .. } | Route::PinNew { .. }
@@ -843,11 +1020,17 @@ impl Route {
             | Route::ShopOrders { .. } | Route::ShopMerchant { .. }
             | Route::ShopMerchantOrders { .. } | Route::ShopCollection { .. }
             | Route::ShopCollectionNew { .. } | Route::ShopShippingNew { .. }
-            | Route::ShopSearch { .. } => Section::Shop,
-        Route::Notifications { .. } | Route::PublishQueue { .. } | Route::Bookmarks { .. }
-            | Route::WebBookmarks { .. } | Route::DVM { .. } | Route::Highlights { .. } => Section::Standalone,
+            | Route::ShopSearch { .. } | Route::ShopMerchants { .. }
+            | Route::ShopStorefront { .. } | Route::ShopCollections { .. }
+            | Route::ShopEvents { .. } | Route::ShopEventDetail { .. }
+            | Route::ShopLegacy { .. } | Route::ShopLegacyStall { .. } => Section::Shop,
+        Route::Notifications { .. } | Route::PublishQueue { .. } => Section::Standalone,
+        Route::Highlights { .. } | Route::HighlightNew { .. } => Section::Highlights,
+        Route::Bookmarks { .. } => Section::Bookmarks,
+        Route::WebBookmarks { .. } => Section::WebBookmarks,
+        Route::DVM { .. } => Section::Dvm,
         #[cfg(feature = "ai_chat")]
-        Route::AIChat { .. } => Section::Standalone,
+        Route::AIChat { .. } => Section::AIChat,
         Route::DMs { .. } => Section::DMs,
         Route::Photos { .. } | Route::PhotoDetail { .. } | Route::PhotoNew { .. }
             | Route::StoryNew { .. } => Section::Photos,
@@ -857,8 +1040,11 @@ impl Route {
         Route::Workouts { .. } | Route::WorkoutNew { .. } | Route::WorkoutDetail { .. } => Section::Workouts,
         #[cfg(feature = "cashu")]
         Route::CashuWallet { .. } => Section::Wallet,
-        Route::Lists { .. } | Route::ListDetail { .. } => Section::Lists,
+        Route::Lists { .. }
+        | Route::ListsQuietFollows { .. }
+        | Route::ListDetail { .. } => Section::Lists,
         Route::BlossomPage { .. } => Section::Blossom,
+        Route::SitesHome { .. } | Route::SiteNew { .. } | Route::SiteBrowser { .. } => Section::Sites,
         #[cfg(feature = "scripture")]
         Route::FaithHome { .. }
             | Route::FaithBibleChapter { .. }
@@ -871,8 +1057,19 @@ impl Route {
             | Route::QuranHome { .. }
             | Route::QuranSearch { .. }
             | Route::QuranSurah { .. } => Section::Faith,
-        Route::Settings { .. } | Route::SettingsBlocklist { .. }
-            | Route::SettingsDownloads { .. } | Route::SettingsMuted { .. }
+        Route::Settings { .. }
+            | Route::SettingsAccount { .. }
+            | Route::SettingsAppearance { .. }
+            | Route::SettingsNotifications { .. }
+            | Route::SettingsTrust { .. }
+            | Route::SettingsSafety { .. }
+            | Route::SettingsPrivacy { .. }
+            | Route::SettingsApps { .. }
+            | Route::SettingsSystem { .. }
+            | Route::SettingsBlocklist { .. }
+            | Route::SettingsDownloads { .. }
+            | Route::SettingsMuted { .. }
+            | Route::SettingsPayments { .. }
             | Route::SettingsRelays { .. } => Section::Settings,
         #[cfg(feature = "ai_chat")]
         Route::SettingsAi { .. } => Section::Settings,
@@ -882,8 +1079,7 @@ impl Route {
         Route::AboutDonate { .. } | Route::ZapGoalsHome { .. } | Route::ZapGoalsNew { .. } => Section::ZapGoals,
         #[cfg(feature = "weather")]
         Route::WeatherHome { .. } | Route::WeatherSearch { .. } | Route::WeatherDetail { .. } => Section::Weather,
-        #[cfg(feature = "chess")]
-        Route::GamesHub { .. } => Section::Games,
+        Route::GamesHub { .. } | Route::GameDetail { .. } | Route::GameSubmit { .. } => Section::Games,
         #[cfg(feature = "chess")]
         Route::ChessHome { .. } | Route::ChessGameNew { .. } | Route::ChessGameDetail { .. }
             | Route::ChessPgnViewer { .. } => Section::Chess,
@@ -897,7 +1093,7 @@ impl Route {
         matches!(
             self,
             Route::NoteNew { .. }
-                | Route::ArticleNew {}
+                | Route::ArticleNew { .. }
                 | Route::PhotoNew {}
                 | Route::StoryNew {}
                 | Route::VideoNewLandscape {}
@@ -913,18 +1109,37 @@ impl Route {
         // Pages whose back target is not their section's root.
         match self {
             Route::Home { .. } | Route::Welcome {} => return None,
+            Route::CommunityPostDetail { naddr, .. } => {
+                return Some(Route::CommunityPage {
+                    naddr: naddr.clone(),
+                });
+            }
             Route::Note { .. } => return note_back_target(self),
-            // A 30312 naddr viewed through `/:address` is a nest: back goes
-            // to Nests. Decode is cheap (a sync bech32 parse). Other kinds
-            // are pages over the home feed.
-            #[cfg(feature = "nests")]
-            Route::AddressViewer { address } if is_nest_naddr(address) => {
-                return Some(Route::NestsHome {});
+            Route::AddressViewer { address } => {
+                #[cfg(feature = "nests")]
+                if is_nest_naddr(address) {
+                    return Some(Route::NestsHome {});
+                }
+                match section_for_address(address) {
+                    #[cfg(feature = "code_hosting")]
+                    Section::Code => return Some(Route::CodeHome {}),
+                    Section::Wiki => return Some(Route::WikiHome {}),
+                    Section::Publications => return Some(Route::PublicationsHome {}),
+                    Section::Nips => return Some(Route::NipsHome {}),
+                    Section::Citations => return Some(Route::CitationsHome {}),
+                    Section::Communities => return Some(Route::Communities {}),
+                    Section::Sites => return Some(Route::SitesHome {}),
+                    _ => {}
+                }
+                if let Some(target) = note_back_target(self) {
+                    return Some(target);
+                }
+                let _ = address;
             }
             #[cfg(feature = "places")]
             Route::PlacesMap { .. } => return Some(Route::PlacesHome {}),
-            // Tabs that stand level with the root of their section.
-            Route::MusicRadio {} | Route::MusicLeaderboard {} => return None,
+            #[cfg(feature = "places")]
+            Route::PlacesHome { .. } => return Some(Route::Explore { dvm: None }),
             Route::AboutDonate {} | Route::ZapGoalsHome {} => return Some(Route::About {}),
             #[cfg(feature = "chess")]
             Route::ChessHome {} => return Some(Route::GamesHub {}),
@@ -935,7 +1150,11 @@ impl Route {
                 list: String::new(),
             },
             Section::Maps => Route::Maps { query: Default::default() },
-            Section::Explore => Route::Explore {},
+            #[cfg(feature = "places")]
+            Section::Places => Route::PlacesHome {},
+            #[cfg(not(feature = "places"))]
+            Section::Places => Route::Explore { dvm: None },
+            Section::Explore => Route::Explore { dvm: None },
             Section::Articles => Route::Articles {},
             Section::Videos => Route::Videos {},
             Section::VideosLive => Route::VideosLive {},
@@ -980,6 +1199,11 @@ impl Route {
             Section::Polls => Route::Polls {},
             Section::Workouts => Route::Workouts {},
             Section::Lists => Route::Lists {},
+            Section::Highlights => Route::Highlights {
+                source: None,
+                tag: None,
+            },
+            Section::Sites => Route::SitesHome {},
             #[cfg(feature = "scripture")]
             Section::Faith => Route::FaithHome { tab: None },
             #[cfg(not(feature = "scripture"))]
@@ -991,6 +1215,7 @@ impl Route {
             Section::Weather => Route::WeatherHome {},
             #[cfg(not(feature = "weather"))]
             Section::Weather => return None,
+            Section::Games => Route::GamesHub {},
             #[cfg(feature = "chess")]
             Section::Chess => Route::ChessHome {},
             #[cfg(not(feature = "chess"))]
@@ -999,10 +1224,13 @@ impl Route {
             Section::Trending
             | Section::Events
             | Section::Standalone
+            | Section::Bookmarks
+            | Section::WebBookmarks
+            | Section::Dvm
+            | Section::AIChat
             | Section::DMs
             | Section::Wallet
-            | Section::Blossom
-            | Section::Games => return None,
+            | Section::Blossom => return None,
         };
         (root != *self).then_some(root)
     }
@@ -1070,8 +1298,8 @@ mod tests {
     /// of the app instead of to the section's root.
     #[test]
     fn every_page_of_a_section_shares_its_layout_and_its_back_target() {
-        assert!(Route::CommunityNew {}.is_wide_layout());
-        assert!(Route::CalendarEventNew { edit_naddr: None, g:None }.is_wide_layout());
+        assert!(Route::CommunityNew { naddr: None }.is_wide_layout());
+        assert!(Route::CalendarEventNew { edit_naddr: None, g: None, date: None, time: None, duplicate: None }.is_wide_layout());
         #[cfg(feature = "mostro")]
         for page in [Route::MostroAdminDisputes {}, Route::MostroAdminSolvers {}] {
             assert_eq!(page.fallback_route(), Some(Route::MostroHome {}));
@@ -1097,8 +1325,8 @@ mod tests {
             }
             .is_wide_layout()
         );
-        assert!(!Route::Articles {}.is_wide_layout());
-        assert!(Route::ArticleNew {}.is_wide_layout(), "a composer in a narrow section");
+        assert!(Route::Articles {}.is_wide_layout());
+        assert!(Route::ArticleNew { edit: None }.is_wide_layout());
         assert!(Route::NoteNew { quote: None }.is_wide_layout());
         for page in [
             Route::Home { list: String::new() },
@@ -1108,7 +1336,22 @@ mod tests {
             assert!(!page.is_wide_layout());
         }
         #[cfg(feature = "ai_chat")]
-        assert!(!Route::SettingsAi {}.is_wide_layout());
+        {
+            assert!(Route::SettingsAi {}.is_wide_layout());
+            assert!(Route::AIChat {}.is_wide_layout());
+        }
+        for page in [
+            Route::Settings {},
+            Route::SettingsNotifications {},
+            Route::SettingsTrust {},
+            Route::SettingsSafety {},
+            Route::SettingsRelays {},
+        ] {
+            assert!(page.is_wide_layout());
+        }
+        assert!(Route::DVM {}.is_wide_layout());
+        assert!(Route::WebBookmarks {}.is_wide_layout());
+        assert!(!Route::Bookmarks {}.is_wide_layout());
     }
 
     /// A family is one section: its root, its pages, and the pages of a
@@ -1116,6 +1359,12 @@ mod tests {
     #[test]
     fn a_family_is_one_section() {
         assert_eq!(Route::Settings {}.section(), Section::Settings);
+        assert_eq!(Route::SettingsNotifications {}.section(), Section::Settings);
+        assert_eq!(Route::SettingsTrust {}.section(), Section::Settings);
+        assert_eq!(Route::SettingsSafety {}.section(), Section::Settings);
+        assert_eq!(Route::SettingsPrivacy {}.section(), Section::Settings);
+        assert_eq!(Route::SettingsApps {}.section(), Section::Settings);
+        assert_eq!(Route::SettingsSystem {}.section(), Section::Settings);
         #[cfg(feature = "ai_chat")]
         assert_eq!(Route::SettingsAi {}.section(), Section::Settings);
         #[cfg(feature = "mostro")]
@@ -1126,8 +1375,8 @@ mod tests {
         ] {
             assert_eq!(page.section(), Section::Relays);
         }
-        assert_eq!(Route::CommunityNew {}.section(), Section::Communities);
-        assert_eq!(Route::CalendarEventNew { edit_naddr: None, g:None }.section(), Section::Calendar);
+        assert_eq!(Route::CommunityNew { naddr: None }.section(), Section::Communities);
+        assert_eq!(Route::CalendarEventNew { edit_naddr: None, g: None, date: None, time: None, duplicate: None }.section(), Section::Calendar);
         assert_eq!(Route::Events {}.section(), Section::Events);
     }
 
@@ -1143,30 +1392,54 @@ mod tests {
                 },
                 Route::MusicHome {},
             ),
-            (Route::CalendarEventNew { edit_naddr: None, g:None }, Route::Calendar {}),
+            (Route::MusicRadio {}, Route::MusicHome {}),
+            (Route::MusicLeaderboard {}, Route::MusicHome {}),
+            (Route::CalendarEventNew { edit_naddr: None, g: None, date: None, time: None, duplicate: None }, Route::Calendar {}),
             (Route::RelayDetail { relay_id: String::new() }, Route::SettingsRelays {}),
             (Route::RelayExplorer {}, Route::SettingsRelays {}),
             (Route::Search { q: String::new() }, Route::Home { list: String::new() }),
         ] {
             assert_eq!(page.fallback_route(), Some(root), "{page:?}");
         }
+        #[cfg(feature = "podcasts")]
+        {
+            assert_eq!(
+                Route::PodcastEpisodeNew {}.fallback_route(),
+                Some(Route::PodcastHome {})
+            );
+            assert!(Route::PodcastHome {}.fallback_route().is_none());
+        }
+        assert_eq!(Route::GameSubmit {}.fallback_route(), Some(Route::GamesHub {}));
+        assert!(Route::GamesHub {}.fallback_route().is_none());
         #[cfg(feature = "chess")]
         {
             assert_eq!(Route::ChessGameNew {}.fallback_route(), Some(Route::ChessHome {}));
             assert_eq!(Route::ChessHome {}.fallback_route(), Some(Route::GamesHub {}));
-            assert!(Route::GamesHub {}.fallback_route().is_none());
         }
         #[cfg(feature = "places")]
         {
             assert_eq!(Route::PlacesMap {}.fallback_route(), Some(Route::PlacesHome {}));
-            assert_eq!(Route::PlacesHome {}.fallback_route(), Some(Route::Explore {}));
+            assert_eq!(
+                Route::PlacesHome {}.fallback_route(),
+                Some(Route::Explore { dvm: None })
+            );
         }
+        assert_eq!(
+            Route::Explore {
+                dvm: Some("naddr1example".to_string())
+            }
+            .fallback_route(),
+            Some(Route::Explore { dvm: None })
+        );
         for root in [
             Route::MusicHome {},
-            Route::MusicRadio {},
+            Route::RadioHome {},
             Route::Calendar {},
             Route::Settings {},
-            Route::Explore {},
+            Route::Explore { dvm: None },
+            Route::DVM {},
+            Route::Bookmarks {},
+            Route::WebBookmarks {},
         ] {
             assert!(root.fallback_route().is_none(), "{root:?}");
         }

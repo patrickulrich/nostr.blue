@@ -32,6 +32,7 @@ use std::sync::{LazyLock, Mutex};
 use nostr::event::{Event, EventId};
 use nostr_sdk::prelude::Filter;
 
+use crate::feeds::classify::{filter_hydrated_repost_item, DynamicFeedRules};
 use crate::feeds::types::FeedItem;
 use crate::stores::nostr_client;
 
@@ -51,14 +52,14 @@ const HYDRATION_MAX_ATTEMPTS: u8 = 2;
 
 /// Originals whose hydration keeps failing. Maps
 /// `original id -> (attempts, retry_deadline)`.
-static HYDRATION_EXHAUSTED: LazyLock<Mutex<HashMap<EventId, (u8, instant::Instant)>>> =
+static HYDRATION_EXHAUSTED: LazyLock<Mutex<HashMap<EventId, (u8, universal_time::Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Pure eligibility predicate over a dead-list snapshot, for tests.
 fn eligible_at(
-    map: &HashMap<EventId, (u8, instant::Instant)>,
+    map: &HashMap<EventId, (u8, universal_time::Instant)>,
     original_id: &EventId,
-    now: instant::Instant,
+    now: universal_time::Instant,
 ) -> bool {
     match map.get(original_id) {
         None => true,
@@ -71,7 +72,7 @@ fn eligible_at(
 /// Is hydrating this original currently eligible (not past the attempts cap,
 /// or past the attempts cap but cooldown elapsed)?
 pub fn hydration_eligible(original_id: &EventId) -> bool {
-    let now = instant::Instant::now();
+    let now = universal_time::Instant::now();
     let map = HYDRATION_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
     eligible_at(&map, original_id, now)
 }
@@ -79,7 +80,7 @@ pub fn hydration_eligible(original_id: &EventId) -> bool {
 /// Record a failed hydration attempt: bumps the attempt count and (re)arms
 /// the cooldown deadline.
 pub fn record_hydration_failure(original_id: EventId) {
-    let now = instant::Instant::now();
+    let now = universal_time::Instant::now();
     let mut map = HYDRATION_EXHAUSTED.lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(original_id).or_insert((0, now));
     entry.0 = entry.0.saturating_add(1);
@@ -93,6 +94,16 @@ fn clear_hydration_exhaustion(original_id: &EventId) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(original_id);
+}
+
+/// Clear all dead-list hydration state (called on logout / account switch in
+/// `account_reset.rs` so failed hydrations under one relay set never suppress
+/// retries for the next account).
+pub fn clear_hydration_exhaustion_all() {
+    HYDRATION_EXHAUSTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Single-original hydration for realtime handlers: the facade's store-first
@@ -117,62 +128,73 @@ pub async fn hydrate_original(original_id: &EventId) -> Option<Event> {
 }
 
 /// Pure candidate selection: reposts in `events` that `classify_event` drops
-/// (empty/unparseable `content`) but that carry an `e`-tag reference, deduped
-/// by referenced original id (first repost per original wins, matching the
-/// feed's dedup-by-original-id semantics). Unit-testable without I/O.
+/// (empty/unparseable `content`) but that carry an `e`-tag reference.
+///
+/// Preserves distinct reposters referencing the same original ID (deduped by
+/// `(ref_id, reposter_pubkey)`) up to [`MAX_HYDRATION_BATCH`] unique original
+/// IDs so multi-reposter bundling (`FeedItem::Composite`) works identically for
+/// empty-content NIP-18 reposts and inline reposts.
 pub fn select_hydration_candidates(events: &[Event]) -> Vec<Event> {
-    let mut seen_refs: HashSet<EventId> = HashSet::new();
+    let mut unique_originals: HashSet<EventId> = HashSet::new();
+    let mut seen_pairs: HashSet<(EventId, nostr::key::PublicKey)> = HashSet::new();
     let mut out = Vec::new();
     for event in events {
         if crate::utils::repost::is_repost(event)
             && crate::utils::repost::extract_reposted_event(event).is_err()
             && let Some(ref_id) = crate::utils::repost::repost_original_ref(event)
-                && seen_refs.insert(ref_id) {
-                    out.push(event.clone());
-                }
+        {
+            if !unique_originals.contains(&ref_id) && unique_originals.len() >= MAX_HYDRATION_BATCH
+            {
+                continue;
+            }
+            if seen_pairs.insert((ref_id, event.pubkey)) {
+                unique_originals.insert(ref_id);
+                out.push(event.clone());
+            }
+        }
     }
     out
 }
 
 /// Batch hydration for load paths, returning `(repost, original)` pairs:
 /// one `ids` REQ for the whole page's dropped reposts (bounded by
-/// [`MAX_HYDRATION_BATCH`]). Unfound originals are recorded against the
-/// dead-list; cooldown-exhausted ones are skipped entirely. Callers that
-/// only need feed items use [`hydrate_repost_batch`]; callers keyed by
-/// the repost event itself (e.g. the profile viewer's repost map) use
-/// this so they can map `repost.id -> original` directly.
+/// [`MAX_HYDRATION_BATCH`] unique originals). Unfound originals are recorded
+/// against the dead-list; cooldown-exhausted ones are skipped entirely.
 pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
-    let reposts: Vec<Event> = reposts.into_iter().take(MAX_HYDRATION_BATCH).collect();
     if reposts.is_empty() {
         return Vec::new();
     }
 
-    // Skip originals on the dead-list before spending REQ budget on them.
-    let eligible: Vec<Event> = reposts
-        .into_iter()
-        .filter(|repost| {
-            repost
-                .tags
-                .event_ids()
-                .next()
-                .is_some_and(|ref_id| hydration_eligible(&ref_id))
-        })
-        .collect();
-    if eligible.is_empty() {
+    // Collect up to MAX_HYDRATION_BATCH unique eligible original IDs while
+    // preserving all reposters referencing each eligible ID.
+    let mut unique_ids: Vec<EventId> = Vec::new();
+    let mut unique_set: HashSet<EventId> = HashSet::new();
+    let mut eligible: Vec<(Event, EventId)> = Vec::new();
+    for repost in reposts {
+        let Some(ref_id) = crate::utils::repost::repost_original_ref(&repost) else {
+            continue;
+        };
+        if !hydration_eligible(&ref_id) {
+            continue;
+        }
+        if !unique_set.contains(&ref_id) {
+            if unique_ids.len() >= MAX_HYDRATION_BATCH {
+                continue;
+            }
+            unique_set.insert(ref_id);
+            unique_ids.push(ref_id);
+        }
+        eligible.push((repost, ref_id));
+    }
+    if unique_ids.is_empty() {
         return Vec::new();
     }
 
-    let ids: Vec<EventId> = eligible
-        .iter()
-        .filter_map(|repost| repost.tags.event_ids().next())
-        .collect();
-    let filter = Filter::new().ids(ids.clone()).limit(ids.len());
+    let filter = Filter::new().ids(unique_ids.clone()).limit(unique_ids.len());
     let fetched = match nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await {
         Ok(events) => events,
         Err(e) => {
             log::debug!("Repost-original batch fetch failed: {}", e);
-            // Network-level failure (not "original absent"): don't burn
-            // attempts against ids the REQ never had a chance to serve.
             return Vec::new();
         }
     };
@@ -182,10 +204,8 @@ pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
         .collect();
 
     let mut pairs = Vec::new();
-    for repost in eligible {
-        let Some(ref_id) = repost.tags.event_ids().next() else {
-            continue;
-        };
+    let mut failed_ids: HashSet<EventId> = HashSet::new();
+    for (repost, ref_id) in eligible {
         match by_id.get(&ref_id) {
             Some(original) => {
                 if let Err(reason) = crate::utils::repost::validate_repost_target(&repost, original)
@@ -196,31 +216,41 @@ pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
                         ref_id,
                         reason
                     );
-                    record_hydration_failure(ref_id);
+                    failed_ids.insert(ref_id);
                     continue;
                 }
                 clear_hydration_exhaustion(&ref_id);
                 pairs.push((repost, original.clone()));
             }
-            None => record_hydration_failure(ref_id),
+            None => {
+                failed_ids.insert(ref_id);
+            }
         }
+    }
+    for ref_id in failed_ids {
+        record_hydration_failure(ref_id);
     }
     pairs
 }
 
-/// Batch hydration for load paths: one `ids` REQ for the whole page's
-/// dropped reposts (bounded by [`MAX_HYDRATION_BATCH`]). Returns one
-/// [`FeedItem::Repost`] per repost whose original was located. Unfound
-/// originals are recorded against the dead-list; cooldown-exhausted ones are
-/// skipped entirely.
+/// Batch hydration for load paths without extra dynamic rule filtering.
 pub async fn hydrate_repost_batch(reposts: Vec<Event>) -> Vec<FeedItem> {
+    hydrate_repost_batch_filtered(reposts, None).await
+}
+
+/// Batch hydration for load paths applying optional [`DynamicFeedRules`] so
+/// hydrated NIP-18 reposts enforce identical author/WoT/keyword/hashtag/kind
+/// filters as inline embedded reposts.
+pub async fn hydrate_repost_batch_filtered(
+    reposts: Vec<Event>,
+    rules: Option<&DynamicFeedRules>,
+) -> Vec<FeedItem> {
     hydrate_repost_pairs(reposts)
         .await
         .into_iter()
-        .map(|(repost, original)| FeedItem::Repost {
-            original,
-            reposted_by: repost.pubkey,
-            repost_timestamp: repost.created_at,
+        .filter_map(|(repost, original)| match rules {
+            Some(r) => filter_hydrated_repost_item(&repost, &original, r),
+            None => Some(FeedItem::repost(original, repost.pubkey, repost.created_at)),
         })
         .collect()
 }
@@ -250,12 +280,31 @@ mod tests {
     }
 
     #[test]
-    fn select_dedups_by_referenced_original() {
-        let a = e_tag_repost("", id(1), 100);
-        let b = e_tag_repost("", id(1), 200); // same original, second reposter
+    fn select_preserves_distinct_reposters_and_dedups_same_reposter() {
+        let reposter_a = keys();
+        let reposter_b = keys();
+        let a1 = EventBuilder::new(Kind::Repost, "")
+            .tags(vec![nostr::event::Tag::event(id(1))])
+            .custom_created_at(nostr_sdk::prelude::Timestamp::from(100))
+            .finalize(&reposter_a)
+            .unwrap();
+        let a2 = EventBuilder::new(Kind::Repost, "")
+            .tags(vec![nostr::event::Tag::event(id(1))])
+            .custom_created_at(nostr_sdk::prelude::Timestamp::from(150))
+            .finalize(&reposter_a)
+            .unwrap();
+        let b = EventBuilder::new(Kind::Repost, "")
+            .tags(vec![nostr::event::Tag::event(id(1))])
+            .custom_created_at(nostr_sdk::prelude::Timestamp::from(200))
+            .finalize(&reposter_b)
+            .unwrap();
         let c = e_tag_repost("", id(2), 300);
-        let selected = select_hydration_candidates(&[a, b, c]);
-        assert_eq!(selected.len(), 2, "first repost per original wins");
+        let selected = select_hydration_candidates(&[a1, a2, b, c]);
+        assert_eq!(
+            selected.len(),
+            3,
+            "distinct reposters preserved for Composite bundling; same (ref, reposter) deduped"
+        );
     }
 
     #[test]
@@ -288,15 +337,15 @@ mod tests {
         let mut map = HashMap::new();
         let target = id(9);
         // Under the attempts cap: always eligible, even mid-"cooldown".
-        map.insert(target, (1, instant::Instant::now() + std::time::Duration::from_secs(600)));
-        assert!(eligible_at(&map, &target, instant::Instant::now()));
+        map.insert(target, (1, universal_time::Instant::now() + std::time::Duration::from_secs(600)));
+        assert!(eligible_at(&map, &target, universal_time::Instant::now()));
         // Past the cap with a future deadline: blocked.
-        map.insert(target, (HYDRATION_MAX_ATTEMPTS, instant::Instant::now() + std::time::Duration::from_secs(600)));
-        assert!(!eligible_at(&map, &target, instant::Instant::now()));
+        map.insert(target, (HYDRATION_MAX_ATTEMPTS, universal_time::Instant::now() + std::time::Duration::from_secs(600)));
+        assert!(!eligible_at(&map, &target, universal_time::Instant::now()));
         // Past the cap with a reached deadline: eligible again.
-        map.insert(target, (HYDRATION_MAX_ATTEMPTS, instant::Instant::now()));
-        assert!(eligible_at(&map, &target, instant::Instant::now()));
+        map.insert(target, (HYDRATION_MAX_ATTEMPTS, universal_time::Instant::now()));
+        assert!(eligible_at(&map, &target, universal_time::Instant::now()));
         // Unknown id: eligible.
-        assert!(eligible_at(&map, &id(8), instant::Instant::now()));
+        assert!(eligible_at(&map, &id(8), universal_time::Instant::now()));
     }
 }

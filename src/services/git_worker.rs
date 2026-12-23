@@ -2,7 +2,7 @@
 //!
 //! Provides async interface to the isomorphic-git Web Worker.
 //! Follows the same pattern as voice_recorder.rs for JS interop.
-use crate::services::git_types::{CommitEntry, FileEntry};
+use crate::services::git_types::{CommitDetailEntry, CommitEntry, FileEntry};
 use js_sys::Reflect;
 use wasm_bindgen::prelude::*;
 /// Git Worker manager - follows voice_recorder.rs pattern
@@ -53,14 +53,28 @@ impl GitWorkerManager {
                         worker: new Worker('/git-worker.js', { type: 'module' }),
                         nextId: 0,
                         pending: new Map(),
+                        cloneInFlight: new Map(),
                         ready: false,
 
                         call(method, params) {
+                            if (method === 'clone' && params && params.dir) {
+                                const existing = this.cloneInFlight.get(params.dir);
+                                if (existing) return existing;
+                            }
                             const id = ++this.nextId;
-                            return new Promise((resolve, reject) => {
+                            const p = new Promise((resolve, reject) => {
                                 this.pending.set(id, { resolve, reject });
                                 this.worker.postMessage({ id, method, params });
                             });
+                            if (method === 'clone' && params && params.dir) {
+                                this.cloneInFlight.set(params.dir, p);
+                                p.finally(() => {
+                                    if (this.cloneInFlight.get(params.dir) === p) {
+                                        this.cloneInFlight.delete(params.dir);
+                                    }
+                                });
+                            }
+                            return p;
                         }
                     };
                     window.gitWorkerManager = mgr;
@@ -112,6 +126,7 @@ impl GitWorkerManager {
         wasm_bindgen_futures::JsFuture::from(promise)
             .await
             .map_err(|e| format!("Git worker init failed: {:?}", e))?;
+        Self::update_grasp_servers();
         log::info!("Git worker initialized");
         Ok(())
     }
@@ -183,6 +198,29 @@ impl GitWorkerManager {
     /// List branches
     pub async fn get_branches(dir: &str) -> Result<Vec<String>, String> {
         let result = Self::call_method("branches", &serde_json::json!({ "dir": dir })).await?;
+        serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
+    }
+    /// List tags
+    pub async fn get_tags(dir: &str) -> Result<Vec<String>, String> {
+        let result = Self::call_method("tags", &serde_json::json!({ "dir": dir })).await?;
+        serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
+    }
+    /// Fetch an additional ref or deeper commit history on demand
+    pub async fn fetch_ref(url: &str, dir: &str, git_ref: Option<&str>, depth: u32) -> Result<(), String> {
+        Self::call_method(
+            "fetchRef",
+            &serde_json::json!({ "url": url, "dir": dir, "ref": git_ref, "depth": depth }),
+        )
+        .await?;
+        Ok(())
+    }
+    /// Get commit details and unified patch diff for a single commit SHA
+    pub async fn commit_detail(dir: &str, sha: &str) -> Result<CommitDetailEntry, String> {
+        let result = Self::call_method(
+            "commitDetail",
+            &serde_json::json!({ "dir": dir, "sha": sha }),
+        )
+        .await?;
         serde_wasm_bindgen::from_value(result).map_err(|e| format!("Parse error: {:?}", e))
     }
     /// Check if repo exists in cache

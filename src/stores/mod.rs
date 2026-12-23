@@ -1,11 +1,13 @@
 pub mod map_store;
 pub mod content;
+pub use content::article_progress;
 pub use content::citation_store;
 #[cfg(feature = "code_hosting")]
 pub use content::code_store;
 pub use content::draft_store;
 pub use content::note_draft_store;
 pub use content::publication_store;
+pub use content::kitchen_store;
 pub use content::recipe_store;
 pub use content::wiki_store;
 pub use content::zap_goals_store;
@@ -27,6 +29,7 @@ pub use social::attestation_store;
 pub use social::channel_store;
 pub use social::community_store;
 pub use social::dms;
+pub use social::live_store;
 #[cfg(feature = "nests")]
 pub use social::nest_room_store;
 #[cfg(feature = "mostro")]
@@ -51,6 +54,7 @@ pub use ui::ai_chat_store;
 #[cfg(feature = "ai_chat")]
 pub use ui::ai_provider_store;
 pub use ui::back_navigation;
+pub use ui::create_menu_store;
 pub use ui::emoji_store;
 pub use ui::notifications;
 #[cfg(feature = "mostro")]
@@ -63,6 +67,7 @@ pub use ui::theme_store;
 
 #[cfg(feature = "chess")]
 pub mod chess;
+pub mod games;
 pub mod account_reset;
 pub mod account_roster;
 pub mod auth_store;
@@ -74,6 +79,7 @@ pub mod faith_store;
 pub mod quran_store;
 pub mod bookmarks;
 pub mod calendar_store;
+pub mod close_friends_store;
 #[cfg(feature = "cashu")]
 pub mod cashu;
 #[cfg(feature = "cashu")]
@@ -83,10 +89,9 @@ pub mod dvm_store;
 pub mod edit_cache;
 pub mod entity_store;
 pub mod event_cache;
+pub mod fitness_store;
 pub mod eose_tracker;
 pub mod embedding_store;
-pub mod feed_cache;
-pub mod feed_cache_db;
 #[cfg(feature = "code_hosting")]
 pub mod grasp_servers;
 #[cfg(feature = "cashu")]
@@ -95,6 +100,7 @@ pub mod indexeddb_database;
 pub mod nostr_client;
 #[cfg(feature = "native")]
 pub mod ndb;
+pub mod nsite;
 pub mod nwc_store;
 pub mod onboarding;
 pub mod profiles;
@@ -111,6 +117,7 @@ pub mod notification_dispatcher;
 pub mod notification_event_cache;
 pub mod publish_queue;
 pub mod replaceable_publish;
+pub mod trip_companion_store;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod subscription_manager;
 pub mod sub_assembler;
@@ -125,6 +132,8 @@ pub mod workout_template_cache;
 pub mod payto_targets_cache;
 #[cfg(feature = "places")]
 pub mod places_store;
+#[cfg(feature="places")]
+pub mod map_cache;
 #[cfg(feature = "places")]
 pub mod deflock_store;
 #[cfg(feature = "places")]
@@ -136,3 +145,4 @@ pub mod private_app_data;
 pub mod downloads;
 
 pub mod user_prefs;
+pub mod video_store;
