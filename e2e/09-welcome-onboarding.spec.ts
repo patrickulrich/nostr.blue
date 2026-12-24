@@ -76,7 +76,11 @@ test('/welcome enforces unified terms, generates 24-word Funds Key, and complete
   await page.getByTestId('welcome-terms-checkbox').check();
   await page.getByTestId('welcome-create-account-btn').click();
   await expect(page.getByText(/save your new nostr private key/i)).toBeVisible({ timeout: 15_000 });
-  await page.getByRole('button', { name: /continue setup/i }).click();
+  const continueSetupBtn = page.getByRole('button', { name: /continue setup/i });
+  await expect(continueSetupBtn).toBeDisabled();
+  await page.getByTestId('welcome-nsec-backup-confirm').check();
+  await expect(continueSetupBtn).toBeEnabled();
+  await continueSetupBtn.click();
 
   // Step 3: 24-word Funds Recovery Phrase
   await expect(

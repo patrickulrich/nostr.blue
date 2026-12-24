@@ -138,7 +138,7 @@ test('/nests/servers manager & livestream viewer minimalist scrollbars', async (
         ['title', 'E2E Scrollbar Verification Stream'],
         ['summary', 'Checking scrollbar-minimal styling'],
         ['status', 'live'],
-        ['streaming', 'http://127.0.0.1:17778/stream.m3u8'],
+        ['streaming', 'https://stream.example.test/live.m3u8'],
         ['p', accounts.bob.pubkey, '', 'Host'],
       ],
     },
