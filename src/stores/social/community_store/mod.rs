@@ -279,17 +279,10 @@ pub static COMMUNITY_RULES_CACHE: GlobalEntityStore<String, CommunityStructuredR
 pub static COMMUNITY_REPORTS_CACHE: GlobalEntityStore<String, Vec<CommunityReport>> =
     Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Whether community store is initialized
-pub static COMMUNITY_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-
-/// Loading state
-pub static LOADING_POSTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-
 /// Reset account-scoped community state (logout / account switch).
 pub fn reset_account_state() {
     if dioxus_core::Runtime::try_current().is_some() {
         USER_PENDING_REQUESTS.resolve().clear_entries();
-        *COMMUNITY_INITIALIZED.write() = false;
     }
 }
 

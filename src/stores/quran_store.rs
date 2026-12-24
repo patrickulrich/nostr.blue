@@ -52,8 +52,6 @@ pub static USER_HIGHLIGHTS: GlobalSignal<Vec<QuranHighlight>> = GlobalSignal::ne
 pub static CURRENT_SURAH_HIGHLIGHTS: GlobalSignal<Vec<QuranHighlight>> =
     GlobalSignal::new(Vec::new);
 pub static LOADING_EDITIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_SURAH: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_HIGHLIGHTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static QURAN_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static FAVORITE_EDITIONS: GlobalSignal<Vec<String>> = Signal::global(|| {
     crate::platform::storage::get::<Vec<String>>("nostr_blue_quran_favorite_editions")
@@ -120,7 +118,6 @@ pub fn remove_reading_position(surah: u32) {
     persist_reading_positions(&list);
     *RECENT_POSITIONS.write() = list;
 }
-static LATEST_REQUESTED_SURAH: GlobalSignal<String> = GlobalSignal::new(String::new);
 /// Latest surah whose highlights were asked for (race guard: a slow fetch for
 /// the previous surah must not land on this one).
 static LATEST_REQUESTED_HIGHLIGHT_SURAH: GlobalSignal<u32> = GlobalSignal::new(|| 0);
@@ -247,43 +244,24 @@ pub async fn load_surah(
             }
         }
     }
-    let surah_key = surah_cache_key(surah, translation);
-    *LATEST_REQUESTED_SURAH.write() = surah_key.clone();
-    *LOADING_SURAH.write() = true;
-    let result = async {
-        let editions = vec![DEFAULT_ARABIC_EDITION, translation];
-        let multi = fetch_surah_multi(surah, &editions).await?;
-        let arabic = multi
-            .iter()
-            .find(|s| s.edition.identifier == DEFAULT_ARABIC_EDITION)
-            .cloned()
-            .ok_or("Arabic edition not found in response")?;
-        let translation_data = multi
-            .iter()
-            .find(|s| s.edition.identifier == translation)
-            .cloned();
-        Ok(CachedSurah {
-            arabic,
-            translation: translation_data,
-            fetched_at: crate::platform::timestamp::now_secs(),
-        })
-    }
-    .await;
-    match result {
-        Ok(cached) => {
-            cache_surah(surah, translation, cached.clone());
-            if *LATEST_REQUESTED_SURAH.read() == surah_key {
-                *LOADING_SURAH.write() = false;
-            }
-            Ok(cached)
-        }
-        Err(e) => {
-            if *LATEST_REQUESTED_SURAH.read() == surah_key {
-                *LOADING_SURAH.write() = false;
-            }
-            Err(e)
-        }
-    }
+    let editions = vec![DEFAULT_ARABIC_EDITION, translation];
+    let multi = fetch_surah_multi(surah, &editions).await?;
+    let arabic = multi
+        .iter()
+        .find(|s| s.edition.identifier == DEFAULT_ARABIC_EDITION)
+        .cloned()
+        .ok_or("Arabic edition not found in response")?;
+    let translation_data = multi
+        .iter()
+        .find(|s| s.edition.identifier == translation)
+        .cloned();
+    let cached = CachedSurah {
+        arabic,
+        translation: translation_data,
+        fetched_at: crate::platform::timestamp::now_secs(),
+    };
+    cache_surah(surah, translation, cached.clone());
+    Ok(cached)
 }
 
 /// Canonical `/faith/quran/{surah}` URL with optional `?ayah=N` deep link.
@@ -367,19 +345,10 @@ pub async fn create_highlight(
 pub async fn fetch_user_highlights(
     pubkey: &nostr_sdk::prelude::PublicKey,
 ) -> StdResult<Vec<QuranHighlight>, String> {
-    *LOADING_HIGHLIGHTS.write() = true;
-    match nip84::fetch_user_highlights(pubkey).await {
-        Ok(all_highlights) => {
-            let highlights = nip84::filter_quran_highlights(all_highlights);
-            *USER_HIGHLIGHTS.write() = highlights.clone();
-            *LOADING_HIGHLIGHTS.write() = false;
-            Ok(highlights)
-        }
-        Err(e) => {
-            *LOADING_HIGHLIGHTS.write() = false;
-            Err(e)
-        }
-    }
+    let all_highlights = nip84::fetch_user_highlights(pubkey).await?;
+    let highlights = nip84::filter_quran_highlights(all_highlights);
+    *USER_HIGHLIGHTS.write() = highlights.clone();
+    Ok(highlights)
 }
 
 pub async fn fetch_surah_highlights(
@@ -702,9 +671,6 @@ pub fn clear_store() {
     *DOWNLOAD_IN_PROGRESS.write() = None;
     *CURRENT_TRANSLATION.write() = DEFAULT_TRANSLATION_EDITION.to_string();
     *LOADING_EDITIONS.write() = false;
-    *LOADING_SURAH.write() = false;
-    *LOADING_HIGHLIGHTS.write() = false;
-    *LATEST_REQUESTED_SURAH.write() = String::new();
     *LATEST_REQUESTED_HIGHLIGHT_SURAH.write() = 0;
     *QURAN_STORE_INITIALIZED.write() = false;
 }

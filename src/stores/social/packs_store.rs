@@ -3,7 +3,6 @@
 //! Reusable store for Nostr starter packs — curated lists of profiles for discovery.
 //! Designed for use by /packs and other features (e.g., /news).
 
-use dioxus::prelude::*;
 use lru::LruCache;
 use nostr_sdk::prelude::*;
 use std::num::NonZeroUsize;
@@ -44,9 +43,6 @@ pub static PACKS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, St
     std::sync::LazyLock::new(|| {
         std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PACK_CACHE_SIZE).unwrap()))
     });
-
-/// Loading state
-pub static LOADING_PACKS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 // ── Parsing ──────────────────────────────────────────────────────────
 
@@ -198,14 +194,12 @@ fn dedupe_and_filter_packs(
 
 /// Fetch recent starter packs (global discovery)
 pub async fn fetch_starter_packs(limit: usize) -> StdResult<Vec<StarterPack>, String> {
-    *LOADING_PACKS.write() = true;
     let filter = Filter::new()
         .kind(Kind::Custom(STARTER_PACK_KIND))
         .limit(limit.saturating_mul(2).max(limit));
 
     let result =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    *LOADING_PACKS.write() = false;
 
     match result {
         Ok(events) => {

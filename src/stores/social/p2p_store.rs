@@ -14,10 +14,6 @@ pub static P2P_ORDERS_CACHE: GlobalEntityStore<String, P2POrder> =
 /// views (`get_all_cached_orders`) reactively refresh without forcing
 /// single-order viewers (`get_cached_order`) to re-render on unrelated orders.
 pub static P2P_ORDERS_VERSION: GlobalSignal<u64> = GlobalSignal::new(|| 0);
-/// Whether the P2P store has been initialized
-pub static P2P_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Currently loading orders
-pub static LOADING_ORDERS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 fn bump_orders_version() {
     if dioxus_core::Runtime::try_current().is_some() {
@@ -445,14 +441,6 @@ pub fn orders_filter_by_platform(platform: &str, limit: usize) -> Filter {
         .custom_tag(SingleLetterTag::from_char('y').unwrap(), platform)
         .limit(limit)
 }
-/// RAII guard ensuring `LOADING_ORDERS` is always reset on early return.
-struct LoadingOrdersGuard;
-impl Drop for LoadingOrdersGuard {
-    fn drop(&mut self) {
-        *LOADING_ORDERS.write() = false;
-    }
-}
-
 fn deduplicate_order_events(events: &[NostrEvent]) -> Vec<P2POrder> {
     let mut dedup = std::collections::HashMap::<String, P2POrder>::new();
     for order in events.iter().filter_map(|e| parse_p2p_order(e).ok()) {
@@ -493,8 +481,6 @@ async fn fetch_p2p_events(
 
 /// Fetch P2P orders with filters (limited), targeting P2P specialty relays.
 pub async fn fetch_orders(limit: usize) -> std::result::Result<Vec<P2POrder>, String> {
-    *LOADING_ORDERS.write() = true;
-    let _loading_guard = LoadingOrdersGuard;
     let filter = orders_filter(limit);
     let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
     let events = fetch_p2p_events(
@@ -510,8 +496,6 @@ pub async fn fetch_orders(limit: usize) -> std::result::Result<Vec<P2POrder>, St
 /// Fetch ALL P2P orders (full order book) using `FetchProfile::Discovery`
 /// (`min_collect = 3s`) so fast empty relays never short-circuit Mostro relays.
 pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
-    *LOADING_ORDERS.write() = true;
-    let _loading_guard = LoadingOrdersGuard;
     let filter = orders_filter_all();
     let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
     let events = fetch_p2p_events(
@@ -522,7 +506,6 @@ pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
     .await?;
     cache_order_events(&events);
     let orders = deduplicate_order_events(&events);
-    *P2P_INITIALIZED.write() = true;
     log::info!("Fetched {} P2P orders for full order book", orders.len());
     Ok(orders)
 }
@@ -579,7 +562,6 @@ pub fn clear_caches() {
     if dioxus_core::Runtime::try_current().is_some() {
         P2P_ORDERS_CACHE.resolve().clear_entries();
         bump_orders_version();
-        *P2P_INITIALIZED.write() = false;
     }
 }
 /// Get order statistics

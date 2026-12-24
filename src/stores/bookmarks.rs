@@ -11,7 +11,7 @@
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
-    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
+    ListChange, ListMutation, ListSyncCell, OptimisticList, OptimisticListSync,
 };
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -39,9 +39,6 @@ pub static BOOKMARKED_SET: GlobalEntityStore<String, bool> =
 /// bookmarks stored inside kind-10003 `event.content`.
 pub static BOOKMARKED_PRIVATE_SET: GlobalEntityStore<String, bool> =
     Global::new(|| EntityMap::new(4_096));
-/// Global signal to track bookmark sync status
-pub static BOOKMARK_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
-    Signal::global(|| ListSyncStatus::Idle);
 
 fn set_bookmarks_list(bookmarks: Vec<String>) {
     let prev = BOOKMARKED_EVENTS.resolve().data().peek().clone();
@@ -275,9 +272,6 @@ impl OptimisticList for BookmarkList {
     fn write(bookmarks: Vec<String>) {
         set_bookmarks_list(bookmarks);
     }
-    fn set_status(status: ListSyncStatus) {
-        *BOOKMARK_SYNC_STATUS.write() = status;
-    }
     fn reload() -> impl Future<Output = Result<(), String>> {
         init_bookmarks()
     }
@@ -328,7 +322,6 @@ pub async fn bookmark_event_private(event_id: String) -> Result<(), String> {
     BOOKMARKED_PRIVATE_SET
         .resolve()
         .insert_entry(reference.clone(), true);
-    *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Syncing;
 
     let mutation = ListMutation::add_tag_unless(bookmark_tag(&reference), names_bookmark(&reference));
     match crate::stores::replaceable_publish::publish_verified_private_list_mutation(
@@ -339,10 +332,7 @@ pub async fn bookmark_event_private(event_id: String) -> Result<(), String> {
     )
     .await
     {
-        Ok(_) => {
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Idle;
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(e) => {
             // Roll back optimistic state on failure.
             BOOKMARKED_PRIVATE_SET
@@ -353,10 +343,6 @@ pub async fn bookmark_event_private(event_id: String) -> Result<(), String> {
                 prev.retain(|r| r != &reference);
                 set_bookmarks_list(prev);
             }
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
-                error: e.to_string(),
-                retry_count: 1,
-            };
             Err(e.to_string())
         }
     }
@@ -380,7 +366,6 @@ pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
             .resolve()
             .remove_entry(reference.as_str());
     }
-    *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Syncing;
 
     let mutation = ListMutation::remove_where(names_bookmark(&reference));
     match crate::stores::replaceable_publish::publish_verified_private_list_mutation(
@@ -391,10 +376,7 @@ pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
     )
     .await
     {
-        Ok(_) => {
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Idle;
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(e) => {
             set_bookmarks_list(prev_list);
             if was_private {
@@ -402,10 +384,6 @@ pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
                     .resolve()
                     .insert_entry(reference, true);
             }
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
-                error: e.to_string(),
-                retry_count: 1,
-            };
             Err(e.to_string())
         }
     }
@@ -439,7 +417,6 @@ pub async fn move_bookmark_visibility(
             .resolve()
             .remove_entry(reference.as_str());
     }
-    *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Syncing;
 
     let fallback = bookmark_tag(&reference);
     match crate::stores::replaceable_publish::publish_verified_move_list_entry(
@@ -452,10 +429,7 @@ pub async fn move_bookmark_visibility(
     )
     .await
     {
-        Ok(_) => {
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Idle;
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(e) => {
             set_bookmarks_list(prev_list);
             if was_private {
@@ -467,10 +441,6 @@ pub async fn move_bookmark_visibility(
                     .resolve()
                     .remove_entry(reference.as_str());
             }
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
-                error: e.to_string(),
-                retry_count: 1,
-            };
             Err(e.to_string())
         }
     }
@@ -508,7 +478,6 @@ pub async fn cleanup_missing_bookmarks(refs: Vec<String>) -> Result<usize, Strin
         .collect();
     set_bookmarks_list(next_list);
     set_private_bookmarks_set(&next_private);
-    *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Syncing;
 
     let targets = valid_refs.clone();
     let mutation = ListMutation::remove_where(move |tag| {
@@ -523,17 +492,10 @@ pub async fn cleanup_missing_bookmarks(refs: Vec<String>) -> Result<usize, Strin
     )
     .await
     {
-        Ok(_) => {
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Idle;
-            Ok(removed_count)
-        }
+        Ok(_) => Ok(removed_count),
         Err(e) => {
             set_bookmarks_list(prev_list);
             set_private_bookmarks_set(&prev_private);
-            *BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
-                error: e.to_string(),
-                retry_count: 1,
-            };
             Err(e.to_string())
         }
     }

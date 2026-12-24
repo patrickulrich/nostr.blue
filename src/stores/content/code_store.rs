@@ -106,10 +106,6 @@ pub static USER_SNIPPETS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new
 pub static STARRED_REPOS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
 /// Whether the code store has been initialized
 pub static CODE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Currently loading repositories
-pub static LOADING_REPOS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Currently loading snippets
-pub static LOADING_SNIPPETS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Persisted code-section preferences (synced via unified NIP-78 `UserPrefsBlob`
 /// and cached locally per pubkey).
@@ -1187,8 +1183,6 @@ pub async fn initialize_for_user(pubkey: &PublicKey) {
     if *CODE_INITIALIZED.read() {
         return;
     }
-    *LOADING_REPOS.write() = true;
-    *LOADING_SNIPPETS.write() = true;
 
     let repo_filter = repo_filter_by_author(*pubkey, 50);
     if let Ok(events) =
@@ -1215,7 +1209,6 @@ pub async fn initialize_for_user(pubkey: &PublicKey) {
             }
         }
     }
-    *LOADING_REPOS.write() = false;
 
     let snippet_filter = snippets_filter_by_author(*pubkey, 50);
     if let Ok(events) = crate::stores::nostr_client::fetch_events_db_merge(
@@ -1234,7 +1227,6 @@ pub async fn initialize_for_user(pubkey: &PublicKey) {
             }
         }
     }
-    *LOADING_SNIPPETS.write() = false;
 
     // Best-effort sync of user's GRASP server list (Kind 10317) and watched repos (Kind 10018).
     let _ = crate::stores::grasp_servers::load_user_grasp_list(pubkey).await;

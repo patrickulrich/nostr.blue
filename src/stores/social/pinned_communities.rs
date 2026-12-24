@@ -13,7 +13,7 @@
 //! publish queue's.
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
-    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
+    ListChange, ListMutation, ListSyncCell, OptimisticList, OptimisticListSync,
 };
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -34,9 +34,6 @@ pub struct PinnedCommunitiesStore {
 /// Global store to track pinned community a_tags (current user's pins)
 pub static PINNED_COMMUNITIES: dioxus_stores::GlobalStore<PinnedCommunitiesStore> =
     Global::new(PinnedCommunitiesStore::default);
-/// Global signal to track pinned communities sync status
-pub static PINNED_COMMUNITIES_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
-    Signal::global(|| ListSyncStatus::Idle);
 
 /// Initialize pinned communities by fetching from relays for the current user
 pub async fn init_pinned_communities() -> Result<(), String> {
@@ -159,9 +156,6 @@ impl OptimisticList for CommunityPinList {
     }
     fn write(pins: Vec<String>) {
         *PINNED_COMMUNITIES.resolve().data().write() = pins;
-    }
-    fn set_status(status: ListSyncStatus) {
-        *PINNED_COMMUNITIES_SYNC_STATUS.write() = status;
     }
     fn reload() -> impl Future<Output = Result<(), String>> {
         init_pinned_communities()

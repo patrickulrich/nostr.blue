@@ -10,7 +10,7 @@
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
-use dioxus::prelude::*;
+use dioxus::prelude::ReadableExt;
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Event, ToBech32};
@@ -25,14 +25,6 @@ pub const KIND_EMBEDDING: u16 = 1987;
 
 /// Minimum cosine similarity threshold for showing a related item.
 const MIN_RELATED_SIMILARITY: f32 = 0.25;
-
-/// RAII guard that guarantees `LOADING_EMBEDDINGS` resets on early return/cancel.
-struct ResetEmbeddingsLoading;
-impl Drop for ResetEmbeddingsLoading {
-    fn drop(&mut self) {
-        *LOADING_EMBEDDINGS.write() = false;
-    }
-}
 
 /// Content type for embeddings
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -127,9 +119,6 @@ pub static EMBEDDINGS_CACHE: std::sync::LazyLock<
 /// Known embedding models discovered across fetched events.
 pub static KNOWN_MODELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, EmbeddingModel>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-/// Loading state (classified in `account_reset.rs::NOT_CLEARED_AT_LOGOUT`).
-pub static LOADING_EMBEDDINGS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 pub fn get_cached_embeddings(source_event_id: &str) -> Vec<EmbeddingEvent> {
     EMBEDDINGS_CACHE
@@ -353,8 +342,6 @@ pub async fn fetch_embeddings_for_event(
     }
     let filter = embeddings_filter(source_event_id)
         .ok_or_else(|| format!("Invalid event ID: {source_event_id}"))?;
-    *LOADING_EMBEDDINGS.write() = true;
-    let _reset = ResetEmbeddingsLoading;
 
     let events = fetch_embedding_events_with_kb(filter).await?;
     let embeddings: Vec<EmbeddingEvent> = events.iter().filter_map(parse_embedding_event).collect();
@@ -370,8 +357,6 @@ pub async fn fetch_embeddings_by_author(
     limit: usize,
 ) -> StdResult<Vec<EmbeddingEvent>, String> {
     let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    *LOADING_EMBEDDINGS.write() = true;
-    let _reset = ResetEmbeddingsLoading;
 
     let events = fetch_embedding_events_with_kb(embeddings_by_author_filter(pubkey, limit)).await?;
     let embeddings: Vec<EmbeddingEvent> = events.iter().filter_map(parse_embedding_event).collect();
@@ -386,9 +371,6 @@ pub async fn fetch_embeddings_by_model(
     model: &str,
     limit: usize,
 ) -> StdResult<Vec<EmbeddingEvent>, String> {
-    *LOADING_EMBEDDINGS.write() = true;
-    let _reset = ResetEmbeddingsLoading;
-
     let fetch_limit = (limit.saturating_mul(4)).clamp(50, 400);
     let events = fetch_embedding_events_with_kb(recent_embeddings_filter(fetch_limit)).await?;
     let mut matching: Vec<EmbeddingEvent> = Vec::new();

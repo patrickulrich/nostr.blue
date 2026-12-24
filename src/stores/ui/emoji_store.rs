@@ -69,7 +69,6 @@ pub static EMOJI_PACK_REFS: dioxus_stores::GlobalStore<EmojiPackRefsStore> =
     Global::new(EmojiPackRefsStore::default);
 pub static DISCOVERABLE_EMOJI_PACKS: dioxus_stores::GlobalStore<DiscoverableEmojiPacksStore> =
     Global::new(DiscoverableEmojiPacksStore::default);
-pub static EMOJI_FETCH_TIME: GlobalSignal<Option<Timestamp>> = Signal::global(|| None);
 pub static DISCOVERABLE_EMOJI_PACKS_FETCH_TIME: GlobalSignal<Option<Timestamp>> =
     Signal::global(|| None);
 pub static DISCOVERABLE_EMOJI_PACKS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
@@ -334,7 +333,6 @@ pub async fn fetch_custom_emojis(pubkey: String) {
     *CUSTOM_EMOJIS.resolve().data().write() = custom_emojis;
     *EMOJI_SETS.resolve().data().write() = emoji_sets;
     *EMOJI_PACK_REFS.resolve().data().write() = parsed_pack_refs;
-    *EMOJI_FETCH_TIME.write() = Some(Timestamp::now());
 }
 /// Initialize emoji fetching for the authenticated user
 pub fn init_emoji_fetch() {
@@ -354,7 +352,6 @@ pub fn reset_custom_emojis() {
     CUSTOM_EMOJIS.resolve().data().write().clear();
     EMOJI_SETS.resolve().data().write().clear();
     EMOJI_PACK_REFS.resolve().data().write().clear();
-    *EMOJI_FETCH_TIME.write() = None;
 }
 
 pub fn is_pack_installed(coordinate: &str) -> bool {

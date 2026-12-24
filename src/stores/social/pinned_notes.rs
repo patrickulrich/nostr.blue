@@ -10,7 +10,7 @@
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
-    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
+    ListChange, ListMutation, ListSyncCell, OptimisticList, OptimisticListSync,
 };
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -32,9 +32,6 @@ pub static PINNED_EVENTS: dioxus_stores::GlobalStore<PinnedEventsStore> =
 /// any note is pinned or unpinned.
 pub static PINNED_REGISTRY: GlobalEntityStore<String, bool> =
     Global::new(|| EntityMap::new(1_024));
-/// Global signal to track pinned notes sync status
-pub static PINNED_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
-    Signal::global(|| ListSyncStatus::Idle);
 
 fn sync_pinned_registry(pins: &[String]) {
     if dioxus_core::Runtime::try_current().is_none() {
@@ -87,9 +84,6 @@ impl OptimisticList for PinList {
     fn write(pins: Vec<String>) {
         sync_pinned_registry(&pins);
         *PINNED_EVENTS.resolve().data().write() = pins;
-    }
-    fn set_status(status: ListSyncStatus) {
-        *PINNED_SYNC_STATUS.write() = status;
     }
     fn reload() -> impl Future<Output = Result<(), String>> {
         init_pinned_notes()

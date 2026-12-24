@@ -475,12 +475,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/bible_store.rs", "GROUPED_TRANSLATIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LAST_POSITION", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "RECENT_POSITIONS", "stores/bible_store.rs"),
-    ("stores/bible_store.rs", "LATEST_REQUESTED_CHAPTER", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LATEST_REQUESTED_HIGHLIGHT_URL", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LATEST_REQUESTED_TRANSLATION", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LOADING_BOOKS", "stores/bible_store.rs"),
-    ("stores/bible_store.rs", "LOADING_CHAPTER", "stores/bible_store.rs"),
-    ("stores/bible_store.rs", "LOADING_HIGHLIGHTS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "LOADING_TRANSLATIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "TRANSLATIONS", "stores/bible_store.rs"),
     ("stores/bible_store.rs", "USER_HIGHLIGHTS", "stores/bible_store.rs"),
@@ -490,7 +487,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/bookmarks.rs", "BOOKMARKED_EVENTS", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARKED_PRIVATE_SET", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARKED_SET", "stores/bookmarks.rs"),
-    ("stores/bookmarks.rs", "BOOKMARK_SYNC_STATUS", "stores/bookmarks.rs"),
     ("stores/calendar_store/mod.rs", "ALL_EVENT_HASHTAGS", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "AVAILABILITY_BLOCK_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "AVAILABILITY_TEMPLATE_REGISTRY", "stores/calendar_store/mod.rs"),
@@ -547,16 +543,11 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/grasp_servers.rs", "USER_GRASP_RELAYS", "stores/grasp_servers.rs"),
     ("stores/content/draft_store.rs", "PRIVATE_RELAYS", "stores/content/draft_store.rs"),
     ("stores/content/draft_store.rs", "PRIVATE_RELAYS_LOADED", "stores/content/draft_store.rs"),
-    ("stores/content/publication_store.rs", "ACTIVE_PUBLICATION", "stores/content/publication_store.rs"),
-    ("stores/content/publication_store.rs", "PUBLICATION_STORE_INITIALIZED", "stores/content/publication_store.rs"),
     ("stores/content/kitchen_store.rs", "GROCERY_LIST", "stores/content/kitchen_store.rs"),
     ("stores/content/kitchen_store.rs", "KITCHEN_HYDRATED", "stores/content/kitchen_store.rs"),
     ("stores/content/kitchen_store.rs", "MEAL_PLAN", "stores/content/kitchen_store.rs"),
     ("stores/content/kitchen_store.rs", "PANTRY_INVENTORY", "stores/content/kitchen_store.rs"),
     ("stores/content/recipe_store.rs", "KITCHEN_KEEPERS", "stores/content/recipe_store.rs"),
-    ("stores/content/recipe_store.rs", "POPULAR_CHEFS", "stores/content/recipe_store.rs"),
-    ("stores/content/recipe_store.rs", "RECIPE_STORE_INITIALIZED", "stores/content/recipe_store.rs"),
-    ("stores/content/recipe_store.rs", "TRENDING_RECIPES", "stores/content/recipe_store.rs"),
     ("stores/content/wiki_store.rs", "WIKI_CACHE_REVISION", "stores/content/wiki_store.rs"),
     ("stores/content/wiki_store.rs", "WIKI_PREFERRED_AUTHORS", "stores/content/wiki_store.rs"),
     ("stores/content/wiki_store.rs", "WIKI_USER_RELAYS", "stores/content/wiki_store.rs"),
@@ -644,10 +635,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/quran_store.rs", "LAST_POSITION", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "RECENT_POSITIONS", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "LATEST_REQUESTED_HIGHLIGHT_SURAH", "stores/quran_store.rs"),
-    ("stores/quran_store.rs", "LATEST_REQUESTED_SURAH", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "LOADING_EDITIONS", "stores/quran_store.rs"),
-    ("stores/quran_store.rs", "LOADING_HIGHLIGHTS", "stores/quran_store.rs"),
-    ("stores/quran_store.rs", "LOADING_SURAH", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "QURAN_STORE_INITIALIZED", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "SURAH_LIST", "stores/quran_store.rs"),
     ("stores/quran_store.rs", "TRANSLATION_EDITIONS", "stores/quran_store.rs"),
@@ -696,7 +684,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/channel_store.rs", "MUTED_CHANNEL_USERS", "stores/social/channel_store.rs"),
     ("stores/social/channel_store.rs", "USER_PUBLIC_CHATS", "stores/social/channel_store.rs"),
     ("stores/social/channel_store.rs", "USER_PUBLIC_CHATS_LOADED", "stores/social/channel_store.rs"),
-    ("stores/social/community_store/mod.rs", "COMMUNITY_INITIALIZED", "stores/social/community_store/mod.rs"),
     ("stores/social/community_store/mod.rs", "USER_PENDING_REQUESTS", "stores/social/community_store/mod.rs"),
     ("stores/social/dms/groups.rs", "DM_DRAFTS", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "DM_LAST_READ", "stores/social/dms/groups.rs"),
@@ -720,7 +707,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/marmot_store.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
     ("stores/social/nest_room_store.rs", "NEST_ROOM", "stores/social/nest_room_store.rs"),
-    ("stores/social/p2p_store.rs", "P2P_INITIALIZED", "stores/social/p2p_store.rs"),
     ("stores/social/p2p_store.rs", "P2P_ORDERS_CACHE", "stores/social/p2p_store.rs"),
     ("stores/social/p2p_store.rs", "P2P_ORDERS_VERSION", "stores/social/p2p_store.rs"),
     ("stores/social/agent_attestation_store.rs", "HELD_AGENT_ATTESTATION", "stores/social/agent_attestation_store.rs"),
@@ -732,16 +718,13 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/ratings_store.rs", "RATINGS_BY_TARGET", "stores/social/ratings_store.rs"),
     ("stores/trip_companion_store.rs", "TRAVEL_PASSPORT", "stores/trip_companion_store.rs"),
     ("stores/trip_companion_store.rs", "TRIP_SCRATCHPADS", "stores/trip_companion_store.rs"),
-    ("stores/social/pin_boards_store/mod.rs", "PINBOARDS_INITIALIZED", "stores/social/pin_boards_store/mod.rs"),
     ("stores/social/pin_boards_store/mod.rs", "USER_PINS_BY_TARGET", "stores/social/pin_boards_store/mod.rs"),
     ("stores/social/pin_boards_store/mod.rs", "USER_PINS_HYDRATED", "stores/social/pin_boards_store/mod.rs"),
     ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES", "stores/social/pinned_communities.rs"),
-    ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES_SYNC_STATUS", "stores/social/pinned_communities.rs"),
     ("stores/social/pinned_notes.rs", "PINNED_EVENTS", "stores/social/pinned_notes.rs"),
     ("stores/subscription_coordinator.rs", "POLL_VOTES_LOADED", "stores/subscription_coordinator.rs"),
     ("stores/subscription_coordinator.rs", "POLL_VOTES_REGISTRY", "stores/subscription_coordinator.rs"),
     ("stores/social/pinned_notes.rs", "PINNED_REGISTRY", "stores/social/pinned_notes.rs"),
-    ("stores/social/pinned_notes.rs", "PINNED_SYNC_STATUS", "stores/social/pinned_notes.rs"),
     ("stores/social/reactions_store.rs", "PREFERRED_REACTIONS", "stores/account_reset.rs"),
     ("stores/social/reactions_store.rs", "REACTIONS_STATE", "stores/account_reset.rs"),
     ("stores/social/topic_store/mod.rs", "SUBSCRIBED_TOPICS", "stores/social/topic_store/mod.rs"),
@@ -769,7 +752,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/ui/back_navigation.rs", "PENDING_CREATE_MODAL", "stores/account_reset.rs"),
     ("stores/ui/ai_provider_store.rs", "AI_PROVIDER_STATE", "stores/ui/ai_provider_store.rs"),
     ("stores/ui/emoji_store.rs", "CUSTOM_EMOJIS", "stores/ui/emoji_store.rs"),
-    ("stores/ui/emoji_store.rs", "EMOJI_FETCH_TIME", "stores/ui/emoji_store.rs"),
     ("stores/ui/emoji_store.rs", "EMOJI_PACK_REFS", "stores/ui/emoji_store.rs"),
     ("stores/ui/create_menu_store.rs", "CREATE_MENU_PREFS", "stores/account_reset.rs"),
     ("stores/ui/emoji_store.rs", "EMOJI_SETS", "stores/ui/emoji_store.rs"),
@@ -829,23 +811,14 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/faith_store.rs", "AVAILABLE_COMMENTARIES"),
     ("stores/faith_store.rs", "VOTD_CATEGORIES"),
     ("stores/faith_store.rs", "VOTD_DATASET"),
-    ("stores/calendar_store/mod.rs", "LOADING_EVENTS"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM"),
     ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
-    ("stores/content/citation_store.rs", "LOADING_CITATIONS"),
-    ("stores/content/code_store.rs", "LOADING_REPOS"),
-    ("stores/content/code_store.rs", "LOADING_SNIPPETS"),
-    ("stores/content/publication_store.rs", "LOADING_PUBLICATIONS"),
-    ("stores/content/publication_store.rs", "LOADING_SECTIONS"),
-    ("stores/content/recipe_store.rs", "LOADING_CHEFS"),
-    ("stores/content/recipe_store.rs", "LOADING_RECIPES"),
     ("stores/deflock_store.rs", "CAMERAS"),
     ("stores/deflock_store.rs", "CAMERAS_LOADING"),
     ("stores/deflock_store.rs", "FETCHED_BBOXES"),
     ("stores/deflock_store.rs", "FILTERS"),
     ("stores/deflock_store.rs", "LAST_ERROR"),
     ("stores/deflock_store.rs", "VIEWPORT"),
-    ("stores/directory_store.rs", "LOADING_DIRECTORY"),
     ("stores/downloads/maps.rs", "MAP_DOWNLOAD_PROGRESS"),
     ("stores/downloads/maps.rs", "MAP_PACKS"),
     ("stores/downloads/store.rs", "DOWNLOADS"),
@@ -853,12 +826,10 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/dvm_store.rs", "DVM_FEED_EVENTS"),
     ("stores/dvm_store.rs", "DVM_FEED_LOADING"),
     ("stores/dvm_store.rs", "DVM_FEED_STATUS"),
-    ("stores/dvm_store.rs", "DVM_LAST_REQUEST_ID"),
     ("stores/dvm_store.rs", "DVM_PROVIDERS"),
     ("stores/dvm_store.rs", "DVM_PROVIDERS_LOADING"),
     ("stores/dvm_store.rs", "SELECTED_DVM_PROVIDER"),
     ("stores/edit_cache.rs", "EDIT_VERSION"),
-    ("stores/embedding_store.rs", "LOADING_EMBEDDINGS"),
     ("stores/media/active_media.rs", "ACTIVE_MEDIA"),
     ("stores/media/active_media.rs", "MEDIA_ASPECT_CACHE"),
     ("stores/media/blossom_store/local_cache.rs", "LOCAL_CACHE_STATUS"),
@@ -908,10 +879,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/relay/signals.rs", "RELAY_CONNECTED"),
     ("stores/relay/signals.rs", "RELAY_POOL"),
     ("stores/relay/suggestions.rs", "RELAY_SUGGESTIONS"),
-    ("stores/shop_store/mod.rs", "LOADING_EVENT_MARKETS"),
-    ("stores/shop_store/mod.rs", "LOADING_MY_COLLECTIONS"),
-    ("stores/shop_store/mod.rs", "LOADING_MY_PRODUCTS"),
-    ("stores/shop_store/mod.rs", "LOADING_MY_SHIPPING"),
     ("stores/shop_store/mod.rs", "SHOP_DB"),
     ("stores/social/community_store/mod.rs", "APPROVED_MEMBERS_CACHE"),
     ("stores/fitness_store.rs", "PERSONAL_WORKOUTS_LOADING"),
@@ -921,7 +888,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/social/community_store/mod.rs", "COMMUNITY_REPORTS_CACHE"),
     ("stores/social/community_store/mod.rs", "COMMUNITY_RULES_CACHE"),
     ("stores/social/community_store/mod.rs", "DECLINED_MEMBERS_CACHE"),
-    ("stores/social/community_store/mod.rs", "LOADING_POSTS"),
     ("stores/social/community_store/mod.rs", "PENDING_JOIN_REQUESTS_CACHE"),
     ("stores/social/community_store/mod.rs", "PINNED_POSTS_CACHE"),
     ("stores/social/group_store/mod.rs", "GROUPS_LOADING"),
@@ -933,12 +899,8 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/social/nest_room_store.rs", "JWT_REFRESH_TASK"),
     ("stores/social/nest_room_store.rs", "LEVEL_POLL_TASK"),
     ("stores/social/ots_store.rs", "OTS_VERDICT_STORE"),
-    ("stores/social/p2p_store.rs", "LOADING_ORDERS"),
-    ("stores/social/packs_store.rs", "LOADING_PACKS"),
-    ("stores/social/pin_boards_store/mod.rs", "LOADING_PINBOARDS"),
     ("stores/social/topic_store/mod.rs", "DISCOVERED_TOPICS"),
     ("stores/social/topic_store/mod.rs", "LOADING_SUBSCRIPTIONS"),
-    ("stores/social/topic_store/mod.rs", "LOADING_TOPIC_POSTS"),
     ("stores/social/topic_store/mod.rs", "TOPIC_METADATA_CACHE"),
     ("stores/stories_store/mod.rs", "STORIES_TICK"),
     ("stores/stories_store/seen.rs", "SEEN_STORIES"),
@@ -1340,7 +1302,6 @@ mod tests {
     use crate::stores::social::pinned_notes::PinnedEventsStoreStoreExt;
     use crate::stores::social::dms::LastDmSyncStoreStoreExt;
     use crate::stores::webbookmarks::WebBookmarksStoreStoreExt;
-    use crate::stores::replaceable_publish::ListSyncStatus;
     use crate::stores::ui::emoji_store::{
         CustomEmojisStoreStoreExt, EmojiPackRefsStoreStoreExt, EmojiSetsStoreStoreExt,
     };
@@ -1395,7 +1356,7 @@ mod tests {
             optimistic_feed_inserts_cleared,
         ),
         (
-            "ui::emoji_store::CUSTOM_EMOJIS, EMOJI_SETS, EMOJI_PACK_REFS, EMOJI_FETCH_TIME",
+            "ui::emoji_store::CUSTOM_EMOJIS, EMOJI_SETS, EMOJI_PACK_REFS",
             seed_emoji_list,
             emoji_list_cleared,
         ),
@@ -1456,17 +1417,17 @@ mod tests {
             password_prompt_cleared,
         ),
         (
-            "bookmarks::BOOKMARKED_EVENTS, BOOKMARK_SYNC_STATUS",
+            "bookmarks::BOOKMARKED_EVENTS",
             seed_bookmarks,
             bookmarks_cleared,
         ),
         (
-            "pinned_notes::PINNED_EVENTS, PINNED_SYNC_STATUS",
+            "pinned_notes::PINNED_EVENTS",
             seed_pinned_notes,
             pinned_notes_cleared,
         ),
         (
-            "pinned_communities::PINNED_COMMUNITIES, PINNED_COMMUNITIES_SYNC_STATUS",
+            "pinned_communities::PINNED_COMMUNITIES",
             seed_pinned_communities,
             pinned_communities_cleared,
         ),
@@ -1717,10 +1678,6 @@ mod tests {
         bookmarks::BOOKMARKED_PRIVATE_SET
             .resolve()
             .insert_entry("31922:seed:ev".to_string(), true);
-        *bookmarks::BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
-            error: "seed".into(),
-            retry_count: 1,
-        };
     }
     fn bookmarks_cleared() -> bool {
         use crate::stores::entity_store::EntityStoreExt;
@@ -1729,39 +1686,21 @@ mod tests {
                 .resolve()
                 .snapshot_entries()
                 .is_empty()
-            && matches!(
-                *bookmarks::BOOKMARK_SYNC_STATUS.peek(),
-                ListSyncStatus::Idle
-            )
     }
 
     fn seed_pinned_notes() {
         *pinned_notes::PINNED_EVENTS.resolve().data().write() = vec!["bb".repeat(32)];
-        *pinned_notes::PINNED_SYNC_STATUS.write() = ListSyncStatus::Syncing;
     }
     fn pinned_notes_cleared() -> bool {
         pinned_notes::get_pinned_count() == 0
-            && matches!(
-                *pinned_notes::PINNED_SYNC_STATUS.peek(),
-                ListSyncStatus::Idle
-            )
     }
 
     fn seed_pinned_communities() {
         *pinned_communities::PINNED_COMMUNITIES.resolve().data().write() =
             vec!["34550:cc:seed".to_string()];
-        *pinned_communities::PINNED_COMMUNITIES_SYNC_STATUS.write() =
-            ListSyncStatus::Failed {
-                error: "seed".into(),
-                retry_count: 1,
-            };
     }
     fn pinned_communities_cleared() -> bool {
         pinned_communities::get_pinned_communities_count() == 0
-            && matches!(
-                *pinned_communities::PINNED_COMMUNITIES_SYNC_STATUS.peek(),
-                ListSyncStatus::Idle
-            )
     }
 
     fn seed_contacts() {
@@ -2228,7 +2167,6 @@ mod tests {
     /// first change.
     fn seed_emoji_list() {
         use crate::stores::ui::emoji_store as emoji;
-        *emoji::EMOJI_FETCH_TIME.write() = Some(nostr::types::Timestamp::now());
         emoji::CUSTOM_EMOJIS.resolve().data().write().push(emoji::CustomEmoji {
             shortcode: "seed".to_string(),
             image_url: "https://example.test/seed.png".to_string(),
@@ -2252,7 +2190,6 @@ mod tests {
         emoji::CUSTOM_EMOJIS.resolve().data().peek().is_empty()
             && emoji::EMOJI_SETS.resolve().data().peek().is_empty()
             && emoji::EMOJI_PACK_REFS.resolve().data().peek().is_empty()
-            && emoji::EMOJI_FETCH_TIME.peek().is_none()
     }
 
     fn seed_subscriptions_and_bookmarks() {
@@ -2339,10 +2276,19 @@ mod tests {
         {
             *crate::stores::code_store::CODE_INITIALIZED.write() = true;
         }
-        *crate::stores::recipe_store::RECIPE_STORE_INITIALIZED.write() = true;
+        crate::stores::recipe_store::KITCHEN_KEEPERS
+            .write()
+            .recipe_coords
+            .push("30023:seed:recipe".to_string());
         *crate::stores::citation_store::CITATION_STORE_INITIALIZED.write() = true;
         *crate::stores::wiki_store::WIKI_CACHE_REVISION.write() = 1;
-        *crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.write() = true;
+        let pub_ev = EventBuilder::new(nostr::event::Kind::Custom(30040), "")
+            .tag(Tag::identifier("seed-pub"))
+            .finalize(&Keys::generate())
+            .unwrap();
+        if let Some(idx) = crate::stores::publication_store::parse_publication_index(&pub_ev) {
+            crate::stores::publication_store::cache_publication(idx);
+        }
         #[cfg(feature = "scripture")]
         {
             *crate::stores::quran_store::QURAN_STORE_INITIALIZED.write() = true;
@@ -2360,10 +2306,16 @@ mod tests {
         #[cfg(not(feature = "scripture"))]
         let quran_ok = true;
         code_ok
-            && !*crate::stores::recipe_store::RECIPE_STORE_INITIALIZED.peek()
+            && crate::stores::recipe_store::KITCHEN_KEEPERS
+                .peek()
+                .recipe_coords
+                .is_empty()
             && !*crate::stores::citation_store::CITATION_STORE_INITIALIZED.peek()
             && *crate::stores::wiki_store::WIKI_CACHE_REVISION.peek() == 0
-            && !*crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.peek()
+            && crate::stores::publication_store::PUBLICATIONS_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             && quran_ok
     }
 
@@ -2516,7 +2468,7 @@ mod tests {
         {
             *crate::stores::bible_store::BIBLE_STORE_INITIALIZED.write() = true;
         }
-        *crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.write() = true;
+        *crate::stores::social::pin_boards_store::USER_PINS_HYDRATED.write() = true;
         *crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.write() = true;
         crate::services::aggregation::get_counts_cache()
             .lock()
@@ -2583,7 +2535,7 @@ mod tests {
             && ratings_ok
             && crate::components::viewers::profile_viewer::account_reset_test_hooks::is_cleared()
             && bible_ok
-            && !*crate::stores::social::pin_boards_store::PINBOARDS_INITIALIZED.peek()
+            && !*crate::stores::social::pin_boards_store::USER_PINS_HYDRATED.peek()
             && !*crate::stores::directory_store::DIRECTORY_STORE_INITIALIZED.peek()
             && crate::services::aggregation::get_counts_cache()
                 .lock()

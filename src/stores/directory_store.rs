@@ -29,14 +29,6 @@ type StdResult<T, E> = std::result::Result<T, E>;
 
 const DIRECTORY_CACHE_SIZE: usize = 200;
 
-/// RAII guard guaranteeing `LOADING_DIRECTORY` resets on early return/cancel.
-struct ResetDirectoryLoading;
-impl Drop for ResetDirectoryLoading {
-    fn drop(&mut self) {
-        *LOADING_DIRECTORY.write() = false;
-    }
-}
-
 /// Directory cache keyed by canonical coordinate (`"30045:<pubkey>:<d>"`).
 pub static DIRECTORIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Directory>>> =
     std::sync::LazyLock::new(|| {
@@ -47,8 +39,6 @@ pub static DIRECTORIES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<Stri
 
 /// Signed-in user's NKBIP-04 `my-book-collection` bookshelf directory (cleared at logout).
 pub static BOOKSHELF_DIRECTORY: GlobalSignal<Option<Directory>> = GlobalSignal::new(|| None);
-/// Loading state (not cleared at logout).
-pub static LOADING_DIRECTORY: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Initialization flag (cleared at logout).
 pub static DIRECTORY_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
@@ -222,8 +212,6 @@ pub async fn fetch_directory_by_naddr(naddr: &str) -> StdResult<Option<Directory
 /// Fetch all kind `30045` directories authored by `pubkey_hex` (deduped by newest per `d` tag).
 pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Directory>, String> {
     let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    *LOADING_DIRECTORY.write() = true;
-    let _reset = ResetDirectoryLoading;
 
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_DIRECTORY))
@@ -261,8 +249,6 @@ pub async fn fetch_user_bookshelf() -> StdResult<Option<Directory>, String> {
         return Ok(None);
     }
     let pk = nostr_client::get_cached_pubkey()?;
-    *LOADING_DIRECTORY.write() = true;
-    let _reset = ResetDirectoryLoading;
 
     let dirs = fetch_directories_by_author(&pk.to_hex()).await?;
     let shelf = dirs

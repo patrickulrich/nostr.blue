@@ -1579,17 +1579,6 @@ impl<E: Clone + PartialEq> ListChange<E> {
     }
 }
 
-/// Where the latest change to an optimistic list stands.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ListSyncStatus {
-    /// No publish in flight and none failed.
-    Idle,
-    /// Publishing to the relays.
-    Syncing,
-    /// The publish failed; the change was undone locally.
-    Failed { error: String, retry_count: u32 },
-}
-
 /// What the shared sync keeps for one list between its changes. One static
 /// per list; [`OptimisticList::cell`] hands it out.
 pub struct ListSyncCell<E> {
@@ -1670,8 +1659,6 @@ pub trait OptimisticList: 'static {
     fn read() -> Vec<Self::Entry>;
     /// Replace the list as currently shown.
     fn write(list: Vec<Self::Entry>);
-    /// Record where the latest change stands.
-    fn set_status(status: ListSyncStatus);
     /// Read the list back from the relays. Called when a publish changed
     /// nothing because the verified list already matched the request and
     /// the signal did not.
@@ -1805,7 +1792,6 @@ impl<L: OptimisticList> OptimisticListSync<L> {
         if !crate::stores::auth_store::session_current(session_gen) {
             return Err(VerifiedPublishError::SessionChanged);
         }
-        L::set_status(ListSyncStatus::Syncing);
         let mut retry_count = 0u32;
         let result = loop {
             if !crate::stores::auth_store::session_current(session_gen) {
@@ -1840,17 +1826,11 @@ impl<L: OptimisticList> OptimisticListSync<L> {
                     if !crate::stores::auth_store::session_current(session_gen) {
                         return Err(VerifiedPublishError::SessionChanged);
                     }
-                    let delivery_err = VerifiedPublishError::DeliveryFailed(err);
-                    L::set_status(ListSyncStatus::Failed {
-                        error: delivery_err.to_string(),
-                        retry_count,
-                    });
-                    return Err(delivery_err);
+                    return Err(VerifiedPublishError::DeliveryFailed(err));
                 }
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return Err(VerifiedPublishError::SessionChanged);
                 }
-                L::set_status(ListSyncStatus::Idle);
                 Ok(published)
             }
             Err(VerifiedPublishError::SessionChanged) => Err(VerifiedPublishError::SessionChanged),
@@ -1858,10 +1838,6 @@ impl<L: OptimisticList> OptimisticListSync<L> {
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return Err(VerifiedPublishError::SessionChanged);
                 }
-                L::set_status(ListSyncStatus::Failed {
-                    error: error.to_string(),
-                    retry_count,
-                });
                 Err(error)
             }
         }
@@ -1871,7 +1847,6 @@ impl<L: OptimisticList> OptimisticListSync<L> {
     /// forgotten.
     pub fn dismiss() {
         L::cell().clear_failed();
-        L::set_status(ListSyncStatus::Idle);
     }
 }
 

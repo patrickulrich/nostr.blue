@@ -144,7 +144,6 @@ pub async fn fetch_topic_posts(
     limit: usize,
     until: Option<u64>,
 ) -> std::result::Result<Vec<TopicPost>, String> {
-    *LOADING_TOPIC_POSTS.write() = true;
     let filter_1111 = topic_posts_filter(topic, limit, until);
     let mut filter_11 = Filter::new()
         .kind(Kind::Custom(nostrblue_protocol::topics::KIND_NIP7D_THREAD))
@@ -158,7 +157,6 @@ pub async fn fetch_topic_posts(
         crate::stores::nostr_client::fetch_topic_events(filter_11, Duration::from_secs(8)),
     )
     .await;
-    *LOADING_TOPIC_POSTS.write() = false;
 
     let mut events = Vec::new();
     let mut seen = HashSet::new();
@@ -193,12 +191,10 @@ pub async fn fetch_recent_posts(
     limit: usize,
     until: Option<u64>,
 ) -> std::result::Result<Vec<TopicPost>, String> {
-    *LOADING_TOPIC_POSTS.write() = true;
     let filter = recent_topic_posts_filter(limit, until, None);
 
     let result =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
-    *LOADING_TOPIC_POSTS.write() = false;
 
     match result {
         Ok(events) => {
@@ -224,8 +220,6 @@ pub async fn fetch_subscribed_feed(
         return Ok(Vec::new());
     }
 
-    *LOADING_TOPIC_POSTS.write() = true;
-
     let topic_hashtags: Vec<String> = topics.iter().map(|t| format!("#{}", t)).collect();
     let mut filter = Filter::new()
         .kind(Kind::Comment)
@@ -238,7 +232,6 @@ pub async fn fetch_subscribed_feed(
 
     let result =
         crate::stores::nostr_client::fetch_topic_events(filter, Duration::from_secs(15)).await;
-    *LOADING_TOPIC_POSTS.write() = false;
 
     match result {
         Ok(events) => {

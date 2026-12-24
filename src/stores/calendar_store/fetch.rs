@@ -180,48 +180,12 @@ pub async fn query_cached_events_from_db(limit: usize) -> Vec<UnifiedEvent> {
     parse_and_cache_unified_events(&raw)
 }
 
-/// RAII guard for [`LOADING_EVENTS`].
-///
-/// Uses a single mutable borrow (`try_write_unchecked`) on entry and drop so a
-/// concurrent `peek()` and `write()` can never overlap in one statement, and
-/// guarantees the counter decrements if the fetch future is dropped mid-await.
-pub(super) struct LoadingEventsGuard {
-    active: bool,
-}
-
-impl LoadingEventsGuard {
-    pub(super) fn enter() -> Self {
-        let active = if dioxus_core::Runtime::try_current().is_some()
-            && let Ok(mut count) = LOADING_EVENTS.try_write_unchecked()
-        {
-            *count = count.saturating_add(1);
-            true
-        } else {
-            false
-        };
-        Self { active }
-    }
-}
-
-impl Drop for LoadingEventsGuard {
-    fn drop(&mut self) {
-        if self.active
-            && dioxus_core::Runtime::try_current().is_some()
-            && let Ok(mut count) = LOADING_EVENTS.try_write_unchecked()
-        {
-            *count = count.saturating_sub(1);
-        }
-    }
-}
-
 /// Fetch calendar events (`31922`/`31923`).
 pub async fn fetch_calendar_events(limit: usize) -> StdResult<Vec<CalendarEvent>, String> {
-    let loading_guard = LoadingEventsGuard::enter();
     let filter = calendar_events_filter(limit);
     let result = nostr_client::fetch(filter, FetchProfile::Discovery)
         .await
         .map_err(|e| e.to_string());
-    drop(loading_guard);
     match result {
         Ok(events) => {
             cache_calendar_events(&events);
@@ -273,11 +237,8 @@ pub async fn fetch_events_paginated_with_source(
     until: Option<u64>,
     source: &EventRelaySource,
 ) -> StdResult<(Vec<UnifiedEvent>, Option<u64>), String> {
-    let loading_guard = LoadingEventsGuard::enter();
     let filter = all_events_filter(limit, until);
-    let res = fetch_with_event_source(filter, source, FetchProfile::Discovery).await;
-    drop(loading_guard);
-    let raw = res?;
+    let raw = fetch_with_event_source(filter, source, FetchProfile::Discovery).await?;
     let oldest_ts = raw.iter().map(|e| e.created_at.as_secs()).min();
     let unified = parse_and_cache_unified_events(&raw);
     Ok((unified, oldest_ts))

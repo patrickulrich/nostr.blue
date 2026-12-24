@@ -4,18 +4,16 @@
 //! execution, and algorithmic feed hydration:
 //! - Multi-kind DVM provider discovery (`kind 31990` with `#k` in `5000..=5999`)
 //! - Two-stage liveness detection (`kind 11998` online heartbeats + bounded `kind 6xxx` probe)
-//! - O(1) `GlobalEntityStore<String, DvmProvider>` keyed by `"{pubkey_hex}:{d_tag}"`
+//! - Ordered snapshot `DVM_PROVIDERS` for discovered NIP-90 DVM services
 //! - Listen-first NIP-90 execution via `subscription_manager::ReqWatcher` (`kind 7000`
 //!   status/payment-required/error + `kind (job_kind + 1000)` result)
 //! - Rank-preserving `e` + `a` hydration for `kind 5300` -> `kind 6300` feeds
 //! - Favorite DVMs persisted per account (with NIP-51 `kind 30003` sync when signed in)
 
 use crate::platform;
-use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
 use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
-use dioxus_stores::GlobalStore;
 use nostr::nips::nip19::{FromBech32, Nip19, Nip19Coordinate, ToBech32};
 use nostr::prelude::Coordinate;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, Filter, Kind, PublicKey, Tag, Timestamp};
@@ -390,9 +388,6 @@ pub enum DvmFeedRef {
     Address(Coordinate),
 }
 
-/// O(1) reactive entity store for all discovered DVM providers keyed by `"{pubkey}:{d_tag}"`.
-pub static DVM_PROVIDER_STORE: GlobalEntityStore<String, DvmProvider> =
-    GlobalStore::new(|| EntityMap::new(500));
 /// Selected content-feed DVM provider pubkey (`None` = use default).
 pub static SELECTED_DVM_PROVIDER: GlobalSignal<Option<PublicKey>> = Signal::global(|| None);
 /// Ordered snapshot of all discovered DVM providers (multi-kind).
@@ -407,8 +402,6 @@ pub static DVM_FEED_STATUS: GlobalSignal<DvmJobStatus> = Signal::global(DvmJobSt
 pub static DVM_PROVIDERS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 /// Error message for `/explore` feed execution.
 pub static DVM_FEED_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None);
-/// Last request event ID (for response matching).
-pub static DVM_LAST_REQUEST_ID: GlobalSignal<Option<EventId>> = Signal::global(|| None);
 /// Account-scoped favorite DVM keys (`"{pubkey_hex}:{d_tag}"` or `"{pubkey_hex}"`).
 pub static FAVORITE_DVMS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 
@@ -725,11 +718,6 @@ pub async fn discover_all_dvms() -> Result<Vec<DvmProvider>, String> {
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
-    // Populate O(1) GlobalEntityStore + ordered snapshot.
-    let store = DVM_PROVIDER_STORE.resolve();
-    for p in &providers {
-        store.insert_entry(p.key.clone(), p.clone());
-    }
     log::info!("Discovered {} unique NIP-90 DVM services", providers.len());
     *DVM_PROVIDERS.write() = providers.clone();
     *DVM_PROVIDERS_LOADING.write() = false;
@@ -911,7 +899,6 @@ where
     )
     .await;
 
-    *DVM_LAST_REQUEST_ID.write() = Some(request_id);
     on_status(DvmJobStatus::WaitingForResponse);
 
     enum WatchOutcome {
@@ -1190,7 +1177,6 @@ pub fn clear_feed() {
     *DVM_FEED_ERROR.write() = None;
     *DVM_FEED_LOADING.write() = false;
     *DVM_FEED_STATUS.write() = DvmJobStatus::Idle;
-    *DVM_LAST_REQUEST_ID.write() = None;
 }
 
 #[cfg(test)]

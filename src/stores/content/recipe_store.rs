@@ -46,15 +46,6 @@ pub struct PopularChef {
 /// Recipe cache (keyed by a_tag: "30023:pubkey:d_tag")
 pub static RECIPES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedRecipe>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(RECIPE_CACHE_SIZE).unwrap())));
-/// Popular chefs cache
-pub static POPULAR_CHEFS: GlobalSignal<Vec<PopularChef>> = GlobalSignal::new(Vec::new);
-/// Trending recipes cache (recent recipes with high engagement)
-pub static TRENDING_RECIPES: GlobalSignal<Vec<CachedRecipe>> = GlobalSignal::new(Vec::new);
-/// Loading states
-pub static LOADING_RECIPES: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_CHEFS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization flag
-pub static RECIPE_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Active user's encrypted Recipe Keepers (`kind 30078`, `d = "nostr.blue/kitchen-keepers"`).
 pub static KITCHEN_KEEPERS: GlobalSignal<nostrblue_protocol::recipes::cookbook_export::KitchenKeepers> =
     GlobalSignal::new(nostrblue_protocol::recipes::cookbook_export::KitchenKeepers::default);
@@ -90,9 +81,6 @@ pub fn get_all_cached_recipes() -> Vec<CachedRecipe> {
 pub fn clear_cache() {
     RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     if dioxus::core::Runtime::try_current().is_some() {
-        *TRENDING_RECIPES.write() = Vec::new();
-        *POPULAR_CHEFS.write() = Vec::new();
-        *RECIPE_STORE_INITIALIZED.write() = false;
         *KITCHEN_KEEPERS.write() =
             nostrblue_protocol::recipes::cookbook_export::KitchenKeepers::default();
     }
@@ -273,10 +261,8 @@ pub async fn fetch_recipes(
     limit: usize,
     until: Option<u64>,
 ) -> StdResult<Vec<CachedRecipe>, String> {
-    *LOADING_RECIPES.write() = true;
     let filters = recent_recipes_filters(limit, until);
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(15)).await;
-    *LOADING_RECIPES.write() = false;
     match result {
         Ok(events) => {
             let mut recipes: Vec<CachedRecipe> =
@@ -284,7 +270,6 @@ pub async fn fetch_recipes(
             recipes.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
             recipes.truncate(limit);
             cache_recipes(&recipes);
-            *RECIPE_STORE_INITIALIZED.write() = true;
             log::info!("Fetched {} recipes", recipes.len());
             Ok(recipes)
         }
@@ -300,10 +285,8 @@ pub async fn fetch_recipes_by_tag(
     limit: usize,
     until: Option<u64>,
 ) -> StdResult<Vec<CachedRecipe>, String> {
-    *LOADING_RECIPES.write() = true;
     let filters = recipes_by_tag_filters(tag, limit, until);
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(15)).await;
-    *LOADING_RECIPES.write() = false;
     match result {
         Ok(events) => {
             let mut recipes: Vec<CachedRecipe> =
@@ -327,10 +310,8 @@ pub async fn fetch_recipes_by_author(
     until: Option<u64>,
 ) -> StdResult<Vec<CachedRecipe>, String> {
     let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    *LOADING_RECIPES.write() = true;
     let filters = recipes_by_author_filters(pubkey, limit, until);
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(15)).await;
-    *LOADING_RECIPES.write() = false;
     match result {
         Ok(events) => {
             let mut recipes: Vec<CachedRecipe> =
@@ -438,10 +419,8 @@ pub async fn fetch_recipe_engagement(a_tag: &str) -> StdResult<RecipeEngagement,
 }
 /// Fetch popular chefs (authors with most recipes)
 pub async fn fetch_popular_chefs(limit: usize) -> StdResult<Vec<PopularChef>, String> {
-    *LOADING_CHEFS.write() = true;
     let filters = recipes_filters(500);
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(20)).await;
-    *LOADING_CHEFS.write() = false;
     match result {
         Ok(events) => {
             let mut author_counts: std::collections::HashMap<String, usize> =
@@ -461,7 +440,6 @@ pub async fn fetch_popular_chefs(limit: usize) -> StdResult<Vec<PopularChef>, St
                 .collect();
             chefs.sort_by_key(|b| std::cmp::Reverse(b.recipe_count));
             chefs.truncate(limit);
-            *POPULAR_CHEFS.write() = chefs.clone();
             log::info!("Fetched {} popular chefs", chefs.len());
             Ok(chefs)
         }
@@ -479,7 +457,6 @@ pub async fn fetch_discover_recipes(limit: usize) -> StdResult<Vec<CachedRecipe>
         .filter(|r| r.parsed.is_some())
         .take(limit)
         .collect();
-    *TRENDING_RECIPES.write() = valid_recipes.clone();
     Ok(valid_recipes)
 }
 /// Fetch trending recipes (recent valid recipes with images)
@@ -498,7 +475,6 @@ pub async fn fetch_trending_recipes(limit: usize) -> StdResult<Vec<CachedRecipe>
         }
     });
     valid_recipes.truncate(limit);
-    *TRENDING_RECIPES.write() = valid_recipes.clone();
     Ok(valid_recipes)
 }
 /// Search recipes by title, summary, or content

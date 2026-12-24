@@ -30,14 +30,6 @@ type StdResult<T, E> = std::result::Result<T, E>;
 
 const CITATION_CACHE_SIZE: usize = 300;
 
-/// RAII guard guaranteeing `LOADING_CITATIONS` resets on early return/cancel.
-struct ResetCitationsLoading;
-impl Drop for ResetCitationsLoading {
-    fn drop(&mut self) {
-        *LOADING_CITATIONS.write() = false;
-    }
-}
-
 /// Convert Unix epoch seconds into an ISO 8601 UTC date string (`YYYY-MM-DD`).
 /// Uses Howard Hinnant's civil-from-days algorithm with zero external clock dependencies.
 pub fn format_iso_date_utc(unix_secs: u64) -> String {
@@ -179,8 +171,6 @@ pub static CITATIONS_CACHE: std::sync::LazyLock<
 
 /// Signed-in user's citations grouped by type (cleared at logout).
 pub static USER_CITATIONS: GlobalSignal<CitationGroup> = GlobalSignal::new(CitationGroup::default);
-/// Loading state (not cleared at logout).
-pub static LOADING_CITATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization flag (cleared at logout).
 pub static CITATION_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
@@ -313,8 +303,6 @@ pub async fn load_citations_by_author(
     limit: usize,
 ) -> StdResult<CitationGroup, String> {
     let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    *LOADING_CITATIONS.write() = true;
-    let _reset = ResetCitationsLoading;
 
     let events = fetch_citation_events_with_kb(citations_by_author_filter(pubkey, limit)).await?;
     let citations: Vec<CachedCitation> = events.iter().filter_map(parse_citation_event).collect();
@@ -346,8 +334,6 @@ pub async fn fetch_citations_by_type(
         CitationType::Hardcopy => KIND_HARDCOPY,
         CitationType::Prompt => KIND_PROMPT,
     };
-    *LOADING_CITATIONS.write() = true;
-    let _reset = ResetCitationsLoading;
 
     let filter = Filter::new()
         .kind(Kind::Custom(kind))

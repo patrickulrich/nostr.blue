@@ -306,10 +306,6 @@ pub static PINBOARDS_CACHE: LazyLock<Mutex<LruCache<String, Pinboard>>> =
 /// Pins cache (keyed by event_id)
 pub static PINS_CACHE: LazyLock<Mutex<LruCache<String, Pin>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(PIN_CACHE_SIZE).unwrap())));
-/// Loading state
-pub static LOADING_PINBOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization state
-pub static PINBOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// O(1) reactive lookup of the signed-in user's pinned targets (`d_tag -> board a_tags`).
 /// A present key with an empty `Vec` represents an unboarded Pin Inbox item.
 pub static USER_PINS_BY_TARGET: GlobalEntityStore<String, Vec<String>> =
@@ -436,7 +432,6 @@ pub fn clear_cache() {
         .clear();
     USER_PINS_HYDRATING.store(false, std::sync::atomic::Ordering::Release);
     if dioxus_core::Runtime::try_current().is_some() {
-        *PINBOARDS_INITIALIZED.write() = false;
         *USER_PINS_HYDRATED.write() = false;
         USER_PINS_BY_TARGET.resolve().clear_entries();
     }

@@ -135,7 +135,6 @@ pub async fn enrich_pins_metadata(pins: &[Pin]) -> std::collections::HashMap<Str
 
 /// Fetch pinboards with aggregated DB + relay fetch
 pub async fn fetch_pinboards(limit: usize) -> std::result::Result<Vec<Pinboard>, String> {
-    *LOADING_PINBOARDS.write() = true;
     let filter = pinboards_filter(limit);
     let current_user = crate::stores::auth_store::get_pubkey();
     log::info!(
@@ -144,7 +143,6 @@ pub async fn fetch_pinboards(limit: usize) -> std::result::Result<Vec<Pinboard>,
         limit
     );
     let result = nostr_client::fetch_events_from_relays(filter, Duration::from_secs(15)).await;
-    *LOADING_PINBOARDS.write() = false;
     match result {
         Ok(events) => {
             log::info!("Discover: Got {} raw events from relays", events.len());
@@ -159,7 +157,6 @@ pub async fn fetch_pinboards(limit: usize) -> std::result::Result<Vec<Pinboard>,
                 .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
                 .collect();
             cache_pinboards(&boards);
-            *PINBOARDS_INITIALIZED.write() = true;
             log::info!("Discover: Parsed {} pinboards successfully", boards.len());
             Ok(boards)
         }

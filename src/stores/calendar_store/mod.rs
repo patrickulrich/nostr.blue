@@ -87,8 +87,6 @@ pub static EVENTS_BY_DATE: GlobalSignal<BTreeMap<String, Vec<String>>> =
     GlobalSignal::new(BTreeMap::new);
 /// Whether the calendar store has been initialized.
 pub static CALENDAR_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Currently loading events (counter: > 0 means loading).
-pub static LOADING_EVENTS: GlobalSignal<u32> = GlobalSignal::new(|| 0);
 /// All unique hashtags observed across cached events.
 pub static ALL_EVENT_HASHTAGS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
 
@@ -1460,42 +1458,5 @@ mod tests {
         assert_eq!(entries[0].going_pubkeys.len(), 2);
         assert_eq!(entries[1].event_coordinate, "31923:h:e2");
         assert_eq!(entries[1].going_pubkeys.len(), 1);
-    }
-
-    #[test]
-    fn fetch_events_paginated_updates_loading_counter_without_double_borrow() {
-        with_runtime(|| {
-            assert_eq!(*LOADING_EVENTS.peek(), 0);
-            let res = futures::executor::block_on(fetch_events_paginated_with_source(
-                10,
-                None,
-                &EventRelaySource::MyRelaysOnly,
-            ));
-            // Without an initialized Nostr client, the fetch returns Err cleanly,
-            // and the loading counter must increment/decrement without panicking.
-            assert!(res.is_err());
-            assert_eq!(*LOADING_EVENTS.peek(), 0);
-
-            let res_cal = futures::executor::block_on(fetch_calendar_events(10));
-            assert!(res_cal.is_err());
-            assert_eq!(*LOADING_EVENTS.peek(), 0);
-        });
-    }
-
-    #[test]
-    fn loading_events_guard_counts_nested_entries_and_decrements_on_drop() {
-        with_runtime(|| {
-            assert_eq!(*LOADING_EVENTS.peek(), 0);
-            {
-                let _g1 = fetch::LoadingEventsGuard::enter();
-                assert_eq!(*LOADING_EVENTS.peek(), 1);
-                {
-                    let _g2 = fetch::LoadingEventsGuard::enter();
-                    assert_eq!(*LOADING_EVENTS.peek(), 2);
-                }
-                assert_eq!(*LOADING_EVENTS.peek(), 1);
-            }
-            assert_eq!(*LOADING_EVENTS.peek(), 0);
-        });
     }
 }

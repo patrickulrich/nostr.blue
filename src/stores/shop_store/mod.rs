@@ -198,14 +198,8 @@ static ORDERS_LOADED_FROM_DB: std::sync::atomic::AtomicBool =
 /// Current user's products (for merchant dashboard)
 pub static MY_PRODUCTS: GlobalSignal<Vec<Product>> = GlobalSignal::new(Vec::new);
 
-/// Loading state for my products
-pub static LOADING_MY_PRODUCTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-
 /// Current user's collections (Kind 30405)
 pub static MY_COLLECTIONS: GlobalSignal<Vec<ProductCollection>> = GlobalSignal::new(Vec::new);
-
-/// Loading state for collections
-pub static LOADING_MY_COLLECTIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Slide-over CartSheet open state (accessible across all `/marketplace/*` pages)
 pub static CART_DRAWER_OPEN: GlobalSignal<bool> = GlobalSignal::new(|| false);
@@ -213,14 +207,8 @@ pub static CART_DRAWER_OPEN: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Current user's shipping options (Kind 30406)
 pub static MY_SHIPPING_OPTIONS: GlobalSignal<Vec<ShippingOption>> = GlobalSignal::new(Vec::new);
 
-/// Loading state for user's shipping options
-pub static LOADING_MY_SHIPPING: GlobalSignal<bool> = GlobalSignal::new(|| false);
-
 /// Discovered Event Market bundles (Kind 30409 + NIP-52)
 pub static EVENT_MARKETS: GlobalSignal<Vec<EventMarketBundle>> = GlobalSignal::new(Vec::new);
-
-/// Loading state for Event Markets timeline
-pub static LOADING_EVENT_MARKETS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Public product collections index (Kind 30405)
 pub static ALL_COLLECTIONS: GlobalSignal<Vec<ProductCollection>> = GlobalSignal::new(Vec::new);
@@ -528,9 +516,7 @@ pub async fn fetch_product_by_naddr(naddr: &str) -> Result<Option<Product>> {
 /// Fetch my products (for merchant dashboard)
 pub async fn fetch_my_products() -> Result<Vec<Product>> {
     let pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not authenticated")?;
-    *LOADING_MY_PRODUCTS.write() = true;
     let result = fetch_products_by_merchant(&pubkey, 100).await;
-    *LOADING_MY_PRODUCTS.write() = false;
     match result {
         Ok(products) => {
             *MY_PRODUCTS.write() = products.clone();
@@ -1069,9 +1055,7 @@ pub async fn fetch_my_shipping_options() -> Result<Vec<ShippingOption>> {
     let pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
         .map_err(|e| format!("Not authenticated: {e}"))?;
-    *LOADING_MY_SHIPPING.write() = true;
     let res = fetch_merchant_shipping_options(&pubkey).await;
-    *LOADING_MY_SHIPPING.write() = false;
     if let Ok(ref list) = res {
         *MY_SHIPPING_OPTIONS.write() = list.clone();
     }
@@ -1287,7 +1271,6 @@ pub async fn publish_product_family(
 pub async fn fetch_my_collections() -> Result<Vec<ProductCollection>> {
     let pubkey =
         nostr_client::get_cached_pubkey().map_err(|e| format!("Not authenticated: {}", e))?;
-    *LOADING_MY_COLLECTIONS.write() = true;
     let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -1312,7 +1295,6 @@ pub async fn fetch_my_collections() -> Result<Vec<ProductCollection>> {
     }
     collections.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     *MY_COLLECTIONS.write() = collections.clone();
-    *LOADING_MY_COLLECTIONS.write() = false;
     Ok(collections)
 }
 

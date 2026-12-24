@@ -84,7 +84,6 @@ fn parse_coord(coord: &str) -> Option<(u16, PublicKey, String)> {
 /// their NIP-52 schedules.
 pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    *LOADING_EVENT_MARKETS.write() = true;
 
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_EVENT_MARKET))
@@ -160,7 +159,6 @@ pub async fn fetch_event_markets() -> Result<Vec<EventMarketBundle>> {
     });
 
     *EVENT_MARKETS.write() = bundles.clone();
-    *LOADING_EVENT_MARKETS.write() = false;
     Ok(bundles)
 }
 

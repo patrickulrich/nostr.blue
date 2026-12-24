@@ -24,7 +24,7 @@ use crate::utils::nkbip06::{
     CATEGORY_METADATA, USE_INDEX, USE_PUBLICATION_CONTENT,
 };
 use crate::utils::nkbip08::{extract_book_wikilinks, BookReference};
-use dioxus::prelude::*;
+use dioxus::prelude::ReadableExt;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
@@ -51,22 +51,6 @@ pub const MAX_TREE_DEPTH: usize = 8;
 
 const PUBLICATION_CACHE_SIZE: usize = 150;
 const SECTION_CACHE_SIZE: usize = 800;
-
-/// RAII guard for `LOADING_PUBLICATIONS`.
-struct ResetPublicationsLoading;
-impl Drop for ResetPublicationsLoading {
-    fn drop(&mut self) {
-        *LOADING_PUBLICATIONS.write() = false;
-    }
-}
-
-/// RAII guard for `LOADING_SECTIONS`.
-struct ResetSectionsLoading;
-impl Drop for ResetSectionsLoading {
-    fn drop(&mut self) {
-        *LOADING_SECTIONS.write() = false;
-    }
-}
 
 /// Publication display type (`type` tag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -588,14 +572,6 @@ pub static SECTIONS_CACHE: std::sync::LazyLock<
     ))
 });
 
-/// Active publication tree (cleared at logout).
-pub static ACTIVE_PUBLICATION: GlobalSignal<Option<PublicationTree>> = GlobalSignal::new(|| None);
-/// Loading states (not cleared at logout).
-pub static LOADING_PUBLICATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_SECTIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Store initialization flag (cleared at logout).
-pub static PUBLICATION_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-
 pub fn get_cached_publication(a_tag: &str) -> Option<PublicationIndex> {
     PUBLICATIONS_CACHE
         .lock()
@@ -692,8 +668,6 @@ pub fn clear_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    *ACTIVE_PUBLICATION.write() = None;
-    *PUBLICATION_STORE_INITIALIZED.write() = false;
 }
 
 /// Convert a d-tag slug to a human-readable fallback title.
@@ -1328,8 +1302,6 @@ pub async fn fetch_sections_batch(
     if refs.is_empty() {
         return Ok(Vec::new());
     }
-    *LOADING_SECTIONS.write() = true;
-    let _reset = ResetSectionsLoading;
 
     let mut resolved_map: HashMap<String, PublicationSection> = HashMap::new();
     let mut missing_refs: Vec<SectionReference> = Vec::new();
@@ -1452,9 +1424,6 @@ pub async fn fetch_publications(
     limit: usize,
     until: Option<u64>,
 ) -> StdResult<Vec<PublicationIndex>, String> {
-    *LOADING_PUBLICATIONS.write() = true;
-    let _reset = ResetPublicationsLoading;
-
     let mut filter = Filter::new().kind(Kind::Custom(KIND_INDEX)).limit(limit);
     if let Some(ts) = until {
         filter = filter.until(Timestamp::from(ts));
@@ -1462,7 +1431,6 @@ pub async fn fetch_publications(
     let events = fetch_events_with_kb(vec![filter], &[], Duration::from_secs(12)).await?;
     let publications = dedup_publication_events(events);
     cache_publications(&publications);
-    *PUBLICATION_STORE_INITIALIZED.write() = true;
     Ok(publications)
 }
 
@@ -1475,8 +1443,6 @@ pub async fn fetch_publications_by_authors(
     if authors.is_empty() {
         return Ok(Vec::new());
     }
-    *LOADING_PUBLICATIONS.write() = true;
-    let _reset = ResetPublicationsLoading;
 
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_INDEX))
@@ -1497,9 +1463,6 @@ pub async fn fetch_publications_by_hashtag(
     limit: usize,
     until: Option<u64>,
 ) -> StdResult<Vec<PublicationIndex>, String> {
-    *LOADING_PUBLICATIONS.write() = true;
-    let _reset = ResetPublicationsLoading;
-
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_INDEX))
         .hashtag(tag)
@@ -1616,7 +1579,6 @@ pub async fn fetch_publication_root(naddr: &str) -> StdResult<PublicationTree, S
             tree.resolve_section(sec);
         }
     }
-    *ACTIVE_PUBLICATION.write() = Some(tree.clone());
     Ok(tree)
 }
 
@@ -1628,7 +1590,6 @@ pub async fn fetch_publication_tree(naddr: &str) -> StdResult<PublicationTree, S
     for section in sections {
         tree.resolve_section(section);
     }
-    *ACTIVE_PUBLICATION.write() = Some(tree.clone());
     Ok(tree)
 }
 
@@ -1665,9 +1626,6 @@ pub async fn search_publications_and_sections(
     book_ref: Option<&BookReference>,
     limit: usize,
 ) -> StdResult<Vec<PublicationSearchHit>, String> {
-    *LOADING_PUBLICATIONS.write() = true;
-    let _reset = ResetPublicationsLoading;
-
     let mut filters: Vec<Filter> = Vec::new();
     if let Some(bref) = book_ref {
         filters.push(bref.to_filter(None).limit(limit));

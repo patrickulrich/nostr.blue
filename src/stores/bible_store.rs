@@ -67,8 +67,6 @@ pub static CURRENT_CHAPTER_HIGHLIGHTS: GlobalSignal<Vec<BibleHighlight>> =
 /// Loading states
 pub static LOADING_TRANSLATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static LOADING_BOOKS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_CHAPTER: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static LOADING_HIGHLIGHTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization flag
 pub static BIBLE_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Favorite translation IDs (persisted to local storage)
@@ -166,8 +164,6 @@ pub fn remove_reading_position(translation: &str, book: &str) {
 }
 /// Latest requested translation for race guard (prevents stale data on fast navigation)
 static LATEST_REQUESTED_TRANSLATION: GlobalSignal<String> = GlobalSignal::new(String::new);
-/// Latest requested chapter key for race guard (prevents stale data on fast navigation)
-static LATEST_REQUESTED_CHAPTER: GlobalSignal<String> = GlobalSignal::new(String::new);
 /// Latest requested highlight URL for race guard (prevents stale data on fast navigation)
 static LATEST_REQUESTED_HIGHLIGHT_URL: GlobalSignal<String> = GlobalSignal::new(String::new);
 /// Generate cache key for a chapter
@@ -311,23 +307,12 @@ pub async fn load_chapter(
             return Ok(data);
         }
     }
-    let chapter_key = chapter_cache_key(translation, book, chapter);
-    *LATEST_REQUESTED_CHAPTER.write() = chapter_key.clone();
-    *LOADING_CHAPTER.write() = true;
     match fetch_chapter(translation, book, chapter).await {
         Ok(response) => {
             cache_chapter(translation, book, chapter, response.clone());
-            if *LATEST_REQUESTED_CHAPTER.read() == chapter_key {
-                *LOADING_CHAPTER.write() = false;
-            }
             Ok(response)
         }
-        Err(e) => {
-            if *LATEST_REQUESTED_CHAPTER.read() == chapter_key {
-                *LOADING_CHAPTER.write() = false;
-            }
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 /// Create a rich public NIP-84 Bible highlight event with NIP-73 `i`/`k` tags,
@@ -409,20 +394,11 @@ pub async fn create_highlight(
 /// Fetch user's Bible highlights
 /// Uses centralized nip84 module and filters for Bible-specific highlights.
 pub async fn fetch_user_highlights(pubkey: &PublicKey) -> StdResult<Vec<BibleHighlight>, String> {
-    *LOADING_HIGHLIGHTS.write() = true;
-    match nip84::fetch_user_highlights(pubkey).await {
-        Ok(all_highlights) => {
-            let highlights = nip84::filter_bible_highlights(all_highlights);
-            *USER_HIGHLIGHTS.write() = highlights.clone();
-            *LOADING_HIGHLIGHTS.write() = false;
-            log::info!("Fetched {} user Bible highlights", highlights.len());
-            Ok(highlights)
-        }
-        Err(e) => {
-            *LOADING_HIGHLIGHTS.write() = false;
-            Err(e)
-        }
-    }
+    let all_highlights = nip84::fetch_user_highlights(pubkey).await?;
+    let highlights = nip84::filter_bible_highlights(all_highlights);
+    *USER_HIGHLIGHTS.write() = highlights.clone();
+    log::info!("Fetched {} user Bible highlights", highlights.len());
+    Ok(highlights)
 }
 /// Fetch all highlights for a specific chapter (from all users, across ALL
 /// translations via NIP-73 `i` tag plus legacy `r` URL compatibility).
@@ -861,10 +837,7 @@ pub fn clear_store() {
     *CURRENT_TRANSLATION.write() = DEFAULT_TRANSLATION.to_string();
     *LOADING_TRANSLATIONS.write() = false;
     *LOADING_BOOKS.write() = false;
-    *LOADING_CHAPTER.write() = false;
-    *LOADING_HIGHLIGHTS.write() = false;
     *LATEST_REQUESTED_TRANSLATION.write() = String::new();
-    *LATEST_REQUESTED_CHAPTER.write() = String::new();
     *LATEST_REQUESTED_HIGHLIGHT_URL.write() = String::new();
     *BIBLE_STORE_INITIALIZED.write() = false;
 }

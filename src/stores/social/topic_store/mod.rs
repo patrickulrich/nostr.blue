@@ -269,8 +269,7 @@ pub static TOPIC_PINS_CACHE: LazyLock<Mutex<LruCache<String, Vec<String>>>> =
 /// Max pinned posts per topic
 pub const MAX_PINS: usize = 3;
 
-/// Loading states
-pub static LOADING_TOPIC_POSTS: GlobalSignal<bool> = GlobalSignal::new(|| false);
+/// Loading state for topic subscriptions
 pub static LOADING_SUBSCRIPTIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Reset account-scoped topic state (logout / account switch).

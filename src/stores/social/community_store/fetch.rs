@@ -214,8 +214,6 @@ pub async fn fetch_community_posts_page(
     until: Option<u64>,
     force_refresh_moderation: bool,
 ) -> std::result::Result<CommunityPostsPage, String> {
-    *LOADING_POSTS.write() = true;
-
     let now = crate::platform::timestamp::now_secs();
     let should_fetch_moderation = force_refresh_moderation
         || until.is_none()
@@ -350,7 +348,6 @@ pub async fn fetch_community_posts_page(
 
     let (posts_result, (approval_events, removal_events, deletion_events)) =
         futures::join!(posts_fut, moderation_fut);
-    *LOADING_POSTS.write() = false;
 
     if should_fetch_moderation {
         MODERATION_LOADED_AT
