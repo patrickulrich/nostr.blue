@@ -22,7 +22,9 @@ use crate::stores::nostr_client;
 use crate::stores::publish_queue;
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::relay;
-use crate::utils::list_encryption::{decrypt_private_tags, encrypt_private_tags_for_pubkey};
+use crate::utils::list_encryption::{
+    decrypt_private_tags, encrypt_private_tags_for_pubkey_including_empty,
+};
 use dioxus::prelude::*;
 use futures::lock::Mutex as AsyncMutex;
 use lru::LruCache;
@@ -289,7 +291,9 @@ async fn resolve_private_list_relays() -> Vec<String> {
     Vec::new()
 }
 
-/// Publish a list event, honoring Private Outbox (`10013`) isolation when `is_private_or_stealth` is true.
+/// Publish a list event, enforcing fail-closed Private Outbox (`10013`) isolation
+/// whenever `is_private_or_stealth` is true (never falling back to public broadcast
+/// when no private/outbox relays can be resolved).
 async fn publish_list_builder(
     builder: EventBuilder,
     event_type: QueueEventType,
@@ -297,11 +301,57 @@ async fn publish_list_builder(
 ) -> Result<Event, String> {
     if is_private_or_stealth {
         let targets = resolve_private_list_relays().await;
-        if !targets.is_empty() {
-            return publish_queue::enqueue_builder_targeted(builder, event_type, targets).await;
+        if targets.is_empty() {
+            return Err(
+                "No private outbox relays available; refusing to broadcast private/stealth list publicly."
+                    .to_string(),
+            );
         }
+        return publish_queue::enqueue_builder_targeted(builder, event_type, targets).await;
     }
     publish_queue::enqueue_builder(builder, event_type).await
+}
+
+/// Fetch list events from BOTH the regular DB/READ pool AND any configured
+/// `kind:10013` Private Outbox (`OUTBOX_RELAYS`) so private/stealth lists
+/// written strictly to `OUTBOX_RELAYS` are symmetrically readable on every device.
+async fn fetch_events_including_outbox(
+    filter: Filter,
+    timeout: Duration,
+) -> Result<Vec<Event>, String> {
+    let mut by_id: HashMap<EventId, Event> = HashMap::new();
+    let pool_res = nostr_client::fetch_events_db_merge(filter.clone(), timeout).await;
+    if let Ok(pool_events) = &pool_res {
+        for ev in pool_events {
+            by_id.insert(ev.id, ev.clone());
+        }
+    }
+    let outbox = relay::nip65::OUTBOX_RELAYS.peek().clone();
+    let mut outbox_ok = false;
+    if !outbox.is_empty()
+        && let Some(client) = nostr_client::get_client()
+    {
+        let connected: Vec<String> =
+            relay::coverage::ensure_gossip_relays_connected(&client, &outbox)
+                .await
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect();
+        if !connected.is_empty()
+            && let Ok(outbox_events) =
+                relay::connection::fetch_events_from_relays(&client, filter, connected, timeout)
+                    .await
+        {
+            outbox_ok = true;
+            for ev in outbox_events {
+                by_id.insert(ev.id, ev);
+            }
+        }
+    }
+    if pool_res.is_err() && !outbox_ok {
+        return pool_res;
+    }
+    Ok(by_id.into_values().collect())
 }
 
 /// Spec-compliant NIP-09 deletion for any list event (emits `a`, `e`, and `k` tags).
@@ -542,7 +592,7 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
     kinds.push(Kind::Custom(KIND_STEALTH_PRIVATE_LIST));
 
     let filter = Filter::new().author(pubkey).kinds(kinds).limit(300);
-    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
+    let events = fetch_events_including_outbox(filter, Duration::from_secs(10)).await?;
 
     // Deduplicate by `(kind, d_tag)` keeping newest `(created_at, Reverse(id))`.
     let mut newest: HashMap<(u16, String), Event> = HashMap::new();
@@ -631,11 +681,18 @@ pub async fn resolve_list_by_identifier(identifier: &str) -> Result<Option<Parse
         {
             return Ok(Some(cached));
         }
+        let mut extra_relays = Vec::new();
+        if crate::stores::auth_store::get_pubkey()
+            .as_deref()
+            .is_some_and(|me| me.eq_ignore_ascii_case(&coord.public_key.to_hex()))
+        {
+            extra_relays = relay::nip65::OUTBOX_RELAYS.peek().clone();
+        }
         if let Some(ev) = nostr_client::fetch_event_by_coordinate_with_relays(
             coord.kind.as_u16(),
             coord.public_key.to_hex(),
             coord.identifier.clone(),
-            vec![],
+            extra_relays,
         )
         .await?
         {
@@ -763,7 +820,9 @@ pub async fn create_list_hybrid(
             .iter()
             .filter_map(|arr| Tag::parse(arr.clone()).ok())
             .collect();
-        encrypt_private_tags_for_pubkey(&parsed_priv, pubkey).await?
+        // Encrypt `"[]"` even when empty so newly created InteroperablePrivate lists
+        // keep `has_private_items() == true` and never publish the first added item publicly.
+        encrypt_private_tags_for_pubkey_including_empty(&parsed_priv, pubkey).await?
     } else {
         for arr in &initial_tags {
             if let Ok(t) = Tag::parse(arr.clone()) {
@@ -802,53 +861,71 @@ pub async fn mutate_list_tags<F>(list: &ParsedList, mutate: F) -> Result<ParsedL
 where
     F: FnOnce(&mut Vec<Vec<String>>, &mut Vec<Vec<String>>),
 {
-    if list.read_only {
+    let session_gen = crate::stores::auth_store::session_generation();
+    let pubkey_hex = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
+    let pubkey = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+
+    let lock = lock_for_list(&list.key);
+    let _guard = lock.lock().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed while waiting to edit list".to_string());
+    }
+    let current = USER_LISTS_STORE
+        .resolve()
+        .peek_entry(&list.key)
+        .unwrap_or_else(|| list.clone());
+    if !current.pubkey.eq_ignore_ascii_case(&pubkey_hex) {
+        return Err("Cannot modify a list owned by another account.".to_string());
+    }
+    if current.read_only {
         return Err(
             "This list is locked or from a newer schema version and cannot be modified."
                 .to_string(),
         );
     }
     if matches!(
-        list.decrypt_state,
+        current.decrypt_state,
         DecryptState::Locked | DecryptState::Failed(_)
     ) {
         return Err("Cannot edit list while encrypted items are locked.".to_string());
     }
-    let pubkey_hex = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let pubkey = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-
-    let lock = lock_for_list(&list.key);
-    let _guard = lock.lock().await;
-    let current = USER_LISTS_STORE
-        .resolve()
-        .peek_entry(&list.key)
-        .unwrap_or_else(|| list.clone());
     let ts = await_created_at_to_supersede(&current.key, current.created_at).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed while preparing list update".to_string());
+    }
 
     let mut public_tags = current.public_tags.clone();
     let mut private_tags = current.private_tags.clone();
     mutate(&mut public_tags, &mut private_tags);
 
     if current.is_stealth {
-        let mut payload = STEALTH_PAYLOAD_CACHE
+        let cached_payload = STEALTH_PAYLOAD_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&current.event_id)
-            .cloned()
-            .unwrap_or_else(|| {
-                StealthPrivateListPayload::new(
-                    current.logical_kind,
-                    current.title.clone(),
-                    current.description.clone(),
-                    current.created_at,
-                )
-            });
+            .cloned();
+        // On LRU cache miss, re-decrypt `current.raw_event` fail-closed instead
+        // of synthesizing an empty payload that would wipe extra metadata.
+        let mut payload = match cached_payload {
+            Some(p) => p,
+            None => decrypt_stealth_content(&current.raw_event).await?,
+        };
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Account session changed while decrypting stealth list".to_string());
+        }
         payload.tags = private_tags.clone();
         payload.updated_at = ts.as_secs();
         let json = serialize_stealth_payload(&payload)?;
         let signer = crate::stores::signer::get_signer()
             .ok_or("Signer not initialized")?
             .as_nostr_signer();
+        let signer_pk = signer
+            .get_public_key()
+            .await
+            .map_err(|e| format!("Failed to verify signer public key: {e}"))?;
+        if signer_pk != pubkey || !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Active signer changed; aborting stealth list update".to_string());
+        }
         let ciphertext = signer
             .nip44_encrypt(&pubkey, &json)
             .await
@@ -860,6 +937,9 @@ where
                 Tag::custom("alt", vec!["Encrypted private list".to_string()]),
             ]);
         let ev = publish_list_builder(builder, QueueEventType::Bookmark, true).await?;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Account session changed after publishing stealth list".to_string());
+        }
         STEALTH_PAYLOAD_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -867,7 +947,9 @@ where
         let updated = parse_list_event(&ev, true)
             .await
             .ok_or("Failed to parse updated stealth list")?;
-        if dioxus_core::Runtime::try_current().is_some() {
+        if crate::stores::auth_store::session_current(session_gen)
+            && dioxus_core::Runtime::try_current().is_some()
+        {
             USER_LISTS_STORE
                 .resolve()
                 .insert_entry(updated.key.clone(), updated.clone());
@@ -895,21 +977,27 @@ where
             tag_objs.push(t);
         }
     }
-    let has_private = !private_tags.is_empty();
-    let content = if has_private {
+    let keep_private_mode = current.has_private_items() || !private_tags.is_empty();
+    let content = if keep_private_mode {
         let priv_objs: Vec<Tag> = private_tags
             .iter()
             .filter_map(|arr| Tag::parse(arr.clone()).ok())
             .collect();
-        encrypt_private_tags_for_pubkey(&priv_objs, pubkey).await?
+        encrypt_private_tags_for_pubkey_including_empty(&priv_objs, pubkey).await?
     } else {
         String::new()
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed while encrypting list update".to_string());
+    }
     let builder = EventBuilder::new(Kind::from(current.kind), content)
         .custom_created_at(ts)
         .tags(tag_objs);
-    let ev = publish_list_builder(builder, QueueEventType::Bookmark, has_private).await?;
-    if has_private {
+    let ev = publish_list_builder(builder, QueueEventType::Bookmark, keep_private_mode).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed after publishing list update".to_string());
+    }
+    if keep_private_mode {
         PRIVATE_TAG_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -918,7 +1006,9 @@ where
     let updated = parse_list_event(&ev, true)
         .await
         .ok_or("Failed to parse updated list")?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if crate::stores::auth_store::session_current(session_gen)
+        && dioxus_core::Runtime::try_current().is_some()
+    {
         USER_LISTS_STORE
             .resolve()
             .insert_entry(updated.key.clone(), updated.clone());
@@ -1001,10 +1091,13 @@ pub async fn publish_mute_set(
 }
 
 /// Subscribe or unsubscribe to a `30029:<pk>:<d>` Mute Set inside encrypted `kind 10026`.
+/// Fetches remote `kind:10026` (including `10013` Private Outbox) under the per-list
+/// lock and applies a delta merge so multi-device subscriptions are never clobbered.
 pub async fn set_mute_set_subscription(coord_or_naddr: &str, subscribe: bool) -> Result<Vec<String>, String> {
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("Sign in to subscribe to Mute Sets".to_string());
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let canon = nostrblue_protocol::pinboards::canonicalize_coordinate(coord_or_naddr)
         .filter(|c| c.starts_with("30029:"))
         .ok_or("Enter a valid 30029 Mute Set naddr or coordinate")?;
@@ -1014,8 +1107,46 @@ pub async fn set_mute_set_subscription(coord_or_naddr: &str, subscribe: bool) ->
     let key = list_store_key(KIND_SUBSCRIBED_MUTE_SETS, "");
     let lock = lock_for_list(&key);
     let _guard = lock.lock().await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
 
-    let mut coords = SUBSCRIBED_MUTE_SET_COORDS.peek().clone();
+    // Fetch latest remote kind-10026 (including Private Outbox) before applying
+    // the delta so subscriptions edited on another device are never overwritten.
+    let filter = Filter::new()
+        .author(pubkey)
+        .kind(Kind::Custom(KIND_SUBSCRIBED_MUTE_SETS))
+        .limit(10);
+    let remote_events = fetch_events_including_outbox(filter, Duration::from_secs(8))
+        .await
+        .map_err(|e| format!("Failed to load remote mute-set subscriptions before update: {e}"))?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let newest_remote = remote_events
+        .into_iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)));
+    let (mut coords, remote_ts) = if let Some(ev) = newest_remote {
+        let parsed = parse_list_event(&ev, true)
+            .await
+            .ok_or("Failed to parse remote mute-set subscription list")?;
+        if matches!(
+            parsed.decrypt_state,
+            DecryptState::Locked | DecryptState::Failed(_)
+        ) {
+            return Err(
+                "Cannot update mute-set subscriptions while encrypted remote list is unreadable."
+                    .to_string(),
+            );
+        }
+        (
+            parse_subscribed_mute_set_coords(&parsed.private_tags),
+            ev.created_at.as_secs(),
+        )
+    } else {
+        (SUBSCRIBED_MUTE_SET_COORDS.peek().clone(), 0)
+    };
+
     if subscribe {
         if !coords.contains(&canon) {
             coords.push(canon);
@@ -1028,8 +1159,11 @@ pub async fn set_mute_set_subscription(coord_or_naddr: &str, subscribe: bool) ->
         .iter()
         .filter_map(|c| Tag::parse(vec!["a".to_string(), c.clone()]).ok())
         .collect();
-    let encrypted = encrypt_private_tags_for_pubkey(&priv_tags, pubkey).await?;
-    let ts = await_created_at_to_supersede(&key, 0).await;
+    let encrypted = encrypt_private_tags_for_pubkey_including_empty(&priv_tags, pubkey).await?;
+    let ts = await_created_at_to_supersede(&key, remote_ts).await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let builder = EventBuilder::new(Kind::Custom(KIND_SUBSCRIBED_MUTE_SETS), encrypted)
         .custom_created_at(ts)
         .tag(Tag::custom("alt", vec!["Encrypted subscribed mute sets".to_string()]));
@@ -1046,6 +1180,48 @@ pub async fn set_mute_set_subscription(coord_or_naddr: &str, subscribe: bool) ->
 
     hydrate_subscribed_mute_sets_by_coords(coords.clone()).await?;
     Ok(coords)
+}
+
+/// Authenticated bootstrap loader: fetches the active user's encrypted `kind 10026`
+/// (including `10013` Private Outbox) and hydrates subscribed `kind 30029` Mute Sets
+/// into `COMPILED_MUTE_SET_INDEX` so hidden-word filters work immediately after login.
+pub async fn hydrate_subscribed_mute_sets_for_active_user() -> Result<(), String> {
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Ok(());
+    }
+    let session_gen = crate::stores::auth_store::session_generation();
+    let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
+        return Ok(());
+    };
+    let pubkey = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let filter = Filter::new()
+        .author(pubkey)
+        .kind(Kind::Custom(KIND_SUBSCRIBED_MUTE_SETS))
+        .limit(10);
+    let events = fetch_events_including_outbox(filter, Duration::from_secs(8)).await?;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
+    let Some(newest) = events
+        .into_iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    else {
+        return Ok(());
+    };
+    let Some(parsed) = parse_list_event(&newest, true).await else {
+        return Ok(());
+    };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
+    if matches!(
+        parsed.decrypt_state,
+        DecryptState::Locked | DecryptState::Failed(_)
+    ) {
+        return Ok(());
+    }
+    let coords = parse_subscribed_mute_set_coords(&parsed.private_tags);
+    hydrate_subscribed_mute_sets_by_coords(coords).await
 }
 
 async fn refresh_subscribed_mute_sets_from_store(lists: &[ParsedList]) -> Result<(), String> {
@@ -1141,14 +1317,27 @@ pub fn detect_deleted_items(list: &ParsedList) -> Vec<DeletedListItem> {
             });
         } else if kind == "e"
             && let Ok(eid) = EventId::from_hex(val)
-            && crate::stores::event_cache::is_event_deleted_peek(&eid, &list.raw_event.pubkey)
         {
-            out.push(DeletedListItem {
-                tag_kind: "e".to_string(),
-                value: val.to_string(),
-                is_private,
-                reason: "Event deleted (NIP-09)".to_string(),
-            });
+            // Verify deletion against the target event's real author pubkey (from
+            // `event_cache` or NIP-10/51 optional `e`-tag pubkey slot), never
+            // assuming the list owner authored the saved event.
+            let target_author = crate::stores::event_cache::peek_note(&eid)
+                .map(|n| n.event.pubkey)
+                .or_else(|| {
+                    arr.get(4)
+                        .or_else(|| arr.get(3))
+                        .and_then(|s| PublicKey::from_hex(s).ok())
+                });
+            if let Some(author_pk) = target_author
+                && crate::stores::event_cache::is_event_deleted_peek(&eid, &author_pk)
+            {
+                out.push(DeletedListItem {
+                    tag_kind: "e".to_string(),
+                    value: val.to_string(),
+                    is_private,
+                    reason: "Event deleted (NIP-09)".to_string(),
+                });
+            }
         }
     };
     for arr in &list.public_tags {

@@ -2023,6 +2023,15 @@ fn MarmotMediaAttachmentView(
     let mut loading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
 
+    use_drop(move || {
+        if let Some(url) = decrypted_url.peek().as_ref()
+            && url.starts_with("blob:")
+        {
+            crate::platform::download::revoke_object_url(Some(url));
+        }
+    });
+
+    let safe_mime = marmot_store::sanitize_encrypted_media_mime(&attachment.media_type);
     let placeholder = attachment
         .thumbhash
         .as_deref()
@@ -2031,7 +2040,7 @@ fn MarmotMediaAttachmentView(
     rsx! {
         div { class: "mb-1.5",
             if let Some(ref data_url) = *decrypted_url.read() {
-                if attachment.media_type.starts_with("image/") {
+                if safe_mime.starts_with("image/") {
                     {
                         let zoom_url = data_url.clone();
                         let zoom_alt = attachment.filename.clone();
@@ -2049,16 +2058,16 @@ fn MarmotMediaAttachmentView(
                             }
                         }
                     }
-                } else if attachment.media_type.starts_with("audio/") {
+                } else if safe_mime.starts_with("audio/") {
                     audio { src: "{data_url}", controls: true, class: "max-w-full" }
-                } else if attachment.media_type.starts_with("video/") {
+                } else if safe_mime.starts_with("video/") {
                     video { src: "{data_url}", controls: true, class: "max-w-full max-h-72 rounded-xl" }
                 } else {
                     a {
                         href: "{data_url}",
                         download: "{attachment.filename}",
                         class: "underline text-xs font-medium",
-                        "Download {attachment.filename} ({attachment.media_type})"
+                        "Download {attachment.filename} ({safe_mime})"
                     }
                 }
             } else {
@@ -2084,7 +2093,14 @@ fn MarmotMediaAttachmentView(
                                 error.set(None);
                                 spawn(async move {
                                     match marmot_store::fetch_and_decrypt_group_media(&gid, &att).await {
-                                        Ok(url) => decrypted_url.set(Some(url)),
+                                        Ok(url) => {
+                                            if let Some(prev) = decrypted_url.peek().as_ref()
+                                                && prev.starts_with("blob:")
+                                            {
+                                                crate::platform::download::revoke_object_url(Some(prev));
+                                            }
+                                            decrypted_url.set(Some(url));
+                                        }
                                         Err(e) => error.set(Some(e)),
                                     }
                                     loading.set(false);

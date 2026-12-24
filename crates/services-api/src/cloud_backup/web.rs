@@ -41,7 +41,9 @@ pub async fn google_sign_in() -> Result<GoogleAuthResult, String> {
     })
 }
 
-pub async fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String> {
+pub async fn list_backups(
+    access_token: &str,
+) -> Result<Vec<(String, String, Option<String>)>, String> {
     ensure_drive_script().await?;
     let result_js = nostr_drive_list(access_token).await;
 
@@ -62,8 +64,12 @@ pub async fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, S
     for file in files {
         let file_id = file["fileId"].as_str().unwrap_or("").to_string();
         let name = file["name"].as_str().unwrap_or("").to_string();
+        let modified_time = file["modifiedTime"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if !file_id.is_empty() {
-            entries.push((file_id, name));
+            entries.push((file_id, name, modified_time));
         }
     }
     Ok(entries)

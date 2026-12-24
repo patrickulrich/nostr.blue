@@ -198,7 +198,6 @@ fn GoogleSignInCard(
                                 on_terms_required.call(());
                                 return;
                             }
-                            onboarding::accept_app_terms_local(None);
                             spawn(async move {
                                 auth_store::start_google_sign_in().await;
                             });
@@ -597,13 +596,35 @@ pub fn AuthSignInCard(
 
     // Local nsec / npub / signup (secret buffers zeroized on replace/drop)
     let mut nsec_input = use_signal(|| ZeroizeString(String::new()));
-    let mut nsec_pass = use_signal(String::new);
-    let mut nsec_pass_confirm = use_signal(String::new);
+    let mut nsec_pass = use_signal(|| ZeroizeString(String::new()));
+    let mut nsec_pass_confirm = use_signal(|| ZeroizeString(String::new()));
     let mut show_nsec_pass = use_signal(|| false);
     let mut npub_input = use_signal(String::new);
-    let mut signup_pass = use_signal(String::new);
-    let mut signup_pass_confirm = use_signal(String::new);
+    let mut signup_pass = use_signal(|| ZeroizeString(String::new()));
+    let mut signup_pass_confirm = use_signal(|| ZeroizeString(String::new()));
     let mut created_nsec_backup = use_signal(|| Option::<ZeroizeString>::None);
+    let mut nsec_backup_confirmed = use_signal(|| false);
+
+    use_drop(move || {
+        if let Ok(mut s) = nsec_input.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = nsec_pass.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = nsec_pass_confirm.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = signup_pass.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = signup_pass_confirm.try_write() {
+            *s = ZeroizeString::default();
+        }
+        if let Ok(mut s) = created_nsec_backup.try_write() {
+            *s = None;
+        }
+    });
 
     let mut auth_busy = use_signal(|| false);
     let mut auth_error = use_signal(|| Option::<String>::None);
@@ -637,6 +658,11 @@ pub fn AuthSignInCard(
         let state = auth_store::GOOGLE_BACKUP_STATE.read().clone();
         if let crate::services::cloud_backup::GoogleBackupState::Done { is_new_account } = state {
             auth_store::reset_google_backup_state();
+            if *terms_checked.peek()
+                && let Some(pk) = auth_store::get_pubkey()
+            {
+                onboarding::accept_app_terms_local(Some(&pk));
+            }
             on_authenticated.call(AuthCompleted {
                 is_new_signup: is_new_account,
                 is_read_only: false,
@@ -653,9 +679,17 @@ pub fn AuthSignInCard(
             ));
             false
         } else {
-            onboarding::accept_app_terms_local(None);
             true
         }
+    };
+
+    let finish_authenticated = move |done: AuthCompleted| {
+        if *terms_checked.peek()
+            && let Some(pk) = auth_store::get_pubkey()
+        {
+            onboarding::accept_app_terms_local(Some(&pk));
+        }
+        on_authenticated.call(done);
     };
 
     #[cfg(feature = "web")]
@@ -919,7 +953,7 @@ pub fn AuthSignInCard(
                                                                 log::info!("NIP-55: auto-connected to signer: {}", package);
                                                                 nip55_state.set(Nip55State::Idle);
                                                                 auth_busy.set(false);
-                                                                on_authenticated.call(AuthCompleted {
+                                                                finish_authenticated(AuthCompleted {
                                                                     is_new_signup: false,
                                                                     is_read_only: false,
                                                                 });
@@ -1003,7 +1037,7 @@ pub fn AuthSignInCard(
                                                 match auth_store::login_with_browser_extension().await {
                                                     Ok(()) => {
                                                         auth_busy.set(false);
-                                                        on_authenticated.call(AuthCompleted {
+                                                        finish_authenticated(AuthCompleted {
                                                             is_new_signup: false,
                                                             is_read_only: false,
                                                         });
@@ -1067,7 +1101,7 @@ pub fn AuthSignInCard(
                                                 bunker_input.set(String::new());
                                                 connecting_bunker.set(false);
                                                 auth_busy.set(false);
-                                                on_authenticated.call(AuthCompleted {
+                                                finish_authenticated(AuthCompleted {
                                                     is_new_signup: false,
                                                     is_read_only: false,
                                                 });
@@ -1149,7 +1183,7 @@ pub fn AuthSignInCard(
                                                             qr_connect_uri.set(None);
                                                             qr_connect_waiting.set(false);
                                                             auth_error.set(None);
-                                                            on_authenticated.call(AuthCompleted {
+                                                            finish_authenticated(AuthCompleted {
                                                                 is_new_signup: false,
                                                                 is_read_only: false,
                                                             });
@@ -1206,12 +1240,24 @@ pub fn AuthSignInCard(
                         }
                     }
                     if let Some(nsec_backup) = created_nsec_backup.read().as_ref() {
-                        div { class: "p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-2",
+                        div { class: "p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-2.5",
                             p { class: "text-xs font-semibold text-amber-700 dark:text-amber-300",
                                 "Save your new Nostr private key (nsec) before continuing:"
                             }
                             p { class: "text-xs font-mono break-all bg-background p-2 rounded border border-border",
                                 "{nsec_backup.0}"
+                            }
+                            label { class: "flex items-start gap-2 text-xs text-foreground cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    "data-testid": "welcome-nsec-backup-confirm",
+                                    class: "mt-0.5 h-4 w-4 rounded border-border shrink-0",
+                                    checked: *nsec_backup_confirmed.read(),
+                                    onchange: move |evt| nsec_backup_confirmed.set(evt.checked()),
+                                }
+                                span {
+                                    "I have saved my Nostr private key (nsec) in a safe place. I understand it cannot be recovered if lost."
+                                }
                             }
                             div { class: "flex justify-end gap-2",
                                 button {
@@ -1221,7 +1267,7 @@ pub fn AuthSignInCard(
                                         let k = created_nsec_backup
                                             .read()
                                             .as_ref()
-                                            .map(|z| z.0.clone())
+                                            .cloned()
                                             .unwrap_or_default();
                                         spawn(async move {
                                             let _ = crate::platform::clipboard::copy_to_clipboard(&k).await;
@@ -1231,10 +1277,16 @@ pub fn AuthSignInCard(
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground",
+                                    "data-testid": "welcome-nsec-continue-btn",
+                                    class: "px-4 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground disabled:opacity-50",
+                                    disabled: !*nsec_backup_confirmed.read(),
                                     onclick: move |_| {
+                                        if !*nsec_backup_confirmed.read() {
+                                            return;
+                                        }
                                         created_nsec_backup.set(None);
-                                        on_authenticated.call(AuthCompleted {
+                                        nsec_backup_confirmed.set(false);
+                                        finish_authenticated(AuthCompleted {
                                             is_new_signup: true,
                                             is_read_only: false,
                                         });
@@ -1249,14 +1301,14 @@ pub fn AuthSignInCard(
                             class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
                             placeholder: "Create encryption password (8+ characters)",
                             value: "{signup_pass}",
-                            oninput: move |evt| signup_pass.set(evt.value()),
+                            oninput: move |evt| signup_pass.set(ZeroizeString(evt.value())),
                         }
                         input {
                             r#type: "password",
                             class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
                             placeholder: "Confirm encryption password",
                             value: "{signup_pass_confirm}",
-                            oninput: move |evt| signup_pass_confirm.set(evt.value()),
+                            oninput: move |evt| signup_pass_confirm.set(ZeroizeString(evt.value())),
                         }
                         button {
                             r#type: "button",
@@ -1273,7 +1325,7 @@ pub fn AuthSignInCard(
                                     auth_error.set(Some(format!("{err}.")));
                                     return;
                                 }
-                                if p1 != p2 {
+                                if *p1 != *p2 {
                                     auth_error.set(Some("Passwords do not match.".to_string()));
                                     return;
                                 }
@@ -1288,12 +1340,13 @@ pub fn AuthSignInCard(
                                         return;
                                     }
                                 };
+                                signup_pass.set(ZeroizeString::default());
+                                signup_pass_confirm.set(ZeroizeString::default());
                                 spawn(async move {
                                     match auth_store::login_with_nsec(&nsec, &p1).await {
                                         Ok(()) => {
+                                            nsec_backup_confirmed.set(false);
                                             created_nsec_backup.set(Some(nsec));
-                                            signup_pass.set(String::new());
-                                            signup_pass_confirm.set(String::new());
                                             auth_busy.set(false);
                                         }
                                         Err(e) => {
@@ -1333,7 +1386,7 @@ pub fn AuthSignInCard(
                                 class: "w-full px-3 py-2 pr-10 text-sm rounded-lg border border-border bg-background",
                                 placeholder: "Encryption password",
                                 value: "{nsec_pass}",
-                                oninput: move |evt| nsec_pass.set(evt.value()),
+                                oninput: move |evt| nsec_pass.set(ZeroizeString(evt.value())),
                             }
                             button {
                                 r#type: "button",
@@ -1350,7 +1403,7 @@ pub fn AuthSignInCard(
                             class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
                             placeholder: "Confirm encryption password",
                             value: "{nsec_pass_confirm}",
-                            oninput: move |evt| nsec_pass_confirm.set(evt.value()),
+                            oninput: move |evt| nsec_pass_confirm.set(ZeroizeString(evt.value())),
                         }
                         button {
                             r#type: "button",
@@ -1372,20 +1425,21 @@ pub fn AuthSignInCard(
                                     auth_error.set(Some(format!("{err}.")));
                                     return;
                                 }
-                                if p1 != p2 {
+                                if *p1 != *p2 {
                                     auth_error.set(Some("Passwords do not match.".to_string()));
                                     return;
                                 }
+                                // Clear secret inputs from UI signals immediately before awaiting login (`D7`).
+                                nsec_input.set(ZeroizeString::default());
+                                nsec_pass.set(ZeroizeString::default());
+                                nsec_pass_confirm.set(ZeroizeString::default());
                                 auth_busy.set(true);
                                 auth_error.set(None);
                                 spawn(async move {
                                     match auth_store::login_with_nsec(&k, &p1).await {
                                         Ok(()) => {
-                                            nsec_input.set(ZeroizeString(String::new()));
-                                            nsec_pass.set(String::new());
-                                            nsec_pass_confirm.set(String::new());
                                             auth_busy.set(false);
-                                            on_authenticated.call(AuthCompleted {
+                                            finish_authenticated(AuthCompleted {
                                                 is_new_signup: false,
                                                 is_read_only: false,
                                             });
@@ -1427,7 +1481,7 @@ pub fn AuthSignInCard(
                                         match auth_store::login_with_npub(&pk).await {
                                             Ok(()) => {
                                                 auth_busy.set(false);
-                                                on_authenticated.call(AuthCompleted {
+                                                finish_authenticated(AuthCompleted {
                                                     is_new_signup: false,
                                                     is_read_only: true,
                                                 });

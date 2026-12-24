@@ -110,15 +110,15 @@ pub async fn enqueue_from_signals<B: PrefsBlob>() {
             return;
         }
     };
-    let should_start = save::enqueue::<B>(blob);
-    if should_start {
+    if let Some(guard) = save::enqueue::<B>(blob) {
         // `spawn_forever_catch_unwind`, never a scope-bound spawn: the
         // debounce timer has to survive route changes (the caller's scope
         // may be a route component that unmounts before the debounce
-        // fires).
+        // fires). Passing `guard` ensures every early exit, panic, or task
+        // cancellation releases `in_flight` automatically.
         crate::platform::spawn::spawn_forever_catch_unwind(
             B::SLOT.debounce_task,
-            debounce_and_publish::<B>(),
+            debounce_and_publish::<B>(guard),
         );
     }
 }
@@ -177,24 +177,27 @@ pub async fn publish_mostro_now() -> Result<(), String> {
 /// `take` had already removed the snapshot, silently dropping the save.
 /// While waiting, newer enqueues overwrite `latest` (latest-wins coalescing
 /// is preserved). `flush_all` at logout remains the explicit bypass.
-async fn debounce_and_publish<B: PrefsBlob>() {
+async fn debounce_and_publish<B: PrefsBlob>(mut guard: save::InFlightGuard<B>) {
     let name = B::SLOT.name;
     let session_gen = crate::stores::auth_store::session_generation();
+    const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+    let mut consecutive_failures: u32 = 0;
+
     loop {
         crate::platform::timer::sleep(B::SLOT.debounce).await;
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
         if !wait_for_signer_before_publish(name, session_gen).await {
-            return; // Logged out or switched account: stop draining previous session.
+            return; // Logged out or switched account: `guard` drops & releases in_flight.
         }
         if !wait_for_slot_settled::<B>(session_gen, Duration::from_secs(30)).await {
             log::warn!(
                 "user_prefs sidecar: deferring {name} publish because initial NIP-78 load has not settled (state: {:?})",
                 B::SLOT.load_state.peek()
             );
-            // Drain/clear in_flight cleanly so a later retry/edit can restart once loaded.
-            let _ = save::take::<B>();
+            // `guard` drops cleanly releasing `in_flight` without discarding the
+            // pending snapshot, so a later edit or flush once loaded will persist it.
             return;
         }
         if !crate::stores::auth_store::session_current(session_gen) {
@@ -206,21 +209,48 @@ async fn debounce_and_publish<B: PrefsBlob>() {
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
-        if let Some((_queued_blob, _in_flight)) = save::take::<B>() {
-            // Re-snapshot fail-closed after settling so any remote NIP-78 data
-            // loaded during the debounce window is preserved rather than clobbered.
-            let fresh_blob = match B::try_snapshot() {
-                Ok(b) => b,
-                Err(e) => {
-                    log::warn!("user_prefs sidecar: {name} fail-closed snapshot aborted: {e}");
-                    continue;
+        match save::take_or_release::<B>(guard) {
+            Ok((_queued_blob, active_guard)) => {
+                guard = active_guard;
+                // Re-snapshot fail-closed after settling so any remote NIP-78 data
+                // loaded during the debounce window is preserved rather than clobbered.
+                let fresh_blob = match B::try_snapshot() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::warn!("user_prefs sidecar: {name} fail-closed snapshot aborted: {e}");
+                        return;
+                    }
+                };
+                match save::publish(&fresh_blob).await {
+                    Ok(()) => {
+                        consecutive_failures = 0;
+                    }
+                    Err(e) => {
+                        log::warn!("user_prefs sidecar: {name} publish failed: {e}");
+                        if crate::stores::auth_store::session_current(session_gen) {
+                            // Re-insert only if no newer edit arrived mid-publish.
+                            save::requeue_if_empty_slot(fresh_blob);
+                        } else {
+                            return;
+                        }
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            log::warn!(
+                                "user_prefs sidecar: {name} pausing retries after {consecutive_failures} failures (snapshot kept for next edit/flush)"
+                            );
+                            return;
+                        }
+                        drop(_drain);
+                        crate::platform::timer::sleep(Duration::from_secs(
+                            u64::from(consecutive_failures) * 2,
+                        ))
+                        .await;
+                    }
                 }
-            };
-            if let Err(e) = save::publish(&fresh_blob).await {
-                log::warn!("user_prefs sidecar: {name} publish failed: {e}");
             }
-        } else {
-            return; // Queue empty — reset in_flight and let the next enqueue spawn.
+            Err(()) => {
+                return; // Queue empty — `in_flight` atomically released under lock.
+            }
         }
     }
 }
@@ -377,9 +407,10 @@ fn apply_live_event<B: PrefsBlob>(
     {
         return;
     }
-    // Phantom-decrypt prevention: skip our own published events, before
-    // anything is spawned.
-    if slot.last_published.peek().as_ref() == Some(&event_id) {
+    // Phantom-decrypt prevention: skip our own recently published events
+    // (16-entry ring buffer handles rapid back-to-back & same-second echoes)
+    // before anything is spawned.
+    if slot.was_recently_published(&event_id) {
         return;
     }
     // Event-id dedup: the relay replays the already-applied blob when the
@@ -395,9 +426,9 @@ fn apply_live_event<B: PrefsBlob>(
         }
         let Some(guard) = check_and_lock(
             event_id,
+            event_ts,
             BlobSource::LiveSubscription,
-            slot.event_id,
-            slot.last_published,
+            &slot,
         )
         .await
         else {
@@ -406,27 +437,18 @@ fn apply_live_event<B: PrefsBlob>(
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
-        if slot.event_id.peek().as_ref() == Some(&event_id)
-            || slot
-                .event_created_at
-                .peek()
-                .is_some_and(|prev_ts| event_ts < prev_ts)
-        {
-            return;
-        }
         match B::open(content).await {
             Ok(blob) => {
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
                 blob.apply(BlobSource::LiveSubscription);
-                *slot.event_created_at.write() = Some(event_ts);
                 let cache_key = format!("{}{expected_pubkey}", slot.cache_prefix);
                 let cacheable = blob.sanitized_for_local_cache();
                 if let Ok(json) = serde_json::to_string(&cacheable) {
                     let _ = crate::platform::storage::set(&cache_key, &json);
                 }
-                mark_applied(guard, slot.event_id, slot.load_state);
+                mark_applied(guard, &slot);
             }
             Err(e) => {
                 log::debug!("user_prefs live ({}): decrypt failed: {e}", slot.name);

@@ -28,8 +28,11 @@ pub const ENCRYPTED_MEDIA_VERSION_V2: &str = "encrypted-media-v2";
 /// Standard Blossom locator kind in Marmot `imeta` tags.
 pub const BLOSSOM_LOCATOR_KIND_V1: &str = "blossom-v1";
 
-/// Maximum encrypted media payload size accepted for upload/download (25 MiB).
+/// Maximum encrypted media plaintext payload size accepted for upload (25 MiB).
 pub const MAX_ENCRYPTED_MEDIA_BYTES: usize = 25 * 1024 * 1024;
+
+/// Maximum encrypted media ciphertext download size (25 MiB plaintext + 16-byte AEAD tag).
+pub const MAX_ENCRYPTED_MEDIA_CIPHERTEXT_BYTES: usize = MAX_ENCRYPTED_MEDIA_BYTES + 16;
 
 /// Encrypted Marmot attachment bytes ready for Blossom upload + `imeta` emission.
 #[derive(Clone, Debug)]
@@ -144,8 +147,26 @@ pub fn canonicalize_marmot_mime_v2(value: &str) -> Result<String, String> {
     })
 }
 
+/// Validate a MIP-04 attachment filename: must be non-empty, contain no NUL
+/// bytes, and be at most 255 UTF-8 bytes.
+pub fn validate_marmot_filename(filename: &str) -> Result<(), String> {
+    if filename.is_empty() {
+        return Err("Attachment filename cannot be empty".to_string());
+    }
+    if filename.len() > 255 {
+        return Err("Attachment filename exceeds 255 UTF-8 bytes".to_string());
+    }
+    if filename.as_bytes().contains(&0) {
+        return Err("Attachment filename must not contain NUL bytes".to_string());
+    }
+    Ok(())
+}
+
 /// Canonicalize a MIME type per frozen `encrypted-media-v1` rules (for read compat).
 pub fn canonicalize_marmot_mime_v1(value: &str) -> Result<String, String> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("invalid control byte in MIME type `{value}`"));
+    }
     let media_type = value
         .split(';')
         .next()
@@ -269,9 +290,7 @@ pub fn encrypt_marmot_media_v2(
         ));
     }
     let clean_name = filename.trim();
-    if clean_name.is_empty() {
-        return Err("Attachment filename cannot be empty".to_string());
-    }
+    validate_marmot_filename(clean_name)?;
     let canonical_mime = canonicalize_marmot_mime_v2(mime_type)?;
 
     let plaintext_hash_raw: [u8; 32] = Sha256::digest(plaintext).into();
@@ -342,12 +361,22 @@ pub fn decrypt_marmot_media(
     }
 
     let canonical_mime = match attachment.version.as_str() {
-        ENCRYPTED_MEDIA_VERSION_V2 => canonicalize_marmot_mime_v2(&attachment.media_type)?,
+        ENCRYPTED_MEDIA_VERSION_V2 => {
+            let canon = canonicalize_marmot_mime_v2(&attachment.media_type)?;
+            if canon != attachment.media_type {
+                return Err(format!(
+                    "Non-canonical encrypted-media-v2 MIME type `{}` (expected `{canon}`)",
+                    attachment.media_type
+                ));
+            }
+            canon
+        }
         ENCRYPTED_MEDIA_VERSION_V1 => canonicalize_marmot_mime_v1(&attachment.media_type)?,
         other => {
             return Err(format!("Unsupported encrypted-media version `{other}`"));
         }
     };
+    validate_marmot_filename(&attachment.filename)?;
 
     let pt_hash_vec = hex::decode(attachment.plaintext_sha256.trim())
         .map_err(|_| "Invalid plaintext_sha256 hex".to_string())?;
@@ -401,7 +430,36 @@ fn is_valid_hex_len(s: &str, bytes_len: usize) -> bool {
     s.len() == bytes_len * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_dim(s: &str) -> bool {
+    let Some((w, h)) = s.split_once('x') else {
+        return false;
+    };
+    let Ok(wv) = w.parse::<u32>() else {
+        return false;
+    };
+    let Ok(hv) = h.parse::<u32>() else {
+        return false;
+    };
+    wv > 0 && hv > 0 && wv <= 65_535 && hv <= 65_535 && format!("{wv}x{hv}") == s
+}
+
+fn is_valid_thumbhash(s: &str) -> bool {
+    // ThumbHash is typically ~25-100 bytes raw; cap encoded length strictly at 256 bytes.
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
 /// Parse one `imeta` tag array into a validated [`MarmotMediaAttachment`].
+///
+/// Enforces MIP-04 strict receive validation:
+/// - Rejects duplicate single-valued fields (`v`, `ciphertext_sha256`,
+///   `plaintext_sha256`, `nonce`, `m`, `filename`, `dim`, `thumbhash`).
+/// - Rejects `blurhash` on `encrypted-media-v2`.
+/// - Preserves verbatim `filename` bytes (no `.trim()`), rejecting empty, NUL,
+///   or `>255` UTF-8 bytes.
+/// - Enforces strict canonical `m` on `encrypted-media-v2` and bounds `dim` & `thumbhash`.
 pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
     if tag.first().map(String::as_str) != Some("imeta") {
         return None;
@@ -415,36 +473,110 @@ pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
     let mut filename: Option<String> = None;
     let mut dim: Option<String> = None;
     let mut thumbhash: Option<String> = None;
+    let mut saw_blurhash = false;
 
     for entry in tag.iter().skip(1) {
-        let (key, value) = entry.split_once(' ')?;
-        let val = value.trim();
-        if val.is_empty() {
-            continue;
-        }
+        let (key, raw_value) = entry.split_once(' ')?;
         match key {
-            "v" => version = Some(val.to_string()),
+            "v" => {
+                if version.is_some() {
+                    return None;
+                }
+                let val = raw_value.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                version = Some(val.to_string());
+            }
             "locator" => {
+                let val = raw_value.trim();
                 let (loc_kind, loc_val) = val.split_once(' ')?;
                 let lk = loc_kind.trim();
                 let lv = loc_val.trim();
-                if !lk.is_empty() && !lv.is_empty() {
-                    locators.push((lk.to_string(), lv.to_string()));
+                if lk.is_empty() || lv.is_empty() {
+                    return None;
                 }
+                locators.push((lk.to_string(), lv.to_string()));
             }
-            "ciphertext_sha256" => ciphertext_sha256 = Some(val.to_ascii_lowercase()),
-            "plaintext_sha256" => plaintext_sha256 = Some(val.to_ascii_lowercase()),
-            "nonce" => nonce_hex = Some(val.to_ascii_lowercase()),
-            "m" => media_type = Some(val.to_string()),
-            "filename" => filename = Some(val.to_string()),
-            "dim" => dim = Some(val.to_string()),
-            "thumbhash" => thumbhash = Some(val.to_string()),
+            "ciphertext_sha256" => {
+                if ciphertext_sha256.is_some() {
+                    return None;
+                }
+                let val = raw_value.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                ciphertext_sha256 = Some(val.to_ascii_lowercase());
+            }
+            "plaintext_sha256" => {
+                if plaintext_sha256.is_some() {
+                    return None;
+                }
+                let val = raw_value.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                plaintext_sha256 = Some(val.to_ascii_lowercase());
+            }
+            "nonce" => {
+                if nonce_hex.is_some() {
+                    return None;
+                }
+                let val = raw_value.trim();
+                if val.is_empty() {
+                    return None;
+                }
+                nonce_hex = Some(val.to_ascii_lowercase());
+            }
+            "m" => {
+                if media_type.is_some() {
+                    return None;
+                }
+                if raw_value.is_empty() {
+                    return None;
+                }
+                media_type = Some(raw_value.to_string());
+            }
+            "filename" => {
+                if filename.is_some() {
+                    return None;
+                }
+                // Do NOT trim `filename`: AAD & HKDF bind the exact wire bytes.
+                validate_marmot_filename(raw_value).ok()?;
+                filename = Some(raw_value.to_string());
+            }
+            "dim" => {
+                if dim.is_some() {
+                    return None;
+                }
+                let val = raw_value.trim();
+                if !is_valid_dim(val) {
+                    return None;
+                }
+                dim = Some(val.to_string());
+            }
+            "thumbhash" => {
+                if thumbhash.is_some() {
+                    return None;
+                }
+                let val = raw_value.trim();
+                if !is_valid_thumbhash(val) {
+                    return None;
+                }
+                thumbhash = Some(val.to_string());
+            }
+            "blurhash" => {
+                saw_blurhash = true;
+            }
             _ => {}
         }
     }
 
     let version = version?;
     if version != ENCRYPTED_MEDIA_VERSION_V2 && version != ENCRYPTED_MEDIA_VERSION_V1 {
+        return None;
+    }
+    if version == ENCRYPTED_MEDIA_VERSION_V2 && saw_blurhash {
         return None;
     }
     if locators.is_empty() {
@@ -460,6 +592,14 @@ pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
         return None;
     }
     let media_type = media_type?;
+    if version == ENCRYPTED_MEDIA_VERSION_V2 {
+        let canon = canonicalize_marmot_mime_v2(&media_type).ok()?;
+        if canon != media_type {
+            return None;
+        }
+    } else {
+        canonicalize_marmot_mime_v1(&media_type).ok()?;
+    }
     let filename = filename?;
 
     Some(MarmotMediaAttachment {
@@ -556,5 +696,38 @@ mod tests {
         let mut tampered_att = parsed[0].clone();
         tampered_att.filename = "other.jpg".to_string();
         assert!(decrypt_marmot_media(&candidates, &enc.ciphertext, &tampered_att).is_err());
+
+        // Strict MIP-04 receive rules:
+        // - Reject blurhash on encrypted-media-v2
+        let mut with_blurhash = att.build_imeta_tag();
+        with_blurhash.push("blurhash L6PZfSi_.AyE_3t7t7R**0o#DgR4".to_string());
+        assert!(parse_imeta_tag(&with_blurhash).is_none());
+
+        // - Reject duplicate single-valued fields
+        let mut with_dup = att.build_imeta_tag();
+        with_dup.push(format!("nonce {}", att.nonce_hex));
+        assert!(parse_imeta_tag(&with_dup).is_none());
+
+        // - Reject non-canonical MIME on v2
+        let mut bad_mime = att.clone();
+        bad_mime.media_type = "IMAGE/JPEG".to_string();
+        assert!(parse_imeta_tag(&bad_mime.build_imeta_tag()).is_none());
+
+        // - Reject NUL byte or >255 byte filename
+        let mut nul_name = att.clone();
+        nul_name.filename = "bad\0name.jpg".to_string();
+        assert!(parse_imeta_tag(&nul_name.build_imeta_tag()).is_none());
+        let mut long_name = att.clone();
+        long_name.filename = "a".repeat(256);
+        assert!(parse_imeta_tag(&long_name.build_imeta_tag()).is_none());
+
+        // - Preserve untrimmed filename verbatim
+        let mut padded_name = att.clone();
+        padded_name.filename = " spaced.jpg ".to_string();
+        let parsed_padded = parse_imeta_tag(&padded_name.build_imeta_tag()).unwrap();
+        assert_eq!(parsed_padded.filename, " spaced.jpg ");
+
+        // - Reject control bytes in v1 MIME
+        assert!(canonicalize_marmot_mime_v1("image/png\0").is_err());
     }
 }

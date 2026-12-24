@@ -30,6 +30,7 @@ use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::social::group_store::{
     add_group_to_user_list, cache_admins, cache_live_presence, cache_members, cache_pinned,
     cache_roles, check_membership_status, decode_relay_url, detect_migrations_for_group,
+    record_admin_signed_activity,
     encode_relay_url, fetch_group_admins, fetch_group_full_fresh, fetch_group_members,
     fetch_group_messages, fetch_group_notes, get_cached_pinned, get_live_presence_tracked,
     is_authorized_moderation_event, is_group_muted, join_group, leave_group, parse_group_admins,
@@ -295,9 +296,20 @@ pub fn GroupWorkspace(
             move |event| {
                 let relay_pk =
                     crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&sub_relay);
-                if let Some(pk) = relay_pk
-                    && event.pubkey != pk
-                {
+                // Pin live 39000-39005 state events to the relay's NIP-11 signing pubkey,
+                // falling back to the already-loaded group metadata author when NIP-11 is
+                // unavailable, and fail closed if neither is known.
+                let pinned_pk = relay_pk.or_else(|| {
+                    group
+                        .peek()
+                        .as_ref()
+                        .and_then(|g| g.event.as_ref())
+                        .map(|ev| ev.pubkey)
+                });
+                let Some(expected_pk) = pinned_pk else {
+                    return;
+                };
+                if event.pubkey != expected_pk {
                     return;
                 }
                 let ev_ts = event.created_at.as_secs();
@@ -368,6 +380,14 @@ pub fn GroupWorkspace(
                 match event.kind.as_u16() {
                     9 | 10 | KIND_POLL => {
                         if let Some(msg) = parse_group_message(event) {
+                            let author_lower = msg.author.to_ascii_lowercase();
+                            if admins_list
+                                .peek()
+                                .iter()
+                                .any(|a| a.pubkey.eq_ignore_ascii_case(&author_lower))
+                            {
+                                record_admin_signed_activity(&sub_relay, &sub_gid, &author_lower);
+                            }
                             track_previous_event(&sub_relay, &sub_gid, &msg.id, &msg.author);
                             let mut current = messages.write();
                             if !current.iter().any(|m| m.id == msg.id) {
@@ -439,7 +459,7 @@ pub fn GroupWorkspace(
                                 .find(|m| m.id == zapped_hex)
                                 .map(|m| m.event.clone());
                             let mut messages_sig = messages;
-                            crate::platform::spawn::spawn_forever_catch_unwind(
+                            crate::platform::spawn::spawn_catch_unwind(
                                 "group_zap_receipt",
                                 async move {
                                     let target_event = match cached_target_event {
@@ -499,8 +519,9 @@ pub fn GroupWorkspace(
                                         }),
                                         edited: false,
                                     };
-                                    let mut cur = messages_sig.write();
-                                    if !cur.iter().any(|m| m.id == zap_id) {
+                                    if let Ok(mut cur) = messages_sig.try_write()
+                                        && !cur.iter().any(|m| m.id == zap_id)
+                                    {
                                         let pos = cur
                                             .iter()
                                             .position(|m| m.created_at > zap_msg.created_at)
@@ -509,6 +530,24 @@ pub fn GroupWorkspace(
                                     }
                                 },
                             );
+                        }
+                    }
+                    5 => {
+                        // NIP-09 self-deletion inside NIP-29 group: strictly verify
+                        // the deletion author matches each deleted message's author.
+                        let deleter_hex = event.pubkey.to_hex();
+                        let del_ids: HashSet<String> = event
+                            .tags
+                            .iter()
+                            .filter(|t| t.kind() == "e")
+                            .filter_map(|t| t.content())
+                            .map(str::to_ascii_lowercase)
+                            .collect();
+                        if !del_ids.is_empty() {
+                            messages.write().retain(|m| {
+                                !(del_ids.contains(&m.id.to_ascii_lowercase())
+                                    && m.author.eq_ignore_ascii_case(&deleter_hex))
+                            });
                         }
                     }
                     9000 | 9001 | 9005 => {
@@ -522,6 +561,10 @@ pub fn GroupWorkspace(
                             .collect();
                         if !is_authorized_moderation_event(event, relay_pk, &admin_pks) {
                             return;
+                        }
+                        let mod_author_lower = event.pubkey.to_hex().to_ascii_lowercase();
+                        if admin_pks.contains(&mod_author_lower) {
+                            record_admin_signed_activity(&sub_relay, &sub_gid, &mod_author_lower);
                         }
                         if event.kind.as_u16() == 9005 {
                             let mut deleted_any = false;

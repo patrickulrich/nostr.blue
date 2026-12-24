@@ -11,14 +11,15 @@
 use bip39::Mnemonic;
 use nostr::key::Keys;
 use nostr::nips::nip06::FromMnemonic;
+use zeroize::Zeroizing;
 
 /// Generate a fresh 12-word BIP-39 mnemonic using 128 bits of entropy.
 ///
 /// Retained for Google Drive cloud backup Nostr identity (`nsec`) signup.
 /// Built-in financial wallets use [`generate_mnemonic_24`] (256-bit post-quantum entropy).
 pub fn generate_mnemonic() -> Result<String, String> {
-    let entropy: [u8; 16] = rand::random();
-    let mnemonic = Mnemonic::from_entropy(&entropy).map_err(|e| e.to_string())?;
+    let entropy = Zeroizing::new(rand::random::<[u8; 16]>());
+    let mnemonic = Mnemonic::from_entropy(&*entropy).map_err(|e| e.to_string())?;
     Ok(mnemonic.to_string())
 }
 
@@ -27,8 +28,8 @@ pub fn generate_mnemonic() -> Result<String, String> {
 /// Default for the unified BIP-39 Funding Key (`FUNDS_SCHEMA_V3`), powering
 /// Cashu, Mostro P2P, Scruple On-Chain L1, and Scruple eCash from one phrase.
 pub fn generate_mnemonic_24() -> Result<String, String> {
-    let entropy: [u8; 32] = rand::random();
-    let mnemonic = Mnemonic::from_entropy(&entropy).map_err(|e| e.to_string())?;
+    let entropy = Zeroizing::new(rand::random::<[u8; 32]>());
+    let mnemonic = Mnemonic::from_entropy(&*entropy).map_err(|e| e.to_string())?;
     Ok(mnemonic.to_string())
 }
 

@@ -202,7 +202,7 @@ fn parse_channel_content(
         .get("picture")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && crate::utils::is_valid_http_url(s))
         .map(str::to_string);
     let relays = parsed
         .get("relays")
@@ -638,9 +638,13 @@ pub async fn join_public_chat(
     let norm = EventId::from_hex(channel_id)
         .map_err(|e| format!("Invalid channel ID: {e}"))?
         .to_hex();
+    let session_gen = crate::stores::auth_store::session_generation();
     let tag = channel_e_tag(&norm, relay_hint)?;
     {
         let _guard = PUBLIC_CHATS_PUBLISH_LOCK.lock().await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
         let published = publish_verified_replaceable(
             Kind::PublicChats,
             None,
@@ -651,6 +655,9 @@ pub async fn join_public_chat(
         .map_err(|e| e.to_string())?;
         wait_for_delivery(published.event_id, "public chats list").await?;
     }
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let mut list = USER_PUBLIC_CHATS.write();
     if !list.iter().any(|id| id.eq_ignore_ascii_case(&norm)) {
         list.insert(0, norm);
@@ -660,12 +667,16 @@ pub async fn join_public_chat(
 
 /// Remove a NIP-28 public channel from the user's NIP-51 `kind:10005` list.
 pub async fn leave_public_chat(channel_id: &str) -> std::result::Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let norm = EventId::from_hex(channel_id)
         .map_err(|e| format!("Invalid channel ID: {e}"))?
         .to_hex();
     let target = norm.clone();
     {
         let _guard = PUBLIC_CHATS_PUBLISH_LOCK.lock().await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
         let published = publish_verified_replaceable(
             Kind::PublicChats,
             None,
@@ -680,6 +691,9 @@ pub async fn leave_public_chat(channel_id: &str) -> std::result::Result<(), Stri
         .map_err(|e| e.to_string())?;
         wait_for_delivery(published.event_id, "public chats list").await?;
     }
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     USER_PUBLIC_CHATS
         .write()
         .retain(|id| !id.eq_ignore_ascii_case(&norm));
@@ -693,6 +707,7 @@ pub async fn fetch_channel_moderation_lists() {
     if !*HAS_SIGNER.peek() {
         return;
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let Some(pk_hex) = crate::stores::auth_store::get_pubkey() else {
         return;
     };
@@ -706,6 +721,9 @@ pub async fn fetch_channel_moderation_lists() {
     let Ok(events) = fetch_events_db_merge(filter, Duration::from_secs(8)).await else {
         return;
     };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
     let mut hidden = HIDDEN_CHANNEL_MESSAGES.peek().clone();
     let mut muted = MUTED_CHANNEL_USERS.peek().clone();
     for ev in events {

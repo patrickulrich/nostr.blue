@@ -1,7 +1,7 @@
 use super::groups::{
     classify_group_profile, extract_basic_credential_identity, extract_group_data_from_extensions,
     extract_group_data_from_group, is_admin_pubkey, verify_all_ratchet_tree_leaves,
-    verify_leaf_account_identity_proof,
+    verify_leaf_account_identity_proof, validate_required_capabilities_and_components,
 };
 use super::*;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -78,6 +78,23 @@ impl MarmotEngine {
         Ok((builder, kp_ref_hex))
     }
 
+    /// Stage a fresh kind-`30443` KeyPackage using this device's stable random
+    /// `kp_slot_id` WITHOUT retiring the previously active KeyPackage yet.
+    ///
+    /// Call [`Self::commit_key_package_rotation`] ONLY after signing + enqueue
+    /// succeed, or [`Self::discard_staged_key_package`] on failure so an aborted
+    /// rotation never orphans private keys or prematurely retires an active KP.
+    pub fn stage_key_package_event(&self, now_secs: u64) -> Result<(EventBuilder, String), String> {
+        let slot = self.kp_slot_id.clone();
+        self.create_key_package_event(&slot, now_secs)
+    }
+
+    /// Finalize a staged KeyPackage rotation AFTER signing + relay enqueue
+    /// succeed, scheduling the prior active KeyPackage for 24-hour grace-window GC.
+    pub fn commit_key_package_rotation(&mut self, new_kp_ref_hex: String, now_secs: u64) -> usize {
+        self.retire_active_key_package(new_kp_ref_hex, now_secs)
+    }
+
     /// Create a fresh kind-`30443` KeyPackage using this device's stable random
     /// `kp_slot_id`, schedule the previous active KeyPackage for 24-hour GC,
     /// and immediately prune any retired KeyPackages past their grace window.
@@ -85,9 +102,8 @@ impl MarmotEngine {
         &mut self,
         now_secs: u64,
     ) -> Result<(EventBuilder, String), String> {
-        let slot = self.kp_slot_id.clone();
-        let (builder, kp_ref_hex) = self.create_key_package_event(&slot, now_secs)?;
-        self.retire_active_key_package(kp_ref_hex.clone(), now_secs);
+        let (builder, kp_ref_hex) = self.stage_key_package_event(now_secs)?;
+        self.commit_key_package_rotation(kp_ref_hex.clone(), now_secs);
         Ok((builder, kp_ref_hex))
     }
 
@@ -198,8 +214,20 @@ impl MarmotEngine {
             ));
         }
         let group_profile = classify_group_profile(staged.group_context().extensions())?;
+        validate_required_capabilities_and_components(staged.group_context().extensions())?;
         let welcome_group_data =
             extract_group_data_from_extensions(staged.group_context().extensions())?;
+        // Reject Welcomes whose `nostr_group_id` (`h`-tag) collides with another
+        // already-joined group (active or retained rotated route) BEFORE importing
+        // into local storage so an attacker cannot hijack routing for an existing group.
+        let welcome_h = welcome_group_data.nostr_group_id_hex();
+        if let Some(other_gid) = self.resolve_group_by_nostr_id(&welcome_h)
+            && other_gid != welcome_gid_hex
+        {
+            return Err(format!(
+                "Welcome nostr_group_id {welcome_h} collides with already-joined MLS group {other_gid}"
+            ));
+        }
         // Verify the Welcome sender's leaf identity proof, NIP-59 rumor pubkey
         // binding, AND admin authorization BEFORE accepting into local storage.
         let welcome_sender_leaf = staged
@@ -235,7 +263,9 @@ impl MarmotEngine {
         let group_data = extract_group_data_from_group(&group)?;
         let mls_group_id_hex = hex::encode(group.group_id().as_slice());
         self.record_epoch_exporters(&mls_group_id_hex, &group);
+        self.capture_epoch_anchor(&mls_group_id_hex, &group, &group_data);
         self.group_index.insert(mls_group_id_hex.clone(), group_data);
+        self.rebuild_nostr_route_index();
         self.group_summary(&mls_group_id_hex)
     }
 

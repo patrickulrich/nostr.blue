@@ -214,15 +214,22 @@ pub fn Welcome() -> Element {
     let mut show_welcome_nwc_modal = use_signal(|| false);
     let mut funds_mode = use_signal(|| "generate"); // "generate" | "import"
     let mut generated_funds_phrase = use_signal(|| {
-        onboarding::generate_funds_mnemonic()
-            .map(|m| m.0.clone())
-            .unwrap_or_default()
+        onboarding::generate_funds_mnemonic().unwrap_or_default()
     });
-    let mut import_funds_input = use_signal(String::new);
+    let mut import_funds_input = use_signal(crate::utils::zeroize_string::ZeroizeString::default);
     let mut funds_backup_checked = use_signal(|| false);
     let mut funds_copied = use_signal(|| false);
     let mut funds_busy = use_signal(|| false);
     let mut funds_error = use_signal(|| Option::<String>::None);
+
+    use_drop(move || {
+        if let Ok(mut g) = generated_funds_phrase.try_write() {
+            *g = crate::utils::zeroize_string::ZeroizeString::default();
+        }
+        if let Ok(mut imp) = import_funds_input.try_write() {
+            *imp = crate::utils::zeroize_string::ZeroizeString::default();
+        }
+    });
 
     // Step 4 follow packs state
     let mut packs = use_signal(Vec::<StarterPack>::new);
@@ -293,7 +300,7 @@ pub fn Welcome() -> Element {
                 },
             );
             if is_signup {
-                discovery.set(OnboardingDiscovery::default());
+                discovery.set(OnboardingDiscovery::for_new_signup());
                 step.set(WelcomeStep::FundsKey);
                 return;
             }
@@ -498,16 +505,31 @@ pub fn Welcome() -> Element {
                                     HealthTile {
                                         title: "Profile (kind 0)",
                                         ready: d.has_profile,
-                                        status: if d.has_profile { "Profile found".to_string() } else { "Not set yet".to_string() },
+                                        status: if d.has_profile {
+                                            "Profile found".to_string()
+                                        } else if d.profile_status.is_confirmed_absent() {
+                                            "Not set yet".to_string()
+                                        } else {
+                                            "Unverified (kept unchanged)".to_string()
+                                        },
                                     }
                                     HealthTile {
                                         title: "Relays (NIP-65 & DM)",
                                         ready: d.has_nip65_relays && d.has_dm_relays,
-                                        status: match (d.has_nip65_relays, d.has_dm_relays) {
-                                            (true, true) => "Outbox & DM relays synced".to_string(),
-                                            (true, false) => "DM inbox relays missing".to_string(),
-                                            (false, true) => "Outbox relays missing".to_string(),
-                                            (false, false) => "No relay list published".to_string(),
+                                        status: match (d.nip65_relays_status, d.dm_relays_status) {
+                                            (onboarding::DiscoveryStatus::Present, onboarding::DiscoveryStatus::Present) => {
+                                                "Outbox & DM relays synced".to_string()
+                                            }
+                                            (onboarding::DiscoveryStatus::Present, onboarding::DiscoveryStatus::ConfirmedAbsent) => {
+                                                "DM inbox relays missing".to_string()
+                                            }
+                                            (onboarding::DiscoveryStatus::ConfirmedAbsent, onboarding::DiscoveryStatus::Present) => {
+                                                "Outbox relays missing".to_string()
+                                            }
+                                            (onboarding::DiscoveryStatus::ConfirmedAbsent, onboarding::DiscoveryStatus::ConfirmedAbsent) => {
+                                                "No relay list published".to_string()
+                                            }
+                                            _ => "Could not verify all relay lists (kept unchanged)".to_string(),
                                         },
                                     }
                                     HealthTile {
@@ -515,14 +537,22 @@ pub fn Welcome() -> Element {
                                         ready: d.has_blossom_servers,
                                         status: if d.has_blossom_servers {
                                             "Media server list synced".to_string()
-                                        } else {
+                                        } else if d.blossom_servers_status.is_confirmed_absent() {
                                             "No Blossom list published".to_string()
+                                        } else {
+                                            "Unverified (kept unchanged)".to_string()
                                         },
                                     }
                                     HealthTile {
                                         title: "Following (kind 3)",
                                         ready: d.follow_count > 0,
-                                        status: format!("{} accounts", d.follow_count),
+                                        status: if d.follow_count > 0 {
+                                            format!("{} accounts", d.follow_count)
+                                        } else if d.contacts_status.is_confirmed_absent() {
+                                            "0 accounts".to_string()
+                                        } else {
+                                            "Unverified".to_string()
+                                        },
                                     }
                                 }
 
@@ -874,7 +904,7 @@ pub fn Welcome() -> Element {
                                                     class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
                                                     onclick: move |_| {
                                                         if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
-                                                            generated_funds_phrase.set(fresh.0.clone());
+                                                            generated_funds_phrase.set(fresh);
                                                             funds_backup_checked.set(false);
                                                         }
                                                     },
@@ -897,7 +927,7 @@ pub fn Welcome() -> Element {
                                             class: "w-full h-24 p-3 text-xs font-mono rounded-lg border border-border bg-background resize-none",
                                             placeholder: "Enter your existing 12 or 24 BIP-39 words separated by spaces...",
                                             value: "{import_funds_input}",
-                                            oninput: move |evt| import_funds_input.set(evt.value()),
+                                            oninput: move |evt| import_funds_input.set(crate::utils::zeroize_string::ZeroizeString(evt.value())),
                                         }
                                     }
                                 } else {
@@ -965,6 +995,8 @@ pub fn Welcome() -> Element {
                                                     }
                                                     let target_schema = onboarding::schema_version_for_phrase(&phrase);
                                                     onboarding::set_funds_schema_version(target_schema);
+                                                    generated_funds_phrase.set(crate::utils::zeroize_string::ZeroizeString::default());
+                                                    import_funds_input.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                 }
                                                 let mut pay_prefs = crate::stores::settings_store::SETTINGS
                                                     .peek()
@@ -1315,8 +1347,9 @@ pub fn Welcome() -> Element {
                     // ── STEP 5: Feature Hubs, Blossom Media Storage, Quick Profile & Defaults ──
                     WelcomeStep::FeatureHubs => {
                         let d = discovery.read().clone();
-                        let needs_network_defaults =
-                            !d.has_nip65_relays || !d.has_dm_relays || !d.has_blossom_servers;
+                        let needs_network_defaults = d.nip65_relays_status.is_confirmed_absent()
+                            || d.dm_relays_status.is_confirmed_absent()
+                            || d.blossom_servers_status.is_confirmed_absent();
                         rsx! {
                             div { class: "rounded-2xl border border-border bg-card p-6 space-y-5",
                                 div { class: "space-y-1",
@@ -1642,26 +1675,27 @@ pub fn Welcome() -> Element {
                                                     blossom_store::set_servers(staged_blossom);
                                                 }
 
-                                                // Publish missing default network lists, optional quick profile, and unified prefs in background.
+                                                // Publish missing default network lists ONLY when confirmed absent (`D7`),
+                                                // optional quick profile, and unified prefs in background.
                                                 crate::platform::spawn::spawn_forever_catch_unwind(
                                                     "welcome_publish_defaults",
                                                     async move {
                                                         if publish_defaults {
                                                             if let Some(client) = nostr_client::get_client() {
-                                                                if !disc.has_nip65_relays {
+                                                                if disc.nip65_relays_status.is_confirmed_absent() {
                                                                     let defaults = relay::default_relays();
                                                                     let _ = relay::publish_relay_list(defaults, client.clone()).await;
                                                                 }
-                                                                if !disc.has_dm_relays {
+                                                                if disc.dm_relays_status.is_confirmed_absent() {
                                                                     let dm_defaults = relay::default_dm_relays();
                                                                     let _ = relay::publish_dm_relay_list(dm_defaults, client).await;
                                                                 }
                                                             }
-                                                            if !disc.has_blossom_servers {
+                                                            if disc.blossom_servers_status.is_confirmed_absent() {
                                                                 let _ = blossom_store::publish_user_servers().await;
                                                             }
                                                         }
-                                                        if !disc.has_profile
+                                                        if disc.profile_status.is_confirmed_absent()
                                                             && (!prof_name.is_empty()
                                                                 || !prof_bio.is_empty()
                                                                 || !prof_pic.is_empty())

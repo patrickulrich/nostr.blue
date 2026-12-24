@@ -124,7 +124,9 @@ impl MarmotEngine {
             encrypted_media_v2: true,
         };
         self.record_epoch_exporters(&mls_group_id_hex, &group);
+        self.capture_epoch_anchor(&mls_group_id_hex, &group, &group_data);
         self.group_index.insert(mls_group_id_hex.clone(), group_data);
+        self.rebuild_nostr_route_index();
         self.group_summary(&mls_group_id_hex)
     }
 
@@ -183,6 +185,13 @@ impl MarmotEngine {
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| format!("serialize MLS commit: {e}"))?;
+        self.staged_commit_meta.insert(
+            mls_group_id_hex.to_string(),
+            (
+                convergence::CommitOrderingPriority::Privileged,
+                convergence::commit_wire_digest(&commit_bytes),
+            ),
+        );
         let commit_event_445 = self.seal_kind_445(
             &group_data.nostr_group_id_hex(),
             &pre_commit_key,
@@ -236,18 +245,22 @@ impl MarmotEngine {
 
     /// Merge a previously staged pending commit AFTER relays confirm acceptance.
     pub fn commit_pending(&mut self, mls_group_id_hex: &str) -> Result<MarmotGroupSummary, String> {
-        let prev_nostr_id = self
-            .group_index
-            .get(mls_group_id_hex)
-            .map(|d| d.nostr_group_id_hex());
+        let prev_data = self.group_index.get(mls_group_id_hex).cloned();
+        let prev_nostr_id = prev_data.as_ref().map(MarmotGroupData::nostr_group_id_hex);
         let mut group = self.load_group(mls_group_id_hex)?;
+        let parent_epoch = group.epoch().as_u64();
+        let gid_bytes = group.group_id().as_slice().to_vec();
         self.record_epoch_exporters(mls_group_id_hex, &group);
+        if let Some(ref prev) = prev_data {
+            self.capture_epoch_anchor(mls_group_id_hex, &group, prev);
+        }
         group
             .merge_pending_commit(&self.provider)
             .map_err(|e| format!("merge pending MLS commit: {e:?}"))?;
         let new_epoch = group.epoch().as_u64();
         self.record_epoch_exporters(mls_group_id_hex, &group);
-        if let Ok(updated) = extract_group_data_from_group(&group) {
+        let updated_opt = extract_group_data_from_group(&group).ok();
+        if let Some(ref updated) = updated_opt {
             if let Some(old_h) = prev_nostr_id
                 && updated.nostr_group_id_hex() != old_h
             {
@@ -255,14 +268,43 @@ impl MarmotEngine {
             } else {
                 self.prune_past_nostr_routes(mls_group_id_hex, new_epoch);
             }
-            self.group_index.insert(mls_group_id_hex.to_string(), updated);
+            self.group_index
+                .insert(mls_group_id_hex.to_string(), updated.clone());
+            self.rebuild_nostr_route_index();
         }
+        let (priority, commit_digest) = self
+            .staged_commit_meta
+            .remove(mls_group_id_hex)
+            .unwrap_or((convergence::CommitOrderingPriority::Ordinary, [0u8; 32]));
+        let own_checkpoint = updated_opt
+            .as_ref()
+            .or(prev_data.as_ref())
+            .and_then(|gd| {
+                convergence::capture_group_anchor(&self.provider, &gid_bytes, new_epoch, gd.clone())
+                    .ok()
+            });
+        let conv = self
+            .convergence
+            .entry(mls_group_id_hex.to_string())
+            .or_default();
+        // Executing our own commit rotates our leaf/sender ratchet cleanly.
+        conv.require_replay_rotation = false;
+        conv.record_active_step(convergence::CommitStepRecord {
+            parent_epoch,
+            tip_epoch: new_epoch,
+            priority,
+            committer_pubkey: self.identity_pubkey_bytes,
+            commit_digest,
+            is_own_commit: true,
+            own_commit_checkpoint: own_checkpoint,
+        });
         self.group_summary(mls_group_id_hex)
     }
 
     /// Roll back a staged pending commit when relay publishing fails so local
     /// epoch state never diverges from the group.
     pub fn abort_pending_commit(&mut self, mls_group_id_hex: &str) -> Result<(), String> {
+        self.staged_commit_meta.remove(mls_group_id_hex);
         let mut group = self.load_group(mls_group_id_hex)?;
         group
             .clear_pending_commit(self.provider.storage())
@@ -308,6 +350,13 @@ impl MarmotEngine {
             .into_commit()
             .tls_serialize_detached()
             .map_err(|e| format!("serialize self_update commit: {e}"))?;
+        self.staged_commit_meta.insert(
+            mls_group_id_hex.to_string(),
+            (
+                convergence::CommitOrderingPriority::Ordinary,
+                convergence::commit_wire_digest(&commit_bytes),
+            ),
+        );
         let event = self.seal_kind_445(
             &group_data.nostr_group_id_hex(),
             &pre_commit_key,
@@ -424,6 +473,13 @@ impl MarmotEngine {
             .into_commit()
             .tls_serialize_detached()
             .map_err(|e| format!("serialize remove commit: {e}"))?;
+        self.staged_commit_meta.insert(
+            mls_group_id_hex.to_string(),
+            (
+                convergence::CommitOrderingPriority::Privileged,
+                convergence::commit_wire_digest(&commit_bytes),
+            ),
+        );
         let event = self.seal_kind_445(
             &group_data.nostr_group_id_hex(),
             &pre_commit_key,
@@ -569,6 +625,13 @@ impl MarmotEngine {
             .into_commit()
             .tls_serialize_detached()
             .map_err(|e| format!("serialize metadata commit: {e}"))?;
+        self.staged_commit_meta.insert(
+            mls_group_id_hex.to_string(),
+            (
+                convergence::CommitOrderingPriority::Privileged,
+                convergence::commit_wire_digest(&commit_bytes),
+            ),
+        );
         let event = self.seal_kind_445(
             &group_data.nostr_group_id_hex(),
             &pre_commit_key,
@@ -669,6 +732,13 @@ impl MarmotEngine {
             .into_commit()
             .tls_serialize_detached()
             .map_err(|e| format!("serialize pending-proposal commit: {e}"))?;
+        self.staged_commit_meta.insert(
+            mls_group_id_hex.to_string(),
+            (
+                convergence::CommitOrderingPriority::Ordinary,
+                convergence::commit_wire_digest(&commit_bytes),
+            ),
+        );
         let event = self.seal_kind_445(
             &group_data.nostr_group_id_hex(),
             &pre_commit_key,
@@ -678,12 +748,35 @@ impl MarmotEngine {
         Ok(Some((event, target_epoch)))
     }
 
+    /// Capture a per-group pre-commit storage anchor for bounded live commit rollback.
+    pub(super) fn capture_epoch_anchor(
+        &mut self,
+        mls_group_id_hex: &str,
+        group: &MlsGroup,
+        group_data: &MarmotGroupData,
+    ) {
+        if let Ok(anchor) = convergence::capture_group_anchor(
+            &self.provider,
+            group.group_id().as_slice(),
+            group.epoch().as_u64(),
+            group_data.clone(),
+        ) {
+            self.convergence
+                .entry(mls_group_id_hex.to_string())
+                .or_default()
+                .record_anchor(anchor);
+        }
+    }
+
     /// Remove a group from local state (used after leaving or on desync reset).
     pub fn forget_local_group(&mut self, mls_group_id_hex: &str) {
         self.group_index.remove(mls_group_id_hex);
         self.past_nostr_routes.remove(mls_group_id_hex);
         self.retained_group_event_keys.remove(mls_group_id_hex);
         self.retained_media_keys.remove(mls_group_id_hex);
+        self.convergence.remove(mls_group_id_hex);
+        self.staged_commit_meta.remove(mls_group_id_hex);
+        self.rebuild_nostr_route_index();
         if let Ok(mut group) = self.load_group(mls_group_id_hex) {
             let _ = group.delete(self.provider.storage());
         }
@@ -862,6 +955,89 @@ pub(super) fn allow_safe_proposal_for_commit(
         || is_committable_queued_proposal(member_pks, group_data, own_leaf, qp)
 }
 
+pub(super) fn validate_required_capabilities_and_components(
+    extensions: &Extensions<GroupContext>,
+) -> Result<(), String> {
+    if let Some(req_caps) = extensions.required_capabilities() {
+        for ext_ty in req_caps.extension_types() {
+            let supported = matches!(
+                ext_ty,
+                ExtensionType::ApplicationId
+                    | ExtensionType::RatchetTree
+                    | ExtensionType::RequiredCapabilities
+                    | ExtensionType::ExternalPub
+                    | ExtensionType::ExternalSenders
+                    | ExtensionType::LastResort
+                    | ExtensionType::AppDataDictionary
+            );
+            if !supported {
+                return Err(format!(
+                    "rejecting MLS group requiring unsupported extension {ext_ty:?}"
+                ));
+            }
+        }
+        for prop_ty in req_caps.proposal_types() {
+            let supported = matches!(
+                prop_ty,
+                ProposalType::Add
+                    | ProposalType::Update
+                    | ProposalType::Remove
+                    | ProposalType::PreSharedKey
+                    | ProposalType::Reinit
+                    | ProposalType::ExternalInit
+                    | ProposalType::GroupContextExtensions
+                    | ProposalType::AppDataUpdate
+                    | ProposalType::SelfRemove
+            );
+            if !supported {
+                return Err(format!(
+                    "rejecting MLS group requiring unsupported proposal {prop_ty:?}"
+                ));
+            }
+        }
+        for cred_ty in req_caps.credential_types() {
+            if *cred_ty != CredentialType::Basic {
+                return Err(format!(
+                    "rejecting MLS group requiring unsupported credential type {cred_ty:?}"
+                ));
+            }
+        }
+    }
+
+    if let Some(app_dict_ext) = extensions.app_data_dictionary() {
+        let dict = app_dict_ext.dictionary();
+        if let Some(req_bytes) = dict.get(&COMP_APP_COMPONENTS) {
+            let req_ids = decode_components_list(req_bytes)?;
+            for cid in req_ids {
+                let is_supported = cid == COMP_APP_COMPONENTS
+                    || SUPPORTED_PRIVATE_APP_COMPONENTS.contains(&cid);
+                if !is_supported {
+                    return Err(format!(
+                        "rejecting MLS group requiring unsupported app component 0x{cid:04x}"
+                    ));
+                }
+                // Group-level required components must carry a dictionary entry
+                // (leaf-only 0x8009 lives on LeafNodes, not GroupContext).
+                let is_group_level = matches!(
+                    cid,
+                    COMP_GROUP_PROFILE
+                        | COMP_GROUP_ADMIN_POLICY
+                        | COMP_NOSTR_ROUTING
+                        | COMP_ENCRYPTED_MEDIA_V1
+                        | COMP_ENCRYPTED_MEDIA_V2
+                        | COMP_GROUP_LIFECYCLE
+                );
+                if is_group_level && !dict.contains(&cid) {
+                    return Err(format!(
+                        "rejecting MLS group requiring 0x{cid:04x} without a matching AppDataDictionary entry"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn classify_group_profile(
     extensions: &Extensions<GroupContext>,
 ) -> Result<GroupProtocolProfile, String> {
@@ -977,6 +1153,12 @@ pub(super) fn validate_proposal_authorization(
             Ok(())
         }
         Proposal::Update(update) => {
+            if expected_profile == GroupProtocolProfile::Current && !admin_authorized {
+                return Err(
+                    "rejecting non-admin standalone MLS Update proposal on Current profile (use SelfUpdate commit)"
+                        .to_string(),
+                );
+            }
             let expected_sender = proposer_pk.ok_or_else(|| {
                 "MLS Update proposal sender has no valid BasicCredential".to_string()
             })?;
@@ -988,13 +1170,11 @@ pub(super) fn validate_proposal_authorization(
             }
             verify_leaf_account_identity_proof(update.leaf_node(), expected_profile)
         }
-        Proposal::Remove(remove) => {
-            if matches!(proposal_sender, Sender::Member(idx) if *idx == remove.removed())
-                || admin_authorized
-            {
+        Proposal::Remove(_) => {
+            if admin_authorized {
                 Ok(())
             } else {
-                Err("rejecting non-admin MLS Remove proposal for another member".to_string())
+                Err("rejecting non-admin MLS Remove proposal (members must leave via SelfRemove)".to_string())
             }
         }
         Proposal::Add(add) => {
@@ -1048,6 +1228,7 @@ pub(super) fn validate_staged_commit(
     }
     let current_profile = classify_group_profile(group.extensions())?;
     let next_profile = classify_group_profile(staged_commit.group_context().extensions())?;
+    validate_required_capabilities_and_components(staged_commit.group_context().extensions())?;
     if current_profile == GroupProtocolProfile::Current
         && next_profile == GroupProtocolProfile::Legacy
     {
@@ -1058,6 +1239,11 @@ pub(super) fn validate_staged_commit(
     }
     let committer_is_admin = is_admin_pubkey(current_group_data, sender_identity);
 
+    let mut backed_app_updates: BTreeSet<u16> = BTreeSet::new();
+    let mut has_gce_proposal = false;
+    let mut removed_leaf_indices: BTreeSet<LeafNodeIndex> = BTreeSet::new();
+    let mut added_pubkeys: BTreeSet<String> = BTreeSet::new();
+
     for qp in staged_commit.queued_proposals() {
         validate_proposal_authorization(
             group,
@@ -1067,6 +1253,58 @@ pub(super) fn validate_staged_commit(
             qp.sender(),
             Some(committer_is_admin),
         )?;
+        match qp.proposal() {
+            Proposal::AppDataUpdate(upd) => {
+                backed_app_updates.insert(upd.component_id());
+            }
+            Proposal::GroupContextExtensions(_) => {
+                has_gce_proposal = true;
+            }
+            Proposal::Remove(rm) => {
+                removed_leaf_indices.insert(rm.removed());
+            }
+            Proposal::SelfRemove => {
+                if let Sender::Member(idx) = qp.sender() {
+                    removed_leaf_indices.insert(*idx);
+                }
+            }
+            Proposal::Add(add) => {
+                if let Ok(pk) = extract_basic_credential_identity(add.key_package().leaf_node().credential()) {
+                    added_pubkeys.insert(pk.to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Verify every AppDataDictionary mutation is backed by an AppDataUpdate
+    // (or GroupContextExtensions) proposal so commits cannot smuggle unproposed
+    // GroupContext state changes.
+    if !has_gce_proposal
+        && let (Some(prev_ext), Some(next_ext)) = (
+            group.extensions().app_data_dictionary(),
+            staged_commit.group_context().extensions().app_data_dictionary(),
+        )
+    {
+        let prev_dict = prev_ext.dictionary();
+        let next_dict = next_ext.dictionary();
+        for entry in next_dict.entries() {
+            let cid = entry.id();
+            let changed = prev_dict.get(&cid) != Some(entry.data());
+            if changed && !backed_app_updates.contains(&cid) {
+                return Err(format!(
+                    "rejecting MLS commit mutating AppDataDictionary component 0x{cid:04x} without an AppDataUpdate proposal"
+                ));
+            }
+        }
+        for entry in prev_dict.entries() {
+            let cid = entry.id();
+            if !next_dict.contains(&cid) && !backed_app_updates.contains(&cid) {
+                return Err(format!(
+                    "rejecting MLS commit removing AppDataDictionary component 0x{cid:04x} without an AppDataUpdate proposal"
+                ));
+            }
+        }
     }
 
     if let Some(update_leaf) = staged_commit.update_path_leaf_node() {
@@ -1085,6 +1323,22 @@ pub(super) fn validate_staged_commit(
     }
     if updated_data.admin_pubkeys.is_empty() {
         return Err("rejecting MLS commit with empty admin list".to_string());
+    }
+    // Admin-leaf coupling: every pubkey listed in `0x8003` admin_pubkeys MUST
+    // retain at least one surviving leaf in the post-commit ratchet tree.
+    let mut surviving_pubkeys: BTreeSet<String> = group
+        .members()
+        .filter(|m| !removed_leaf_indices.contains(&m.index))
+        .filter_map(|m| extract_basic_credential_identity(&m.credential).ok())
+        .map(|pk| pk.to_ascii_lowercase())
+        .collect();
+    surviving_pubkeys.extend(added_pubkeys);
+    for admin in &updated_data.admin_pubkeys {
+        if !surviving_pubkeys.contains(&admin.to_ascii_lowercase()) {
+            return Err(format!(
+                "rejecting MLS commit leaving admin `{admin}` with no surviving leaf in group"
+            ));
+        }
     }
     if updated_data.lifecycle == GroupLifecycle::Disbanded {
         if !committer_is_admin {

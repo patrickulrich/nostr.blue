@@ -658,7 +658,8 @@ mod tests {
         assert!(parsed.event.is_none());
         assert_eq!(parsed.images.len(), 1);
         assert!(parsed.images[0].encryption.is_some());
-        assert_eq!(parsed.recipients, vec![bob.to_hex()]);
+        // Peer `p` tags are intentionally omitted from Close Friends wire rumors.
+        assert!(parsed.recipients.is_empty());
 
         // Private story rumor is rejected by PhotoPost::parse_private (goes to StoriesRail)
         let story_rumor = build_close_friends_story_rumor(CloseFriendsStoryRumorParams {

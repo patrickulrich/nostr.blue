@@ -231,6 +231,46 @@ pub fn open_envelope(
     }
 }
 
+/// Async wrapper around [`seal_bundle_v2`] that offloads CPU-heavy `scrypt`
+/// key derivation to `tokio::task::spawn_blocking` on native targets so the
+/// UI executor thread never stalls (`D8`).
+pub async fn seal_bundle_v2_async(
+    bundle: BackupBundle,
+    passphrase: ZeroizeString,
+    sub: String,
+) -> Result<BackupBundleV2, String> {
+    validate_passphrase(&passphrase)?;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tokio::task::spawn_blocking(move || seal_bundle_v2(&bundle, &passphrase, &sub))
+            .await
+            .map_err(|e| format!("Backup encryption worker failed: {e}"))?
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        seal_bundle_v2(&bundle, &passphrase, &sub)
+    }
+}
+
+/// Async wrapper around [`open_envelope`] that offloads CPU-heavy `scrypt`
+/// key derivation to `tokio::task::spawn_blocking` on native targets (`D8`).
+pub async fn open_envelope_async(
+    envelope: BackupEnvelope,
+    passphrase: ZeroizeString,
+    expected_sub: String,
+) -> Result<BackupBundle, String> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        tokio::task::spawn_blocking(move || open_envelope(&envelope, &passphrase, &expected_sub))
+            .await
+            .map_err(|e| format!("Backup decryption worker failed: {e}"))?
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        open_envelope(&envelope, &passphrase, &expected_sub)
+    }
+}
+
 /// Reader for the pre-passphrase (V1) format. **Read-only by construction:**
 /// there is no writer here, and none may be added — the V1 key is derived from
 /// the account id alone, so a V1 file is effectively plaintext to anyone who

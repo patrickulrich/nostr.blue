@@ -67,8 +67,11 @@ pub mod sidecar;
 #[cfg(test)]
 mod tests;
 
-use dioxus::prelude::*;
+use std::collections::VecDeque;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use dioxus::prelude::*;
 
 use apply::BlobSource;
 
@@ -120,6 +123,29 @@ pub static LAST_PUBLISHED_MOSTRO_EVENT_ID: GlobalSignal<Option<nostr::event::Eve
 pub static MOSTRO_PREFS_LOAD_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
 
+/// Maximum number of self-published event IDs retained per slot to prevent
+/// phantom-decrypt prompts and same-second echo rollbacks when multiple saves
+/// fire back-to-back.
+const RECENT_PUBLISHED_RING_CAP: usize = 16;
+
+static RECENT_MAIN_PUBLISHED_IDS: LazyLock<Mutex<VecDeque<nostr::event::EventId>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(RECENT_PUBLISHED_RING_CAP)));
+static RECENT_MOSTRO_PUBLISHED_IDS: LazyLock<Mutex<VecDeque<nostr::event::EventId>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(RECENT_PUBLISHED_RING_CAP)));
+
+/// Clear per-slot rings of recently published event IDs (called on logout /
+/// account switch).
+pub fn clear_recent_published_ids() {
+    RECENT_MAIN_PUBLISHED_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    RECENT_MOSTRO_PUBLISHED_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 /// The live cross-device subscription of each blob (see `sidecar`).
 static MAIN_SUBSCRIPTION: GlobalSignal<
     Option<crate::stores::subscription_manager::SpawnedSubscription>,
@@ -168,10 +194,41 @@ pub struct BlobSlot {
     pub event_created_at: &'static GlobalSignal<Option<u64>>,
     /// Event id of the most recent event *we* published from this slot.
     pub last_published: &'static GlobalSignal<Option<nostr::event::EventId>>,
+    /// Ring buffer of the last 16 event ids published from this slot so
+    /// rapid back-to-back or same-second self-echoes never roll back newer edits.
+    pub recent_published: &'static LazyLock<Mutex<VecDeque<nostr::event::EventId>>>,
     /// Load state of this slot.
     pub load_state: &'static GlobalSignal<Nip78LoadState>,
     /// The slot's live cross-device subscription.
     pub subscription: &'static GlobalSignal<Option<crate::stores::subscription_manager::SpawnedSubscription>>,
+}
+
+impl BlobSlot {
+    /// Record an event id that we just published for this slot.
+    pub fn record_published(&self, id: nostr::event::EventId) {
+        *self.last_published.write() = Some(id);
+        let mut ring = self
+            .recent_published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !ring.contains(&id) {
+            if ring.len() >= RECENT_PUBLISHED_RING_CAP {
+                ring.pop_front();
+            }
+            ring.push_back(id);
+        }
+    }
+
+    /// Return true if `id` is one of the recent events we published in this session.
+    pub fn was_recently_published(&self, id: &nostr::event::EventId) -> bool {
+        if self.last_published.peek().as_ref() == Some(id) {
+            return true;
+        }
+        self.recent_published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
 }
 
 /// `GlobalSignal` is not `Debug` (it is only ever used through a
@@ -200,6 +257,7 @@ pub const MAIN_SLOT: BlobSlot = BlobSlot {
     event_id: &USER_PREFS_EVENT_ID,
     event_created_at: &USER_PREFS_CREATED_AT,
     last_published: &LAST_PUBLISHED_EVENT_ID,
+    recent_published: &RECENT_MAIN_PUBLISHED_IDS,
     load_state: &USER_PREFS_STATE,
     subscription: &MAIN_SUBSCRIPTION,
 };
@@ -217,6 +275,7 @@ pub const MOSTRO_SLOT: BlobSlot = BlobSlot {
     event_id: &MOSTRO_PREFS_EVENT_ID,
     event_created_at: &MOSTRO_PREFS_CREATED_AT,
     last_published: &LAST_PUBLISHED_MOSTRO_EVENT_ID,
+    recent_published: &RECENT_MOSTRO_PUBLISHED_IDS,
     load_state: &MOSTRO_PREFS_LOAD_STATE,
     subscription: &MOSTRO_SUBSCRIPTION,
 };

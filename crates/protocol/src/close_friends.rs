@@ -224,6 +224,9 @@ pub fn is_close_friends_story_rumor(rumor: &UnsignedEvent) -> bool {
 
 /// Whether an unwrapped rumor is a private reaction (`kind 7`) targeting a
 /// Close Friends photo or story (so DM sync routes it out of DM conversations).
+///
+/// Strictly requires `["audience", "close-friends"]` so ordinary DM reactions
+/// carrying `k=20`/`22` cannot be misrouted or abused to inject Close Friends interactions.
 pub fn is_private_media_reaction_rumor(rumor: &UnsignedEvent) -> bool {
     if rumor.kind != Kind::Reaction {
         return false;
@@ -232,20 +235,13 @@ pub fn is_private_media_reaction_rumor(rumor: &UnsignedEvent) -> bool {
         .tags
         .iter()
         .any(|t| t.kind() == "e" && t.content().and_then(|s| EventId::from_hex(s).ok()).is_some());
-    if !has_target {
-        return false;
-    }
-    if has_close_friends_audience(&rumor.tags) {
-        return true;
-    }
-    matches!(
-        first_tag_value(&rumor.tags, "k").as_deref(),
-        Some("20") | Some("22")
-    )
+    has_target && has_close_friends_audience(&rumor.tags)
 }
 
 /// Whether an unwrapped rumor is a private NIP-22 comment (`kind 1111`) on a
 /// Close Friends photo or story.
+///
+/// Strictly requires `["audience", "close-friends"]`.
 pub fn is_private_media_comment_rumor(rumor: &UnsignedEvent) -> bool {
     if rumor.kind != Kind::Comment {
         return false;
@@ -254,16 +250,7 @@ pub fn is_private_media_comment_rumor(rumor: &UnsignedEvent) -> bool {
         (t.kind() == "E" || t.kind() == "e")
             && t.content().and_then(|s| EventId::from_hex(s).ok()).is_some()
     });
-    if !has_target {
-        return false;
-    }
-    if has_close_friends_audience(&rumor.tags) {
-        return true;
-    }
-    matches!(
-        first_tag_value(&rumor.tags, "K").as_deref(),
-        Some("20") | Some("22")
-    )
+    has_target && has_close_friends_audience(&rumor.tags)
 }
 
 /// Whether an unwrapped rumor is a NIP-59 story view receipt (`kind 1417`).
@@ -445,6 +432,9 @@ pub struct CloseFriendsPhotoRumorParams {
 }
 
 /// Build an unsigned `kind 20` Close Friends photo rumor with deterministic ID computed.
+///
+/// Peer recipient `p` tags are intentionally omitted from the shared wire rumor
+/// so recipients cannot enumerate the author's private Close Friends list.
 pub fn build_close_friends_photo_rumor(params: CloseFriendsPhotoRumorParams) -> UnsignedEvent {
     let mut tags: Vec<Tag> = Vec::new();
     tags.push(Tag::custom(AUDIENCE_TAG, [CLOSE_FRIENDS_AUDIENCE]));
@@ -452,12 +442,7 @@ pub fn build_close_friends_photo_rumor(params: CloseFriendsPhotoRumorParams) -> 
         tags.push(Tag::custom("title", [title]));
     }
     tags.extend(params.imeta_tags);
-    let mut seen_p = HashSet::new();
-    for recipient in params.recipients {
-        if seen_p.insert(recipient) {
-            tags.push(Tag::public_key(recipient));
-        }
-    }
+    let _ = &params.recipients;
     let mut seen_t = HashSet::new();
     for hashtag in params.hashtags {
         let clean = hashtag.trim().trim_start_matches('#').to_ascii_lowercase();
@@ -508,6 +493,9 @@ pub struct CloseFriendsStoryRumorParams {
 }
 
 /// Build an unsigned Close Friends story rumor (`kind 20`/`22`) with deterministic ID.
+///
+/// Peer recipient `p` tags are intentionally omitted from the shared wire rumor
+/// so recipients cannot enumerate the author's private Close Friends list.
 pub fn build_close_friends_story_rumor(params: CloseFriendsStoryRumorParams) -> UnsignedEvent {
     let mut tags: Vec<Tag> = Vec::new();
     tags.push(Tag::custom(AUDIENCE_TAG, [CLOSE_FRIENDS_AUDIENCE]));
@@ -515,12 +503,7 @@ pub fn build_close_friends_story_rumor(params: CloseFriendsStoryRumorParams) -> 
     tags.push(Tag::expiration(params.expires_at));
     tags.push(params.imeta_tag);
 
-    let mut seen_p = HashSet::new();
-    for recipient in params.recipients {
-        if seen_p.insert(recipient) {
-            tags.push(Tag::public_key(recipient));
-        }
-    }
+    let _ = &params.recipients;
     for overlay in params.overlays.iter().take(STORY_TEXT_MAX_COUNT) {
         if !StoryText::clean_text(&overlay.text).is_empty() {
             tags.push(overlay.to_tag());
@@ -766,6 +749,8 @@ mod tests {
         assert!(is_close_friends_post_rumor(&photo));
         assert!(!is_close_friends_story_rumor(&photo));
         assert!(!is_private_media_reaction_rumor(&photo));
+        // Close Friends photo rumors must not leak peer pubkeys in `p` tags.
+        assert!(!photo.tags.iter().any(|t| t.kind() == "p"));
 
         let story = build_close_friends_story_rumor(CloseFriendsStoryRumorParams {
             author: alice,
@@ -781,6 +766,7 @@ mod tests {
         });
         assert!(is_close_friends_post_rumor(&story));
         assert!(is_close_friends_story_rumor(&story));
+        assert!(!story.tags.iter().any(|t| t.kind() == "p"));
 
         let photo_id = photo.id.unwrap();
         let reaction = build_private_reaction_rumor(bob, ts, photo_id, alice, KIND_PICTURE, "❤️");
@@ -797,14 +783,30 @@ mod tests {
             Some(photo_id.to_hex().as_str())
         );
 
-        // Regular DM reaction without `k:20`/`22` or close-friends audience stays a DM reaction.
+        // Reactions/comments without `audience=close-friends` are rejected even with `k=20`/`K=20`.
         let dm_reaction = UnsignedEvent::new(
             bob,
             ts,
             Kind::Reaction,
-            vec![Tag::event(photo_id), Tag::public_key(alice)],
+            vec![
+                Tag::event(photo_id),
+                Tag::public_key(alice),
+                Tag::custom("k", ["20"]),
+            ],
             "👍",
         );
         assert!(!is_private_media_reaction_rumor(&dm_reaction));
+
+        let non_cf_comment = UnsignedEvent::new(
+            bob,
+            ts,
+            Kind::Comment,
+            vec![
+                Tag::custom("E", [photo_id.to_hex()]),
+                Tag::custom("K", ["20"]),
+            ],
+            "hi",
+        );
+        assert!(!is_private_media_comment_rumor(&non_cf_comment));
     }
 }

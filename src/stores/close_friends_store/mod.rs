@@ -32,6 +32,9 @@ use crate::stores::social::content_policy;
 const MAX_PRIVATE_POSTS: usize = 200;
 const MAX_PRIVATE_STORIES: usize = 120;
 const MAX_PRIVATE_INTERACTION_BUCKETS: usize = 200;
+const MAX_REACTIONS_PER_TARGET: usize = 200;
+const MAX_COMMENTS_PER_TARGET: usize = 200;
+const MAX_FUTURE_STORY_SKEW_SECS: u64 = 300;
 
 /// Sync status for the user's NIP-51 `d="close-friends"` list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,9 +187,15 @@ pub(crate) fn ingest_private_story_rumor(
         return;
     }
     let now = crate::platform::timestamp::now_secs();
+    let clamped_created_at = rumor
+        .created_at
+        .as_secs()
+        .min(now.saturating_add(MAX_FUTURE_STORY_SKEW_SECS));
+    let max_expires_at = clamped_created_at.saturating_add(stories::STORY_WINDOW_SECS);
     let expires_at = first_tag_value(&rumor.tags, "expiration")
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_else(|| rumor.created_at.as_secs().saturating_add(stories::STORY_WINDOW_SECS));
+        .map(|raw| raw.min(max_expires_at))
+        .unwrap_or(max_expires_at);
     if expires_at <= now {
         return;
     }
@@ -237,13 +246,26 @@ pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
     if unwrapped.sender != unwrapped.rumor.pubkey {
         return;
     }
+    if !close_friends::has_close_friends_audience(&unwrapped.rumor.tags) {
+        return;
+    }
     let sender_hex = unwrapped.sender.to_hex();
-    if content_policy::is_author_blocked_cached(&sender_hex) {
+    if !is_sender_admitted(&sender_hex) {
         return;
     }
     let Some(target_id) = private_interaction_target_id(&unwrapped.rumor) else {
         return;
     };
+    // Require the target to be an admitted Close Friends post or story we actually hold,
+    // preventing unsolicited interactions from strangers evicting legitimate buckets.
+    let target_known = CLOSE_FRIENDS_POSTS.resolve().peek_entry(&target_id).is_some()
+        || CLOSE_FRIENDS_STORIES
+            .resolve()
+            .peek_entry(&target_id)
+            .is_some();
+    if !target_known {
+        return;
+    }
 
     let store = CLOSE_FRIENDS_INTERACTIONS.resolve();
     let mut bucket = store.peek_entry(&target_id).unwrap_or_default();
@@ -256,10 +278,11 @@ pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
             unwrapped.rumor.content.trim().to_string()
         };
         let created_at = unwrapped.rumor.created_at.as_secs();
-        if !bucket
-            .reactions
-            .iter()
-            .any(|r| r.author == sender_hex && r.emoji == emoji)
+        if bucket.reactions.len() < MAX_REACTIONS_PER_TARGET
+            && !bucket
+                .reactions
+                .iter()
+                .any(|r| r.author == sender_hex && r.emoji == emoji)
         {
             bucket.reactions.push(PrivateReaction {
                 author: sender_hex,
@@ -272,7 +295,7 @@ pub fn ingest_unwrapped_interaction(unwrapped: &UnwrappedGift) {
         && unwrapped.rumor.kind == Kind::Comment
     {
         let content = unwrapped.rumor.content.trim().to_string();
-        if !content.is_empty() {
+        if !content.is_empty() && bucket.comments.len() < MAX_COMMENTS_PER_TARGET {
             let comment_id = unwrapped
                 .rumor
                 .id

@@ -340,6 +340,7 @@ pub fn reset() {
     bump_session_generation();
     *STORIES.write() = Vec::new();
     *STORIES_LOADED.write() = false;
+    seen::reset();
     receipts::reset_memory();
 }
 

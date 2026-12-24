@@ -841,3 +841,107 @@ fn mdk_interop_components_atomic_disband_and_0x8004_rotation() {
         MarmotProcessedEvent::EpochAdvanced { .. }
     ));
 }
+
+#[test]
+fn live_commit_convergence_reorg_and_peel_deferred_and_collision_rejection() {
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let now = 1_770_010_000;
+
+    let mut alice = init_signed_engine(&alice_keys, now);
+    let mut bob = init_signed_engine(&bob_keys, now);
+
+    let (bob_kp_builder, _) = bob.stage_key_package_event(now).unwrap();
+    let bob_kp = sign_builder(bob_kp_builder, &bob_keys);
+
+    let group = alice
+        .create_group(
+            "Convergence Room".to_string(),
+            "Fork resolution test".to_string(),
+            vec!["wss://relay.example".to_string()],
+            vec![],
+        )
+        .unwrap();
+    let bundle = alice
+        .stage_add_member(&group.mls_group_id_hex, &bob_kp, now + 1)
+        .unwrap();
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap();
+
+    // 1. Both Alice (admin, Privileged AppDataUpdate) and Bob (non-admin, Ordinary SelfUpdate)
+    //    commit concurrently from epoch 1 -> competing epoch-2 branches!
+    let (bob_self_update, _) = bob
+        .stage_self_update(&group.mls_group_id_hex, now + 2)
+        .unwrap();
+    bob.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert_eq!(bob.group_summary(&group.mls_group_id_hex).unwrap().epoch, 2);
+
+    let (alice_meta_commit, _) = alice
+        .stage_update_group_metadata(
+            &group.mls_group_id_hex,
+            Some("Admin Wins Fork".to_string()),
+            None,
+            None,
+            None,
+            false,
+            now + 2,
+        )
+        .unwrap();
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+
+    // 2. When Bob receives Alice's competing epoch-1->2 Privileged commit while already at epoch 2
+    //    via his own Ordinary SelfUpdate, MDK 6-rule convergence MUST rewind & adopt Alice's commit
+    //    AND arm `needs_replay_rotation` because Bob crossed his OwnCommit!
+    match bob.process_group_event(&alice_meta_commit).unwrap() {
+        MarmotProcessedEvent::EpochAdvanced { new_epoch, .. } => assert_eq!(new_epoch, 2),
+        other => panic!("expected EpochAdvanced on winning reorg, got {other:?}"),
+    }
+    assert_eq!(
+        bob.group_summary(&group.mls_group_id_hex).unwrap().name,
+        "Admin Wins Fork"
+    );
+    assert!(bob.needs_replay_rotation(&group.mls_group_id_hex));
+    assert!(bob
+        .encrypt_group_message(&group.mls_group_id_hex, "blocked before self-update", now + 3)
+        .is_err());
+
+    // After executing a fresh SelfUpdate, Bob can send again cleanly!
+    let (bob_post_reorg_rot, _) = bob
+        .stage_self_update(&group.mls_group_id_hex, now + 4)
+        .unwrap();
+    bob.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert!(!bob.needs_replay_rotation(&group.mls_group_id_hex));
+    assert!(bob
+        .encrypt_group_message(&group.mls_group_id_hex, "unblocked after self-update", now + 5)
+        .is_ok());
+
+    // 3. Meanwhile, Alice receives Bob's losing competing epoch-1->2 Ordinary commit:
+    //    Alice stays on her Privileged branch (Ignored) and later advances cleanly on bob_post_reorg_rot!
+    assert_eq!(
+        alice.process_group_event(&bob_self_update).unwrap(),
+        MarmotProcessedEvent::Ignored
+    );
+    assert_eq!(
+        alice.group_summary(&group.mls_group_id_hex).unwrap().name,
+        "Admin Wins Fork"
+    );
+    match alice.process_group_event(&bob_post_reorg_rot).unwrap() {
+        MarmotProcessedEvent::EpochAdvanced { new_epoch, .. } => assert_eq!(new_epoch, 3),
+        other => panic!("expected Alice to advance to epoch 3, got {other:?}"),
+    }
+
+    // 4. Future-epoch event that cannot be peeled returns `PeelDeferred`, NOT `Err`.
+    let (alice_ep4, _) = alice
+        .stage_self_update(&group.mls_group_id_hex, now + 6)
+        .unwrap();
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    let (future_msg, _) = alice
+        .encrypt_group_message(&group.mls_group_id_hex, "epoch 4 message", now + 7)
+        .unwrap();
+    assert!(matches!(
+        bob.process_group_event(&future_msg).unwrap(),
+        MarmotProcessedEvent::PeelDeferred { .. }
+    ));
+    assert!(bob.has_nostr_group_id(&group.nostr_group_id_hex));
+    let _ = alice_ep4;
+}

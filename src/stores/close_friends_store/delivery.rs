@@ -134,9 +134,9 @@ async fn encrypt_and_upload_media(
     let blob_url =
         blossom_store::upload_encrypted_blob_ephemeral(encrypted.ciphertext.clone(), None).await?;
 
-    // Optional encrypted cover frame for video stories.
+    // Optional encrypted cover frame for video stories (magic-byte dispatch handles JPEG/PNG/WebP).
     let preview_uploaded = if let Some(ref preview_raw) = payload.preview_bytes {
-        let preview_stripped = strip_media_metadata(preview_raw, "image/jpeg");
+        let preview_stripped = strip_media_metadata(preview_raw, "application/octet-stream");
         let preview_enc = encrypt_nip17_file(&preview_stripped)?;
         let preview_url =
             blossom_store::upload_encrypted_blob_ephemeral(preview_enc.ciphertext.clone(), None)
@@ -388,16 +388,16 @@ where
     deliver_rumor_to_recipients(&client, our_pk, &recipients, &rumor, on_progress).await
 }
 
-fn interaction_targets(post: &PhotoPost, our_pk: PublicKey) -> Vec<PublicKey> {
+fn own_post_fanout_targets(extra_recipients: &[String], our_pk: PublicKey) -> Vec<PublicKey> {
+    let active_members: std::collections::HashSet<String> = CLOSE_FRIENDS_MEMBERS
+        .peek()
+        .iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
     let mut targets = Vec::new();
-    if let Ok(author_pk) = PublicKey::parse(&post.author)
-        && author_pk != our_pk
-    {
-        targets.push(author_pk);
-    }
-    // If we are replying/liking our own post, deliver to the post's recipients too.
-    if targets.is_empty() {
-        for hex in &post.recipients {
+    if extra_recipients.is_empty() {
+        // New privacy-preserving rumors omit peer `p` tags; fan out to current Close Friends.
+        for hex in &active_members {
             if let Ok(pk) = PublicKey::parse(hex)
                 && pk != our_pk
                 && !targets.contains(&pk)
@@ -405,8 +405,29 @@ fn interaction_targets(post: &PhotoPost, our_pk: PublicKey) -> Vec<PublicKey> {
                 targets.push(pk);
             }
         }
+    } else {
+        // Legacy posts with embedded `p` tags: intersect with current Close Friends so
+        // removed members never receive subsequent interactions.
+        for hex in extra_recipients {
+            if let Ok(pk) = PublicKey::parse(hex)
+                && pk != our_pk
+                && active_members.contains(&pk.to_hex())
+                && !targets.contains(&pk)
+            {
+                targets.push(pk);
+            }
+        }
     }
     targets
+}
+
+fn interaction_targets(post: &PhotoPost, our_pk: PublicKey) -> Vec<PublicKey> {
+    if let Ok(author_pk) = PublicKey::parse(&post.author)
+        && author_pk != our_pk
+    {
+        return vec![author_pk];
+    }
+    own_post_fanout_targets(&post.recipients, our_pk)
 }
 
 /// Send an E2E-encrypted reaction (`kind 7` rumor) on a Close Friends photo or story.
@@ -437,19 +458,11 @@ pub async fn send_private_reaction(
         rumor: rumor.clone(),
     });
 
-    let mut recipients = Vec::new();
-    if target_author != our_pk {
-        recipients.push(target_author);
+    let recipients = if target_author != our_pk {
+        vec![target_author]
     } else {
-        for hex in extra_recipients {
-            if let Ok(pk) = PublicKey::parse(hex)
-                && pk != our_pk
-                && !recipients.contains(&pk)
-            {
-                recipients.push(pk);
-            }
-        }
-    }
+        own_post_fanout_targets(extra_recipients, our_pk)
+    };
     let _ = deliver_rumor_to_recipients(&client, our_pk, &recipients, &rumor, |_| {}).await?;
     Ok(())
 }

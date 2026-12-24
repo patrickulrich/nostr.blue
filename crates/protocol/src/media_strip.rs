@@ -6,34 +6,51 @@
 //! are scrubbed even when the user selects 100% lossless upload quality or
 //! uploads video/audio files.
 
-/// Losslessly scrub identifying metadata based on MIME type and magic bytes.
+/// Losslessly scrub identifying metadata, dispatching on container magic bytes
+/// first and falling back to MIME type only when no known signature matches.
 ///
 /// Always returns valid bytes; if parsing detects an unexpected or truncated
 /// container layout, falls back cleanly to returning the input unchanged rather
 /// than corrupting the media file.
 pub fn strip_media_metadata(data: &[u8], mime_type: &str) -> Vec<u8> {
-    let lower = mime_type.to_ascii_lowercase();
-    if lower.contains("jpeg") || lower.contains("jpg") || data.starts_with(&[0xFF, 0xD8]) {
+    // 1. Magic-byte dispatch first so misdeclared MIME types (e.g., PNG/WebP
+    //    cover frames labelled "image/jpeg") still have their real metadata stripped.
+    if data.starts_with(&[0xFF, 0xD8]) {
         if let Some(stripped) = strip_jpeg_metadata(data) {
             return stripped;
         }
-    } else if lower.contains("png") || data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return data.to_vec();
+    }
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         if let Some(stripped) = strip_png_metadata(data) {
             return stripped;
         }
-    } else if lower.contains("webp")
-        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
-    {
+        return data.to_vec();
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         if let Some(stripped) = strip_webp_metadata(data) {
             return stripped;
         }
-    } else if lower.contains("mp4")
+        return data.to_vec();
+    }
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        return strip_mp4_metadata(data);
+    }
+    if data.starts_with(b"ID3") {
+        return strip_id3_metadata(data);
+    }
+
+    // 2. Fallback to MIME-type dispatch for containers without a leading magic
+    //    prefix (e.g., raw MP3 with only a trailing ID3v1 tag or fragment-first ISO-BMFF).
+    let lower = mime_type.to_ascii_lowercase();
+    if lower.contains("mp4")
         || lower.contains("quicktime")
         || lower.contains("m4a")
         || lower.contains("m4v")
     {
         return strip_mp4_metadata(data);
-    } else if lower.contains("mpeg") || lower.contains("mp3") || data.starts_with(b"ID3") {
+    }
+    if lower.contains("mpeg") || lower.contains("mp3") {
         return strip_id3_metadata(data);
     }
     data.to_vec()
@@ -712,5 +729,36 @@ mod tests {
 
         let stripped = strip_jpeg_metadata(&jpeg).expect("strips");
         assert!(extract_jpeg_exif_gps(&stripped).is_none());
+    }
+
+    #[test]
+    fn misdeclared_jpeg_mime_still_strips_png_and_webp_metadata() {
+        let mut png = crate::media_placeholder::encode_rgba_png(2, 2, &[255; 16]).unwrap();
+        let iend = png.split_off(png.len() - 12);
+        let payload = b"Author\0CoverSecretGPS";
+        png.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"tEXt");
+        png.extend_from_slice(payload);
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        png.extend_from_slice(&iend);
+
+        let stripped_png = strip_media_metadata(&png, "image/jpeg");
+        assert!(!stripped_png.windows(14).any(|w| w == b"CoverSecretGPS"));
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"VP8 ");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(b"IMG!");
+        body.extend_from_slice(b"EXIF");
+        body.extend_from_slice(&6u32.to_le_bytes());
+        body.extend_from_slice(b"GPS999");
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(&body);
+
+        let stripped_webp = strip_media_metadata(&webp, "image/jpeg");
+        assert!(!stripped_webp.windows(6).any(|w| w == b"GPS999"));
     }
 }

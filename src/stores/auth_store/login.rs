@@ -203,7 +203,7 @@ pub async fn import_key_to_google(nsec: &str, passphrase: &str) {
             return;
         }
     };
-    let nsec_hex = keys.secret_key().to_secret_hex();
+    let nsec_hex = crate::utils::zeroize_string::ZeroizeString(keys.secret_key().to_secret_hex());
 
     if let Err(e) =
         cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, passphrase).await
@@ -285,7 +285,7 @@ pub async fn confirm_mnemonic_and_create() {
             return;
         }
     };
-    let nsec_hex = keys.secret_key().to_secret_hex();
+    let nsec_hex = crate::utils::zeroize_string::ZeroizeString(keys.secret_key().to_secret_hex());
 
     if let Err(e) =
         cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, &passphrase).await
@@ -321,13 +321,16 @@ async fn store_key_from_google_restore(
 ) -> Result<(), String> {
     let secret_key = nostr::key::SecretKey::from_hex(nsec_hex).map_err(|e| e.to_string())?;
     let keys = nostr::key::Keys::new(secret_key);
-    let auto_password = crate::services::cloud_backup::crypto::generate_auto_password();
+    let auto_password = crate::utils::zeroize_string::ZeroizeString(
+        crate::services::cloud_backup::crypto::generate_auto_password(),
+    );
 
     let ncryptsec = crate::utils::nip49::encrypt_secret_key(keys.secret_key(), &auto_password)
         .map_err(|e| format!("Encryption failed: {}", e))?;
 
     let pubkey_str = keys.public_key().to_string();
-    prepare_for_login_transition(&pubkey_str, true).await;
+    prepare_for_login_transition(&pubkey_str, LoginMethod::PrivateKey, true).await;
+    let login_gen = session_generation();
     crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
     // S8: the auto password is deliberately NOT persisted. Stored beside
     // its ncryptsec it decrypts the key without the user — the key is then
@@ -342,13 +345,22 @@ async fn store_key_from_google_restore(
 
     if let Some(uri) = nwc_uri {
         let _ = crate::stores::nwc_store::save_nwc_uri_secure_async(uri).await;
+        if !session_current(login_gen) {
+            return Err("Session changed during Google restore".to_string());
+        }
     }
 
     *KEYS.write() = Some(keys.clone());
     let signer = SignerType::Keys(keys);
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| e.to_string())?;
     set_signer_with_pubkey(signer.clone(), pubkey).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during Google restore".to_string());
+    }
     nostr_client::set_signer(signer).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during Google restore".to_string());
+    }
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str),
         is_authenticated: true,
@@ -359,54 +371,67 @@ async fn store_key_from_google_restore(
 }
 
 /// Cleanly tear down a previous account session when signing into a different
-/// account directly (e.g. from ReadOnly mode or `LoginModal`), and remove stale
-/// unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
-pub(super) async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google_marker: bool) {
+/// account OR switching login methods for the same account (`D9`), and remove
+/// stale unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
+pub(super) async fn prepare_for_login_transition(
+    incoming_pubkey_hex: &str,
+    incoming_method: LoginMethod,
+    preserve_google_marker: bool,
+) {
     if !preserve_google_marker {
         let _ = crate::platform::storage::delete(STORAGE_KEY_GOOGLE_BACKUP_USER);
     }
-    let prev_account = AUTH_STATE.peek().pubkey.clone();
+    let (prev_account, prev_method) = {
+        let auth = AUTH_STATE.peek();
+        (auth.pubkey.clone(), auth.login_method.clone())
+    };
+    let pubkey_changed = prev_account
+        .as_deref()
+        .is_some_and(|prev| !prev.eq_ignore_ascii_case(incoming_pubkey_hex));
+    let method_changed = prev_account.is_some() && prev_method.as_ref() != Some(&incoming_method);
     if let Some(ref prev) = prev_account
-        && !prev.eq_ignore_ascii_case(incoming_pubkey_hex) {
-            log::info!(
-                "Transitioning active session from {} to {}; resetting previous account state",
-                prev,
-                incoming_pubkey_hex
-            );
-            #[cfg(feature = "ai_chat")]
-            {
-                let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
-                if let Err(e) =
-                    crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await
-                {
-                    log::warn!("Failed to clear AI chat history during account switch: {}", e);
-                }
-            }
-            stop_and_flush_session_before_supersede().await;
-            let _ = nostr_client::set_read_only().await;
-            for storage_key in [
-                STORAGE_KEY_NSEC,
-                STORAGE_KEY_NCRYPTSEC,
-                STORAGE_KEY_NPUB,
-                STORAGE_KEY_METHOD,
-                STORAGE_KEY_BUNKER_URI,
-                STORAGE_KEY_APP_KEYS,
-                STORAGE_KEY_SIGNER_PACKAGE,
-                STORAGE_KEY_AUTO_PASSWORD,
-            ] {
-                let _ = crate::platform::storage::delete(storage_key);
-            }
-            let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
-            set_bunker_reconnect_error(None);
-            clear_nip46_auth_url();
-            crate::stores::nwc_store::disconnect_nwc_async(false).await;
-            #[cfg(feature = "mostro")]
-            crate::stores::mostro::client::unregister_monitors().await;
-            clear_auth();
-            crate::stores::account_reset::reset_all_account_state(Some(prev.as_str()));
-            crate::stores::signer::clear_signer();
-            crate::stores::account_reset::reset_all_account_state_async().await;
+        && (pubkey_changed || method_changed)
+    {
+        log::info!(
+            "Transitioning active session from {} ({:?}) to {} ({:?}); resetting previous account state",
+            prev,
+            prev_method,
+            incoming_pubkey_hex,
+            incoming_method
+        );
+        #[cfg(feature = "ai_chat")]
+        let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
+        stop_and_flush_session_before_supersede().await;
+        let _ = nostr_client::set_read_only().await;
+        for storage_key in [
+            STORAGE_KEY_NSEC,
+            STORAGE_KEY_NCRYPTSEC,
+            STORAGE_KEY_NPUB,
+            STORAGE_KEY_METHOD,
+            STORAGE_KEY_BUNKER_URI,
+            STORAGE_KEY_APP_KEYS,
+            STORAGE_KEY_SIGNER_PACKAGE,
+            STORAGE_KEY_AUTO_PASSWORD,
+        ] {
+            let _ = crate::platform::storage::delete(storage_key);
         }
+        let _ = crate::platform::secure_storage::delete_secret_async(STORAGE_KEY_APP_KEYS).await;
+        set_bunker_reconnect_error(None);
+        clear_nip46_auth_url();
+        crate::stores::nwc_store::disconnect_nwc_async(false).await;
+        #[cfg(feature = "mostro")]
+        crate::stores::mostro::client::unregister_monitors().await;
+        clear_auth();
+        crate::stores::account_reset::reset_all_account_state(Some(prev.as_str()));
+        crate::stores::signer::clear_signer();
+        crate::stores::account_reset::reset_all_account_state_async().await;
+        // Clear AI chat AFTER `clear_auth()` so reactive effects cannot re-write
+        // chat state under the outgoing account (`D9`).
+        #[cfg(feature = "ai_chat")]
+        if let Err(e) = crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await {
+            log::warn!("Failed to clear AI chat history during account switch: {}", e);
+        }
+    }
 }
 
 /// Login with private key (nsec) and encrypt with password (NIP-49)
@@ -423,7 +448,8 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
     let pubkey_str = pubkey.to_hex();
     let ncryptsec = crate::utils::nip49::encrypt_secret_key(keys.secret_key(), password)
         .map_err(|e| format!("Encryption failed: {}", e))?;
-    prepare_for_login_transition(&pubkey_str, false).await;
+    prepare_for_login_transition(&pubkey_str, LoginMethod::PrivateKey, false).await;
+    let login_gen = session_generation();
     // Write credential keys BEFORE `write_auth_state` so `record_active_account`
     // mirrors this account's ncryptsec rather than missing it or copying a prior
     // account's ciphertext.
@@ -434,7 +460,13 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
     *KEYS.write() = Some(keys.clone());
     let signer = SignerType::Keys(keys);
     set_signer_with_pubkey(signer.clone(), pubkey).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during login".to_string());
+    }
     nostr_client::set_signer(signer).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during login".to_string());
+    }
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: true,
@@ -449,12 +481,19 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
 }
 /// Login with private key without password (internal use only for session restore)
 pub(super) async fn login_with_keys_internal(keys: Keys) -> Result<(), String> {
+    let login_gen = session_generation();
     let pubkey = keys.public_key();
     let pubkey_str = pubkey.to_string();
     *KEYS.write() = Some(keys.clone());
     let signer = SignerType::Keys(keys);
     set_signer_with_pubkey(signer.clone(), pubkey).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during key unlock".to_string());
+    }
     nostr_client::set_signer(signer).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during key unlock".to_string());
+    }
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: true,
@@ -470,13 +509,19 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     let pubkey = PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
     let pubkey_str = pubkey.to_string();
     let prev_account = AUTH_STATE.read().pubkey.clone();
+    #[cfg(feature = "ai_chat")]
+    let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
     // Switching sessions (e.g. from a signed-in account to read-only):
     // stop live subscriptions, flush pending preference snapshots while the old
     // signer & session are still active, discard stragglers, supersede session,
     // clear KEYS and stored secret credentials, and reset all account-scoped
     // state so nothing from the prior session leaks into read-only mode.
     stop_and_flush_session_before_supersede().await;
+    let login_gen = session_generation();
     nostr_client::set_read_only().await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during read-only login".to_string());
+    }
     for storage_key in [
         STORAGE_KEY_NSEC,
         STORAGE_KEY_NCRYPTSEC,
@@ -494,10 +539,21 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     crate::stores::nwc_store::disconnect_nwc_async(false).await;
     #[cfg(feature = "mostro")]
     crate::stores::mostro::client::unregister_monitors().await;
+    if !session_current(login_gen) {
+        return Err("Session changed during read-only login".to_string());
+    }
     clear_auth();
     crate::stores::account_reset::reset_all_account_state(prev_account.as_deref());
     crate::stores::signer::clear_signer();
     crate::stores::account_reset::reset_all_account_state_async().await;
+    // Clear AI chat history AFTER `clear_auth()` (`D9`).
+    #[cfg(feature = "ai_chat")]
+    if let Err(e) = crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key).await {
+        log::warn!("Failed to clear AI chat history during read-only login: {}", e);
+    }
+    if !session_current(login_gen) {
+        return Err("Session changed during read-only login".to_string());
+    }
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: false,
@@ -524,8 +580,14 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
         });
         // Warm the signed-in read-only user's own Kind-0 immediately from DB.
         let _ = crate::stores::profiles::warm_profile_from_db(pubkey).await;
+        if !session_current(generation) {
+            return Ok(());
+        }
         match crate::utils::sdk_compat::db_contact_profiles(&client, pubkey).await {
             Ok(db_contacts) => {
+                if !session_current(generation) {
+                    return Ok(());
+                }
                 let inserted =
                     crate::stores::profiles::insert_db_warmed_profiles(&db_contacts);
                 log::info!(
@@ -546,19 +608,30 @@ pub async fn login_with_browser_extension() -> Result<(), String> {
     #[cfg(target_family = "wasm")]
     {
         log::info!("Attempting browser extension login...");
+        let pre_gen = session_generation();
         let browser_signer = BrowserSigner::new()
             .map_err(|e| format!("Failed to initialize browser signer: {}", e))?;
         let signer = SignerType::BrowserExtension(Arc::new(browser_signer));
-        let pubkey = signer
-            .public_key()
+        let pubkey = crate::platform::future::with_timeout_ms(signer.public_key(), 15_000)
             .await
+            .map_err(|_| "Browser extension did not respond within 15 seconds".to_string())?
             .map_err(|e| format!("Failed to get public key from extension: {}", e))?;
+        if !session_current(pre_gen) {
+            return Err("Session changed during browser extension login".to_string());
+        }
         let pubkey_str = pubkey.to_hex();
-        prepare_for_login_transition(&pubkey_str, false).await;
+        prepare_for_login_transition(&pubkey_str, LoginMethod::BrowserExtension, false).await;
+        let login_gen = session_generation();
         crate::platform::storage::set(STORAGE_KEY_METHOD, "extension")?;
         crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
         set_signer_with_pubkey(signer.clone(), pubkey).await?;
+        if !session_current(login_gen) {
+            return Err("Session changed during browser extension login".to_string());
+        }
         nostr_client::set_signer(signer).await?;
+        if !session_current(login_gen) {
+            return Err("Session changed during browser extension login".to_string());
+        }
         write_auth_state(AuthState {
             pubkey: Some(pubkey_str.clone()),
             is_authenticated: true,
@@ -633,7 +706,8 @@ pub async fn login_with_android_signer(
         let package = signer_package
             .unwrap_or_else(|| Nip55Signer::default_package())
             .to_string();
-        prepare_for_login_transition(&pubkey_hex, false).await;
+        prepare_for_login_transition(&pubkey_hex, LoginMethod::AndroidSigner, false).await;
+        let login_gen = session_generation();
         // Write signer package & storage keys BEFORE `write_auth_state` so
         // `record_active_account` snapshots the right package for this account.
         crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_hex)?;
@@ -644,7 +718,13 @@ pub async fn login_with_android_signer(
         let signer_type = SignerType::AndroidSigner(Arc::new(signer));
 
         set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+        if !session_current(login_gen) {
+            return Err("Session changed during Android signer login".to_string());
+        }
         nostr_client::set_signer(signer_type).await?;
+        if !session_current(login_gen) {
+            return Err("Session changed during Android signer login".to_string());
+        }
 
         write_auth_state(AuthState {
             pubkey: Some(pubkey_hex.clone()),
@@ -684,8 +764,14 @@ pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult,
         const LOGIN_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
         let start = universal_time::Instant::now();
+        let poll_gen = session_generation();
         loop {
             crate::platform::timer::sleep(LOGIN_POLL_INTERVAL).await;
+            if !session_current(poll_gen) {
+                return Ok(AndroidSignerAutoResult::Error(
+                    "Session changed while waiting for Android signer".to_string(),
+                ));
+            }
             match Nip55Signer::poll_intent_result() {
                 IntentPollResult::Ready { pubkey, package } => {
                     let pubkey_hex = pubkey.to_hex();

@@ -128,6 +128,15 @@ fn CloudBackupSection() -> Element {
         passphrase_error.set(None);
     };
 
+    use_drop(move || {
+        if let Ok(mut p) = passphrase.try_write() {
+            *p = ZeroizeString::default();
+        }
+        if let Ok(mut c) = passphrase_confirm.try_write() {
+            *c = ZeroizeString::default();
+        }
+    });
+
     let prompt_backup = move |_| {
         let current = state.read().clone();
         let auth = match &current {
@@ -175,7 +184,7 @@ fn CloudBackupSection() -> Element {
             passphrase_error.set(Some(e));
             return;
         }
-        passphrase_error.set(None);
+        reset_passphrase_fields();
         spawn(async move {
             state.set(CloudBackupSettingsState::Working);
             let secrets = match current_account_backup_secrets().await {
@@ -222,7 +231,7 @@ fn CloudBackupSection() -> Element {
             passphrase_error.set(Some(e));
             return;
         }
-        passphrase_error.set(None);
+        reset_passphrase_fields();
         spawn(async move {
             state.set(CloudBackupSettingsState::Working);
             match restore_from_cloud_with_passphrase(&file_id, &auth, &pass).await {
@@ -257,7 +266,7 @@ fn CloudBackupSection() -> Element {
             passphrase_error.set(Some(e));
             return;
         }
-        passphrase_error.set(None);
+        reset_passphrase_fields();
         spawn(async move {
             state.set(CloudBackupSettingsState::Working);
             match reencrypt_cloud_backup(&auth, &bundle, &pass).await {

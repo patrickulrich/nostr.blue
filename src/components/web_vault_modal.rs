@@ -399,27 +399,58 @@ pub fn WebVaultSettingsCard() -> Element {
         }
         busy.set(true);
         status_msg.set(None);
-        spawn(async move {
+        // Run via `spawn_forever_catch_unwind` so navigating away or unmounting
+        // the settings panel cannot cancel teardown/locking mid-await (`D5`).
+        crate::platform::spawn::spawn_forever_catch_unwind("web_vault_lock_now", async move {
+            // Verify vault is lockable and flush pending writes BEFORE tearing down
+            // the active session so a flush error leaves the user intact and surfaces cleanly.
+            if !secure_storage::web_vault_info().passphrase_enabled {
+                if let Ok(mut s) = status_msg.try_write() {
+                    *s = Some((false, "Enable passphrase/PIN lock first".to_string()));
+                }
+                if let Ok(mut b) = busy.try_write() {
+                    *b = false;
+                }
+                return;
+            }
+            if let Err(e) = secure_storage::flush_web_vault().await {
+                if let Ok(mut s) = status_msg.try_write() {
+                    *s = Some((
+                        false,
+                        format!("Refusing to lock vault because flushing secrets failed: {e}"),
+                    ));
+                }
+                if let Ok(mut b) = busy.try_write() {
+                    *b = false;
+                }
+                return;
+            }
+
+            // Tear down live in-memory session state BEFORE locking the vault so
+            // no background task can access secrets or write back during/after lock.
+            crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+            let _ = nostr_client::set_read_only().await;
+            nwc_store::disconnect_nwc_async(true).await;
+            #[cfg(feature = "mostro")]
+            crate::stores::mostro::client::unregister_monitors().await;
+            auth_store::clear_auth();
+            crate::stores::account_reset::reset_in_memory_account_state();
+            crate::stores::signer::clear_signer();
+
             match secure_storage::lock_web_vault_now_async().await {
                 Ok(()) => {
-                    // Tear down live in-memory session state (signer, NWC, Cashu,
-                    // DMs, Mostro) without erasing persisted credentials so
-                    // unlocking restores the session seamlessly.
-                    let _ = nostr_client::set_read_only().await;
-                    nwc_store::disconnect_nwc_async(true).await;
-                    #[cfg(feature = "mostro")]
-                    crate::stores::mostro::client::unregister_monitors().await;
-                    auth_store::clear_auth();
-                    crate::stores::account_reset::reset_in_memory_account_state();
-                    crate::stores::signer::clear_signer();
                     mark_boot_restore_deferred();
                     refresh_web_vault_signals();
                 }
                 Err(e) => {
-                    status_msg.set(Some((false, e)));
+                    if let Ok(mut s) = status_msg.try_write() {
+                        *s = Some((false, e));
+                    }
                 }
             }
-            busy.set(false);
+            if let Ok(mut b) = busy.try_write() {
+                *b = false;
+            }
         });
     };
 

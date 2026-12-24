@@ -33,6 +33,19 @@ async fn subscribe_with_close_opts(
     req.await
 }
 
+async fn subscribe_targets_with_close_opts(
+    client: &Client,
+    targets: Vec<(RelayUrl, Vec<Filter>)>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    sub_id: SubscriptionId,
+) -> Result<Output<SubscriptionId>, Error> {
+    let mut req = client.subscribe(targets).with_id(sub_id);
+    if let Some(opts) = close_opts {
+        req = req.close_on(opts);
+    }
+    req.await
+}
+
 struct SubState {
     sub_id: SubscriptionId,
     client: Arc<Client>,
@@ -67,7 +80,7 @@ pub fn use_relay_subscription(
     filter: Option<Filter>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_inner(filter, None, None, None, on_event);
+    use_relay_subscription_inner(filter, None, None, None, None, on_event);
 }
 
 /// Pin a `since` [`Timestamp`] for a live relay subscription until `key` changes.
@@ -97,7 +110,7 @@ pub fn use_relay_subscription_opts(
     close_opts: Option<SubscribeAutoCloseOptions>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_inner(filter, close_opts, None, None, on_event);
+    use_relay_subscription_inner(filter, close_opts, None, None, None, on_event);
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -107,7 +120,7 @@ pub fn use_relay_subscription_to(
     relay_urls: Vec<String>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_inner(filter, close_opts, Some(relay_urls), None, on_event);
+    use_relay_subscription_inner(filter, close_opts, Some(relay_urls), None, None, on_event);
 }
 
 /// Same as [`use_relay_subscription_to`], additionally associating the active
@@ -125,9 +138,22 @@ pub fn use_relay_subscription_to_holder(
         filter,
         close_opts,
         Some(relay_urls),
+        None,
         Some(holder_id),
         on_event,
     );
+}
+
+/// Subscribe to per-relay filter lists (`(relay_url, filters)`) so each relay
+/// receives strictly its own scoped filters (e.g., Marmot `#h` routes chunked
+/// to `<= 50` per REQ without leaking group IDs across unrelated relays).
+#[allow(clippy::arc_with_non_send_sync)]
+pub fn use_relay_subscription_targets(
+    targets: Vec<(String, Vec<Filter>)>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    on_event: impl FnMut(&nostr::event::Event) + 'static,
+) {
+    use_relay_subscription_inner(None, close_opts, None, Some(targets), None, on_event);
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -135,6 +161,7 @@ fn use_relay_subscription_inner(
     filter: Option<Filter>,
     close_opts: Option<SubscribeAutoCloseOptions>,
     relay_urls: Option<Vec<String>>,
+    per_relay_targets: Option<Vec<(String, Vec<Filter>)>>,
     holder_id: Option<&'static str>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
@@ -162,8 +189,8 @@ fn use_relay_subscription_inner(
     let client_gen = nostr_client::client_generation();
 
     use_effect(use_reactive(
-        (&filter, &relay_urls, &client_gen, &client_ready),
-        move |(filter, relay_urls, _client_gen, _client_ready)| {
+        (&filter, &relay_urls, &per_relay_targets, &client_gen, &client_ready),
+        move |(filter, relay_urls, per_relay_targets, _client_gen, _client_ready)| {
             let on_event = on_event_slot.clone();
             let cancelled = cancelled.clone();
             let generation = generation.clone();
@@ -204,10 +231,12 @@ fn use_relay_subscription_inner(
                     return;
                 }
 
-                let filter = match filter {
-                    Some(f) => f,
-                    None => return,
-                };
+                let has_per_relay = per_relay_targets
+                    .as_ref()
+                    .is_some_and(|t| t.iter().any(|(_, fs)| !fs.is_empty()));
+                if !has_per_relay && filter.is_none() {
+                    return;
+                }
 
                 let client = match nostr_client::get_client() {
                     Some(c) => c,
@@ -285,7 +314,58 @@ fn use_relay_subscription_inner(
                     armed: true,
                 };
 
-                let result = match relay_urls {
+                let result = if let Some(raw_targets) = per_relay_targets {
+                    let parsed_targets: Vec<(RelayUrl, Vec<Filter>)> = raw_targets
+                        .into_iter()
+                        .filter(|(_, fs)| !fs.is_empty())
+                        .filter_map(|(u, fs)| RelayUrl::parse(&u).ok().map(|ru| (ru, fs)))
+                        .collect();
+                    if parsed_targets.is_empty() {
+                        log::debug!("use_relay_subscription_targets: no target relays, not subscribing");
+                        return;
+                    }
+                    pre_guard.should_unsub = true;
+                    match subscribe_targets_with_close_opts(
+                        &client,
+                        parsed_targets.clone(),
+                        close_opts,
+                        sub_id.clone(),
+                    )
+                    .await
+                    {
+                        Ok(output) => Ok(output),
+                        Err(e) => {
+                            let members: std::collections::HashSet<RelayUrl> = client
+                                .relays()
+                                .all()
+                                .await
+                                .into_keys()
+                                .collect();
+                            let member_targets: Vec<(RelayUrl, Vec<Filter>)> = parsed_targets
+                                .into_iter()
+                                .filter(|(u, _)| members.contains(u))
+                                .collect();
+                            if member_targets.is_empty() {
+                                log::warn!(
+                                    "use_relay_subscription_targets: no target relay in pool ({e}), not subscribing"
+                                );
+                                pre_guard.should_unsub = false;
+                                return;
+                            }
+                            subscribe_targets_with_close_opts(
+                                &client,
+                                member_targets,
+                                close_opts,
+                                sub_id.clone(),
+                            )
+                            .await
+                        }
+                    }
+                } else {
+                    let Some(filter) = filter else {
+                        return;
+                    };
+                    match relay_urls {
                     None => {
                         pre_guard.should_unsub = true;
                         subscribe_with_close_opts(&client, &filter, None, close_opts, sub_id.clone())
@@ -365,6 +445,7 @@ fn use_relay_subscription_inner(
                             }
                         }
                     }
+                }
                 };
 
                 if stale() {

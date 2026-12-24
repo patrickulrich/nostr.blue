@@ -26,8 +26,32 @@ use std::time::Duration;
 
 const MAX_MESSAGES_PER_GROUP: usize = 500;
 const MAX_PENDING_FUTURE_PER_GROUP: usize = 64;
+const MAX_PENDING_FUTURE_TOTAL: usize = 256;
+const MAX_PENDING_BYTES_PER_GROUP: usize = 512 * 1024;
+const MAX_PENDING_BYTES_TOTAL: usize = 2 * 1024 * 1024;
+const PENDING_FUTURE_TTL_SECS: u64 = 15 * 60;
 const KEY_PACKAGE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const LEGACY_KP_RELAY_LIST_KIND: u16 = 10051;
+/// Maximum `#h` tags placed in a single kind-445 REQ filter per relay
+/// (matching MDK's `GROUP_BATCH_ROUTES = 50`).
+pub const GROUP_BATCH_ROUTES: usize = 50;
+
+#[derive(Clone)]
+struct BufferedFutureEvent {
+    event: Event,
+    buffered_at: u64,
+    approx_bytes: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PendingOutboundWelcome {
+    id: String,
+    mls_group_id_hex: String,
+    invited_pubkey_hex: String,
+    inbox_urls: Vec<String>,
+    welcome_rumor_444: UnsignedEvent,
+    created_at: u64,
+}
 
 /// An incoming NIP-59 unwrapped Marmot kind-444 Welcome invite awaiting user acceptance.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,8 +106,11 @@ static ENGINE: OnceLock<Mutex<Option<MarmotEngine>>> = OnceLock::new();
 static LOADED_PUBKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static SEEN_EVENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// Future-epoch / out-of-order kind-445 events buffered per `nostr_group_id_hex`
-/// until an intervening Commit advances the local epoch.
-static PENDING_FUTURE_EVENTS: OnceLock<Mutex<HashMap<String, Vec<Event>>>> = OnceLock::new();
+/// strictly on outer ChaCha20-Poly1305 peel failure until an intervening Commit
+/// advances the local epoch. Bounded by row + byte caps + TTL, dropping new
+/// arrivals at cap so an attacker can never evict legitimate earlier commits.
+static PENDING_FUTURE_EVENTS: OnceLock<Mutex<HashMap<String, Vec<BufferedFutureEvent>>>> =
+    OnceLock::new();
 static STATE_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_WRITTEN_STATE_GEN: AtomicU64 = AtomicU64::new(0);
 static MESSAGES_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -141,8 +168,105 @@ fn seen_events_lock() -> &'static Mutex<HashSet<String>> {
     SEEN_EVENTS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn pending_future_lock() -> &'static Mutex<HashMap<String, Vec<Event>>> {
+fn pending_future_lock() -> &'static Mutex<HashMap<String, Vec<BufferedFutureEvent>>> {
     PENDING_FUTURE_EVENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_outbound_welcomes_key(pubkey_hex: &str) -> String {
+    format!("marmot_outbound_welcomes_{}", pubkey_hex.to_ascii_lowercase())
+}
+
+async fn load_pending_outbound_welcomes(pubkey_hex: &str) -> Vec<PendingOutboundWelcome> {
+    let key = pending_outbound_welcomes_key(pubkey_hex);
+    match secure_storage::lookup_blob(&key).await {
+        secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
+            serde_json::from_str(&json).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+async fn save_pending_outbound_welcomes(
+    pubkey_hex: &str,
+    items: &[PendingOutboundWelcome],
+) {
+    let key = pending_outbound_welcomes_key(pubkey_hex);
+    if let Ok(json) = serde_json::to_string(items) {
+        let _ = secure_storage::set_blob(&key, &json).await;
+    }
+}
+
+async fn persist_pending_outbound_welcome(
+    pubkey_hex: &str,
+    welcome: PendingOutboundWelcome,
+) {
+    let mut list = load_pending_outbound_welcomes(pubkey_hex).await;
+    if !list.iter().any(|w| w.id == welcome.id) {
+        list.push(welcome);
+        if list.len() > 64 {
+            let excess = list.len() - 64;
+            list.drain(0..excess);
+        }
+        save_pending_outbound_welcomes(pubkey_hex, &list).await;
+    }
+}
+
+async fn remove_pending_outbound_welcome(pubkey_hex: &str, id: &str) {
+    let mut list = load_pending_outbound_welcomes(pubkey_hex).await;
+    let before = list.len();
+    list.retain(|w| w.id != id);
+    if list.len() != before {
+        save_pending_outbound_welcomes(pubkey_hex, &list).await;
+    }
+}
+
+async fn flush_pending_outbound_welcomes(session_gen: u64) {
+    let Ok(pubkey_hex) = active_pubkey_hex() else {
+        return;
+    };
+    let Some(active_signer) = signer::get_signer().map(|s| s.as_nostr_signer()) else {
+        return;
+    };
+    let pending = load_pending_outbound_welcomes(&pubkey_hex).await;
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    let now = timestamp::now_secs();
+    for item in pending {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        // Expire undeliverable pending Welcomes after 7 days.
+        if now.saturating_sub(item.created_at) > 7 * 24 * 60 * 60 {
+            continue;
+        }
+        let Ok(peer_pk) = PublicKey::parse(&item.invited_pubkey_hex) else {
+            continue;
+        };
+        match signer::gift_wrap(&*active_signer, peer_pk, item.welcome_rumor_444.clone()).await {
+            Ok(wrapped) => {
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
+                if publish_queue::enqueue_targeted(
+                    wrapped,
+                    QueueEventType::Group,
+                    item.inbox_urls.clone(),
+                    HashMap::new(),
+                )
+                .await
+                .is_err()
+                {
+                    remaining.push(item);
+                }
+            }
+            Err(_) => {
+                remaining.push(item);
+            }
+        }
+    }
+    save_pending_outbound_welcomes(&pubkey_hex, &remaining).await;
 }
 
 fn state_storage_key(pubkey_hex: &str) -> String {
@@ -321,40 +445,53 @@ fn fallback_group_relays() -> Vec<String> {
     urls
 }
 
-/// Active live subscription targets across all joined MLS groups:
-/// `(sorted_deduped_h_tags, sorted_deduped_relay_urls)`.
+/// Active live subscription targets scoped strictly per relay:
+/// returns sorted `(relay_url, sorted_deduped_h_tags_for_that_relay)` so relay A
+/// never learns `#h` routing IDs of groups that only live on relay B.
 ///
-/// Reads `MARMOT_GROUPS` reactively so callers in Dioxus components
-/// automatically update subscriptions when groups are created, joined,
-/// left, or change `0x8004` relay sets.
-pub fn active_subscription_targets() -> (Vec<String>, Vec<String>) {
+/// Reads `MARMOT_GROUPS` reactively so Dioxus components automatically update
+/// subscriptions when groups are created, joined, left, or rotate relays.
+pub fn active_subscription_targets_by_relay() -> Vec<(String, Vec<String>)> {
     let groups = MARMOT_GROUPS.read();
     if groups.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
-    let mut h_tags = BTreeSet::new();
-    let mut relays = BTreeSet::new();
-    let mut need_fallback = false;
+    let mut by_relay: std::collections::BTreeMap<String, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut fallback_cache: Option<Vec<String>> = None;
     for g in groups.iter() {
-        if !g.nostr_group_id_hex.is_empty() {
-            h_tags.insert(g.nostr_group_id_hex.clone());
+        if g.nostr_group_id_hex.is_empty() {
+            continue;
         }
-        if g.relays.is_empty() {
-            need_fallback = true;
-        } else {
-            for r in &g.relays {
+        let non_empty_relays: Vec<&str> = g
+            .relays
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !r.is_empty())
+            .collect();
+        if non_empty_relays.is_empty() {
+            let fb = fallback_cache.get_or_insert_with(fallback_group_relays);
+            for r in fb.iter() {
                 if !r.is_empty() {
-                    relays.insert(r.clone());
+                    by_relay
+                        .entry(r.clone())
+                        .or_default()
+                        .insert(g.nostr_group_id_hex.clone());
                 }
+            }
+        } else {
+            for r in non_empty_relays {
+                by_relay
+                    .entry(r.to_string())
+                    .or_default()
+                    .insert(g.nostr_group_id_hex.clone());
             }
         }
     }
-    if need_fallback || relays.is_empty() {
-        for r in fallback_group_relays() {
-            relays.insert(r);
-        }
-    }
-    (h_tags.into_iter().collect(), relays.into_iter().collect())
+    by_relay
+        .into_iter()
+        .map(|(relay, h_set)| (relay, h_set.into_iter().collect()))
+        .collect()
 }
 
 /// Reset all in-memory Marmot MLS state on logout or account switch.
@@ -591,31 +728,80 @@ pub async fn publish_key_package() -> Result<String, String> {
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let (builder, kp_ref_hex, pubkey_hex, state_pair) = {
+    // Stage the new KeyPackage WITHOUT retiring the previously active KP yet.
+    // If signing or enqueue fails, we discard the orphaned KeyPackageBundle so
+    // the previously active KP stays intact and no unreferenced private keys leak.
+    let (builder, kp_ref_hex, pubkey_hex) = {
+        let guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let (builder, kp_ref_hex) = engine.stage_key_package_event(now)?;
+        (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string())
+    };
+    drop(_snap_read);
+
+    let signed_event = match publish_queue::signing::sign_event_builder(builder).await {
+        Ok(ev) => ev,
+        Err(e) => {
+            if let Ok(mut guard) = engine_lock().lock()
+                && let Some(engine) = guard.as_mut()
+            {
+                engine.discard_staged_key_package(&kp_ref_hex);
+            }
+            return Err(e);
+        }
+    };
+    if !auth_store::session_current(session_gen) {
+        if let Ok(mut guard) = engine_lock().lock()
+            && let Some(engine) = guard.as_mut()
+        {
+            engine.discard_staged_key_package(&kp_ref_hex);
+        }
+        return Err("Account session changed".to_string());
+    }
+    if let Err(e) = publish_queue::enqueue_targeted(
+        signed_event,
+        QueueEventType::Group,
+        write_relays,
+        HashMap::new(),
+    )
+    .await
+    {
+        if let Ok(mut guard) = engine_lock().lock()
+            && let Some(engine) = guard.as_mut()
+        {
+            engine.discard_staged_key_package(&kp_ref_hex);
+        }
+        return Err(e);
+    }
+
+    // Signing and enqueue succeeded: now retire the previous KP (24h grace) and persist.
+    let _snap_read = engine_snapshot_lock().read().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let state_pair = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
         let engine = guard
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let (builder, kp_ref_hex) = engine.create_and_rotate_key_package_event(now)?;
-        let state_pair = export_engine_snapshot_locked(engine)?;
-        (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string(), state_pair)
+        engine.commit_key_package_rotation(kp_ref_hex.clone(), now);
+        if engine.has_any_pending_commit() {
+            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+            None
+        } else {
+            Some(export_engine_snapshot_locked(engine)?)
+        }
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
-    drop(_snap_read);
-
-    let signed_event = publish_queue::signing::sign_event_builder(builder).await?;
-    if !auth_store::session_current(session_gen) {
-        return Err("Account session changed".to_string());
+    if let Some((save_gen, key, snapshot)) = state_pair {
+        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
     }
-    publish_queue::enqueue_targeted(
-        signed_event,
-        QueueEventType::Group,
-        write_relays,
-        HashMap::new(),
-    )
-    .await?;
+    drop(_snap_read);
 
     let _ = secure_storage::set_secret(&kp_ref_storage_key(&pubkey_hex), &kp_ref_hex);
     *MARMOT_KEY_PACKAGE_REF.write() = Some(kp_ref_hex.clone());
@@ -912,6 +1098,30 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     drop(_snap_write);
     drop(_commit_guard);
 
+    // Persist the outbound Welcome rumor immediately AFTER the commit merged so
+    // a failed NIP-07/46 signing prompt or app restart never strands the newly
+    // added member in the ratchet tree without receiving their Welcome.
+    let pending_welcome_id = bundle
+        .welcome_rumor_444
+        .id
+        .map(|id| id.to_hex())
+        .unwrap_or_else(|| format!("{}:{}:{}", mls_group_id_hex, bundle.invited_pubkey_hex, now));
+    let owner_pk_hex = active_pubkey_hex().ok();
+    if let Some(ref owner_pk) = owner_pk_hex {
+        persist_pending_outbound_welcome(
+            owner_pk,
+            PendingOutboundWelcome {
+                id: pending_welcome_id.clone(),
+                mls_group_id_hex: mls_group_id_hex.to_string(),
+                invited_pubkey_hex: bundle.invited_pubkey_hex.clone(),
+                inbox_urls: inbox_urls.clone(),
+                welcome_rumor_444: bundle.welcome_rumor_444.clone(),
+                created_at: now,
+            },
+        )
+        .await;
+    }
+
     // 6. NIP-59 gift-wrap the kind-444 Welcome rumor and deliver strictly to peer's
     //    kind-10050 inbox relays via `enqueue_targeted`.
     if !auth_store::session_current(session_gen) {
@@ -931,6 +1141,10 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         HashMap::new(),
     )
     .await?;
+
+    if let Some(ref owner_pk) = owner_pk_hex {
+        remove_pending_outbound_welcome(owner_pk, &pending_welcome_id).await;
+    }
 
     Ok(bundle.invited_pubkey_hex)
 }
@@ -974,6 +1188,26 @@ async fn send_app_event_at_epoch(
     }
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
+    }
+    // Enforce MDK post-reorg mandatory SelfUpdate (`require_replay_rotation`)
+    // before encrypting further application messages so sender ratchets can
+    // never be reused after restoring or crossing an OwnCommit checkpoint.
+    let needs_rotation = engine_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.needs_replay_rotation(mls_group_id_hex)))
+        .unwrap_or(false);
+    if needs_rotation {
+        if expected_epoch.is_some() {
+            return Err(
+                "Group state converged and requires a key rotation; please retry sending attachment"
+                    .to_string(),
+            );
+        }
+        rotate_group_keys_with_lock(mls_group_id_hex, session_gen).await?;
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
     }
 
     // Take the engine snapshot read lock so no other group has a staged
@@ -1188,6 +1422,9 @@ pub async fn fetch_and_decrypt_group_media(
     )?;
 
     let safe_mime = sanitize_encrypted_media_mime(&attachment.media_type);
+    if let Some(blob_url) = crate::platform::download::create_object_url(&plaintext, safe_mime) {
+        return Ok(blob_url);
+    }
     Ok(format!(
         "data:{};base64,{}",
         safe_mime,
@@ -1343,12 +1580,11 @@ async fn flush_committable_proposals_for_group_locked(
     Ok(true)
 }
 
-/// Rotate group encryption keys via publish-before-apply MLS SelfUpdate (PCS).
-pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
-    let session_gen = auth_store::session_generation();
-    ensure_initialized_async().await?;
-    let commit_lock = group_commit_lock(mls_group_id_hex);
-    let _commit_guard = commit_lock.lock().await;
+/// Internal SelfUpdate helper for callers that already hold `group_commit_lock(mls_group_id_hex)`.
+async fn rotate_group_keys_with_lock(
+    mls_group_id_hex: &str,
+    session_gen: u64,
+) -> Result<u64, String> {
     let _snap_write = engine_snapshot_lock().write().await;
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
@@ -1376,6 +1612,15 @@ pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
         publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays, session_gen)
             .await?;
     Ok(summary.epoch)
+}
+
+/// Rotate group encryption keys via publish-before-apply MLS SelfUpdate (PCS).
+pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    let commit_lock = group_commit_lock(mls_group_id_hex);
+    let _commit_guard = commit_lock.lock().await;
+    rotate_group_keys_with_lock(mls_group_id_hex, session_gen).await
 }
 
 /// Remove a member (all of their leaves + admin seat) via publish-before-apply Commit.
@@ -1626,13 +1871,41 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
     });
 
     let _ = sync_group_messages().await;
+
+    // Schedule a post-join SelfUpdate (PCS) after initial sync + a 10–30s random
+    // jitter window to avoid multi-joiner commit collisions while establishing
+    // fresh post-compromise leaf key material for the newly joined device.
+    let joined_gid = summary.mls_group_id_hex.clone();
+    let self_update_session = session_gen;
+    crate::platform::spawn::spawn_forever_catch_unwind("marmot_post_join_self_update", async move {
+        let mut jitter_byte = [0u8; 1];
+        let _ = getrandom::getrandom(&mut jitter_byte);
+        let delay_secs = 10u64 + u64::from(jitter_byte[0] % 21);
+        crate::platform::timer::sleep(Duration::from_secs(delay_secs)).await;
+        if !auth_store::session_current(self_update_session) {
+            return;
+        }
+        let still_active = MARMOT_GROUPS.peek().iter().any(|g| {
+            g.mls_group_id_hex == joined_gid
+                && g.lifecycle == nostrblue_marmot::marmot::GroupLifecycle::Active
+        });
+        if !still_active {
+            return;
+        }
+        if let Err(e) = rotate_group_keys(&joined_gid).await {
+            log::debug!("Post-join jittered SelfUpdate for {joined_gid} skipped/deferred: {e}");
+        }
+    });
+
     Ok(summary)
 }
 
-/// Sync incoming NIP-59 gift-wrapped kind-`444` Welcomes AND kind-`445` group
-/// events for all joined MLS groups.
+/// Sync incoming NIP-59 gift-wrapped kind-`444` Welcomes, retry any pending
+/// outbound Welcomes, AND sync kind-`445` group events for all joined MLS groups.
 pub async fn sync_welcomes_and_messages() -> Result<usize, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    flush_pending_outbound_welcomes(session_gen).await;
     let mut processed_count = 0usize;
     processed_count += sync_pending_welcomes().await.unwrap_or(0);
     processed_count += sync_group_messages().await.unwrap_or(0);
@@ -1883,38 +2156,57 @@ fn process_incoming_group_events_inner(
                     state_changed = true;
                     processed += 1;
                 }
+                Ok(MarmotProcessedEvent::PeelDeferred {
+                    nostr_group_id_hex: h_tag,
+                    ..
+                }) => {
+                    // Buffer ONLY outer ChaCha20-Poly1305 peel failures for joined groups
+                    // under strict per-group/global row + byte caps + TTL, dropping new
+                    // arrivals at cap rather than evicting earlier legitimate commits.
+                    let now_ts = timestamp::now_secs();
+                    let approx_bytes = event.content.len().saturating_add(256);
+                    if engine.has_nostr_group_id(&h_tag)
+                        && approx_bytes <= MAX_PENDING_BYTES_PER_GROUP
+                        && let Ok(mut pending_map) = pending_future_lock().lock()
+                    {
+                        for buf in pending_map.values_mut() {
+                            buf.retain(|b| {
+                                now_ts.saturating_sub(b.buffered_at) <= PENDING_FUTURE_TTL_SECS
+                            });
+                        }
+                        pending_map.retain(|_, buf| !buf.is_empty());
+
+                        let total_buffered: usize = pending_map.values().map(Vec::len).sum();
+                        let total_bytes: usize = pending_map
+                            .values()
+                            .flat_map(|buf| buf.iter())
+                            .map(|b| b.approx_bytes)
+                            .sum();
+                        let buf = pending_map.entry(h_tag).or_default();
+                        let group_bytes: usize = buf.iter().map(|b| b.approx_bytes).sum();
+                        if !buf.iter().any(|existing| existing.event.id == event.id)
+                            && buf.len() < MAX_PENDING_FUTURE_PER_GROUP
+                            && total_buffered < MAX_PENDING_FUTURE_TOTAL
+                            && group_bytes.saturating_add(approx_bytes)
+                                <= MAX_PENDING_BYTES_PER_GROUP
+                            && total_bytes.saturating_add(approx_bytes) <= MAX_PENDING_BYTES_TOTAL
+                        {
+                            buf.push(BufferedFutureEvent {
+                                event,
+                                buffered_at: now_ts,
+                                approx_bytes,
+                            });
+                        }
+                    }
+                    log::debug!("Deferred future-epoch kind-445 event {eid} on peel failure");
+                }
                 Ok(MarmotProcessedEvent::Ignored) => {
                     if let Ok(mut seen) = seen_events_lock().lock() {
                         seen.insert(eid);
                     }
                 }
                 Err(e) => {
-                    // Isolate & rate-limit unverified future-epoch buffering:
-                    // only buffer events targeting a joined group, cap per-author
-                    // slots so one spammer cannot evict legitimate peers' commits,
-                    // and bound both per-group and global buffer sizes.
-                    const MAX_PENDING_PER_AUTHOR_PER_GROUP: usize = 4;
-                    const MAX_PENDING_TOTAL: usize = 256;
-                    if let Ok(h_tag) = validate_kind_445_tags(&event)
-                        && engine.list_groups().iter().any(|g| g.nostr_group_id_hex == h_tag)
-                        && let Ok(mut pending_map) = pending_future_lock().lock()
-                    {
-                        let total_buffered: usize = pending_map.values().map(Vec::len).sum();
-                        let buf = pending_map.entry(h_tag).or_default();
-                        let author_count =
-                            buf.iter().filter(|existing| existing.pubkey == event.pubkey).count();
-                        if !buf.iter().any(|existing| existing.id == event.id)
-                            && author_count < MAX_PENDING_PER_AUTHOR_PER_GROUP
-                            && total_buffered < MAX_PENDING_TOTAL
-                        {
-                            buf.push(event);
-                            if buf.len() > MAX_PENDING_FUTURE_PER_GROUP {
-                                let excess = buf.len() - MAX_PENDING_FUTURE_PER_GROUP;
-                                buf.drain(0..excess);
-                            }
-                        }
-                    }
-                    log::debug!("Buffered/skipped kind-445 event {eid}: {e}");
+                    log::debug!("Rejected kind-445 event {eid}: {e}");
                 }
             }
         }
@@ -1923,6 +2215,7 @@ fn process_incoming_group_events_inner(
         // epoch just advanced.
         while !advanced_groups.is_empty() {
             let to_replay: Vec<String> = advanced_groups.drain().collect();
+            let now_ts = timestamp::now_secs();
             for h_tag in to_replay {
                 let candidates = pending_future_lock()
                     .lock()
@@ -1933,7 +2226,11 @@ fn process_incoming_group_events_inner(
                     continue;
                 }
                 let mut still_pending = Vec::new();
-                for ev in candidates {
+                for entry in candidates {
+                    if now_ts.saturating_sub(entry.buffered_at) > PENDING_FUTURE_TTL_SECS {
+                        continue;
+                    }
+                    let ev = entry.event;
                     let eid = ev.id.to_hex();
                     match engine.process_group_event(&ev) {
                         Ok(MarmotProcessedEvent::ApplicationMessage(msg)) => {
@@ -1961,20 +2258,35 @@ fn process_incoming_group_events_inner(
                             state_changed = true;
                             processed += 1;
                         }
+                        Ok(MarmotProcessedEvent::PeelDeferred { .. }) => {
+                            still_pending.push(BufferedFutureEvent {
+                                event: ev,
+                                buffered_at: entry.buffered_at,
+                                approx_bytes: entry.approx_bytes,
+                            });
+                        }
                         Ok(MarmotProcessedEvent::Ignored) => {
                             if let Ok(mut seen) = seen_events_lock().lock() {
                                 seen.insert(eid);
                             }
                         }
                         Err(_) => {
-                            still_pending.push(ev);
+                            // Structural/cryptographic failure after peel: drop permanently.
                         }
                     }
                 }
                 if !still_pending.is_empty()
-                    && let Ok(mut map) = pending_future_lock().lock() {
-                        map.insert(h_tag, still_pending);
+                    && let Ok(mut map) = pending_future_lock().lock()
+                {
+                    let slot = map.entry(h_tag).or_default();
+                    for item in still_pending {
+                        if slot.len() < MAX_PENDING_FUTURE_PER_GROUP
+                            && !slot.iter().any(|existing| existing.event.id == item.event.id)
+                        {
+                            slot.push(item);
+                        }
                     }
+                }
             }
         }
 

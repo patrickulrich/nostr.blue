@@ -433,13 +433,19 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     // add & connect them as session-persistent `GOSSIP` relays first (avoiding
     // `RelayNotFound` drops in `use_relay_subscription_to`).
     let mls_live_since = use_hook(|| {
-        nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(24 * 60 * 60)
+        nostr::types::time::Timestamp::from(
+            crate::platform::timestamp::now_secs().saturating_sub(24 * 60 * 60),
+        )
     });
-    let (bg_mls_h_tags, raw_mls_relays) = if dm_our_pk.is_some() {
-        crate::stores::social::marmot_store::active_subscription_targets()
+    let per_relay_mls_routes = if dm_our_pk.is_some() {
+        crate::stores::social::marmot_store::active_subscription_targets_by_relay()
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
+    let raw_mls_relays: Vec<String> = per_relay_mls_routes
+        .iter()
+        .map(|(url, _)| url.clone())
+        .collect();
     let mut bg_mls_relays: Signal<Vec<String>> = use_signal(Vec::new);
     use_effect(use_reactive(
         (
@@ -476,26 +482,38 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             });
         },
     ));
-    let bg_mls_filter = if dm_our_pk.is_some() && !bg_mls_h_tags.is_empty() {
-        Some(
-            nostr::filter::Filter::new()
-                .kind(nostr::event::Kind::Custom(
-                    nostrblue_marmot::marmot::KIND_GROUP_MESSAGE,
-                ))
-                .custom_tags(
-                    nostr::filter::SingleLetterTag::from_char('h').expect("h is ASCII"),
-                    bg_mls_h_tags,
-                )
-                .since(mls_live_since),
-        )
+    let connected_mls_set: std::collections::HashSet<String> =
+        bg_mls_relays.read().iter().cloned().collect();
+    let bg_mls_targets: Vec<(String, Vec<nostr::filter::Filter>)> = if dm_our_pk.is_some() {
+        per_relay_mls_routes
+            .into_iter()
+            .filter(|(relay_url, h_tags)| {
+                !h_tags.is_empty() && connected_mls_set.contains(relay_url)
+            })
+            .map(|(relay_url, h_tags)| {
+                let filters: Vec<nostr::filter::Filter> = h_tags
+                    .chunks(crate::stores::social::marmot_store::GROUP_BATCH_ROUTES)
+                    .map(|chunk| {
+                        nostr::filter::Filter::new()
+                            .kind(nostr::event::Kind::Custom(
+                                nostrblue_marmot::marmot::KIND_GROUP_MESSAGE,
+                            ))
+                            .custom_tags(
+                                nostr::filter::SingleLetterTag::from_char('h').expect("h is ASCII"),
+                                chunk.to_vec(),
+                            )
+                            .since(mls_live_since)
+                    })
+                    .collect();
+                (relay_url, filters)
+            })
+            .collect()
     } else {
-        None
+        Vec::new()
     };
-    let resolved_mls_relays = bg_mls_relays.read().clone();
-    crate::hooks::use_relay_subscription_to(
-        bg_mls_filter,
+    crate::hooks::use_relay_subscription_targets(
+        bg_mls_targets,
         None,
-        resolved_mls_relays,
         move |event: &nostr::event::Event| {
             crate::stores::social::marmot_store::process_live_group_event(event.clone());
         },

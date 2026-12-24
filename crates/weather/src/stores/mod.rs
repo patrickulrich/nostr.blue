@@ -79,6 +79,20 @@ pub fn apply_synced_prefs(prefs: WeatherPrefsData) {
     weather_settings::apply_synced_settings(&prefs.settings);
 }
 
+/// Pure in-memory reset of all account-scoped weather signals on logout /
+/// account switch (`D9`).
+pub fn reset_account_state() {
+    use weather_store::WeatherDataStoreStoreExt;
+    if dioxus::core::Runtime::try_current().is_some() {
+        location_store::LOCATIONS.write().clear();
+        *location_store::SELECTED_LOCATION_INDEX.write() = 0;
+        *weather_settings::WEATHER_SETTINGS.write() = weather_settings::WeatherSettings::default();
+        weather_store::WEATHER_DATA.resolve().entries().write().clear();
+        *weather_store::WEATHER_ERROR.write() = None;
+        *weather_store::WEATHER_LOADING.write() = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

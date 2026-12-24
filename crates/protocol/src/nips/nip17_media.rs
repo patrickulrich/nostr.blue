@@ -68,6 +68,9 @@ fn tag_first(tags: &Tags, name: &str) -> Option<String> {
 }
 
 /// Parse a kind-15 rumor's URL and encryption metadata tags.
+///
+/// Per NIP-17, requires `file-type`, `encryption-algorithm` (`aes-gcm`),
+/// `decryption-key`, `decryption-nonce`, and a valid 64-hex `x` ciphertext hash.
 pub fn parse_nip17_file_attachment(content: &str, tags: &Tags) -> Option<Nip17FileAttachment> {
     let url = content.trim().to_string();
     if url.is_empty() {
@@ -75,9 +78,14 @@ pub fn parse_nip17_file_attachment(content: &str, tags: &Tags) -> Option<Nip17Fi
     }
     let file_type = tag_first(tags, "file-type")?;
     let encryption_algorithm = tag_first(tags, "encryption-algorithm")?;
+    if !encryption_algorithm.eq_ignore_ascii_case("aes-gcm") {
+        return None;
+    }
     let decryption_key = tag_first(tags, "decryption-key")?;
     let decryption_nonce = tag_first(tags, "decryption-nonce")?;
-    let ciphertext_sha256 = tag_first(tags, "x");
+    let ciphertext_sha256 = tag_first(tags, "x")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())?;
     let plaintext_sha256 = tag_first(tags, "ox");
     let size = tag_first(tags, "size").and_then(|s| s.parse::<u64>().ok());
     let dim = tag_first(tags, "dim");
@@ -89,7 +97,7 @@ pub fn parse_nip17_file_attachment(content: &str, tags: &Tags) -> Option<Nip17Fi
         encryption_algorithm,
         decryption_key,
         decryption_nonce,
-        ciphertext_sha256,
+        ciphertext_sha256: Some(ciphertext_sha256),
         plaintext_sha256,
         size,
         dim,
@@ -287,5 +295,26 @@ mod tests {
         };
         let pt = decrypt_nip17_file(&ct, &meta).expect("decrypts 16-byte nonce");
         assert_eq!(pt, b"hello 16B");
+    }
+
+    #[test]
+    fn parse_nip17_file_attachment_requires_valid_x_tag() {
+        let enc = encrypt_nip17_file(b"abc").unwrap();
+        let tags_without_x = Tags::from_list(vec![
+            Tag::custom("file-type", ["image/png"]),
+            Tag::custom("encryption-algorithm", ["aes-gcm"]),
+            Tag::custom("decryption-key", [enc.decryption_key_hex.clone()]),
+            Tag::custom("decryption-nonce", [enc.decryption_nonce_hex.clone()]),
+        ]);
+        assert!(parse_nip17_file_attachment("https://blossom.example/blob", &tags_without_x).is_none());
+
+        let tags_bad_x = Tags::from_list(vec![
+            Tag::custom("file-type", ["image/png"]),
+            Tag::custom("encryption-algorithm", ["aes-gcm"]),
+            Tag::custom("decryption-key", [enc.decryption_key_hex]),
+            Tag::custom("decryption-nonce", [enc.decryption_nonce_hex]),
+            Tag::custom("x", ["not-hex"]),
+        ]);
+        assert!(parse_nip17_file_attachment("https://blossom.example/blob", &tags_bad_x).is_none());
     }
 }

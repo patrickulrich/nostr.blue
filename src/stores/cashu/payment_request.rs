@@ -612,9 +612,7 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                 let expected_unit = expected_unit.clone();
                 let accepted_mints = accepted_mints.clone();
                 async move {
-                    match nostr::nips::nip59::UnwrappedGift::from_gift_wrap_async(&keys, &event)
-                        .await
-                    {
+                    match crate::stores::signer::unwrap_gift_wrap_typed(&keys, &event, true).await {
                         Ok(unwrapped) => {
                             let rumor = unwrapped.rumor;
                             match serde_json::from_str::<CdkPaymentRequestPayload>(&rumor.content) {

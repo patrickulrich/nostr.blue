@@ -145,10 +145,26 @@ pub fn resolve_scruple_mnemonic() -> Result<Option<ZeroizeString>, String> {
     {
         return Ok(Some(standalone));
     }
-    // Brand-new account with no Funds Recovery Phrase yet: create a fresh 24-word unified phrase.
+    // No unified 24-word phrase yet: decouple Scruple phrase creation from
+    // Cashu's legacy v1 DB routing (`D3`). If a legacy Cashu wallet exists on
+    // schema v1, persist the new 24-word phrase in the standalone Scruple slot
+    // without bumping `FUNDS_SCHEMA_VERSION` so Cashu's legacy DB stays intact.
+    #[cfg(feature = "cashu")]
+    let has_legacy_cashu = *onboarding::FUNDS_SCHEMA_VERSION.peek() < onboarding::FUNDS_SCHEMA_V2
+        && crate::stores::cashu::WALLET_STATE
+            .peek()
+            .as_ref()
+            .is_some_and(|w| w.initialized);
+    #[cfg(not(feature = "cashu"))]
+    let has_legacy_cashu = false;
+
     let fresh = onboarding::generate_funds_mnemonic()?;
-    onboarding::store_funds_mnemonic(&fresh)?;
-    onboarding::set_funds_schema_version(onboarding::FUNDS_SCHEMA_V3);
+    if has_legacy_cashu {
+        onboarding::store_standalone_scruple_mnemonic(&fresh)?;
+    } else {
+        onboarding::store_funds_mnemonic(&fresh)?;
+        onboarding::set_funds_schema_version(onboarding::FUNDS_SCHEMA_V3);
+    }
     // Flush the encrypted Web vault to IndexedDB immediately so the newly generated
     // 24-word Funding Key is durable before any Scruple wallet state is initialized.
     crate::platform::spawn::spawn_forever_catch_unwind("scruple_vault_flush", async {

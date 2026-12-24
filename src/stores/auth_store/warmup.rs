@@ -205,7 +205,7 @@ pub(super) fn run_post_login_init() {
         {
             let pubkey_str_clone = pubkey_str.clone();
             dioxus_core::spawn_forever(async move {
-                warmup_profiles_from_network(&pubkey_str_clone).await;
+                warmup_profiles_from_network(&pubkey_str_clone, generation).await;
             });
         }
 
@@ -232,12 +232,18 @@ pub(super) fn run_post_login_init() {
             // `cashu_wallet_auto_load` and the resolved terms acceptance.
             async {
                 crate::stores::user_prefs::migration::load_preferences().await;
+                if !session_current(generation) {
+                    return;
+                }
                 #[cfg(feature = "cashu")]
                 {
                     let settings = crate::stores::settings_store::SETTINGS.read().clone();
                     if settings.cashu_wallet_auto_load {
                         match crate::stores::cashu::check_terms_accepted().await {
                             Ok(true) => {
+                                if !session_current(generation) {
+                                    return;
+                                }
                                 log::info!("Auto-loading Cashu wallet...");
                                 if let Err(e) = crate::stores::cashu::init_wallet().await {
                                     log::warn!("Failed to auto-load Cashu wallet: {}", e);
@@ -258,6 +264,9 @@ pub(super) fn run_post_login_init() {
                 }
                 #[cfg(feature = "scruple")]
                 {
+                    if !session_current(generation) {
+                        return;
+                    }
                     use crate::stores::scruple::ScrupleWalletStoreStoreExt;
                     let auto_load = crate::stores::scruple::SCRUPLE_WALLET
                         .resolve()
@@ -296,6 +305,24 @@ pub(super) fn run_post_login_init() {
         superseded!();
         crate::stores::relay::nip65::fetch_own_lists_from_indexers(client.clone()).await;
         superseded!();
+
+        // Hydrate encrypted `kind:10026` subscribed `kind:30029` Mute Sets
+        // (including `10013` Private Outbox) so subscribed hidden-word filters
+        // are active immediately on startup without visiting `/lists`.
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "hydrate_subscribed_mute_sets",
+            async move {
+                if !session_current(generation) {
+                    return;
+                }
+                if let Err(e) =
+                    crate::stores::social::lists_store::hydrate_subscribed_mute_sets_for_active_user()
+                        .await
+                {
+                    log::debug!("Subscribed mute-set bootstrap skipped: {e}");
+                }
+            },
+        );
 
         crate::stores::notifications::start_realtime_subscription().await;
         superseded!();
@@ -432,7 +459,10 @@ async fn warmup_profiles_from_db(pk: PublicKey) {
 /// `fetch_profiles_batch_native` internally re-checks the cache and the local
 /// DB before issuing the relay REQ, so profiles already loaded by Phase 1
 /// are skipped.
-async fn warmup_profiles_from_network(pubkey_str: &str) {
+async fn warmup_profiles_from_network(pubkey_str: &str, generation: u64) {
+    if !session_current(generation) {
+        return;
+    }
     // Defense-in-depth: ensure user relays are applied before fetching
     // contacts. `run_post_login_init` calls this AFTER setting
     // `USER_RELAYS_APPLIED`, but the gate is cheap and protects against
@@ -442,6 +472,9 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
         "warmup_profiles_from_network",
     )
     .await;
+    if !session_current(generation) {
+        return;
+    }
 
     let mut pubkeys_to_warm: std::collections::HashSet<PublicKey> =
         match nostr_client::fetch_contacts(pubkey_str.to_string()).await {
@@ -454,6 +487,9 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
                 std::collections::HashSet::new()
             }
         };
+    if !session_current(generation) {
+        return;
+    }
     // Always include the signed-in user and any saved roster accounts so the
     // account switcher & sidebar never wait for a profile visit to resolve Kind-0.
     let self_pk = PublicKey::from_hex(pubkey_str).ok();
@@ -480,11 +516,17 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
         )
         .await;
     }
+    if !session_current(generation) {
+        return;
+    }
     match crate::stores::profiles::fetch_profiles_batch_native(pubkeys_to_warm).await {
         Ok(loaded) => {
             log::info!("warmup_profiles_from_network: loaded {} profiles", loaded.len());
         }
         Err(e) => log::warn!("Profile warmup failed: {e}"),
+    }
+    if !session_current(generation) {
+        return;
     }
     // Fallback for signed-in user: if indexers had no Kind-0 (e.g. private/custom
     // relays), fetch directly from the user's own write relays now that
@@ -498,12 +540,21 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
         )
         .await
     {
+        if !session_current(generation) {
+            return;
+        }
         crate::stores::profiles::cache_profile(pubkey_str, &meta, Some(created_at));
+    }
+    if !session_current(generation) {
+        return;
     }
     crate::stores::profiles::bump_cache_version();
 
     // Prefetch relay lists for all followed users to warm the coverage map.
     crate::stores::relay::coverage::prefetch_relay_lists_for_follows().await;
+    if !session_current(generation) {
+        return;
+    }
 
     // Start the periodic profile sweep safety net (catches profiles missed
     // by the event-driven queue due to races, timeouts, or component

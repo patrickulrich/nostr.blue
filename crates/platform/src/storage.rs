@@ -87,6 +87,46 @@ pub fn delete(key: &str) -> Result<(), String> {
     }
 }
 
+/// Delete all keys whose name starts with `prefix` from persistent storage.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this module is the storage layer every other module goes through"
+)]
+pub fn delete_by_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let matching: Vec<String> = list_local_storage_keys()
+                .into_iter()
+                .filter(|k| k.starts_with(prefix))
+                .collect();
+            for key in matching {
+                let _ = ls.remove_item(&key);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        let _ = prefix;
+        Ok(())
+    }
+    #[cfg(feature = "native")]
+    {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = load_store()?;
+        let before = store.len();
+        store.retain(|k, _| !k.starts_with(prefix));
+        if store.len() != before {
+            save_store(&store)?;
+        }
+        Ok(())
+    }
+}
+
 /// Get a raw string value from storage (convenience for String values).
 pub fn get_string(key: &str) -> Option<String> {
     get::<String>(key).ok()

@@ -75,23 +75,35 @@ impl nostr_connect::prelude::AuthUrlHandler for BlueAuthUrlHandler {
 pub async fn retry_bunker_reconnect() -> Result<(), String> {
     let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI)
         .map_err(|_| "No saved bunker URI found".to_string())?;
-    let app_keys_str = match crate::platform::secure_storage::lookup_or_migrate(STORAGE_KEY_APP_KEYS) {
-        crate::platform::secure_storage::SecretLookup::Found(v) => v,
-        crate::platform::secure_storage::SecretLookup::NotFound => {
-            return Err("No saved bunker app keys found".to_string());
-        }
-        crate::platform::secure_storage::SecretLookup::Error(err) => {
-            let msg = format!("Secure storage temporarily unavailable: {err}");
-            set_bunker_reconnect_error(Some(msg.clone()));
-            return Err(msg);
-        }
-    };
+    let app_keys_str = crate::utils::zeroize_string::ZeroizeString(
+        match crate::platform::secure_storage::lookup_or_migrate(STORAGE_KEY_APP_KEYS) {
+            crate::platform::secure_storage::SecretLookup::Found(v) => v,
+            crate::platform::secure_storage::SecretLookup::NotFound => {
+                return Err("No saved bunker app keys found".to_string());
+            }
+            crate::platform::secure_storage::SecretLookup::Error(err) => {
+                let msg = format!("Secure storage temporarily unavailable: {err}");
+                set_bunker_reconnect_error(Some(msg.clone()));
+                return Err(msg);
+            }
+        },
+    );
     set_bunker_reconnect_error(None);
+    let reconnect_gen = session_generation();
     match restore_nostr_connect(&bunker_uri, &app_keys_str).await {
         Ok((nostr_connect, public_key)) => {
+            if !session_current(reconnect_gen) {
+                return Err("Session changed during remote signer reconnect".to_string());
+            }
             let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
             set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+            if !session_current(reconnect_gen) {
+                return Err("Session changed during remote signer reconnect".to_string());
+            }
             nostr_client::set_signer(signer_type).await?;
+            if !session_current(reconnect_gen) {
+                return Err("Session changed during remote signer reconnect".to_string());
+            }
             write_auth_state(AuthState {
                 pubkey: Some(public_key.to_hex()),
                 is_authenticated: true,
@@ -102,22 +114,24 @@ pub async fn retry_bunker_reconnect() -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
-            set_bunker_reconnect_error(Some(e.clone()));
+            if session_current(reconnect_gen) {
+                set_bunker_reconnect_error(Some(e.clone()));
+            }
             Err(e)
         }
     }
 }
 
-/// Restore NostrConnect instance from stored credentials
-pub(super) async fn restore_nostr_connect(
+/// Restore NostrConnect instance from stored credentials with an explicit timeout (`D10`).
+pub(super) async fn restore_nostr_connect_with_timeout(
     bunker_uri: &str,
     app_keys_str: &str,
+    timeout: Duration,
 ) -> Result<(NostrConnect, PublicKey), String> {
     let uri = nostr::nips::nip46::NostrConnectUri::parse(bunker_uri)
         .map_err(|e| format!("Invalid stored bunker URI: {}", e))?;
     let app_keys =
         Keys::parse(app_keys_str).map_err(|e| format!("Invalid stored app keys: {}", e))?;
-    let timeout = Duration::from_secs(120);
     let relay_opts = Some(nostr_client::active_relay_options_with_proxy());
     let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, relay_opts)
         .map_err(|e| format!("Failed to reconnect: {}", e))?;
@@ -128,6 +142,14 @@ pub(super) async fn restore_nostr_connect(
         .await
         .map_err(|e| format!("Remote signer not responding: {}", e))?;
     Ok((nostr_connect, public_key))
+}
+
+/// Restore NostrConnect instance from stored credentials (explicit user-initiated 120s timeout).
+pub(super) async fn restore_nostr_connect(
+    bunker_uri: &str,
+    app_keys_str: &str,
+) -> Result<(NostrConnect, PublicKey), String> {
+    restore_nostr_connect_with_timeout(bunker_uri, app_keys_str, Duration::from_secs(120)).await
 }
 
 /// Default NIP-46 relay for client-initiated `nostrconnect://` QR pairing.
@@ -144,10 +166,10 @@ pub fn start_nostr_connect_qr_pairing(
     let app_keys = Keys::generate();
     let relay = nostr::types::url::RelayUrl::parse(relay_url.unwrap_or(DEFAULT_NIP46_RELAY))
         .map_err(|e| format!("Invalid NIP-46 relay URL: {e}"))?;
-    let mut secret_bytes = [0u8; 16];
-    getrandom::getrandom(&mut secret_bytes)
+    let mut secret_bytes = zeroize::Zeroizing::new([0u8; 16]);
+    getrandom::getrandom(&mut *secret_bytes)
         .map_err(|e| format!("Failed to generate NIP-46 secret: {e}"))?;
-    let secret = hex::encode(secret_bytes);
+    let secret = hex::encode(*secret_bytes);
     let app_url = nostr::types::Url::parse("https://nostr.blue").ok();
     let uri = nostr::nips::nip46::NostrConnectUri::Client {
         public_key: app_keys.public_key(),
@@ -183,11 +205,12 @@ pub async fn complete_nostr_connect_pairing_with_cancel(
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
     use nostr::key::AsyncGetPublicKey;
+    let pre_gen = session_generation();
     let public_key = nostr_connect
         .get_public_key_async()
         .await
         .map_err(|e| format!("Failed to get public key from remote signer: {e}"))?;
-    if is_cancelled() {
+    if is_cancelled() || !session_current(pre_gen) {
         return Err("NIP-46 pairing was cancelled".to_string());
     }
     let pubkey_str = public_key.to_hex();
@@ -198,23 +221,29 @@ pub async fn complete_nostr_connect_pairing_with_cancel(
         .await
         .map(|u| u.to_string())
         .map_err(|e| format!("Failed to construct clean bunker URI: {e}"))?;
-    if is_cancelled() {
+    if is_cancelled() || !session_current(pre_gen) {
         return Err("NIP-46 pairing was cancelled".to_string());
     }
-    prepare_for_login_transition(&pubkey_str, false).await;
+    prepare_for_login_transition(&pubkey_str, LoginMethod::RemoteSigner, false).await;
+    let login_gen = session_generation();
     if is_cancelled() {
         return Err("NIP-46 pairing was cancelled".to_string());
     }
     crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &clean_bunker_uri)
         .map_err(|e| format!("Failed to store bunker URI: {e}"))?;
-    let app_keys_bech32 = nostr_connect
-        .local_keys()
-        .secret_key()
-        .to_bech32()
-        .map_err(|e| format!("Failed to convert app keys: {e}"))?;
+    let app_keys_bech32 = crate::utils::zeroize_string::ZeroizeString(
+        nostr_connect
+            .local_keys()
+            .secret_key()
+            .to_bech32()
+            .map_err(|e| format!("Failed to convert app keys: {e}"))?,
+    );
     crate::platform::secure_storage::set_secret_async(STORAGE_KEY_APP_KEYS, &app_keys_bech32)
         .await
         .map_err(|e| format!("Failed to store app keys in secure storage: {e}"))?;
+    if is_cancelled() || !session_current(login_gen) {
+        return Err("NIP-46 pairing was cancelled".to_string());
+    }
     let _ = crate::platform::storage::delete(STORAGE_KEY_APP_KEYS);
     crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer")
         .map_err(|e| format!("Failed to store login method: {e}"))?;
@@ -224,7 +253,13 @@ pub async fn complete_nostr_connect_pairing_with_cancel(
     clear_nip46_auth_url();
     let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
     set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during NIP-46 pairing".to_string());
+    }
     nostr_client::set_signer(signer_type).await?;
+    if !session_current(login_gen) {
+        return Err("Session changed during NIP-46 pairing".to_string());
+    }
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: true,
@@ -259,14 +294,23 @@ pub async fn reapply_proxy_to_remote_signer() -> Result<(), String> {
     if AUTH_STATE.peek().login_method != Some(LoginMethod::RemoteSigner) {
         return Ok(());
     }
+    let generation = session_generation();
     let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI)
         .map_err(|e| format!("Missing stored bunker URI: {e}"))?;
-    let app_keys_str = crate::platform::secure_storage::get_secret(STORAGE_KEY_APP_KEYS)
-        .or_else(|| crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS).ok())
-        .ok_or_else(|| "Missing stored NIP-46 app keys".to_string())?;
+    let app_keys_str = crate::utils::zeroize_string::ZeroizeString(
+        crate::platform::secure_storage::get_secret(STORAGE_KEY_APP_KEYS)
+            .or_else(|| crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS).ok())
+            .ok_or_else(|| "Missing stored NIP-46 app keys".to_string())?,
+    );
     let (nostr_connect, public_key) = restore_nostr_connect(&bunker_uri, &app_keys_str).await?;
+    if !session_current(generation) {
+        return Ok(());
+    }
     let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
     set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+    if !session_current(generation) {
+        return Ok(());
+    }
     nostr_client::set_signer(signer_type).await?;
     Ok(())
 }

@@ -11,8 +11,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 #[cfg(not(test))]
-const ADMIN_CACHE_STORAGE_KEY: &str = "nostr_blue_group_admins_v1";
+const ADMIN_CACHE_STORAGE_PREFIX: &str = "nostr_blue_group_admins_v2_";
 const MAX_ADMIN_CACHE_GROUPS: usize = 256;
+
+#[cfg(not(test))]
+fn current_admin_cache_storage_key() -> String {
+    let scope = crate::stores::auth_store::get_pubkey()
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+        .unwrap_or_else(|| "anon".to_string());
+    format!("{ADMIN_CACHE_STORAGE_PREFIX}{scope}")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedGroupAdminsEntry {
@@ -22,6 +31,11 @@ struct CachedGroupAdminsEntry {
     pub name: Option<String>,
     #[serde(default)]
     pub admins: Vec<String>,
+    /// Admin pubkeys with direct Schnorr-signed activity observed on this
+    /// `(relay_url, group_id)` (prevents malicious relays from forging `39001`
+    /// admin lists to trigger cross-relay migration phishing banners).
+    #[serde(default)]
+    pub admin_signed_evidence: HashSet<String>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -30,6 +44,47 @@ struct CachedGroupAdminsEntry {
 struct PersistedAdminCache {
     #[serde(default)]
     entries: HashMap<String, CachedGroupAdminsEntry>,
+}
+
+struct ScopedAdminCache {
+    scope_key: Option<String>,
+    cache: PersistedAdminCache,
+}
+
+static ADMIN_CACHE: LazyLock<Mutex<ScopedAdminCache>> = LazyLock::new(|| {
+    Mutex::new(ScopedAdminCache {
+        scope_key: None,
+        cache: PersistedAdminCache::default(),
+    })
+});
+
+fn with_admin_cache<R>(f: impl FnOnce(&mut PersistedAdminCache, &str) -> R) -> R {
+    let mut guard = ADMIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(test))]
+    let key = current_admin_cache_storage_key();
+    #[cfg(test)]
+    let key = "test".to_string();
+    if guard.scope_key.as_deref() != Some(key.as_str()) {
+        #[cfg(not(test))]
+        {
+            guard.cache = crate::platform::storage::get::<PersistedAdminCache>(&key)
+                .unwrap_or_default();
+        }
+        #[cfg(test)]
+        {
+            guard.cache = PersistedAdminCache::default();
+        }
+        guard.scope_key = Some(key.clone());
+    }
+    f(&mut guard.cache, &key)
+}
+
+/// Clear in-memory admin cache on logout / account switch so private group
+/// identities and admin sets never leak across accounts.
+pub fn reset_admin_cache() {
+    let mut guard = ADMIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.scope_key = None;
+    guard.cache.entries.clear();
 }
 
 /// Detected migration or cross-relay fork sharing verified admin pubkeys.
@@ -43,15 +98,6 @@ pub struct GroupMigrationAlert {
     pub shared_admins: Vec<String>,
     pub target_newer: bool,
 }
-
-static ADMIN_CACHE: LazyLock<Mutex<PersistedAdminCache>> = LazyLock::new(|| {
-    #[cfg(not(test))]
-    let loaded = crate::platform::storage::get::<PersistedAdminCache>(ADMIN_CACHE_STORAGE_KEY)
-        .unwrap_or_default();
-    #[cfg(test)]
-    let loaded = PersistedAdminCache::default();
-    Mutex::new(loaded)
-});
 
 fn normalize_relay(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
@@ -94,22 +140,61 @@ pub fn record_group_admins(
     normalized_admins.sort();
     normalized_admins.dedup();
 
-    let mut guard = ADMIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    guard.entries.insert(
-        key,
-        CachedGroupAdminsEntry {
+    with_admin_cache(|cache, storage_key| {
+        let existing_evidence = cache
+            .entries
+            .get(&key)
+            .map(|e| e.admin_signed_evidence.clone())
+            .unwrap_or_default();
+        cache.entries.insert(
+            key,
+            CachedGroupAdminsEntry {
+                relay_url: relay_url.trim().to_string(),
+                group_id: group_id.to_string(),
+                name: group_name.map(|s| s.to_string()),
+                admins: normalized_admins,
+                admin_signed_evidence: existing_evidence,
+                updated_at,
+            },
+        );
+        enforce_cap(&mut cache.entries, MAX_ADMIN_CACHE_GROUPS);
+        #[cfg(not(test))]
+        {
+            let _ = crate::platform::storage::set(storage_key, cache);
+        }
+        #[cfg(test)]
+        let _ = storage_key;
+    });
+}
+
+/// Record cryptographic evidence that `author_pubkey` actually signed an event
+/// inside `(relay_url, group_id)` so cross-relay migration detection cannot be
+/// spoofed by a malicious relay forging `39001` admin lists.
+pub fn record_admin_signed_activity(relay_url: &str, group_id: &str, author_pubkey: &str) {
+    let pk_norm = author_pubkey.trim().to_ascii_lowercase();
+    if pk_norm.is_empty() {
+        return;
+    }
+    let norm_relay = normalize_relay(relay_url);
+    let key = group_id_from_parts(&norm_relay, group_id);
+    with_admin_cache(|cache, storage_key| {
+        let entry = cache.entries.entry(key).or_insert_with(|| CachedGroupAdminsEntry {
             relay_url: relay_url.trim().to_string(),
             group_id: group_id.to_string(),
-            name: group_name.map(|s| s.to_string()),
-            admins: normalized_admins,
-            updated_at,
-        },
-    );
-    enforce_cap(&mut guard.entries, MAX_ADMIN_CACHE_GROUPS);
-    #[cfg(not(test))]
-    {
-        let _ = crate::platform::storage::set(ADMIN_CACHE_STORAGE_KEY, &*guard);
-    }
+            name: None,
+            admins: Vec::new(),
+            admin_signed_evidence: HashSet::new(),
+            updated_at: 0,
+        });
+        if entry.admin_signed_evidence.insert(pk_norm) {
+            #[cfg(not(test))]
+            {
+                let _ = crate::platform::storage::set(storage_key, cache);
+            }
+            #[cfg(test)]
+            let _ = storage_key;
+        }
+    });
 }
 
 fn enforce_cap(map: &mut HashMap<String, CachedGroupAdminsEntry>, max_entries: usize) {
@@ -147,13 +232,8 @@ pub fn detect_migrations_for_group(
         return Vec::new();
     }
 
-    let cache_snapshot: Vec<CachedGroupAdminsEntry> = ADMIN_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entries
-        .values()
-        .cloned()
-        .collect();
+    let cache_snapshot: Vec<CachedGroupAdminsEntry> =
+        with_admin_cache(|cache, _| cache.entries.values().cloned().collect());
 
     let mut alerts: Vec<GroupMigrationAlert> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
@@ -167,10 +247,12 @@ pub fn detect_migrations_for_group(
         if entry_relay_norm == cur_relay_norm {
             continue;
         }
+        // Require cryptographic admin-signed evidence on the target group/relay
+        // so a malicious relay cannot forge a `39001` admin list to phish users.
         let shared: Vec<String> = entry
             .admins
             .iter()
-            .filter(|pk| cur_admin_set.contains(*pk))
+            .filter(|pk| cur_admin_set.contains(*pk) && entry.admin_signed_evidence.contains(*pk))
             .cloned()
             .collect();
         if shared.is_empty() {
@@ -243,6 +325,7 @@ mod tests {
 
     #[test]
     fn detects_cross_relay_migration_with_shared_admin_and_matching_name() {
+        reset_admin_cache();
         let admin_a = "aaaa1111".to_string();
         record_group_admins(
             "wss://new.relay.example",
@@ -252,6 +335,11 @@ mod tests {
             2000,
         );
         let old = sample_group("wss://old.relay.example", "rust-dev", "Rust Nostr Devs", 1000);
+        // Without admin-signed evidence on the target relay, phishing 39001 must NOT trigger an alert.
+        assert!(detect_migrations_for_group(&old, std::slice::from_ref(&admin_a), &[]).is_empty());
+
+        // Once a shared admin actually signs an event on the target group, migration is verified.
+        record_admin_signed_activity("wss://new.relay.example", "rust-dev-v2", &admin_a);
         let alerts = detect_migrations_for_group(&old, &[admin_a], &[]);
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].target_relay, "wss://new.relay.example");
@@ -270,6 +358,7 @@ mod tests {
                     group_id: format!("g{i}"),
                     name: None,
                     admins: vec!["pk".to_string()],
+                    admin_signed_evidence: HashSet::new(),
                     updated_at: i,
                 },
             );

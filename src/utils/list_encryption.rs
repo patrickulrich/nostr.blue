@@ -41,6 +41,7 @@ fn private_tags_from_json(json: &str) -> Result<Vec<Tag>, String> {
 
 /// Whether `tag` is a `p` tag naming `pubkey`, by any encoding (hex or
 /// bech32) and whatever else the tag carries.
+#[cfg(test)]
 fn tag_names_pubkey(tag: &Tag, pubkey: &PublicKey) -> bool {
     tag.kind() == "p"
         && tag
@@ -88,14 +89,6 @@ pub async fn decrypt_private_tags(event: &Event) -> Result<Vec<Tag>, String> {
     }
     private_tags_from_json(&decrypted)
 }
-/// Encrypt tags for private storage in event content
-///
-/// Tags are serialized to JSON array format and encrypted using NIP-44.
-pub async fn encrypt_private_tags(tags: &[Tag]) -> Result<String, String> {
-    let pubkey = nostr_client::get_cached_pubkey()?;
-    encrypt_private_tags_for_pubkey(tags, pubkey).await
-}
-
 /// Encrypt tags for private storage in event content, verifying that the active
 /// signer matches `expected_pubkey` so a concurrent account switch can never
 /// encrypt Account A's private list items under Account B's key.
@@ -106,6 +99,16 @@ pub async fn encrypt_private_tags_for_pubkey(
     if tags.is_empty() {
         return Ok(String::new());
     }
+    encrypt_private_tags_for_pubkey_including_empty(tags, expected_pubkey).await
+}
+
+/// Like [`encrypt_private_tags_for_pubkey`], but encrypts `"[]"` via NIP-44
+/// even when `tags` is empty so newly created `InteroperablePrivate` lists
+/// preserve their private-list marker across reloads and devices.
+pub async fn encrypt_private_tags_for_pubkey_including_empty(
+    tags: &[Tag],
+    expected_pubkey: PublicKey,
+) -> Result<String, String> {
     let signer = crate::stores::signer::get_signer()
         .ok_or("Client not initialized")?
         .as_nostr_signer();
@@ -122,48 +125,67 @@ pub async fn encrypt_private_tags_for_pubkey(
         .await
         .map_err(|e| format!("Failed to encrypt: {}", e))
 }
-/// Add a person to a list, optionally as a private (encrypted) member
+/// Add a person to a list, optionally as a private (encrypted) member.
 ///
-/// Returns the new event after publishing to relays.
+/// Routed through `lists_store::mutate_list_tags` so every mutation inherits
+/// per-list edit locks, monotonic `created_at` supersede, Private Outbox
+/// (`10013`) isolation, and write-through `PRIVATE_TAG_CACHE` updates.
 pub async fn add_person_to_list(
     list_event: &Event,
     person_pubkey: &str,
     is_private: bool,
 ) -> Result<(), String> {
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
     let target_pubkey =
         PublicKey::parse(person_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let mut public_tags: Vec<Tag> =
-        crate::utils::nips::nip89::strip_client_tags(list_event.tags.clone().into_iter().collect());
-    let mut private_tags = decrypt_private_tags(list_event).await.map_err(|e| {
-        log::error!("Failed to decrypt private tags: {}", e);
-        format!(
-            "Cannot modify list: failed to decrypt private members ({})",
-            e
-        )
-    })?;
-    let already_public = public_tags.iter().any(|tag| tag_names_pubkey(tag, &target_pubkey));
-    let already_private = private_tags.iter().any(|tag| tag_names_pubkey(tag, &target_pubkey));
-    if already_public || already_private {
+    let target_hex = target_pubkey.to_hex();
+    let parsed = crate::stores::social::lists_store::parse_list_event(list_event, true)
+        .await
+        .ok_or_else(|| "Unable to parse list event".to_string())?;
+    let already_exists = parsed
+        .public_tags
+        .iter()
+        .chain(parsed.private_tags.iter())
+        .any(|arr| {
+            arr.first().map(String::as_str) == Some("p")
+                && arr
+                    .get(1)
+                    .and_then(|pk| PublicKey::parse(pk).ok())
+                    .is_some_and(|pk| pk == target_pubkey)
+        });
+    if already_exists {
         return Err("Person is already in this list".to_string());
     }
-    let new_tag = Tag::public_key(target_pubkey);
-    if is_private {
-        // The other private items are re-encrypted as they were decrypted:
-        // relay hints, petnames and non-`p` items included.
-        private_tags.push(new_tag);
-    } else {
-        public_tags.push(new_tag);
-    }
-    let encrypted_content = encrypt_private_tags(&private_tags).await?;
-    let builder = EventBuilder::new(list_event.kind, encrypted_content).tags(public_tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
+    let mut duplicate_under_lock = false;
+    let res = crate::stores::social::lists_store::mutate_list_tags(
+        &parsed,
+        |public_tags, private_tags| {
+            let exists_now = public_tags
+                .iter()
+                .chain(private_tags.iter())
+                .any(|arr| {
+                    arr.first().map(String::as_str) == Some("p")
+                        && arr
+                            .get(1)
+                            .and_then(|pk| PublicKey::parse(pk).ok())
+                            .is_some_and(|pk| pk == target_pubkey)
+                });
+            if exists_now {
+                duplicate_under_lock = true;
+                return;
+            }
+            let row = vec!["p".to_string(), target_hex.clone()];
+            if is_private || parsed.is_stealth {
+                private_tags.push(row);
+            } else {
+                public_tags.push(row);
+            }
+        },
     )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    Ok(())
+    .await;
+    if duplicate_under_lock {
+        return Err("Person is already in this list".to_string());
+    }
+    res.map(|_| ())
 }
 /// Result of getting list members with decryption status
 pub struct ListMembersResult {

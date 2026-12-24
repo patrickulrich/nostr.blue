@@ -1326,7 +1326,7 @@ pub async fn download_blob_checked(
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
-    let max_bytes = nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
+    let max_bytes = nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_CIPHERTEXT_BYTES;
 
     // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
     if let Some(expected) = expected_sha256

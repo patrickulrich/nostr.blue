@@ -438,7 +438,10 @@ fn App() -> Element {
                     // negatives on NIP-46/55 logins, forcing a re-prompt.
                     futures::join!(
                         async {
-                            if auth_store::is_authenticated() {
+                            if !vault_locked
+                                && auth_store::is_authenticated()
+                                && *nostr_client::HAS_SIGNER.peek()
+                            {
                                 nwc_store::restore_connection().await;
                             }
                         },

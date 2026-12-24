@@ -415,6 +415,7 @@ fn pending_relay_state() -> &'static Mutex<Option<AiProviderState>> {
 pub fn clear_relay_state() {
     *pending_relay_state().lock().expect("relay state lock poisoned") = None;
     *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
+    *PROVIDER_STATE_SAVE_EVENT.write() = None;
 }
 
 /// Clear every local copy of the AI-provider credentials. Called at logout

@@ -7,6 +7,128 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
+enum ClassifiedGiftWrap {
+    RoutedElsewhere,
+    Reaction {
+        convo_key: String,
+        participants: Vec<String>,
+        target_id: EventId,
+        sender: PublicKey,
+        emoji: String,
+        created_at: u64,
+    },
+    Message {
+        convo_key: String,
+        participants: Vec<String>,
+        subject: Option<String>,
+        msg: Box<ConversationMessage>,
+    },
+}
+
+/// Unified NIP-59 gift-wrap demuxer shared by live (`upsert_raw_event`) and
+/// batch (`ingest_dm_events_batch`) paths so Marmot Welcomes, Close Friends,
+/// Story view receipts, NIP-99 commerce rumors, and NIP-17 DMs are classified
+/// identically on both live and historical syncs.
+fn classify_unwrapped_gift_wrap(
+    event: Event,
+    unwrapped: nostr::nips::nip59::UnwrappedGift,
+    our_pubkey: &str,
+) -> ClassifiedGiftWrap {
+    // Route Marmot MLS kind-444 Welcomes directly to marmot_store so both
+    // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
+    if unwrapped.rumor.kind.as_u16() == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR {
+        crate::stores::social::marmot_store::ingest_unwrapped_welcome(
+            event.id.to_hex(),
+            &unwrapped,
+        );
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    // Route Close Friends photos/stories, private media interactions, and
+    // story view receipts out of DM conversations on the shared kind-1059 stream.
+    if nostrblue_protocol::close_friends::is_close_friends_post_rumor(&unwrapped.rumor) {
+        crate::stores::close_friends_store::ingest_unwrapped_post(&unwrapped);
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+    if nostrblue_protocol::close_friends::is_private_media_reaction_rumor(&unwrapped.rumor)
+        || nostrblue_protocol::close_friends::is_private_media_comment_rumor(&unwrapped.rumor)
+    {
+        crate::stores::close_friends_store::ingest_unwrapped_interaction(&unwrapped);
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+    if nostrblue_protocol::close_friends::is_story_view_receipt_rumor(&unwrapped.rumor) {
+        crate::stores::stories_store::ingest_unwrapped_view_receipt(&unwrapped);
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    // Route NIP-99 / Open Markets encrypted orders (kind 16) and payment
+    // receipts (kind 17) out of plain DM conversations into shop_store.
+    #[cfg(feature = "marketplace")]
+    if nostrblue_protocol::nip99_commerce::is_commerce_rumor(&unwrapped.rumor) {
+        crate::stores::shop_store::ingest_unwrapped_commerce_rumor(event.id.to_hex(), &unwrapped);
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    let Some((convo_key, participants, subject)) =
+        classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, our_pubkey)
+    else {
+        log::warn!(
+            "Ignoring NIP-17 gift wrap {}: current user is not a rumor participant",
+            event.id
+        );
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    };
+
+    if unwrapped.rumor.kind == Kind::Reaction {
+        if let Some(target_id) = unwrapped
+            .rumor
+            .tags
+            .iter()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content())
+            .and_then(|hex| EventId::from_hex(hex).ok())
+        {
+            let emoji = if unwrapped.rumor.content.trim().is_empty() {
+                "+".to_string()
+            } else {
+                unwrapped.rumor.content.trim().to_string()
+            };
+            return ClassifiedGiftWrap::Reaction {
+                convo_key,
+                participants,
+                target_id,
+                sender: unwrapped.sender,
+                emoji,
+                created_at: unwrapped.rumor.created_at.as_secs(),
+            };
+        }
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    if is_rumor_expired(&unwrapped.rumor) {
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    let is_dm_kind = unwrapped.rumor.kind == Kind::PrivateDirectMessage
+        || unwrapped.rumor.kind.as_u16()
+            == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE;
+    if !is_dm_kind {
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    let msg = ConversationMessage::Nip17 {
+        gift_wrap: event,
+        rumor: unwrapped.rumor,
+        sender: unwrapped.sender,
+    };
+    ClassifiedGiftWrap::Message {
+        convo_key,
+        participants,
+        subject,
+        msg: Box::new(msg),
+    }
+}
+
 /// Classify an event (NIP-04 or NIP-17), unwrap the gift wrap if needed,
 /// upsert into `CONVERSATIONS`. Returns `(conversation_key, message)` on
 /// success so live callers can decrypt and render using the actual unwrapped
@@ -24,98 +146,30 @@ pub async fn upsert_raw_event(
             .await
             .map_err(|e| format!("unwrap_gift_wrap: {}", e))?;
 
-        // Route Marmot MLS kind-444 Welcomes directly to marmot_store so both
-        // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
-        if unwrapped.rumor.kind.as_u16() == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR {
-            crate::stores::social::marmot_store::ingest_unwrapped_welcome(
-                event.id.to_hex(),
-                &unwrapped,
-            );
-            return Ok(None);
-        }
-
-        // Route Close Friends photos/stories, private media interactions, and
-        // story view receipts out of DM conversations on the shared kind-1059 stream.
-        if nostrblue_protocol::close_friends::is_close_friends_post_rumor(&unwrapped.rumor) {
-            crate::stores::close_friends_store::ingest_unwrapped_post(&unwrapped);
-            return Ok(None);
-        }
-        if nostrblue_protocol::close_friends::is_private_media_reaction_rumor(&unwrapped.rumor)
-            || nostrblue_protocol::close_friends::is_private_media_comment_rumor(&unwrapped.rumor)
-        {
-            crate::stores::close_friends_store::ingest_unwrapped_interaction(&unwrapped);
-            return Ok(None);
-        }
-        if nostrblue_protocol::close_friends::is_story_view_receipt_rumor(&unwrapped.rumor) {
-            crate::stores::stories_store::ingest_unwrapped_view_receipt(&unwrapped);
-            return Ok(None);
-        }
-
-        // Route NIP-99 / Open Markets encrypted orders (kind 16) and payment
-        // receipts (kind 17) out of plain DM conversations into shop_store.
-        #[cfg(feature = "marketplace")]
-        if nostrblue_protocol::nip99_commerce::is_commerce_rumor(&unwrapped.rumor) {
-            crate::stores::shop_store::ingest_unwrapped_commerce_rumor(
-                event.id.to_hex(),
-                &unwrapped,
-            );
-            return Ok(None);
-        }
-
-        let Some((convo_key, participants, subject)) =
-            classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, our_pubkey)
-        else {
-            log::warn!(
-                "Ignoring NIP-17 gift wrap {}: current user is not a rumor participant",
-                event.id
-            );
-            return Ok(None);
-        };
-
-        if unwrapped.rumor.kind == Kind::Reaction {
-            if let Some(target_id) = unwrapped
-                .rumor
-                .tags
-                .iter()
-                .find(|t| t.kind() == "e")
-                .and_then(|t| t.content())
-                .and_then(|hex| EventId::from_hex(hex).ok())
-            {
-                let emoji = if unwrapped.rumor.content.trim().is_empty() {
-                    "+".to_string()
-                } else {
-                    unwrapped.rumor.content.trim().to_string()
-                };
-                upsert_dm_reaction(
-                    convo_key,
-                    participants,
-                    target_id,
-                    unwrapped.sender,
-                    emoji,
-                    unwrapped.rumor.created_at.as_secs(),
-                );
+        match classify_unwrapped_gift_wrap(event, unwrapped, our_pubkey) {
+            ClassifiedGiftWrap::RoutedElsewhere => Ok(None),
+            ClassifiedGiftWrap::Reaction {
+                convo_key,
+                participants,
+                target_id,
+                sender,
+                emoji,
+                created_at,
+            } => {
+                upsert_dm_reaction(convo_key, participants, target_id, sender, emoji, created_at);
+                Ok(None)
             }
-            return Ok(None);
+            ClassifiedGiftWrap::Message {
+                convo_key,
+                participants,
+                subject,
+                msg,
+            } => {
+                let msg = *msg;
+                upsert_message_with_meta(msg.clone(), convo_key.clone(), participants, subject);
+                Ok(Some((convo_key, msg)))
+            }
         }
-
-        if is_rumor_expired(&unwrapped.rumor) {
-            return Ok(None);
-        }
-
-        let is_dm_kind = unwrapped.rumor.kind == Kind::PrivateDirectMessage
-            || unwrapped.rumor.kind.as_u16()
-                == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE;
-        if !is_dm_kind {
-            return Ok(None);
-        }
-
-        let msg = ConversationMessage::Nip17 {
-            gift_wrap: event,
-            rumor: unwrapped.rumor,
-            sender: unwrapped.sender,
-        };
-        upsert_message_with_meta(msg.clone(), convo_key.clone(), participants, subject);
-        Ok(Some((convo_key, msg)))
     } else if event.kind == Kind::EncryptedDirectMessage {
         let msg = ConversationMessage::Nip04 { event };
         if msg.is_expired() {
@@ -1022,97 +1076,41 @@ async fn ingest_dm_events_batch(
                     if !auth_store::session_current(session_gen) {
                         return 0;
                     }
-                    if unwrapped.rumor.kind.as_u16()
-                        == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR
-                    {
-                        crate::stores::social::marmot_store::ingest_unwrapped_welcome(
-                            msg.id.to_hex(),
-                            &unwrapped,
-                        );
-                        continue;
-                    }
-                    if nostrblue_protocol::close_friends::is_close_friends_post_rumor(
-                        &unwrapped.rumor,
-                    ) {
-                        crate::stores::close_friends_store::ingest_unwrapped_post(&unwrapped);
-                        continue;
-                    }
-                    if nostrblue_protocol::close_friends::is_private_media_reaction_rumor(
-                        &unwrapped.rumor,
-                    ) || nostrblue_protocol::close_friends::is_private_media_comment_rumor(
-                        &unwrapped.rumor,
-                    ) {
-                        crate::stores::close_friends_store::ingest_unwrapped_interaction(
-                            &unwrapped,
-                        );
-                        continue;
-                    }
-                    if nostrblue_protocol::close_friends::is_story_view_receipt_rumor(
-                        &unwrapped.rumor,
-                    ) {
-                        crate::stores::stories_store::ingest_unwrapped_view_receipt(&unwrapped);
-                        continue;
-                    }
-                    let Some((convo_key, participants, subject)) =
-                        classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, our_hex)
-                    else {
-                        log::warn!(
-                            "Skipping NIP-17 gift wrap {}: current user is not a rumor participant",
-                            msg.id
-                        );
-                        continue;
-                    };
-
-                    if unwrapped.rumor.kind == Kind::Reaction {
-                        if let Some(target_id) = unwrapped
-                            .rumor
-                            .tags
-                            .iter()
-                            .find(|t| t.kind() == "e")
-                            .and_then(|t| t.content())
-                            .and_then(|hex| EventId::from_hex(hex).ok())
-                        {
-                            let emoji = if unwrapped.rumor.content.trim().is_empty() {
-                                "+".to_string()
-                            } else {
-                                unwrapped.rumor.content.trim().to_string()
-                            };
+                    match classify_unwrapped_gift_wrap(msg, unwrapped, our_hex) {
+                        ClassifiedGiftWrap::RoutedElsewhere => {}
+                        ClassifiedGiftWrap::Reaction {
+                            convo_key,
+                            participants,
+                            target_id,
+                            sender,
+                            emoji,
+                            created_at,
+                        } => {
                             batch_reactions.push((
                                 convo_key,
                                 participants,
                                 target_id,
-                                unwrapped.sender,
+                                sender,
                                 emoji,
-                                unwrapped.rumor.created_at.as_secs(),
+                                created_at,
                             ));
                         }
-                        continue;
+                        ClassifiedGiftWrap::Message {
+                            convo_key,
+                            participants,
+                            subject,
+                            msg,
+                        } => {
+                            batch_messages.push((convo_key, participants, subject, *msg));
+                        }
                     }
-
-                    if is_rumor_expired(&unwrapped.rumor) {
-                        continue;
-                    }
-
-                    let is_dm_kind = unwrapped.rumor.kind == Kind::PrivateDirectMessage
-                        || unwrapped.rumor.kind.as_u16()
-                            == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE;
-                    if !is_dm_kind {
-                        continue;
-                    }
-
-                    let conversation_msg = ConversationMessage::Nip17 {
-                        gift_wrap: msg,
-                        rumor: unwrapped.rumor,
-                        sender: unwrapped.sender,
-                    };
-                    batch_messages.push((convo_key, participants, subject, conversation_msg));
                 }
                 Err(e) => {
                     log::error!("Failed to unwrap gift wrap: {}", e);
                     continue;
                 }
             }
-        } else {
+        } else if msg.kind == Kind::EncryptedDirectMessage {
             let candidate = ConversationMessage::Nip04 { event: msg };
             if candidate.is_expired() {
                 continue;
@@ -1120,19 +1118,9 @@ async fn ingest_dm_events_batch(
             let ConversationMessage::Nip04 { event: msg } = candidate else {
                 unreachable!();
             };
-            let raw_other = if msg.pubkey.to_hex().eq_ignore_ascii_case(our_hex) {
-                msg.tags
-                    .iter()
-                    .find(|tag| tag.kind() == "p")
-                    .and_then(|tag| tag.content())
-                    .unwrap_or_default()
-                    .to_string()
-            } else {
-                msg.pubkey.to_hex()
-            };
-            if raw_other.is_empty() {
+            let Some(raw_other) = determine_partner_pubkey(&msg, our_hex, None) else {
                 continue;
-            }
+            };
             let other_pubkey = PublicKey::parse(&raw_other)
                 .map(|p| p.to_hex())
                 .unwrap_or(raw_other);
@@ -1150,57 +1138,68 @@ async fn ingest_dm_events_batch(
     }
     let last_read_map = DM_LAST_READ.resolve().snapshot_entries();
     let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
+    let now = crate::platform::timestamp::now_secs();
+    let max_ts = now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS);
     let mut newly_added = 0usize;
-    let total_conversations = {
-        let mut conversations = CONVERSATIONS.resolve().data();
-        let mut store = conversations.write();
-        for (convo_key, participants, target_id, sender, emoji, react_ts) in batch_reactions {
-            let convo = store.entry(convo_key.clone()).or_insert_with(|| {
-                Conversation::new_for_key(convo_key, participants, None)
-            });
-            let ts_key = (target_id, sender);
-            if convo
-                .reaction_timestamps
-                .get(&ts_key)
-                .is_some_and(|&prev| react_ts < prev)
-            {
-                continue;
-            }
-            convo.reaction_timestamps.insert(ts_key, react_ts);
-            let list = convo.reactions.entry(target_id).or_default();
-            if let Some(existing) = list.iter_mut().find(|(pk, _)| *pk == sender) {
-                existing.1 = emoji;
-            } else {
-                list.push((sender, emoji));
-            }
+    let convo_store = CONVERSATIONS.resolve();
+    let mut touched: HashMap<String, Conversation> = HashMap::new();
+
+    for (convo_key, participants, target_id, sender, emoji, react_ts) in batch_reactions {
+        let clamped_ts = react_ts.min(max_ts);
+        let convo = touched.entry(convo_key.clone()).or_insert_with(|| {
+            convo_store
+                .peek_entry(&convo_key)
+                .unwrap_or_else(|| Conversation::new_for_key(convo_key, participants, None))
+        });
+        let ts_key = (target_id, sender);
+        if convo
+            .reaction_timestamps
+            .get(&ts_key)
+            .is_some_and(|&prev| clamped_ts < prev)
+        {
+            continue;
         }
-        for (convo_key, participants, subject, msg) in batch_messages {
-            let msg_ts = msg.created_at().as_secs();
-            let convo = store.entry(convo_key.clone()).or_insert_with(|| {
-                Conversation::new_for_key(convo_key, participants, subject.clone())
-            });
-            if subject.is_some() && msg_ts >= convo.subject_updated_at {
-                convo.subject = subject;
-                convo.subject_updated_at = msg_ts;
-            }
-            if !convo.messages.iter().any(|existing| existing.id() == msg.id()) {
-                convo.messages.push(msg);
-                newly_added += 1;
-            }
+        convo.reaction_timestamps.insert(ts_key, clamped_ts);
+        let list = convo.reactions.entry(target_id).or_default();
+        if let Some(existing) = list.iter_mut().find(|(pk, _)| *pk == sender) {
+            existing.1 = emoji;
+        } else {
+            list.push((sender, emoji));
         }
-        for conversation in store.values_mut() {
-            conversation.messages.retain(|m| !m.is_expired());
-            conversation.messages.sort_by_key(|a| a.created_at());
-            if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
-                conversation.unread_count = 0;
-            } else {
-                let last_read = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
-                conversation.unread_count =
-                    compute_unread_for_messages(&conversation.messages, our_hex, last_read);
-            }
+    }
+    for (convo_key, participants, subject, msg) in batch_messages {
+        let clamped_msg_ts = msg.created_at().as_secs().min(max_ts);
+        let convo = touched.entry(convo_key.clone()).or_insert_with(|| {
+            convo_store
+                .peek_entry(&convo_key)
+                .unwrap_or_else(|| Conversation::new_for_key(convo_key, participants, subject.clone()))
+        });
+        if subject.is_some() && clamped_msg_ts >= convo.subject_updated_at {
+            convo.subject = subject;
+            convo.subject_updated_at = clamped_msg_ts;
         }
-        store.len()
-    };
+        if !convo.messages.iter().any(|existing| existing.id() == msg.id()) {
+            convo.messages.push(msg);
+            newly_added += 1;
+        }
+    }
+    let any_touched = !touched.is_empty();
+    for (key, mut conversation) in touched {
+        conversation.messages.retain(|m| !m.is_expired());
+        conversation.messages.sort_by_key(|a| a.created_at());
+        if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
+            conversation.unread_count = 0;
+        } else {
+            let last_read = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
+            conversation.unread_count =
+                compute_unread_for_messages(&conversation.messages, our_hex, last_read);
+        }
+        convo_store.insert_entry(key, conversation);
+    }
+    if any_touched {
+        bump_conversations_revision();
+    }
+    let total_conversations = convo_store.snapshot_entries().len();
     log::info!(
         "Organized into {} conversations ({} new message(s))",
         total_conversations,
@@ -1236,38 +1235,43 @@ mod upsert_tests {
     #[test]
     fn live_upserted_conversation_carries_the_partner_pubkey() {
         with_root_scope(|| {
-            CONVERSATIONS.resolve().data().write().clear();
+            CONVERSATIONS.resolve().clear_entries();
 
             let partner = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
             upsert_message(nip04_message(), partner.to_string());
 
-            let store = CONVERSATIONS.resolve();
-            let conversations = store.data();
-            let data = conversations.read();
-            let convo = data.get(partner).expect("conversation inserted");
+            let convo = CONVERSATIONS
+                .resolve()
+                .peek_entry(partner)
+                .expect("conversation inserted");
             assert_eq!(convo.pubkey, partner);
             assert_eq!(convo.messages.len(), 1);
 
-            drop(data);
-            CONVERSATIONS.resolve().data().write().clear();
+            CONVERSATIONS.resolve().clear_entries();
         });
     }
 
     #[test]
     fn upsert_deduplicates_by_event_id() {
         with_root_scope(|| {
-            CONVERSATIONS.resolve().data().write().clear();
+            CONVERSATIONS.resolve().clear_entries();
 
             let partner = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a".to_string();
             let msg = nip04_message();
             upsert_message(msg.clone(), partner.clone());
             upsert_message(msg, partner.clone());
 
-            let store = CONVERSATIONS.resolve();
-            let conversations = store.data();
-            assert_eq!(conversations.read().get(&partner).unwrap().messages.len(), 1);
+            assert_eq!(
+                CONVERSATIONS
+                    .resolve()
+                    .peek_entry(&partner)
+                    .unwrap()
+                    .messages
+                    .len(),
+                1
+            );
 
-            CONVERSATIONS.resolve().data().write().clear();
+            CONVERSATIONS.resolve().clear_entries();
         });
     }
 }

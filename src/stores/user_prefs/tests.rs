@@ -39,7 +39,7 @@ fn mostro_mnemonic_survives_blob_round_trip() {
     // main signer, so this is the plaintext-within-blob serialization).
     let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let blob = UserPrefsBlob {
-        mostro_mnemonic: Some(mnemonic.to_string()),
+        mostro_mnemonic: Some(crate::utils::zeroize_string::ZeroizeString::from(mnemonic)),
         ..Default::default()
     };
     let json = serde_json::to_string(&blob).expect("serialize");

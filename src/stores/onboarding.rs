@@ -205,6 +205,10 @@ pub fn has_accepted_app_terms() -> bool {
 
 /// Record app-wide terms acceptance locally (and propagate to Cashu + P2P
 /// signals so the user is never prompted twice).
+///
+/// Always scoped strictly to the specified/active pubkey when authenticated —
+/// never mirrored into the `guest` key so one account's acceptance cannot leak
+/// into another account on the same device (`D7`).
 pub fn accept_app_terms_local(pubkey_hex: Option<&str>) {
     let pk = pubkey_hex
         .map(|s| s.trim().to_ascii_lowercase())
@@ -212,12 +216,6 @@ pub fn accept_app_terms_local(pubkey_hex: Option<&str>) {
         .or_else(active_pubkey_scope);
     *APP_TERMS_ACCEPTED.write() = Some(CURRENT_APP_TERMS_VERSION);
     let _ = storage::set(&app_terms_storage_key(pk.as_deref()), &CURRENT_APP_TERMS_VERSION);
-    if pk.is_some() {
-        let _ = storage::set(
-            &app_terms_storage_key(None),
-            &CURRENT_APP_TERMS_VERSION,
-        );
-    }
     #[cfg(feature = "cashu")]
     {
         *crate::stores::cashu::TERMS_ACCEPTED.write() = Some(true);
@@ -254,15 +252,17 @@ pub fn init_for_active_account() {
         return;
     };
 
-    // Carry forward guest pre-auth acceptance into the newly signed-in account.
+    // Hydrate strictly per-account terms acceptance (never inherit `guest`
+    // terms across accounts on the same device — `D7`).
     let account_terms = storage::get::<u32>(&app_terms_storage_key(Some(pk_hex))).ok();
-    let guest_terms = storage::get::<u32>(&app_terms_storage_key(None)).ok();
-    if let Some(v) = account_terms.or(guest_terms) {
+    if let Some(v) = account_terms {
         if v >= CURRENT_APP_TERMS_VERSION {
             accept_app_terms_local(Some(pk_hex));
         } else {
             *APP_TERMS_ACCEPTED.write() = Some(v);
         }
+    } else {
+        *APP_TERMS_ACCEPTED.write() = None;
     }
 
     let loaded_funds = load_funds_mnemonic();
@@ -443,19 +443,36 @@ pub fn store_funds_mnemonic(words: &str) -> Result<(), String> {
 pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Result<(), String> {
     let valid = validate_funds_mnemonic(words)?;
     let pk = active_pubkey_scope().ok_or("Not authenticated")?;
-    #[cfg(feature = "mostro")]
-    let previous_funds = load_funds_mnemonic();
+    let previous_funds = try_load_funds_mnemonic()?;
 
-    // Preserve any existing Mostro identity derived from an older funds_mnemonic
-    // before replacing `funds_mnemonic_{pk}` (audit §1.4).
-    #[cfg(feature = "mostro")]
-    if !rotate_mostro
-        && let Some(ref prev) = previous_funds
+    // Atomically archive any prior phrase's derived keys BEFORE replacing `funds_mnemonic_{pk}`
+    // so upgrades (V2 -> V3) and cross-device V3 collisions never orphan Cashu, Scruple, or
+    // Mostro funds (`D3`). Fail closed on any archival error.
+    if let Some(ref prev) = previous_funds
         && **prev != *valid
-        && !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic()
-        && let Err(e) = crate::stores::mostro::keys::restore_mnemonic(prev)
     {
-        log::warn!("store_funds_mnemonic: failed to preserve prior Mostro identity: {e}");
+        let old_seed_hex = derive_cashu_nut13_seed(prev).map(|seed| {
+            let mut s = ZeroizeString(seed.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let _ = &mut s;
+            s
+        })?;
+        let old_p2pk = ZeroizeString(derive_cashu_p2pk_privkey_hex(prev)?);
+        archive_legacy_cashu_keys(Some(&old_p2pk), Some(&old_seed_hex))?;
+
+        // Preserve any prior 24-word Scruple phrase into the standalone Scruple slot
+        // if that slot is still empty so a cross-device V3 collision cannot orphan Scruple keys.
+        if is_24_word_phrase(prev) && load_standalone_scruple_mnemonic().is_none() {
+            store_standalone_scruple_mnemonic(prev)?;
+        }
+
+        // Preserve any existing Mostro identity derived from an older funds_mnemonic
+        // before replacing `funds_mnemonic_{pk}` (audit §1.4).
+        #[cfg(feature = "mostro")]
+        if !rotate_mostro && !crate::stores::mostro::keys::has_dedicated_mostro_mnemonic() {
+            crate::stores::mostro::keys::restore_mnemonic(prev).map_err(|e| {
+                format!("Refusing to replace funds phrase: failed to preserve prior Mostro identity: {e}")
+            })?;
+        }
     }
 
     secure_storage::set_secret(&scoped_key(KEY_FUNDS_MNEMONIC, Some(&pk)), &valid)
@@ -662,6 +679,27 @@ pub fn prune_unswept_legacy_secrets(live_secrets: &HashSet<String>) {
 
 // ── Step 2: Silent Returning-User Discovery ────────────────────────────────
 
+/// Verification status of a remote replaceable list or profile during
+/// returning-user onboarding discovery (`D7`).
+///
+/// Only `ConfirmedAbsent` permits publishing default lists — `Unknown` and
+/// `FetchFailed` fail closed so a timeout or relay outage can never overwrite
+/// an existing returning user's remote `kind:0`/`10002`/`10050`/`10063`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscoveryStatus {
+    #[default]
+    Unknown,
+    Present,
+    ConfirmedAbsent,
+    FetchFailed,
+}
+
+impl DiscoveryStatus {
+    pub fn is_confirmed_absent(self) -> bool {
+        matches!(self, Self::ConfirmedAbsent)
+    }
+}
+
 /// Summary of what already exists on relays for the signed-in account.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OnboardingDiscovery {
@@ -673,9 +711,27 @@ pub struct OnboardingDiscovery {
     pub has_nip65_relays: bool,
     pub has_dm_relays: bool,
     pub has_blossom_servers: bool,
+    pub profile_status: DiscoveryStatus,
+    pub nip65_relays_status: DiscoveryStatus,
+    pub dm_relays_status: DiscoveryStatus,
+    pub blossom_servers_status: DiscoveryStatus,
+    pub contacts_status: DiscoveryStatus,
 }
 
 impl OnboardingDiscovery {
+    /// Discovery snapshot for a brand-new keypair generated in Step 1: all
+    /// remote replaceable lists are genuinely absent by construction.
+    pub fn for_new_signup() -> Self {
+        Self {
+            profile_status: DiscoveryStatus::ConfirmedAbsent,
+            nip65_relays_status: DiscoveryStatus::ConfirmedAbsent,
+            dm_relays_status: DiscoveryStatus::ConfirmedAbsent,
+            blossom_servers_status: DiscoveryStatus::ConfirmedAbsent,
+            contacts_status: DiscoveryStatus::ConfirmedAbsent,
+            ..Self::default()
+        }
+    }
+
     /// True when the returning user already has follows AND (when built-in
     /// wallet features are enabled) either a unified Funds Key or an existing
     /// Cashu/Mostro wallet (so Steps 3 & 4 can skip).
@@ -693,21 +749,24 @@ impl OnboardingDiscovery {
         }
     }
 
-    /// True if any core Nostr network list or profile is missing for this account.
+    /// True only when at least one core Nostr network list or profile was
+    /// authoritatively confirmed absent (never triggers on timeout/fetch failure).
     pub fn has_missing_network_health(&self) -> bool {
-        !self.has_profile
-            || !self.has_nip65_relays
-            || !self.has_dm_relays
-            || !self.has_blossom_servers
-            || self.follow_count == 0
+        self.profile_status.is_confirmed_absent()
+            || self.nip65_relays_status.is_confirmed_absent()
+            || self.dm_relays_status.is_confirmed_absent()
+            || self.blossom_servers_status.is_confirmed_absent()
+            || self.contacts_status.is_confirmed_absent()
     }
 }
 
-/// Step 2 silent discovery: waits boundedly for NIP-65 relays and checks
-/// `UserPrefsBlob`, `kind 3`, `kind 17375`, `kind 10002`, `kind 10050`, `kind 10063`
-/// without overwriting any remote state.
+/// Step 2 silent discovery: waits boundedly for NIP-65 relays, queries
+/// DISCOVERY-only indexers for `0`/`10002`/`10050` (`AGENTS.md` #2), and checks
+/// `UserPrefsBlob`, `kind 3`, `kind 17375`, and `kind 10063` without ever
+/// overwriting unverified remote state (`D7`).
 pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     let mut result = OnboardingDiscovery::default();
+    let generation = auth_store::session_generation();
     let Some(pubkey_str) = auth_store::get_pubkey() else {
         return result;
     };
@@ -717,10 +776,13 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
 
     // Bounded wait for user's NIP-65 relays to apply before querying their lists.
     crate::stores::relay::wait_for_user_relays(
-        Duration::from_secs(2),
+        Duration::from_secs(3),
         "onboarding::discover_returning_user_state",
     )
     .await;
+    if !auth_store::session_current(generation) {
+        return result;
+    }
 
     // Wait briefly for UserPrefsBlob if it's currently loading.
     let mut waited = 0u32;
@@ -728,6 +790,9 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
         && crate::stores::user_prefs::USER_PREFS_STATE.peek().is_loading()
     {
         crate::platform::timer::sleep_ms(100).await;
+        if !auth_store::session_current(generation) {
+            return result;
+        }
         waited += 100;
     }
 
@@ -740,8 +805,6 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     }
 
     // Check kind 0 / 10002 / 10050 / 10063 already hydrated by bootstrap.
-    // Note: `BLOSSOM_SERVERS` always defaults to `[DEFAULT_SERVER]` locally, so
-    // check `BLOSSOM_SERVERS_REMOTE_FOUND` rather than `!BLOSSOM_SERVERS.is_empty()`.
     result.has_profile = crate::stores::profiles::get_cached_profile(&pk.to_hex()).is_some();
     result.has_nip65_relays = crate::stores::relay::nip65::USER_RELAY_METADATA
         .peek()
@@ -750,31 +813,118 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     result.has_dm_relays = !crate::stores::relay::nip65::get_dm_relays_10050_only().is_empty();
     result.has_blossom_servers = *crate::stores::blossom_store::BLOSSOM_SERVERS_REMOTE_FOUND.peek();
 
-    // Single fast batched query for kind 0 (profile), kind 3 (follows),
-    // kind 10063 (Blossom servers), and kind 17375 (Cashu wallet) without
-    // overwriting any remote state.
-    if let Some(client) = nostr_client::get_client() {
-        let blossom_kind = nostr::event::Kind::Custom(
-            crate::stores::blossom_store::KIND_USER_BLOSSOM_SERVERS,
-        );
-        let combined_filter = nostr_sdk::prelude::Filter::new()
-            .author(pk)
-            .kinds([
-                nostr::event::Kind::Metadata,
-                nostr::event::Kind::ContactList,
-                blossom_kind,
-                nostr::event::Kind::from(17375),
-            ])
-            .limit(12);
-        if let Ok(events) = nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Auto(vec![combined_filter]),
-            nostr_client::FetchProfile::Fast,
-        )
-        .await
-        {
+    if result.has_profile {
+        result.profile_status = DiscoveryStatus::Present;
+    }
+    if result.has_nip65_relays {
+        result.nip65_relays_status = DiscoveryStatus::Present;
+    }
+    if result.has_dm_relays {
+        result.dm_relays_status = DiscoveryStatus::Present;
+    }
+    if result.has_blossom_servers {
+        result.blossom_servers_status = DiscoveryStatus::Present;
+    }
+
+    let Some(client) = nostr_client::get_client() else {
+        if !result.has_profile {
+            result.profile_status = DiscoveryStatus::FetchFailed;
+        }
+        if !result.has_nip65_relays {
+            result.nip65_relays_status = DiscoveryStatus::FetchFailed;
+        }
+        if !result.has_dm_relays {
+            result.dm_relays_status = DiscoveryStatus::FetchFailed;
+        }
+        if !result.has_blossom_servers {
+            result.blossom_servers_status = DiscoveryStatus::FetchFailed;
+        }
+        result.contacts_status = DiscoveryStatus::FetchFailed;
+        return result;
+    };
+
+    // Query DISCOVERY-only indexers for kind 0 / 10002 / 10050 (plain
+    // fetch_events cannot reach DISCOVERY-only indexers).
+    let indexer_filter = nostr_sdk::prelude::Filter::new()
+        .author(pk)
+        .kinds([
+            nostr::event::Kind::Metadata,
+            nostr::event::Kind::RelayList,
+            nostr::event::Kind::InboxRelays,
+        ])
+        .limit(6);
+    let indexer_ok = match crate::stores::relay::nip65::fetch_events_from_indexers(
+        &client,
+        indexer_filter,
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(events) => {
+            if !auth_store::session_current(generation) {
+                return result;
+            }
             if events.iter().any(|e| e.kind == nostr::event::Kind::Metadata) {
                 result.has_profile = true;
+                result.profile_status = DiscoveryStatus::Present;
+            }
+            if let Some(rl) = events
+                .iter()
+                .filter(|e| e.kind == nostr::event::Kind::RelayList)
+                .max_by_key(|e| e.created_at)
+                && rl.tags.iter().any(|t| t.kind() == "r")
+            {
+                result.has_nip65_relays = true;
+                result.nip65_relays_status = DiscoveryStatus::Present;
+            }
+            if let Some(dm) = events
+                .iter()
+                .filter(|e| e.kind == nostr::event::Kind::InboxRelays)
+                .max_by_key(|e| e.created_at)
+                && dm.tags.iter().any(|t| t.kind() == "relay")
+            {
+                result.has_dm_relays = true;
+                result.dm_relays_status = DiscoveryStatus::Present;
+            }
+            true
+        }
+        Err(e) => {
+            log::warn!("onboarding discovery: indexer query failed (failing closed): {e}");
+            false
+        }
+    };
+    if !auth_store::session_current(generation) {
+        return result;
+    }
+
+    // Batched query on connected user/default relays for kind 0 / 3 / 10063 / 17375.
+    let blossom_kind = nostr::event::Kind::Custom(
+        crate::stores::blossom_store::KIND_USER_BLOSSOM_SERVERS,
+    );
+    let combined_filter = nostr_sdk::prelude::Filter::new()
+        .author(pk)
+        .kinds([
+            nostr::event::Kind::Metadata,
+            nostr::event::Kind::ContactList,
+            blossom_kind,
+            nostr::event::Kind::from(17375),
+        ])
+        .limit(12);
+    let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.peek();
+    let relay_fetch_ok = match nostr_client::fetch_with_client(
+        &client,
+        nostr_client::FetchTarget::Auto(vec![combined_filter]),
+        nostr_client::FetchProfile::Fast,
+    )
+    .await
+    {
+        Ok(events) => {
+            if !auth_store::session_current(generation) {
+                return result;
+            }
+            if events.iter().any(|e| e.kind == nostr::event::Kind::Metadata) {
+                result.has_profile = true;
+                result.profile_status = DiscoveryStatus::Present;
             }
             if let Some(latest_contacts) = events
                 .iter()
@@ -782,6 +932,9 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
                 .max_by_key(|e| e.created_at)
             {
                 result.follow_count = latest_contacts.tags.public_keys().count();
+                if result.follow_count > 0 {
+                    result.contacts_status = DiscoveryStatus::Present;
+                }
             }
             if let Some(latest_blossom) = events
                 .iter()
@@ -791,12 +944,55 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
                 let parsed = crate::stores::blossom_store::parse_server_tags(&latest_blossom.tags);
                 if !parsed.is_empty() {
                     result.has_blossom_servers = true;
+                    result.blossom_servers_status = DiscoveryStatus::Present;
                 }
             }
             result.has_cashu_wallet_event = events
                 .iter()
                 .any(|e| e.kind == nostr::event::Kind::from(17375));
+            true
         }
+        Err(e) => {
+            log::warn!("onboarding discovery: relay list query failed (failing closed): {e}");
+            false
+        }
+    };
+
+    // Only mark lists `ConfirmedAbsent` when authoritative sources answered cleanly.
+    if !result.has_nip65_relays {
+        result.nip65_relays_status = if indexer_ok {
+            DiscoveryStatus::ConfirmedAbsent
+        } else {
+            DiscoveryStatus::FetchFailed
+        };
+    }
+    if !result.has_dm_relays {
+        result.dm_relays_status = if indexer_ok {
+            DiscoveryStatus::ConfirmedAbsent
+        } else {
+            DiscoveryStatus::FetchFailed
+        };
+    }
+    if !result.has_profile {
+        result.profile_status = if indexer_ok && relay_fetch_ok {
+            DiscoveryStatus::ConfirmedAbsent
+        } else {
+            DiscoveryStatus::FetchFailed
+        };
+    }
+    if !result.has_blossom_servers {
+        result.blossom_servers_status = if relay_fetch_ok && user_relays_applied {
+            DiscoveryStatus::ConfirmedAbsent
+        } else {
+            DiscoveryStatus::FetchFailed
+        };
+    }
+    if result.follow_count == 0 {
+        result.contacts_status = if relay_fetch_ok && user_relays_applied {
+            DiscoveryStatus::ConfirmedAbsent
+        } else {
+            DiscoveryStatus::FetchFailed
+        };
     }
 
     result

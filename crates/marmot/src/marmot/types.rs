@@ -642,8 +642,9 @@ impl MarmotAppEvent {
     ) -> Result<Self, String> {
         let parsed_tags: Vec<Tag> = tags
             .iter()
-            .filter_map(|row| Tag::parse(row).ok())
-            .collect();
+            .map(Tag::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid inner MarmotAppEvent tag: {e}"))?;
         let mut unsigned = EventBuilder::new(Kind::Custom(kind), content.clone())
             .tags(parsed_tags)
             .custom_created_at(Timestamp::from(created_at))
@@ -760,6 +761,12 @@ pub enum MarmotProcessedEvent {
     ProposalQueued {
         mls_group_id_hex: String,
     },
+    /// Outer ChaCha20-Poly1305 peel failed for a joined group (likely future epoch
+    /// awaiting an intervening Commit). Callers should buffer ONLY this variant.
+    PeelDeferred {
+        mls_group_id_hex: String,
+        nostr_group_id_hex: String,
+    },
     Ignored,
 }
 
@@ -832,7 +839,9 @@ pub fn validate_kind_445_tags(event: &Event) -> Result<String, String> {
 
 /// Validate a kind-`444` Welcome rumor's tags per the Marmot inbox spec:
 /// - Must have kind `444`.
-/// - Strict mutual exclusion: MUST NOT carry both `e` and `i` tags.
+/// - Strict `e` XOR `i` (exactly one `e` or one `i` tag, never both, never neither,
+///   no duplicates, and value must be 64-char hex).
+/// - Must carry a valid `relays` tag with `1..=16` `ws://`/`wss://` URLs each ≤512 bytes.
 pub fn validate_kind_444_welcome_tags(rumor: &UnsignedEvent) -> Result<(), String> {
     if rumor.kind.as_u16() != KIND_WELCOME_RUMOR {
         return Err(format!(
@@ -840,16 +849,68 @@ pub fn validate_kind_444_welcome_tags(rumor: &UnsignedEvent) -> Result<(), Strin
             rumor.kind.as_u16()
         ));
     }
-    let has_e = rumor
-        .tags
-        .iter()
-        .any(|t| t.as_slice().first().map(String::as_str) == Some("e"));
-    let has_i = rumor
-        .tags
-        .iter()
-        .any(|t| t.as_slice().first().map(String::as_str) == Some("i"));
-    if has_e && has_i {
-        return Err("Welcome rumor cannot contain both `e` and `i` tags".to_string());
+    let mut e_count = 0usize;
+    let mut i_count = 0usize;
+    let mut valid_relays_tag = false;
+
+    for tag in rumor.tags.iter() {
+        let slice = tag.as_slice();
+        let Some(name) = slice.first().map(String::as_str) else {
+            continue;
+        };
+        match name {
+            "e" => {
+                e_count += 1;
+                if slice.len() < 2
+                    || slice[1].len() != 64
+                    || !slice[1].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err("Welcome rumor `e` tag must be 64-char hex event ID".to_string());
+                }
+            }
+            "i" => {
+                i_count += 1;
+                if slice.len() < 2
+                    || slice[1].len() != 64
+                    || !slice[1].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(
+                        "Welcome rumor `i` tag must be 64-char hex KeyPackageRef".to_string(),
+                    );
+                }
+            }
+            "relays" => {
+                let raw_relays: Vec<String> = slice.iter().skip(1).cloned().collect();
+                if raw_relays.is_empty() || raw_relays.len() > NOSTR_ROUTING_MAX_RELAYS {
+                    return Err(format!(
+                        "Welcome rumor `relays` tag must contain 1..={NOSTR_ROUTING_MAX_RELAYS} URLs"
+                    ));
+                }
+                for r in &raw_relays {
+                    let trimmed = r.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > NOSTR_RELAY_URL_MAX_LEN
+                        || !(trimmed.starts_with("wss://") || trimmed.starts_with("ws://"))
+                    {
+                        return Err(format!(
+                            "Welcome rumor `relays` tag contains invalid relay URL `{trimmed}`"
+                        ));
+                    }
+                }
+                valid_relays_tag = true;
+            }
+            _ => {}
+        }
+    }
+
+    if e_count > 1 || i_count > 1 {
+        return Err("Welcome rumor must not contain duplicate `e` or `i` tags".to_string());
+    }
+    if (e_count == 1 && i_count == 1) || (e_count == 0 && i_count == 0) {
+        return Err("Welcome rumor must contain exactly one of `e` or `i` tags (XOR)".to_string());
+    }
+    if !valid_relays_tag {
+        return Err("Welcome rumor is missing required `relays` tag".to_string());
     }
     Ok(())
 }

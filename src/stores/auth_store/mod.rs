@@ -66,6 +66,15 @@ pub(super) fn pubkey_mirror() -> &'static std::sync::RwLock<Option<String>> {
     PUBKEY_MIRROR.get_or_init(|| std::sync::RwLock::new(None))
 }
 
+/// Write `AUTH_STATE` and sync the thread-safe pubkey mirror WITHOUT recording
+/// into `account_roster` (used during cold-boot synchronous `init_auth()` before
+/// `init_web_vault()` completes so encrypted credentials are never written to
+/// plaintext `localStorage` before the WebCrypto vault opens — `D4`).
+pub(super) fn write_auth_state_without_roster(state: AuthState) {
+    *pubkey_mirror().write().expect("pubkey mirror poisoned") = state.pubkey.clone();
+    *AUTH_STATE.write() = state;
+}
+
 /// Write `AUTH_STATE` and sync the thread-safe pubkey mirror.
 /// Use this instead of `*AUTH_STATE.write() = ...` so the mirror can never
 /// drift (a drifted mirror would admit the wrong user's NIP-70 events).
@@ -142,6 +151,9 @@ pub struct PasswordPromptState {
     pub ncryptsec: Option<String>,
     /// Optional expected hex pubkey when switching to a specific roster account.
     pub expected_pubkey: Option<String>,
+    /// Optional account display label to announce via `UserNotice::AccountSwitched`
+    /// only after unlock completes (`D11`).
+    pub pending_switch_label: Option<String>,
     /// Error message from last attempt
     pub error: Option<String>,
     /// Whether decryption is in progress

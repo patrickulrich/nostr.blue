@@ -4,7 +4,9 @@
 
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::onboarding::{self, FUNDS_KEY_MODAL_OPEN};
+use crate::utils::zeroize_string::ZeroizeString;
 use dioxus::prelude::*;
+use zeroize::Zeroize;
 
 #[component]
 pub fn FundsKeyModal() -> Element {
@@ -34,6 +36,12 @@ fn FundsKeyModalInner() -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut copied = use_signal(|| false);
 
+    // Zeroize mnemonic strings held in modal signals on unmount (`D12`).
+    use_drop(move || {
+        generated_phrase.write().zeroize();
+        import_input.write().zeroize();
+    });
+
     #[cfg(feature = "mostro")]
     let has_mostro_blockers = {
         let active = !crate::stores::mostro::active_trades().is_empty();
@@ -52,6 +60,8 @@ fn FundsKeyModalInner() -> Element {
         .collect();
 
     let close = move |_| {
+        generated_phrase.write().zeroize();
+        import_input.write().zeroize();
         *FUNDS_KEY_MODAL_OPEN.write() = false;
         error.set(None);
     };
@@ -60,7 +70,7 @@ fn FundsKeyModalInner() -> Element {
         if *busy.read() {
             return;
         }
-        let phrase = if *mode.read() == "generate" {
+        let phrase = ZeroizeString(if *mode.read() == "generate" {
             if !*backup_confirmed.read() {
                 error.set(Some(
                     "Please confirm you have written down your 24-word recovery phrase."
@@ -71,7 +81,7 @@ fn FundsKeyModalInner() -> Element {
             generated_phrase.read().clone()
         } else {
             import_input.read().clone()
-        };
+        });
         let do_rotate_mostro = *rotate_mostro.read() && !has_mostro_blockers;
 
         busy.set(true);
@@ -85,27 +95,19 @@ fn FundsKeyModalInner() -> Element {
                     return;
                 }
             };
-            // If upgrading an existing Cashu wallet from a prior phrase, archive
-            // its old seed and P2PK key before replacing `funds_mnemonic`.
-            #[cfg(feature = "cashu")]
-            if let Some(prev) = onboarding::load_funds_mnemonic()
-                && *prev != *valid
-            {
-                let old_seed_hex = onboarding::derive_cashu_nut13_seed(&prev)
-                    .ok()
-                    .map(|s| s.iter().map(|b| format!("{b:02x}")).collect::<String>());
-                let old_p2pk = onboarding::derive_cashu_p2pk_privkey_hex(&prev).ok();
-                let _ = onboarding::archive_legacy_cashu_keys(
-                    old_p2pk.as_deref(),
-                    old_seed_hex.as_deref(),
-                );
-            }
+            drop(phrase);
+            // `store_funds_mnemonic_with_options` archives prior Cashu, Scruple,
+            // and Mostro keys fail-closed (`?`) before replacing `funds_mnemonic`.
             match onboarding::store_funds_mnemonic_with_options(&valid, do_rotate_mostro) {
                 Ok(()) => {
                     let target_schema = onboarding::schema_version_for_phrase(&valid);
                     onboarding::set_funds_schema_version(target_schema);
-                    let _ = crate::platform::secure_storage::flush_web_vault().await;
+                    if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+                        log::warn!("FundsKeyModal: web vault flush failed: {e}");
+                    }
                     let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
+                    generated_phrase.write().zeroize();
+                    import_input.write().zeroize();
                     *FUNDS_KEY_MODAL_OPEN.write() = false;
                     busy.set(false);
                 }

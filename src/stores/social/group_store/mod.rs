@@ -16,7 +16,10 @@ pub mod migration;
 mod publish;
 
 pub use fetch::*;
-pub use migration::{detect_migrations_for_group, record_group_admins, GroupMigrationAlert};
+pub use migration::{
+    detect_migrations_for_group, record_admin_signed_activity, record_group_admins,
+    reset_admin_cache, GroupMigrationAlert,
+};
 pub use publish::*;
 
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
@@ -339,17 +342,48 @@ static GROUP_LIVE_PRESENCE: GlobalEntityStore<String, GroupLivePresence> =
 static GROUP_NOTES_CACHE: LazyLock<Mutex<LruCache<String, GroupNote>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(250).unwrap())));
 
-/// Reset all account-scoped group state on logout (called from `account_reset.rs`).
+/// Reset all account-scoped group state on logout (called from `account_reset.rs`)
+/// so private group metadata, messages, members, roles, join requests, and admin
+/// migration caches never leak across account switches.
 pub fn reset_account_state() {
+    GROUPS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    MESSAGES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    GROUP_MEMBERS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     GROUP_MEMBERSHIP_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    PREVIOUS_EVENTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    GROUP_JOIN_REQUESTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    GROUP_NOTES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    reset_admin_cache();
     if dioxus_core::Runtime::try_current().is_some() {
         MUTED_GROUPS.write().clear();
         *GROUP_VIEW_MODE.write() = GroupViewMode::default();
         USER_GROUP_RELAYS.write().clear();
+        GROUP_ADMINS_CACHE.resolve().clear_entries();
+        GROUP_ROLES_CACHE.resolve().clear_entries();
         GROUP_PINNED_CACHE.resolve().clear_entries();
+        GROUP_LIVE_PRESENCE.resolve().clear_entries();
+        *GROUPS_LOADING.write() = false;
         *GROUP_INITIALIZED.write() = false;
     }
 }
@@ -1051,6 +1085,7 @@ pub fn group_messages_filter(group_id: &str, limit: usize, until: Option<u64>) -
 pub fn group_subscription_filter(group_id: &str) -> Filter {
     Filter::new()
         .kinds(vec![
+            Kind::EventDeletion,
             Kind::Custom(7),
             Kind::Custom(KIND_CHAT_MESSAGE),
             Kind::Custom(KIND_CHAT_MESSAGE_ALT),

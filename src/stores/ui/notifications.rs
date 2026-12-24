@@ -7,6 +7,22 @@ use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey, SingleLetterTag, S
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const NOTIFICATIONS_CHECKED_AT_KEY: &str = "notifications_checked_at";
+
+fn checked_at_storage_key() -> String {
+    let scope = auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "guest".to_string());
+    format!("{NOTIFICATIONS_CHECKED_AT_KEY}/{scope}")
+}
+
+/// Delete persisted per-account `notifications_checked_at` watermark on logout (`D9`).
+pub fn clear_checked_at_storage(pubkey: &str) {
+    let pk = pubkey.trim().to_ascii_lowercase();
+    if !pk.is_empty() {
+        let _ = storage::delete(&format!("{NOTIFICATIONS_CHECKED_AT_KEY}/{pk}"));
+    }
+}
 /// Minimum interval between NIP-78 publishes (10 minutes)
 const PUBLISH_THROTTLE_SECONDS: i64 = 10 * 60;
 /// Global signal to track unread notification count
@@ -516,12 +532,13 @@ pub fn clear_unread_count() {
 pub fn increment_unread_count() {
     *UNREAD_COUNT.write() += 1;
 }
-/// Load the last checked timestamp from localStorage and update the signal
+/// Load the last checked timestamp from per-account localStorage and update the signal.
 pub fn load_checked_at() {
-    let timestamp = storage::get::<i64>(NOTIFICATIONS_CHECKED_AT_KEY).unwrap_or(0);
+    let key = checked_at_storage_key();
+    let timestamp = storage::get::<i64>(&key).unwrap_or(0);
     *NOTIFICATIONS_CHECKED_AT.write() = timestamp;
     log::debug!(
-        "Loaded notifications checked_at from localStorage: {}",
+        "Loaded notifications checked_at from localStorage ({key}): {}",
         timestamp
     );
 }
@@ -564,7 +581,7 @@ fn set_checked_at_internal(timestamp: i64, preserve_previous: bool) {
         *PREVIOUS_CHECKED_AT.write() = prev;
     }
     *NOTIFICATIONS_CHECKED_AT.write() = timestamp;
-    if let Err(e) = storage::set(NOTIFICATIONS_CHECKED_AT_KEY, &timestamp) {
+    if let Err(e) = storage::set(&checked_at_storage_key(), &timestamp) {
         log::error!("Failed to save checked_at to localStorage: {}", e);
     }
     log::debug!("Set notifications checked_at: {}", timestamp);
@@ -683,7 +700,7 @@ pub async fn fetch_and_merge_from_nip78() {
                 );
                 if merged_timestamp > local_timestamp {
                     *NOTIFICATIONS_CHECKED_AT.write() = merged_timestamp;
-                    if let Err(e) = storage::set(NOTIFICATIONS_CHECKED_AT_KEY, &merged_timestamp)
+                    if let Err(e) = storage::set(&checked_at_storage_key(), &merged_timestamp)
                     {
                         log::error!("Failed to save merged checked_at: {}", e);
                     }

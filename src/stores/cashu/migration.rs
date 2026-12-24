@@ -106,8 +106,24 @@ pub fn detect_legacy_conversion_case() -> Option<LegacyWalletCase> {
         .as_ref()
         .is_some_and(|w| w.initialized);
 
-    // Already on schema v2 with a unified phrase and no mid-flight stage.
-    if schema >= FUNDS_SCHEMA_V2 && has_unified && stage == ConversionStage::None {
+    // Compare the active `kind:17375` Cashu seed against the unified BIP-39
+    // Funds Recovery Phrase (`D3`) so upgrading `FUNDS_SCHEMA_V2 -> V3` or
+    // initializing a 24-word Scruple phrase never hides an unconverted Cashu wallet.
+    let cashu_matches_unified = match (
+        super::internal::cached_wallet_seed(),
+        onboarding::load_funds_mnemonic()
+            .and_then(|m| onboarding::derive_cashu_nut13_seed(&m).ok()),
+    ) {
+        (Some(active_seed), Some(unified_seed)) => *active_seed == unified_seed,
+        _ => schema >= FUNDS_SCHEMA_V2 && has_unified,
+    };
+
+    // Already on schema v2/v3 with a unified phrase matching the active Cashu seed.
+    if schema >= FUNDS_SCHEMA_V2
+        && has_unified
+        && (!has_cashu || cashu_matches_unified)
+        && stage == ConversionStage::None
+    {
         return None;
     }
 

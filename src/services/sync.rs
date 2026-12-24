@@ -150,6 +150,7 @@ pub fn use_sync_service() {
 }
 
 async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, String> {
+    let generation = crate::stores::auth_store::session_generation();
     let started_at = timestamp::now_secs();
     {
         let mut state = sync_store::SYNC_SERVICE_STATE.write();
@@ -165,10 +166,16 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
 
     let result: Result<(), String> = async {
         relay::wait_for_user_relays(USER_RELAY_WAIT_TIMEOUT, "negentropy sync").await;
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
+        }
         // Re-read client AFTER waiting for user relays so a login/proxy rebuild
         // during the wait cannot leave us syncing on a shut-down client.
         let client = nostr_client::get_client().ok_or("Client not initialized")?;
         let relay_urls = resolve_sync_relays(&client).await?;
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
+        }
         let mut errors: Vec<String> = Vec::new();
         let mut any_success = false;
 
@@ -176,6 +183,9 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
             log::warn!("NIP-77 sync: failed to load following authors: {e}");
             Vec::new()
         });
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
+        }
         if authors.is_empty() {
             mark_target_skipped(SyncTarget::FollowingFeed);
         } else {
@@ -186,6 +196,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                 SyncTarget::FollowingFeed,
                 filter,
                 "following feed",
+                generation,
             )
             .await
             {
@@ -195,6 +206,9 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     errors.push(e);
                 }
             }
+        }
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Session changed during sync".to_string());
         }
 
         if let Ok(pubkey) = current_pubkey() {
@@ -207,6 +221,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                 SyncTarget::RelayList,
                 relay_list_filter,
                 "relay list",
+                generation,
             )
             .await
             {
@@ -215,6 +230,9 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     log::warn!("NIP-77 sync target failed: {e}");
                     errors.push(e);
                 }
+            }
+            if !crate::stores::auth_store::session_current(generation) {
+                return Err("Session changed during sync".to_string());
             }
 
             // Native-only extended sync: pre-populate nostrdb with more event types
@@ -239,6 +257,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     SyncTarget::OwnIdentity,
                     identity_filter,
                     "own identity",
+                    generation,
                 )
                 .await
                 {
@@ -247,6 +266,9 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                         log::warn!("NIP-77 sync target failed: {e}");
                         errors.push(e);
                     }
+                }
+                if !crate::stores::auth_store::session_current(generation) {
+                    return Err("Session changed during sync".to_string());
                 }
 
                 let own_content_filter = Filter::new()
@@ -267,6 +289,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     SyncTarget::OwnContent,
                     own_content_filter,
                     "own content",
+                    generation,
                 )
                 .await
                 {
@@ -275,6 +298,9 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                         log::warn!("NIP-77 sync target failed: {e}");
                         errors.push(e);
                     }
+                }
+                if !crate::stores::auth_store::session_current(generation) {
+                    return Err("Session changed during sync".to_string());
                 }
 
                 if !authors.is_empty() {
@@ -287,6 +313,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                         SyncTarget::FollowedProfiles,
                         profile_filter,
                         "followed profiles",
+                        generation,
                     )
                     .await
                     {
@@ -295,6 +322,9 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                             log::warn!("NIP-77 sync target failed: {e}");
                             errors.push(e);
                         }
+                    }
+                    if !crate::stores::auth_store::session_current(generation) {
+                        return Err("Session changed during sync".to_string());
                     }
                 }
 
@@ -314,6 +344,7 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
                     SyncTarget::Notifications,
                     notification_filter,
                     "notifications",
+                    generation,
                 )
                 .await
                 {
@@ -343,6 +374,10 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
 
     let finished_at = timestamp::now_secs();
     let next_due_at = finished_at + u64::from(interval_minutes.max(1)) * 60;
+
+    if !crate::stores::auth_store::session_current(generation) {
+        return Ok(next_due_at);
+    }
 
     match result {
         Ok(()) => {
@@ -376,7 +411,11 @@ async fn run_sync_target(
     target: SyncTarget,
     filter: Filter,
     label: &str,
+    generation: u64,
 ) -> Result<(), String> {
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Session changed before sync target".to_string());
+    }
     let started_at = timestamp::now_secs();
     {
         let mut state = sync_store::SYNC_SERVICE_STATE.write();
@@ -391,6 +430,9 @@ async fn run_sync_target(
     let (progress_tx, mut progress_rx) = SyncProgress::channel();
     spawn(async move {
         while progress_rx.changed().await.is_ok() {
+            if !crate::stores::auth_store::session_current(generation) {
+                break;
+            }
             let progress = *progress_rx.borrow_and_update();
             let mut state = sync_store::SYNC_SERVICE_STATE.write();
             if state.phase != SyncPhase::Running || state.active_target != Some(target) {
@@ -425,6 +467,10 @@ async fn run_sync_target(
         .opts(opts)
         .await
         .map_err(|e| format!("{} sync failed: {}", label, e))?;
+
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Session changed during sync target".to_string());
+    }
 
     // Negative-cache relays that explicitly rejected NIP-77 negentropy so
     // subsequent targets/cycles skip them until the TTL expires.

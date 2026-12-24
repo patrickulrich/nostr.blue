@@ -112,11 +112,18 @@ object CloudAuthBridge {
                     verifiedSub to email
                 }
 
-                // Step 2: Get Drive access token via AuthorizationClient bound to the signed-in account
+                // Step 2: Get Drive access token via AuthorizationClient bound to the signed-in account.
+                // Include `openid` scope so `/tokeninfo` returns `sub` and we can cryptographically
+                // verify the Drive access token belongs to the exact same Google account (`D8`).
                 val authClient = com.google.android.gms.auth.api.identity.Identity
                     .getAuthorizationClient(activity)
                 val authRequestBuilder = com.google.android.gms.auth.api.identity.AuthorizationRequest.Builder()
-                    .setRequestedScopes(listOf(com.google.android.gms.common.api.Scope(driveAppDataScope)))
+                    .setRequestedScopes(
+                        listOf(
+                            com.google.android.gms.common.api.Scope(driveAppDataScope),
+                            com.google.android.gms.common.api.Scope("openid"),
+                        )
+                    )
                 if (verifiedEmail.isNotBlank()) {
                     authRequestBuilder.setAccount(android.accounts.Account(verifiedEmail, "com.google"))
                 }
@@ -159,6 +166,28 @@ object CloudAuthBridge {
                 } else {
                     authResult.accessToken
                         ?: return@withContext jsonError("No access token returned")
+                }
+
+                // Verify the Drive OAuth accessToken belongs to the exact same `sub`
+                // as the verified Google ID token (prevents multi-account mismatches — `D8`).
+                val accessVerifyReq = okhttp3.Request.Builder()
+                    .url(tokenInfoUrl)
+                    .header("Authorization", "Bearer $accessToken")
+                    .get()
+                    .build()
+                httpClient.newCall(accessVerifyReq).execute().use { tokenResp ->
+                    if (!tokenResp.isSuccessful) {
+                        return@withContext jsonError("Google Drive token verification failed: ${tokenResp.code}")
+                    }
+                    val tokenBody = tokenResp.body?.string()
+                        ?: return@withContext jsonError("Empty Drive tokeninfo response")
+                    val tokenJson = org.json.JSONObject(tokenBody)
+                    val tokenSub = tokenJson.optString("sub", "")
+                    if (tokenSub.isBlank() || tokenSub != sub) {
+                        return@withContext jsonError(
+                            "Google Drive authorization account mismatch; please authorize Drive for the same Google account"
+                        )
+                    }
                 }
 
                 org.json.JSONObject()

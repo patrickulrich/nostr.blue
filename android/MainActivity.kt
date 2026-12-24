@@ -2344,33 +2344,78 @@ class MainActivity : WryActivity() {
             }
         }
 
+        private val allowedDriveHosts = setOf("www.googleapis.com", "upload.googleapis.com")
+
+        private fun driveApiClient(): okhttp3.OkHttpClient {
+            return driveHttpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    if (response.isRedirect) {
+                        val loc = response.header("Location")
+                        val target = loc?.let { response.request.url.resolve(it) }
+                        val host = target?.host?.lowercase()
+                        if (target == null || !target.isHttps || host !in allowedDriveHosts) {
+                            response.close()
+                            throw IOException("Blocked Drive redirect to untrusted host")
+                        }
+                        response.close()
+                        val redirected = chain.request().newBuilder().url(target).build()
+                        return@addInterceptor chain.proceed(redirected)
+                    }
+                    response
+                }
+                .build()
+        }
+
         @JvmStatic
         fun listDriveBackups(context: Context, accessToken: String): String {
             return try {
                 val query = java.net.URLEncoder.encode("name contains '$BACKUP_PREFIX'", "UTF-8")
-                val url = "$DRIVE_FILES_URL?spaces=appDataFolder&q=$query&fields=files(id,name,modifiedTime)&pageSize=100"
-                val request = okhttp3.Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $accessToken")
-                    .get()
-                    .build()
-                driveHttpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        return jsonError("Drive list failed: ${response.code}")
+                val entries = mutableListOf<org.json.JSONObject>()
+                val apiClient = driveApiClient()
+                var pageToken: String? = null
+                val maxPages = 20
+                for (page in 0 until maxPages) {
+                    val base = "$DRIVE_FILES_URL?spaces=appDataFolder&q=$query&orderBy=modifiedTime%20desc&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=100"
+                    val url = if (pageToken.isNullOrBlank()) {
+                        base
+                    } else {
+                        "$base&pageToken=${java.net.URLEncoder.encode(pageToken, "UTF-8")}"
                     }
-                    val body = response.body?.string() ?: return "[]"
-                    val json = org.json.JSONObject(body)
-                    val files = json.optJSONArray("files") ?: org.json.JSONArray()
-                    val result = org.json.JSONArray()
-                    for (i in 0 until files.length()) {
-                        val file = files.getJSONObject(i)
-                        val entry = org.json.JSONObject()
-                        entry.put("fileId", file.getString("id"))
-                        entry.put("name", file.getString("name"))
-                        result.put(entry)
+                    val request = okhttp3.Request.Builder()
+                        .url(url)
+                        .header("Authorization", "Bearer $accessToken")
+                        .get()
+                        .build()
+                    var nextToken: String? = null
+                    apiClient.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            return jsonError("Drive list failed: ${response.code}")
+                        }
+                        val body = response.body?.string() ?: "{}"
+                        val json = org.json.JSONObject(body)
+                        val files = json.optJSONArray("files") ?: org.json.JSONArray()
+                        for (i in 0 until files.length()) {
+                            val file = files.getJSONObject(i)
+                            val entry = org.json.JSONObject()
+                            entry.put("fileId", file.getString("id"))
+                            entry.put("name", file.getString("name"))
+                            entry.put("modifiedTime", file.optString("modifiedTime", ""))
+                            entries.add(entry)
+                        }
+                        nextToken = json.optString("nextPageToken", "").ifBlank { null }
                     }
-                    result.toString()
+                    pageToken = nextToken
+                    if (pageToken == null) break
                 }
+                entries.sortByDescending { it.optString("modifiedTime", "") }
+                val result = org.json.JSONArray()
+                for (entry in entries) {
+                    result.put(entry)
+                }
+                result.toString()
             } catch (e: Exception) {
                 Log.e(TAG, "listDriveBackups failed", e)
                 jsonError(e.message)
@@ -2414,19 +2459,30 @@ class MainActivity : WryActivity() {
                     .header("Authorization", "Bearer $accessToken")
                     .post(multipartBody)
                     .build()
-                driveHttpClient.newCall(request).execute().use { response ->
+                driveApiClient().newCall(request).execute().use { response ->
                     if (!response.isSuccessful) {
                         val errorBody = response.body?.string() ?: ""
                         return jsonError("Upload failed: ${response.code} $errorBody")
                     }
                 }
 
+                val failedDeletes = mutableListOf<String>()
                 for (oldId in oldFileIds) {
                     try {
-                        deleteDriveBackup(context, accessToken, oldId)
+                        val delRes = deleteDriveBackup(context, accessToken, oldId)
+                        val parsed = org.json.JSONObject(delRes)
+                        if (parsed.has("error")) {
+                            failedDeletes.add("$oldId: ${parsed.optString("error")}")
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to delete old backup $oldId", e)
+                        failedDeletes.add("$oldId: ${e.message}")
                     }
+                }
+                if (failedDeletes.isNotEmpty()) {
+                    return jsonError(
+                        "New backup uploaded, but failed to delete ${failedDeletes.size} previous backup(s): ${failedDeletes.joinToString("; ")}"
+                    )
                 }
 
                 org.json.JSONObject().put("success", true).toString()

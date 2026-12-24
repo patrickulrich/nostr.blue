@@ -93,6 +93,9 @@ pub(super) struct ResolvedNip17Delivery {
     sender_pk: PublicKey,
     recipient_pks: Vec<PublicKey>,
     recipient_targets: Vec<(PublicKey, Vec<String>)>,
+    /// Group DM recipients with no `kind 10050` inbox relays (tracked so
+    /// delivery reports honest `Partial { ok, total }` rather than `Sent`).
+    unreachable_recipients: Vec<PublicKey>,
     own_urls: Vec<String>,
     signer_arc: std::sync::Arc<dyn crate::stores::signer::BlueSigner>,
 }
@@ -128,6 +131,7 @@ pub(super) async fn resolve_nip17_delivery(
     // Resolve each recipient's kind-10050 inbox relays (NIP-17: never broadcast
     // private messages to public write relays).
     let mut recipient_targets: Vec<(PublicKey, Vec<String>)> = Vec::new();
+    let mut unreachable_recipients: Vec<PublicKey> = Vec::new();
     for &r_pk in &recipient_pks {
         // Never duplicate sender self-wrap: the sender's own copy is always
         // delivered to `own_urls` below (including for note-to-self DMs).
@@ -145,9 +149,10 @@ pub(super) async fn resolve_nip17_delivery(
                 );
             }
             log::warn!(
-                "Group DM participant {} has no kind-10050 inbox relays; skipping delivery to them",
+                "Group DM participant {} has no kind-10050 inbox relays; marking unreachable",
                 r_pk.to_hex()
             );
+            unreachable_recipients.push(r_pk);
             continue;
         }
         recipient_targets.push((r_pk, urls));
@@ -172,6 +177,7 @@ pub(super) async fn resolve_nip17_delivery(
         sender_pk,
         recipient_pks,
         recipient_targets,
+        unreachable_recipients,
         own_urls,
         signer_arc: signer_type.as_nostr_signer(),
     })
@@ -200,7 +206,12 @@ pub(super) async fn deliver_nip17_rumor(
             unique_relays.push(u.clone());
         }
     }
-    let expected_recipient_wraps = delivery.recipient_targets.len();
+    let expected_recipient_wraps =
+        delivery.recipient_targets.len() + delivery.unreachable_recipients.len();
+    let mut initial_outcomes: HashMap<String, bool> = HashMap::new();
+    for pk in &delivery.unreachable_recipients {
+        initial_outcomes.insert(format!("unreachable-{}", pk.to_hex()), false);
+    }
     if let Some(rid) = rumor_id {
         use crate::stores::entity_store::EntityStoreExt;
         DM_DELIVERY_STATUS.resolve().insert_entry(
@@ -217,7 +228,7 @@ pub(super) async fn deliver_nip17_rumor(
                 expected_recipient_wraps,
                 expected_wrap_ids: std::collections::HashSet::new(),
                 expected_self_wrap_id: None,
-                recipient_wrap_outcomes: HashMap::new(),
+                recipient_wrap_outcomes: initial_outcomes,
                 self_wrap_succeeded: None,
                 accepted_relays: Vec::new(),
             },
@@ -510,8 +521,12 @@ pub async fn update_group_subject(
     if trimmed.is_empty() {
         return Err("Group subject cannot be empty".to_string());
     }
-    if let Some(convo) = CONVERSATIONS.resolve().data().write().get_mut(&conversation_key) {
+    if let Some(mut convo) = CONVERSATIONS.resolve().peek_entry(&conversation_key) {
         convo.subject = Some(trimmed.clone());
+        CONVERSATIONS
+            .resolve()
+            .insert_entry(conversation_key.clone(), convo);
+        bump_conversations_revision();
     }
     send_dm_full(
         conversation_key,
@@ -691,11 +706,47 @@ pub async fn send_dm_reaction(
     Ok(())
 }
 
+/// Maximum plaintext size eligible for automatic background decryption (10 MiB).
+/// Larger attachments remain click-to-decrypt to prevent mobile/WASM memory spikes.
+pub const MAX_AUTO_DECRYPT_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+
+/// Concurrency cap for background auto-decryption of NIP-17 media attachments.
+static AUTO_DECRYPT_MEDIA_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Auto-decrypt variant enforcing a concurrency limit (`<= 2`) and size cap (`<= 10 MiB`).
+pub async fn fetch_and_decrypt_nip17_media_auto(
+    attachment: &nostrblue_protocol::nip17_media::Nip17FileAttachment,
+) -> Result<String, String> {
+    if attachment
+        .size
+        .is_some_and(|sz| sz > MAX_AUTO_DECRYPT_MEDIA_BYTES as u64)
+    {
+        return Err("Attachment exceeds 10 MiB auto-decrypt cap; tap to decrypt".to_string());
+    }
+    let _permit = AUTO_DECRYPT_MEDIA_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| "Auto-decrypt queue unavailable".to_string())?;
+    fetch_and_decrypt_nip17_media_bounded(attachment, MAX_AUTO_DECRYPT_MEDIA_BYTES + 16).await
+}
+
 /// Download and AES-256-GCM decrypt a NIP-17 kind-15 encrypted media attachment,
-/// enforcing a 25 MiB streaming download cap and strict MIME allowlist (excluding
-/// active `image/svg+xml`) before returning a `data:<mime>;base64,...` URI.
+/// enforcing a 25 MiB + 16B AEAD tag streaming download cap and strict MIME
+/// allowlist (excluding active `image/svg+xml`), returning an Object URL on Web
+/// (revoked by the caller on unmount) or `data:<mime>;base64,...` fallback off-Web.
 pub async fn fetch_and_decrypt_nip17_media(
     attachment: &nostrblue_protocol::nip17_media::Nip17FileAttachment,
+) -> Result<String, String> {
+    fetch_and_decrypt_nip17_media_bounded(
+        attachment,
+        nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_CIPHERTEXT_BYTES,
+    )
+    .await
+}
+
+async fn fetch_and_decrypt_nip17_media_bounded(
+    attachment: &nostrblue_protocol::nip17_media::Nip17FileAttachment,
+    max_ciphertext_bytes: usize,
 ) -> Result<String, String> {
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine;
@@ -711,12 +762,19 @@ pub async fn fetch_and_decrypt_nip17_media(
     if !resp.status().is_success() {
         return Err(format!("Attachment server returned HTTP {}", resp.status()));
     }
-    let max_bytes = nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
-    let ciphertext = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
+    let ciphertext =
+        crate::platform::http::read_response_bytes_bounded(resp, max_ciphertext_bytes).await?;
     let plaintext = nostrblue_protocol::nip17_media::decrypt_nip17_file(&ciphertext, attachment)?;
     let safe_mime =
         crate::stores::social::marmot_store::sanitize_encrypted_media_mime(&attachment.file_type);
-    Ok(format!("data:{};base64,{}", safe_mime, BASE64_STD.encode(&plaintext)))
+    if let Some(blob_url) = crate::platform::download::create_object_url(&plaintext, safe_mime) {
+        return Ok(blob_url);
+    }
+    Ok(format!(
+        "data:{};base64,{}",
+        safe_mime,
+        BASE64_STD.encode(&plaintext)
+    ))
 }
 
 /// Return hex pubkeys of recipients in `conversation_key` who have not

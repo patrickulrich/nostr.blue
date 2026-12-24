@@ -55,6 +55,15 @@ pub(crate) fn remember_wallet_seed(seed: &[u8; 64]) {
     *guard = Some(ZeroizedSeed(*seed));
 }
 
+/// Return a copy of the cached 64-byte Cashu wallet seed (from `kind:17375`), if loaded.
+pub(crate) fn cached_wallet_seed() -> Option<zeroize::Zeroizing<[u8; 64]>> {
+    get_seed_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|cached| zeroize::Zeroizing::new(cached.0))
+}
+
 pub fn clear_seed_cache() {
     let cache = get_seed_cache();
     let mut guard = cache
@@ -186,24 +195,34 @@ where
     Ok(created)
 }
 
-/// Seed-scoping tag (8 lowercase hex chars) for v2 unified-phrase wallets so
+/// Seed-scoping tag (8 lowercase hex chars) for v2/v3 unified-phrase wallets so
 /// a freshly converted wallet opens a clean DB (`counter = 0`) side-by-side
 /// without disturbing the pre-conversion legacy DB.
+///
+/// Decoupled from Scruple phrase init (`D3`): if a legacy `kind:17375` seed is
+/// loaded and does NOT match the unified Funds Recovery Phrase, return `None`
+/// so the legacy v1 DB stays mounted until explicit migration completes.
 pub(crate) fn active_seed_db_tag() -> Option<String> {
     if *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
         < crate::stores::onboarding::FUNDS_SCHEMA_V2
     {
         return None;
     }
+    let unified_seed = crate::stores::onboarding::load_funds_mnemonic()
+        .and_then(|m| crate::stores::onboarding::derive_cashu_nut13_seed(&m).ok())
+        .map(zeroize::Zeroizing::new);
     {
         let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.as_ref() {
+            if let Some(ref unified) = unified_seed
+                && cached.0 != **unified
+            {
+                return None;
+            }
             return Some(crate::stores::onboarding::seed_fingerprint_8hex(&cached.0));
         }
     }
-    crate::stores::onboarding::load_funds_mnemonic()
-        .and_then(|m| crate::stores::onboarding::derive_cashu_nut13_seed(&m).ok())
-        .map(|seed| crate::stores::onboarding::seed_fingerprint_8hex(&seed))
+    unified_seed.map(|seed| crate::stores::onboarding::seed_fingerprint_8hex(&seed))
 }
 
 /// Construct the platform localstore: IndexedDB on wasm; cdk-redb at

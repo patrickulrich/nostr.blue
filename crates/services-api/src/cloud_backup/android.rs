@@ -49,7 +49,7 @@ pub fn google_sign_in() -> Result<GoogleAuthResult, String> {
     })
 }
 
-pub fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String> {
+pub fn list_backups(access_token: &str) -> Result<Vec<(String, String, Option<String>)>, String> {
     let result_str = call_drive("listDriveBackups", Some(access_token), None)?;
     let v: Value = serde_json::from_str(&result_str)
         .map_err(|e| format!("Failed to parse list result: {}", e))?;
@@ -66,8 +66,12 @@ pub fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String>
     for file in files {
         let file_id = file["fileId"].as_str().unwrap_or("").to_string();
         let name = file["name"].as_str().unwrap_or("").to_string();
+        let modified_time = file["modifiedTime"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if !file_id.is_empty() {
-            entries.push((file_id, name));
+            entries.push((file_id, name, modified_time));
         }
     }
     Ok(entries)

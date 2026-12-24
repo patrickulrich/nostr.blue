@@ -171,14 +171,21 @@ impl Conversation {
         }
     }
 }
-/// Store for DM conversations with fine-grained reactivity
-#[derive(Clone, Debug, PartialEq, Default, Store)]
-pub struct ConversationsStore {
-    pub data: HashMap<String, Conversation>,
+/// O(1) per-conversation reactive store indexed by canonical conversation key.
+///
+/// Using [`GlobalEntityStore`] ensures updates to one conversation dirty ONLY
+/// subscribers of that specific conversation instead of waking every mounted DM view.
+pub static CONVERSATIONS: GlobalEntityStore<String, Conversation> =
+    Global::new(|| EntityMap::new(512));
+
+/// Lightweight revision counter bumped whenever any conversation is inserted,
+/// updated, removed, or changes unread count — subscribed to by sidebar sorting
+/// and badge summaries without whole-map `GlobalStore` dirtying.
+pub static CONVERSATIONS_REVISION: GlobalSignal<u64> = Signal::global(|| 0);
+
+pub(super) fn bump_conversations_revision() {
+    CONVERSATIONS_REVISION.with_mut(|rev| *rev = rev.wrapping_add(1));
 }
-/// Global store to track DM conversations
-pub static CONVERSATIONS: dioxus_stores::GlobalStore<ConversationsStore> =
-    Global::new(ConversationsStore::default);
 
 /// O(1) per-partner reactive store of decrypted messages indexed by partner pubkey.
 ///
@@ -188,28 +195,34 @@ pub static CONVERSATIONS: dioxus_stores::GlobalStore<ConversationsStore> =
 pub static DECRYPTED_BY_PARTNER: GlobalEntityStore<String, Vec<(ConversationMessage, String)>> =
     Global::new(|| EntityMap::new(512));
 
-/// Read a single partner's decrypted messages with O(1) per-partner reactivity.
+/// Read a single partner's decrypted messages with O(1) per-partner reactivity
+/// (filtering out any newly expired NIP-40 messages).
 pub fn get_decrypted_for_partner_tracked(partner: &str) -> Vec<(ConversationMessage, String)> {
     DECRYPTED_BY_PARTNER
         .resolve()
         .get_tracked(partner)
         .unwrap_or_default()
+        .into_iter()
+        .filter(|(m, _)| !m.is_expired())
+        .collect()
 }
 
 /// Merge a batch of decrypted messages into `DECRYPTED_BY_PARTNER[partner]`.
 ///
 /// Preserves any live-streamed messages that arrived while async decryption was
-/// in flight, deduplicating by message ID and sorting chronologically.
+/// in flight, deduplicating by message ID, pruning expired NIP-40 messages, and
+/// sorting chronologically.
 pub fn merge_decrypted_for_partner(
     partner: String,
     decrypted: Vec<(ConversationMessage, String)>,
 ) {
     let store = DECRYPTED_BY_PARTNER.resolve();
     let mut merged = store.peek_entry(&partner).unwrap_or_default();
+    merged.retain(|(m, _)| !m.is_expired());
     let mut seen: std::collections::HashSet<EventId> =
         merged.iter().map(|(m, _)| m.id()).collect();
     for (msg, content) in decrypted {
-        if seen.insert(msg.id()) {
+        if !msg.is_expired() && seen.insert(msg.id()) {
             merged.push((msg, content));
         }
     }
@@ -370,59 +383,53 @@ pub(super) fn upsert_message_with_meta(
     let is_active = ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(conversation_key.as_str());
     let msg_ts = msg.created_at().as_secs();
     let now = crate::platform::timestamp::now_secs();
+    // Clamp sender-asserted rumor timestamps so a future-dated rumor cannot
+    // poison `DM_LAST_READ`, lock `subject_updated_at` permanently, or hijack sorting.
+    let clamped_msg_ts = msg_ts.min(now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS));
 
     // Auto-advance room read cursor when a self-authored copy arrives from
     // another device (exempting note-to-self so self-notes stay surfaced until opened)
     // or when the conversation is actively open.
     let read_store = DM_LAST_READ.resolve();
     if (is_mine && !is_note_to_self) || is_active {
-        // Clamp sender-asserted rumor timestamps so a future-dated rumor cannot
-        // poison `DM_LAST_READ` far into the future and hide subsequent real DMs.
-        let clamped_ts = msg_ts.min(now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS));
         let prev = read_store.peek_entry(&conversation_key).unwrap_or(0);
-        if clamped_ts > prev {
-            read_store.insert_entry(conversation_key.clone(), clamped_ts);
+        if clamped_msg_ts > prev {
+            read_store.insert_entry(conversation_key.clone(), clamped_msg_ts);
             persist_read_state(&read_store.snapshot_entries());
         }
     }
 
     let last_read = read_store.peek_entry(&conversation_key).unwrap_or(0);
+    let convo_store = CONVERSATIONS.resolve();
 
-    // Short-circuit duplicate upserts via `.peek()` so re-delivered wraps never
-    // take `CONVERSATIONS.write()` and trigger unnecessary full-store re-renders.
-    let is_noop_duplicate = {
-        let store = CONVERSATIONS.resolve();
-        let data = store.data();
-        let map = data.peek();
-        map.get(&conversation_key).is_some_and(|convo| {
-            let already_has_msg = convo.messages.iter().any(|m| m.id() == msg.id());
-            let subject_would_change = subject.is_some()
-                && msg_ts >= convo.subject_updated_at
-                && convo.subject != subject;
-            let has_expired = convo.messages.iter().any(|m| m.is_expired());
-            let expected_unread = if is_active {
-                0
-            } else {
-                compute_unread_for_messages(&convo.messages, &our_hex, last_read)
-            };
-            already_has_msg
-                && !subject_would_change
-                && !has_expired
-                && convo.unread_count == expected_unread
-        })
-    };
-    if is_noop_duplicate {
-        return;
+    // Short-circuit duplicate upserts via `.peek_entry()` so re-delivered wraps
+    // never dirty subscribers or bump `CONVERSATIONS_REVISION`.
+    if let Some(existing) = convo_store.peek_entry(&conversation_key) {
+        let already_has_msg = existing.messages.iter().any(|m| m.id() == msg.id());
+        let subject_would_change = subject.is_some()
+            && clamped_msg_ts >= existing.subject_updated_at
+            && existing.subject != subject;
+        let has_expired = existing.messages.iter().any(|m| m.is_expired());
+        let expected_unread = if is_active {
+            0
+        } else {
+            compute_unread_for_messages(&existing.messages, &our_hex, last_read)
+        };
+        if already_has_msg
+            && !subject_would_change
+            && !has_expired
+            && existing.unread_count == expected_unread
+        {
+            return;
+        }
     }
 
-    let mut conversations = CONVERSATIONS.resolve().data();
-    let mut store = conversations.write();
-    let convo = store
-        .entry(conversation_key.clone())
-        .or_insert_with(|| Conversation::new_for_key(conversation_key.clone(), participants, subject.clone()));
-    if subject.is_some() && msg_ts >= convo.subject_updated_at {
+    let mut convo = convo_store
+        .peek_entry(&conversation_key)
+        .unwrap_or_else(|| Conversation::new_for_key(conversation_key.clone(), participants, subject.clone()));
+    if subject.is_some() && clamped_msg_ts >= convo.subject_updated_at {
         convo.subject = subject;
-        convo.subject_updated_at = msg_ts;
+        convo.subject_updated_at = clamped_msg_ts;
     }
     convo.messages.retain(|m| !m.is_expired());
     if !convo.messages.iter().any(|m| m.id() == msg.id()) {
@@ -434,6 +441,8 @@ pub(super) fn upsert_message_with_meta(
     } else {
         compute_unread_for_messages(&convo.messages, &our_hex, last_read)
     };
+    convo_store.insert_entry(conversation_key, convo);
+    bump_conversations_revision();
 }
 
 pub(super) fn upsert_dm_reaction(
@@ -444,26 +453,29 @@ pub(super) fn upsert_dm_reaction(
     content: String,
     created_at: u64,
 ) {
-    let mut conversations = CONVERSATIONS.resolve().data();
-    let mut store = conversations.write();
-    let convo = store
-        .entry(conversation_key.clone())
-        .or_insert_with(|| Conversation::new_for_key(conversation_key, participants, None));
+    let now = crate::platform::timestamp::now_secs();
+    let clamped_ts = created_at.min(now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS));
+    let convo_store = CONVERSATIONS.resolve();
+    let mut convo = convo_store
+        .peek_entry(&conversation_key)
+        .unwrap_or_else(|| Conversation::new_for_key(conversation_key.clone(), participants, None));
     let ts_key = (target_id, sender);
     if convo
         .reaction_timestamps
         .get(&ts_key)
-        .is_some_and(|&prev| created_at < prev)
+        .is_some_and(|&prev| clamped_ts < prev)
     {
         return;
     }
-    convo.reaction_timestamps.insert(ts_key, created_at);
+    convo.reaction_timestamps.insert(ts_key, clamped_ts);
     let list = convo.reactions.entry(target_id).or_default();
     if let Some(existing) = list.iter_mut().find(|(pk, _)| *pk == sender) {
         existing.1 = content;
     } else {
         list.push((sender, content));
     }
+    convo_store.insert_entry(conversation_key, convo);
+    bump_conversations_revision();
 }
 
 /// Build the optimistic conversation entry for a DM we just sent, from the
@@ -510,24 +522,25 @@ pub(super) fn build_sent_dm_multi(
 }
 
 
-/// Get a specific conversation (filtering out any newly expired NIP-40 messages)
+/// Get a specific conversation with O(1) per-conversation reactivity
+/// (filtering out any newly expired NIP-40 messages).
 pub fn get_conversation(pubkey: &str) -> Option<Conversation> {
-    let mut convo = CONVERSATIONS.resolve().data().read().get(pubkey).cloned()?;
+    let mut convo = CONVERSATIONS.resolve().get_tracked(pubkey)?;
     convo.messages.retain(|m| !m.is_expired());
     Some(convo)
 }
 /// Get all conversations sorted with pinned rooms anchored first and then by
-/// last message time (filtering out expired NIP-40 messages). Synthesizes stable
-/// placeholder rows for pinned non-MLS rooms whose newest wrap predates the
-/// currently loaded history window.
+/// clamped last message time (filtering out expired NIP-40 messages). Synthesizes
+/// stable placeholder rows for pinned non-MLS rooms whose newest wrap predates
+/// the currently loaded history window.
 pub fn get_conversations_sorted() -> Vec<Conversation> {
+    let _rev = *CONVERSATIONS_REVISION.read();
     let pinned_rooms = DM_PREFS.read().pinned_rooms.clone();
+    let max_ts = crate::platform::timestamp::now_secs().saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS);
     let mut convos: Vec<Conversation> = CONVERSATIONS
         .resolve()
-        .data()
-        .read()
-        .values()
-        .cloned()
+        .snapshot_entries()
+        .into_values()
         .map(|mut c| {
             c.messages.retain(|m| !m.is_expired());
             c
@@ -561,13 +574,13 @@ pub fn get_conversations_sorted() -> Vec<Conversation> {
             let last_a = a
                 .messages
                 .last()
-                .map(|m| m.created_at())
-                .unwrap_or_default();
+                .map(|m| m.created_at().as_secs().min(max_ts))
+                .unwrap_or(0);
             let last_b = b
                 .messages
                 .last()
-                .map(|m| m.created_at())
-                .unwrap_or_default();
+                .map(|m| m.created_at().as_secs().min(max_ts))
+                .unwrap_or(0);
             last_b.cmp(&last_a)
         })
     });

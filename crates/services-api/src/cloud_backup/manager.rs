@@ -65,19 +65,59 @@ pub async fn google_sign_in() -> Result<GoogleAuthResult, String> {
     }
 }
 
+/// Pure helper that picks the winning backup entry per `npub` from a
+/// `modified_time`-descending list of `(BackupEntry, is_v2)` candidates:
+/// newest V2 strictly wins over any surviving legacy V1 file (`D8`).
+fn select_preferred_entry_for_npub(mut candidates: Vec<(BackupEntry, bool)>) -> Option<BackupEntry> {
+    candidates.sort_by(|(a, a_v2), (b, b_v2)| {
+        b_v2.cmp(a_v2)
+            .then_with(|| b.modified_time.cmp(&a.modified_time))
+    });
+    candidates.into_iter().next().map(|(e, _)| e)
+}
+
 pub async fn list_cloud_backups(auth: &GoogleAuthResult) -> Result<Vec<BackupEntry>, String> {
     let files = list_raw(&auth.access_token).await?;
-    let mut entries = Vec::new();
-    for (file_id, name) in files {
+    let mut by_npub: std::collections::BTreeMap<String, Vec<BackupEntry>> =
+        std::collections::BTreeMap::new();
+    for (file_id, name, modified_time) in files {
         if let Some(npub) = npub_from_filename(&name) {
-            entries.push(BackupEntry {
+            by_npub.entry(npub.clone()).or_default().push(BackupEntry {
                 file_id,
                 npub,
+                modified_time,
                 display_name: None,
                 picture: None,
             });
         }
     }
+
+    let mut entries = Vec::with_capacity(by_npub.len());
+    for (_npub, mut group) in by_npub {
+        group.sort_by(|a, b| b.modified_time.cmp(&a.modified_time));
+        if group.len() == 1 {
+            if let Some(only) = group.into_iter().next() {
+                entries.push(only);
+            }
+        } else {
+            // Multiple files exist for the same npub (e.g. a surviving legacy V1
+            // alongside a newer V2). Probe envelopes so newest V2 strictly wins (`D8`).
+            let mut candidates = Vec::with_capacity(group.len());
+            for entry in group {
+                let is_v2 = match download_raw(&auth.access_token, &entry.file_id).await {
+                    Ok(payload) => crypto::parse_envelope(&payload)
+                        .map(|env| !env.is_legacy())
+                        .unwrap_or(false),
+                    Err(_) => false,
+                };
+                candidates.push((entry, is_v2));
+            }
+            if let Some(best) = select_preferred_entry_for_npub(candidates) {
+                entries.push(best);
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.modified_time.cmp(&a.modified_time));
     Ok(entries)
 }
 
@@ -94,7 +134,12 @@ pub async fn backup_to_cloud_with_passphrase(
     crypto::validate_passphrase(passphrase)?;
     let npub = npub_for(nsec_hex)?;
     let bundle = build_bundle(nsec_hex, nwc_uri, account_label);
-    let envelope = crypto::seal_bundle_v2(&bundle, passphrase, &auth.sub)?;
+    let envelope = crypto::seal_bundle_v2_async(
+        bundle,
+        ZeroizeString(passphrase.to_string()),
+        auth.sub.clone(),
+    )
+    .await?;
     let payload = crypto::encode_envelope_v2(&envelope)?;
     upload_raw(&auth.access_token, &npub, &payload).await
 }
@@ -110,7 +155,12 @@ pub async fn restore_from_cloud_with_passphrase(
     let payload = download_raw(&auth.access_token, file_id).await?;
     let envelope = crypto::parse_envelope(&payload)?;
     let legacy = envelope.is_legacy();
-    let bundle = crypto::open_envelope(&envelope, passphrase, &auth.sub)?;
+    let bundle = crypto::open_envelope_async(
+        envelope,
+        ZeroizeString(passphrase.to_string()),
+        auth.sub.clone(),
+    )
+    .await?;
     Ok(RestoredBackup { bundle, legacy })
 }
 
@@ -124,7 +174,12 @@ pub async fn reencrypt_cloud_backup(
 ) -> Result<(), String> {
     crypto::validate_passphrase(passphrase)?;
     let npub = npub_for(&bundle.nsec_hex)?;
-    let envelope = crypto::seal_bundle_v2(bundle, passphrase, &auth.sub)?;
+    let envelope = crypto::seal_bundle_v2_async(
+        bundle.clone(),
+        ZeroizeString(passphrase.to_string()),
+        auth.sub.clone(),
+    )
+    .await?;
     let payload = crypto::encode_envelope_v2(&envelope)?;
     upload_raw(&auth.access_token, &npub, &payload).await
 }
@@ -134,7 +189,7 @@ pub async fn delete_cloud_backup(file_id: &str, auth: &GoogleAuthResult) -> Resu
 }
 
 #[allow(unused_variables)]
-async fn list_raw(access_token: &str) -> Result<Vec<(String, String)>, String> {
+async fn list_raw(access_token: &str) -> Result<Vec<(String, String, Option<String>)>, String> {
     #[cfg(target_family = "wasm")]
     {
         super::web::list_backups(access_token).await
@@ -321,5 +376,24 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.contains("secret key"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_npub_prefers_newest_v2_over_surviving_legacy_v1() {
+        let entry = |id: &str, ts: &str| BackupEntry {
+            file_id: id.to_string(),
+            npub: "npub1same".to_string(),
+            modified_time: Some(ts.to_string()),
+            display_name: None,
+            picture: None,
+        };
+        // Even if a legacy V1 somehow has a newer mtime, V2 strictly wins (`D8`).
+        let winner = select_preferred_entry_for_npub(vec![
+            (entry("v1-newer", "2026-12-24T10:00:00Z"), false),
+            (entry("v2-older", "2026-12-20T10:00:00Z"), true),
+            (entry("v2-newest", "2026-12-23T10:00:00Z"), true),
+        ])
+        .unwrap();
+        assert_eq!(winner.file_id, "v2-newest");
     }
 }

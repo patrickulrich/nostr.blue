@@ -93,9 +93,12 @@ impl MarmotEngine {
             credential_with_key,
             account_identity_proof_v2: None,
             group_index: HashMap::new(),
+            nostr_route_index: HashMap::new(),
             past_nostr_routes: HashMap::new(),
             retained_group_event_keys: HashMap::new(),
             retained_media_keys: HashMap::new(),
+            convergence: HashMap::new(),
+            staged_commit_meta: HashMap::new(),
             kp_slot_id: generate_random_kp_slot_id()?,
             active_kp_ref_hex: None,
             retired_key_packages: Vec::new(),
@@ -196,11 +199,52 @@ impl MarmotEngine {
         Ok(())
     }
 
+    /// Delete an orphaned staged KeyPackage bundle from OpenMLS storage (e.g.,
+    /// when kind-30443 signing or relay enqueue fails after staging).
+    pub fn discard_staged_key_package(&mut self, kp_ref_hex: &str) {
+        if let Ok(ref_bytes) = hex::decode(kp_ref_hex)
+            && let Ok(encoded) = VLByteSlice(&ref_bytes).tls_serialize_detached()
+            && let Ok(kp_ref) = KeyPackageRef::tls_deserialize_exact(&encoded)
+        {
+            let _ = StorageProvider::delete_key_package(self.provider.storage(), &kp_ref);
+        }
+    }
+
+    /// Whether `mls_group_id_hex` requires a mandatory `SelfUpdate` before
+    /// sending further application messages (set after a branch convergence
+    /// reorg across an `OwnCommit` checkpoint to prevent sender ratchet reuse).
+    pub fn needs_replay_rotation(&self, mls_group_id_hex: &str) -> bool {
+        self.convergence
+            .get(mls_group_id_hex)
+            .is_some_and(|c| c.require_replay_rotation)
+    }
+
+    /// Rebuild the O(1) `nostr_group_id_hex -> mls_group_id_hex` route index
+    /// from active groups and retained rotated `0x8004` routes.
+    pub(super) fn rebuild_nostr_route_index(&mut self) {
+        self.nostr_route_index.clear();
+        for (gid, routes) in &self.past_nostr_routes {
+            if self.group_index.contains_key(gid) {
+                for (_, old_h) in routes {
+                    self.nostr_route_index
+                        .entry(old_h.clone())
+                        .or_insert_with(|| gid.clone());
+                }
+            }
+        }
+        for (gid, data) in &self.group_index {
+            self.nostr_route_index
+                .insert(data.nostr_group_id_hex(), gid.clone());
+        }
+    }
+
     /// Serialize complete MLS keystore, signature keypair, proof, retained keys,
     /// and group index to JSON for encrypted persistence.
     pub fn export_snapshot(&self) -> Result<String, String> {
-        let sig_json = serde_json::to_string(&self.signer)
-            .map_err(|e| format!("serialize MLS signer: {e}"))?;
+        let sig_json = Zeroizing::new(
+            serde_json::to_string(&self.signer)
+                .map_err(|e| format!("serialize MLS signer: {e}"))?,
+        );
         let values = self
             .provider
             .storage()
@@ -211,12 +255,12 @@ impl MarmotEngine {
         for (k, v) in values.iter() {
             storage_entries.insert(BASE64_STANDARD.encode(k), BASE64_STANDARD.encode(v));
         }
-        let encode_key_map = |m: &HashMap<String, Vec<(u64, [u8; 32])>>| {
+        let encode_key_map = |m: &RetainedEpochKeys| {
             m.iter()
                 .map(|(gid, list)| {
                     let enc = list
                         .iter()
-                        .map(|(ep, key)| (*ep, BASE64_STANDARD.encode(key)))
+                        .map(|(ep, key)| (*ep, BASE64_STANDARD.encode(**key)))
                         .collect();
                     (gid.clone(), enc)
                 })
@@ -225,7 +269,7 @@ impl MarmotEngine {
         let snapshot = MarmotEngineSnapshot {
             version: 2,
             identity_pubkey_hex: self.identity_pubkey_hex.clone(),
-            signature_keypair_json: sig_json,
+            signature_keypair_json: (*sig_json).clone(),
             storage_entries,
             group_index: self.group_index.clone(),
             account_identity_proof_v2_b64: self
@@ -307,11 +351,12 @@ impl MarmotEngine {
                 let mut decoded = Vec::new();
                 for (ep, b64) in list {
                     if let Ok(raw) = BASE64_STANDARD.decode(b64)
-                        && raw.len() == 32 {
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&raw);
-                            decoded.push((ep, arr));
-                        }
+                        && raw.len() == 32
+                    {
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&raw);
+                        decoded.push((ep, Zeroizing::new(arr)));
+                    }
                 }
                 if !decoded.is_empty() {
                     out.insert(gid, decoded);
@@ -330,7 +375,7 @@ impl MarmotEngine {
             handled_welcome_ids.drain(0..excess);
         }
 
-        Ok(Self {
+        let mut engine = Self {
             identity_pubkey_hex: pk.to_hex(),
             identity_pubkey_bytes,
             provider,
@@ -338,14 +383,19 @@ impl MarmotEngine {
             credential_with_key,
             account_identity_proof_v2,
             group_index: snapshot.group_index,
+            nostr_route_index: HashMap::new(),
             past_nostr_routes: snapshot.past_nostr_routes,
             retained_group_event_keys: decode_key_map(snapshot.retained_group_event_keys),
             retained_media_keys: decode_key_map(snapshot.retained_media_keys),
+            convergence: HashMap::new(),
+            staged_commit_meta: HashMap::new(),
             kp_slot_id,
             active_kp_ref_hex: snapshot.active_kp_ref_hex,
             retired_key_packages: snapshot.retired_key_packages,
             handled_welcome_ids,
-        })
+        };
+        engine.rebuild_nostr_route_index();
+        Ok(engine)
     }
 
     pub(super) fn marmot_capabilities() -> Capabilities {

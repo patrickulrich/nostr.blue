@@ -18,6 +18,7 @@ use crate::stores::user_prefs::apply::BlobSource;
 use crate::stores::user_prefs::encrypt;
 use crate::stores::user_prefs::save::{Queue, SaveQueue};
 use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAIN_SLOT, SIDEBAR_SCHEMA_VERSION};
+use crate::utils::zeroize_string::ZeroizeString;
 
 /// Wire-compatible AI credentials payload. Full builds deserialize directly into
 /// `AiProviderState`; lean builds without `feature = "ai_chat"` retain the raw
@@ -67,7 +68,7 @@ struct PreservedDisabledFields {
     #[cfg(not(feature = "mostro"))]
     p2p_terms_accepted: Option<u32>,
     #[cfg(not(feature = "mostro"))]
-    mostro_mnemonic: Option<String>,
+    mostro_mnemonic: Option<ZeroizeString>,
     /// Scruple wallet preferences & terms preserved when `feature = "scruple"` is disabled (e.g. Play Store).
     #[cfg(not(feature = "scruple"))]
     scruple_prefs: Option<serde_json::Value>,
@@ -164,20 +165,21 @@ pub struct UserPrefsBlob {
     /// Unified 24-word (or legacy 12-word) BIP-39 Funds Recovery Phrase (deriving
     /// Cashu NUT-13 seed, Cashu P2PK key, Mostro trade keys, Scruple On-Chain L1,
     /// and Scruple eCash). Encrypted at the blob level via NIP-44 to self;
-    /// ALWAYS stripped by `sanitized_for_local_cache()`.
+    /// ALWAYS stripped by `sanitized_for_local_cache()` and zeroized on drop (`D12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub funds_mnemonic: Option<String>,
+    pub funds_mnemonic: Option<ZeroizeString>,
 
     /// Archived legacy Cashu P2PK private keys (hex) retained after wallet
     /// conversion so late-arriving NIP-61 nutzaps locked to previous pubkeys
-    /// redeem transparently. Stripped from plaintext cache.
+    /// redeem transparently. Stripped from plaintext cache and zeroized on drop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub legacy_cashu_p2pk_privkeys: Vec<String>,
+    pub legacy_cashu_p2pk_privkeys: Vec<ZeroizeString>,
 
     /// Archived legacy Cashu 64-byte wallet seeds (hex) retained after wallet
-    /// conversion for fallback NUT-27/NUT-13 recovery. Stripped from plaintext cache.
+    /// conversion for fallback NUT-27/NUT-13 recovery. Stripped from plaintext cache
+    /// and zeroized on drop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub legacy_cashu_seeds: Vec<String>,
+    pub legacy_cashu_seeds: Vec<ZeroizeString>,
 
     /// Funds schema version (`1` = legacy, `2` = unified BIP-39 + seed-scoped DB).
     #[serde(default = "default_funds_schema_version")]
@@ -188,9 +190,9 @@ pub struct UserPrefsBlob {
     /// the blob level via the **main signer** (NIP-44 to self) — NOT the
     /// Mostro identity key (which is derived from this mnemonic, so
     /// encrypting the mnemonic with it would be circular). Restored by
-    /// [`PrefsBlob::apply`] when localStorage lacks it.
+    /// [`PrefsBlob::apply`] when localStorage lacks it. Zeroized on drop (`D12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mostro_mnemonic: Option<String>,
+    pub mostro_mnemonic: Option<ZeroizeString>,
 
     /// Saved weather cities (excluding device-local GPS) and unit preferences.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,9 +317,9 @@ static QUEUE: SaveQueue<UserPrefsBlob> = SaveQueue::new();
 
 impl UserPrefsBlob {
     fn snapshot_with_secrets(
-        funds_mnemonic: Option<String>,
-        legacy_cashu_p2pk_privkeys: Vec<String>,
-        legacy_cashu_seeds: Vec<String>,
+        funds_mnemonic: Option<ZeroizeString>,
+        legacy_cashu_p2pk_privkeys: Vec<ZeroizeString>,
+        legacy_cashu_seeds: Vec<ZeroizeString>,
     ) -> Self {
         let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
         // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
@@ -352,7 +354,7 @@ impl UserPrefsBlob {
         // funds recovery phrase + archived legacy Cashu keys so everything
         // survives a storage wipe and syncs across devices (encrypted via NIP-44).
         #[cfg(feature = "mostro")]
-        let mostro_mnemonic = crate::stores::mostro::try_get().map(|k| k.mnemonic.0.clone());
+        let mostro_mnemonic = crate::stores::mostro::try_get().map(|k| k.mnemonic.clone());
         #[cfg(not(feature = "mostro"))]
         let mostro_mnemonic = PRESERVED_DISABLED_FIELDS
             .lock()
@@ -398,15 +400,9 @@ impl PrefsBlob for UserPrefsBlob {
     /// Snapshot current GlobalSignals into a [`UserPrefsBlob`].
     fn snapshot() -> Self {
         Self::snapshot_with_secrets(
-            crate::stores::onboarding::load_funds_mnemonic().map(|m| m.0.clone()),
-            crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
-                .into_iter()
-                .map(|k| k.0.clone())
-                .collect(),
-            crate::stores::onboarding::load_legacy_cashu_seeds_hex()
-                .into_iter()
-                .map(|s| s.0.clone())
-                .collect(),
+            crate::stores::onboarding::load_funds_mnemonic(),
+            crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys(),
+            crate::stores::onboarding::load_legacy_cashu_seeds_hex(),
         )
     }
 
@@ -420,17 +416,10 @@ impl PrefsBlob for UserPrefsBlob {
                     .to_string(),
             );
         }
-        let funds_mnemonic =
-            crate::stores::onboarding::try_load_funds_mnemonic()?.map(|m| m.0.clone());
+        let funds_mnemonic = crate::stores::onboarding::try_load_funds_mnemonic()?;
         let legacy_cashu_p2pk_privkeys =
-            crate::stores::onboarding::try_load_legacy_cashu_p2pk_privkeys()?
-                .into_iter()
-                .map(|k| k.0.clone())
-                .collect();
-        let legacy_cashu_seeds = crate::stores::onboarding::try_load_legacy_cashu_seeds_hex()?
-            .into_iter()
-            .map(|s| s.0.clone())
-            .collect();
+            crate::stores::onboarding::try_load_legacy_cashu_p2pk_privkeys()?;
+        let legacy_cashu_seeds = crate::stores::onboarding::try_load_legacy_cashu_seeds_hex()?;
         Ok(Self::snapshot_with_secrets(
             funds_mnemonic,
             legacy_cashu_p2pk_privkeys,
@@ -497,7 +486,7 @@ impl PrefsBlob for UserPrefsBlob {
         // Notifications checked_at — take max.
         {
             let local = *crate::stores::ui::notifications::NOTIFICATIONS_CHECKED_AT.read();
-            let remote = self.notifications_checked_at as i64;
+            let remote = self.notifications_checked_at.min(i64::MAX as u64) as i64;
             if remote > local {
                 *crate::stores::ui::notifications::NOTIFICATIONS_CHECKED_AT.write() = remote;
             }
@@ -573,7 +562,7 @@ impl PrefsBlob for UserPrefsBlob {
                         "apply (main): refusing to regress local FUNDS_SCHEMA_V3 24-word phrase with remote v{}",
                         self.funds_schema_version
                     );
-                } else if local_funds.as_deref() != Some(remote_funds.as_str())
+                } else if local_funds.as_deref() != Some(remote_funds.as_ref())
                     && let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds)
                 {
                     log::warn!("apply (main): failed to restore funds mnemonic: {e}");
@@ -586,7 +575,8 @@ impl PrefsBlob for UserPrefsBlob {
                 let _ =
                     crate::stores::onboarding::archive_legacy_cashu_keys(None, Some(legacy_seed));
             }
-            if self.funds_schema_version > local_schema {
+            let current_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
+            if self.funds_schema_version > current_schema {
                 crate::stores::onboarding::set_funds_schema_version(self.funds_schema_version);
             }
         }
@@ -603,7 +593,7 @@ impl PrefsBlob for UserPrefsBlob {
             #[cfg(feature = "mostro")]
             {
                 let local_mnemonic = crate::stores::mostro::keys::stored_mnemonic();
-                if local_mnemonic.as_deref() != Some(remote_mnemonic.as_str()) {
+                if local_mnemonic.as_deref() != Some(remote_mnemonic.as_ref()) {
                     // Surface the replacement: 'last relay write wins' can confuse a
                     // user who intentionally changed their Mostro identity locally
                     // (e.g. via import_mnemonic). Log so the change is traceable.
@@ -965,10 +955,10 @@ mod tests {
     #[test]
     fn sanitized_for_local_cache_strips_all_secret_fields() {
         let blob = UserPrefsBlob {
-            mostro_mnemonic: Some("secret mostro words".to_string()),
-            funds_mnemonic: Some("secret funds words".to_string()),
-            legacy_cashu_p2pk_privkeys: vec!["aa".repeat(32)],
-            legacy_cashu_seeds: vec!["bb".repeat(64)],
+            mostro_mnemonic: Some(ZeroizeString::from("secret mostro words")),
+            funds_mnemonic: Some(ZeroizeString::from("secret funds words")),
+            legacy_cashu_p2pk_privkeys: vec![ZeroizeString("aa".repeat(32))],
+            legacy_cashu_seeds: vec![ZeroizeString("bb".repeat(64))],
             app_terms_accepted: Some(1),
             funds_schema_version: 2,
             ..Default::default()

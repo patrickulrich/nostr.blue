@@ -45,8 +45,11 @@ pub async fn decrypt_from_self_signer<T: DeserializeOwned>(content: &str) -> Res
         .as_nostr_signer();
     let pubkey = crate::stores::nostr_client::get_cached_pubkey()?;
     match signer.nip44_decrypt(&pubkey, content).await {
-        Ok(plaintext) => serde_json::from_str(&plaintext)
-            .map_err(|e| format!("decrypted JSON parse: {e}")),
+        Ok(plaintext) => {
+            let plaintext = crate::utils::zeroize_string::ZeroizeString(plaintext);
+            serde_json::from_str(&plaintext)
+                .map_err(|e| format!("decrypted JSON parse: {e}"))
+        }
         Err(nip44_err) => {
             // Fall through to legacy plaintext path.
             match serde_json::from_str::<T>(content) {
@@ -100,7 +103,9 @@ pub fn build_encrypted_mostro_event_builder<T: Serialize>(
     d_tag: &str,
     payload: &T,
 ) -> Result<nostr::event::EventBuilder, String> {
-    let json = serde_json::to_string(payload).map_err(|e| format!("serialize: {e}"))?;
+    let json = crate::utils::zeroize_string::ZeroizeString(
+        serde_json::to_string(payload).map_err(|e| format!("serialize: {e}"))?,
+    );
     let encrypted = encrypt_to_self_mostro(&json)?;
     Ok(build_event_builder(d_tag, encrypted))
 }
@@ -110,7 +115,9 @@ pub async fn build_encrypted_signer_event_builder<T: Serialize>(
     d_tag: &str,
     payload: &T,
 ) -> Result<nostr::event::EventBuilder, String> {
-    let json = serde_json::to_string(payload).map_err(|e| format!("serialize: {e}"))?;
+    let json = crate::utils::zeroize_string::ZeroizeString(
+        serde_json::to_string(payload).map_err(|e| format!("serialize: {e}"))?,
+    );
     let encrypted = encrypt_to_self_signer(&json).await?;
     Ok(build_event_builder(d_tag, encrypted))
 }

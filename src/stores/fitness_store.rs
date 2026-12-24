@@ -81,6 +81,7 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
     if !force && *PERSONAL_WORKOUTS_LOADED.peek() {
         return Ok(());
     }
+    let generation = crate::stores::auth_store::session_generation();
     let Some(pk_hex) = crate::stores::auth_store::get_pubkey() else {
         return Ok(());
     };
@@ -106,6 +107,10 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
                 return Err(e);
             }
         };
+    if !crate::stores::auth_store::session_current(generation) {
+        *PERSONAL_WORKOUTS_LOADING.write() = false;
+        return Ok(());
+    }
 
     #[cfg(feature = "mobile_platform")]
     let hc_entries: Vec<TrainingEntry> = {
@@ -127,6 +132,10 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
     };
     #[cfg(not(feature = "mobile_platform"))]
     let hc_entries: Vec<TrainingEntry> = Vec::new();
+    if !crate::stores::auth_store::session_current(generation) {
+        *PERSONAL_WORKOUTS_LOADING.write() = false;
+        return Ok(());
+    }
 
     let merged = dedup_training_entries(nostr_entries, hc_entries);
     *PERSONAL_WORKOUTS.write() = merged;

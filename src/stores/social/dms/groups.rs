@@ -469,6 +469,24 @@ pub fn toggle_mute_room(room_key: &str) {
     });
 }
 
+/// Idempotently mute AND archive a conversation in a single persisted update.
+pub fn mute_and_archive_room(room_key: &str) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if !p.muted_rooms.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            p.muted_rooms.push(key.clone());
+        }
+        if !p
+            .archived_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&key))
+        {
+            p.archived_rooms.push(key.clone());
+        }
+        p.pinned_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+    });
+}
+
 pub fn toggle_archive_room(room_key: &str) {
     let key = room_key.to_string();
     mutate_dm_prefs(|p| {
@@ -507,16 +525,24 @@ pub fn set_auto_decrypt_known_media(enabled: bool) {
 
 fn recompute_all_conversation_unreads(our_hex: &str, read_map: &HashMap<String, u64>) {
     let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
-    let mut conversations = CONVERSATIONS.resolve().data();
-    let mut store = conversations.write();
-    for convo in store.values_mut() {
-        if active_key.as_deref() == Some(convo.pubkey.as_str()) {
-            convo.unread_count = 0;
+    let convo_store = CONVERSATIONS.resolve();
+    let snapshot = convo_store.snapshot_entries();
+    let mut any_changed = false;
+    for (key, mut convo) in snapshot {
+        let next_unread = if active_key.as_deref() == Some(convo.pubkey.as_str()) {
+            0
         } else {
             let last_read = read_map.get(&convo.pubkey).copied().unwrap_or(0);
-            convo.unread_count =
-                compute_unread_for_messages(&convo.messages, our_hex, last_read);
+            compute_unread_for_messages(&convo.messages, our_hex, last_read)
+        };
+        if convo.unread_count != next_unread {
+            convo.unread_count = next_unread;
+            convo_store.insert_entry(key, convo);
+            any_changed = true;
         }
+    }
+    if any_changed {
+        bump_conversations_revision();
     }
 }
 
@@ -578,7 +604,15 @@ pub fn load_read_state(pubkey_hex: &str) {
                 read_store.insert_entry(k.clone(), *v);
             }
         }
-        let merged = DmPrefsData::merge(&local_prefs, &DM_PREFS.peek());
+        // Only let in-memory `DM_PREFS` govern explicit room lists if remote
+        // `UserPrefsBlob` has already loaded; on cold boot `DM_PREFS` is still
+        // default-empty, so `local_prefs` must hydrate it rather than be wiped.
+        let current = DM_PREFS.peek().clone();
+        let merged = if prefs_blob_loaded() {
+            DmPrefsData::merge(&local_prefs, &current)
+        } else {
+            DmPrefsData::merge(&current, &local_prefs)
+        };
         *DM_PREFS.write() = merged;
     }
     let snapshot = read_store.snapshot_entries();
@@ -587,13 +621,10 @@ pub fn load_read_state(pubkey_hex: &str) {
 
 /// Mark a single DM conversation read up to `max(now, newest_message_ts)`.
 pub fn mark_conversation_read(conversation_key: &str) {
-    let newest_ts = CONVERSATIONS
-        .resolve()
-        .data()
-        .peek()
-        .get(conversation_key)
-        .and_then(|c| c.messages.last())
-        .map(|m| m.created_at().as_secs())
+    let convo_store = CONVERSATIONS.resolve();
+    let newest_ts = convo_store
+        .peek_entry(conversation_key)
+        .and_then(|c| c.messages.last().map(|m| m.created_at().as_secs()))
         .unwrap_or(0);
     let cursor = clamp_read_cursor(crate::platform::timestamp::now_secs(), newest_ts);
     let read_store = DM_LAST_READ.resolve();
@@ -602,8 +633,12 @@ pub fn mark_conversation_read(conversation_key: &str) {
     if advanced {
         read_store.insert_entry(conversation_key.to_string(), cursor);
     }
-    if let Some(convo) = CONVERSATIONS.resolve().data().write().get_mut(conversation_key) {
+    if let Some(mut convo) = convo_store.peek_entry(conversation_key)
+        && convo.unread_count != 0
+    {
         convo.unread_count = 0;
+        convo_store.insert_entry(conversation_key.to_string(), convo);
+        bump_conversations_revision();
     }
     if advanced {
         persist_read_state(&read_store.snapshot_entries());
@@ -616,20 +651,28 @@ pub fn mark_all_conversations_read() {
     let now = crate::platform::timestamp::now_secs();
     let read_store = DM_LAST_READ.resolve();
     {
-        let mut conversations = CONVERSATIONS.resolve().data();
-        let mut store = conversations.write();
-        for (key, convo) in store.iter_mut() {
+        let convo_store = CONVERSATIONS.resolve();
+        let snapshot = convo_store.snapshot_entries();
+        let mut any_changed = false;
+        for (key, mut convo) in snapshot {
             let newest = convo
                 .messages
                 .last()
                 .map(|m| m.created_at().as_secs())
                 .unwrap_or(0);
             let cursor = clamp_read_cursor(now, newest);
-            let prev = read_store.peek_entry(key).unwrap_or(0);
+            let prev = read_store.peek_entry(&key).unwrap_or(0);
             if cursor > prev {
                 read_store.insert_entry(key.clone(), cursor);
             }
-            convo.unread_count = 0;
+            if convo.unread_count != 0 {
+                convo.unread_count = 0;
+                convo_store.insert_entry(key, convo);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            bump_conversations_revision();
         }
     }
     for group in crate::stores::social::marmot_store::MARMOT_GROUPS.peek().iter() {
@@ -694,12 +737,12 @@ pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
 /// MLS Welcomes, and unread MLS group messages. Drives navigation badges across
 /// desktop, tablet, and mobile shells.
 pub fn total_unread_count() -> usize {
+    let _rev = *CONVERSATIONS_REVISION.read();
     let prefs = DM_PREFS.read();
     let dm_unread: usize = CONVERSATIONS
         .resolve()
-        .data()
-        .read()
-        .values()
+        .snapshot_entries()
+        .into_values()
         .filter(|c| {
             !prefs
                 .muted_rooms
@@ -805,8 +848,9 @@ pub fn has_synced() -> bool {
 
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
-    CONVERSATIONS.resolve().data().write().clear();
     if dioxus_core::Runtime::try_current().is_some() {
+        CONVERSATIONS.resolve().clear_entries();
+        *CONVERSATIONS_REVISION.write() = 0;
         DECRYPTED_BY_PARTNER.resolve().clear_entries();
         DM_DELIVERY_STATUS.resolve().clear_entries();
         DM_LAST_READ.resolve().clear_entries();
@@ -956,6 +1000,67 @@ mod delivery_tests {
         assert_eq!(merged.last_read.get("room-299").copied(), Some(1_299));
         assert_eq!(merged.pinned_rooms, vec!["room-010".to_string()]);
         assert!(!merged.auto_decrypt_known_media);
+    }
+
+    #[test]
+    fn unreachable_group_peer_marks_delivery_partial_not_sent() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            let session_gen = auth_store::session_generation();
+            let rid = EventId::from_byte_array([0x22; 32]);
+            let mut rec = blank_record(3);
+            rec.recipient_wrap_outcomes
+                .insert("unreachable-peer-3".to_string(), false);
+            DM_DELIVERY_STATUS.resolve().insert_entry(rid, rec);
+
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-1".to_string(),
+                true,
+                true,
+                vec!["wss://a.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            record_wrap_delivery_outcome(
+                rid,
+                "rcpt-2".to_string(),
+                true,
+                true,
+                vec!["wss://b.example.com".to_string()],
+                None,
+                session_gen,
+            );
+            assert_eq!(
+                DM_DELIVERY_STATUS.resolve().peek_entry(&rid).unwrap().status,
+                DmDeliveryStatus::Partial { ok: 2, total: 3 }
+            );
+            DM_DELIVERY_STATUS.resolve().clear_entries();
+        });
+    }
+
+    #[test]
+    fn idempotent_mute_and_archive_never_toggles_off() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+            *DM_PREFS.write() = DmPrefsData::default();
+            toggle_pin_room("room-a");
+            toggle_mute_room("room-a");
+            assert!(is_room_muted_peek("room-a"));
+            mute_and_archive_room("room-a");
+            assert!(is_room_muted_peek("room-a"));
+            assert!(is_room_archived_peek("room-a"));
+            assert!(!is_room_pinned("room-a"));
+            // Second call must remain idempotent and never toggle off.
+            mute_and_archive_room("room-a");
+            assert!(is_room_muted_peek("room-a"));
+            assert!(is_room_archived_peek("room-a"));
+            *DM_PREFS.write() = DmPrefsData::default();
+        });
     }
 }
 

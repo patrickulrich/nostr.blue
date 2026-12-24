@@ -65,11 +65,8 @@ pub static LOADING_TRANSLATIONS: GlobalSignal<bool> = GlobalSignal::new(|| false
 pub static LOADING_BOOKS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization flag
 pub static BIBLE_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Favorite translation IDs (persisted to local storage)
-pub static FAVORITE_TRANSLATIONS: GlobalSignal<Vec<String>> = Signal::global(|| {
-    crate::platform::storage::get::<Vec<String>>("nostr_blue_bible_favorite_translations")
-        .unwrap_or_default()
-});
+/// Favorite translation IDs (loaded per-account on `initialize()`, cleared on logout — `D9`).
+pub static FAVORITE_TRANSLATIONS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 /// Downloaded translation IDs (available offline)
 pub static DOWNLOADED_TRANSLATIONS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 /// Currently downloading translation ID
@@ -86,8 +83,32 @@ pub struct BibleReadingPosition {
 }
 
 const MAX_RECENT_POSITIONS: usize = 4;
-const LAST_POSITION_STORAGE_KEY: &str = "nostr_blue_bible_last_position";
-const RECENT_POSITIONS_STORAGE_KEY: &str = "nostr_blue_bible_recent_positions_v1";
+const FAVORITES_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_favorite_translations";
+const LAST_POSITION_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_last_position";
+const RECENT_POSITIONS_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_recent_positions_v1";
+
+fn scoped_bible_key(prefix: &str) -> String {
+    let scope = crate::stores::auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "guest".to_string());
+    format!("{prefix}/{scope}")
+}
+
+/// Delete persisted per-account Bible favorites & reading positions on logout (`D9`).
+pub fn delete_per_pubkey_storage(pubkey: &str) {
+    let pk = pubkey.trim().to_ascii_lowercase();
+    if pk.is_empty() {
+        return;
+    }
+    for prefix in [
+        FAVORITES_STORAGE_KEY_PREFIX,
+        LAST_POSITION_STORAGE_KEY_PREFIX,
+        RECENT_POSITIONS_STORAGE_KEY_PREFIX,
+    ] {
+        let _ = crate::platform::storage::delete(&format!("{prefix}/{pk}"));
+    }
+}
 
 /// Most recent reading position (kept in sync with the head of `RECENT_POSITIONS`).
 /// Tuple: (translation, book_id, book_common_name, chapter)
@@ -109,7 +130,9 @@ fn upsert_recent_position(
 }
 
 fn persist_reading_positions(list: &[BibleReadingPosition]) {
-    let _ = crate::platform::storage::set(RECENT_POSITIONS_STORAGE_KEY, list);
+    let recent_key = scoped_bible_key(RECENT_POSITIONS_STORAGE_KEY_PREFIX);
+    let last_key = scoped_bible_key(LAST_POSITION_STORAGE_KEY_PREFIX);
+    let _ = crate::platform::storage::set(&recent_key, list);
     let head = list.first().map(|p| {
         (
             p.translation.clone(),
@@ -119,9 +142,9 @@ fn persist_reading_positions(list: &[BibleReadingPosition]) {
         )
     });
     if let Some(ref pos) = head {
-        let _ = crate::platform::storage::set(LAST_POSITION_STORAGE_KEY, pos);
+        let _ = crate::platform::storage::set(&last_key, pos);
     } else {
-        let _ = crate::platform::storage::delete(LAST_POSITION_STORAGE_KEY);
+        let _ = crate::platform::storage::delete(&last_key);
     }
     *LAST_POSITION.write() = head;
 }
@@ -138,8 +161,9 @@ pub fn record_reading_position(translation: &str, book: &str, book_name: &str, c
     };
     let mut list = RECENT_POSITIONS.peek().clone();
     if list.is_empty()
-        && let Ok(saved) =
-            crate::platform::storage::get::<Vec<BibleReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+        && let Ok(saved) = crate::platform::storage::get::<Vec<BibleReadingPosition>>(
+            &scoped_bible_key(RECENT_POSITIONS_STORAGE_KEY_PREFIX),
+        )
     {
         list = saved;
     }
@@ -195,9 +219,18 @@ pub fn cached_chapter_count() -> usize {
 /// Initialize the Bible store - fetch translations and default books
 /// Only marks as initialized after ALL setup completes successfully
 pub async fn initialize() -> StdResult<(), String> {
+    if FAVORITE_TRANSLATIONS.peek().is_empty()
+        && let Ok(favs) = crate::platform::storage::get::<Vec<String>>(
+            &scoped_bible_key(FAVORITES_STORAGE_KEY_PREFIX),
+        )
+        && !favs.is_empty()
+    {
+        *FAVORITE_TRANSLATIONS.write() = favs;
+    }
     if RECENT_POSITIONS.peek().is_empty()
-        && let Ok(saved) =
-            crate::platform::storage::get::<Vec<BibleReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+        && let Ok(saved) = crate::platform::storage::get::<Vec<BibleReadingPosition>>(
+            &scoped_bible_key(RECENT_POSITIONS_STORAGE_KEY_PREFIX),
+        )
         && !saved.is_empty()
     {
         if let Some(first) = saved.first() {
@@ -639,7 +672,7 @@ pub async fn search_all_verses(
 
     results
 }
-/// Toggle a translation as favorite (persisted to local storage)
+/// Toggle a translation as favorite (persisted per-account to local storage).
 pub fn toggle_favorite(id: &str) {
     let mut favs = FAVORITE_TRANSLATIONS.write();
     if let Some(pos) = favs.iter().position(|f| f == id) {
@@ -648,7 +681,7 @@ pub fn toggle_favorite(id: &str) {
         favs.push(id.to_string());
     }
     let _ = crate::platform::storage::set(
-        "nostr_blue_bible_favorite_translations",
+        &scoped_bible_key(FAVORITES_STORAGE_KEY_PREFIX),
         &*favs,
     );
 }
@@ -766,6 +799,7 @@ pub fn clear_store() {
     *TRANSLATIONS.write() = Vec::new();
     *ALL_TRANSLATIONS.write() = Vec::new();
     *GROUPED_TRANSLATIONS.write() = BTreeMap::new();
+    *FAVORITE_TRANSLATIONS.write() = Vec::new();
     *DOWNLOADED_TRANSLATIONS.write() = Vec::new();
     *DOWNLOAD_IN_PROGRESS.write() = None;
     *CURRENT_TRANSLATION.write() = DEFAULT_TRANSLATION.to_string();

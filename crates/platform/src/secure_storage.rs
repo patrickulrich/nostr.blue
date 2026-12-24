@@ -331,19 +331,21 @@ pub async fn reset_locked_web_vault() -> Result<(), String> {
 const BLOB_MASTER_KEY_SLOT: &str = "nb_mls_blob_master_key_v1";
 
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-fn get_existing_blob_master_key() -> Result<Option<[u8; 32]>, String> {
+fn get_existing_blob_master_key() -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
     match lookup_secret(BLOB_MASTER_KEY_SLOT) {
         SecretLookup::Found(existing_hex) => {
             let existing_hex = ZeroizeString(existing_hex);
-            let bytes = hex::decode(existing_hex.trim())
-                .map_err(|e| format!("corrupt blob master key hex: {e}"))?;
+            let bytes = zeroize::Zeroizing::new(
+                hex::decode(existing_hex.trim())
+                    .map_err(|e| format!("corrupt blob master key hex: {e}"))?,
+            );
             if bytes.len() != 32 {
                 return Err(format!(
                     "corrupt blob master key length: expected 32 bytes, got {}",
                     bytes.len()
                 ));
             }
-            let mut key = [0u8; 32];
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&bytes);
             Ok(Some(key))
         }
@@ -355,13 +357,13 @@ fn get_existing_blob_master_key() -> Result<Option<[u8; 32]>, String> {
 }
 
 #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-fn get_or_create_blob_master_key() -> Result<[u8; 32], String> {
+fn get_or_create_blob_master_key() -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     if let Some(key) = get_existing_blob_master_key()? {
         return Ok(key);
     }
-    let mut key = [0u8; 32];
-    getrandom::getrandom(&mut key).map_err(|e| format!("generate blob master key: {e}"))?;
-    let encoded = ZeroizeString(hex::encode(key));
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *key).map_err(|e| format!("generate blob master key: {e}"))?;
+    let encoded = ZeroizeString(hex::encode(*key));
     set_secret(BLOB_MASTER_KEY_SLOT, &encoded)?;
     Ok(key)
 }
@@ -850,9 +852,9 @@ mod web_vault {
         key: &CryptoKey,
         ciphertext: &str,
     ) -> Result<BTreeMap<String, ZeroizeString>, String> {
-        let mut plain_bytes = wc_decrypt(key, SECRETS_AAD, ciphertext).await?;
+        let mut plain_bytes = zeroize::Zeroizing::new(wc_decrypt(key, SECRETS_AAD, ciphertext).await?);
         let plain_str = ZeroizeString(
-            String::from_utf8(std::mem::take(&mut plain_bytes))
+            String::from_utf8(std::mem::take(&mut *plain_bytes))
                 .map_err(|e| format!("Corrupt UTF-8 in web vault secrets: {e}"))?,
         );
         serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&plain_str)
@@ -918,7 +920,7 @@ mod web_vault {
         let Some(legacy_hex) = legacy_hex.map(ZeroizeString) else {
             return;
         };
-        let Ok(bytes) = hex::decode(legacy_hex.trim()) else {
+        let Ok(bytes) = hex::decode(legacy_hex.trim()).map(zeroize::Zeroizing::new) else {
             let _ = crate::storage::delete(BLOB_MASTER_KEY_SLOT);
             secrets.remove(BLOB_MASTER_KEY_SLOT);
             return;
@@ -928,7 +930,7 @@ mod web_vault {
             secrets.remove(BLOB_MASTER_KEY_SLOT);
             return;
         }
-        let mut legacy_master = [0u8; 32];
+        let mut legacy_master = zeroize::Zeroizing::new([0u8; 32]);
         legacy_master.copy_from_slice(&bytes);
 
         let Ok(all_blobs) = db.get_all(STORE_BLOBS).await else {
@@ -982,6 +984,16 @@ mod web_vault {
         }
     }
 
+    const WEB_VAULT_ACTIVE_MARKER: &str = "nb_web_vault_active_v1";
+
+    fn mark_web_vault_active() {
+        let _ = crate::storage::set_string(WEB_VAULT_ACTIVE_MARKER, "1");
+    }
+
+    fn web_vault_was_active() -> bool {
+        crate::storage::get_string(WEB_VAULT_ACTIVE_MARKER).is_some()
+    }
+
     fn set_vault_init_error(reason: String) -> WebVaultInitStatus {
         log::error!("WebCrypto vault fail-closed (preserving existing IndexedDB state): {reason}");
         STATE.with(|s| {
@@ -1019,10 +1031,18 @@ mod web_vault {
         if let Some(status) = fast_status() {
             return status;
         }
+        init_locked().await
+    }
 
+    async fn init_locked() -> WebVaultInitStatus {
         let subtle = match subtle_crypto() {
             Ok(s) => s,
             Err(e) => {
+                if web_vault_was_active() {
+                    return set_vault_init_error(format!(
+                        "WebCrypto unavailable while encrypted vault marker exists: {e}"
+                    ));
+                }
                 log::warn!("WebCrypto unavailable ({e}); falling back to standard browser storage");
                 STATE.with(|s| {
                     let mut st = s.borrow_mut();
@@ -1037,6 +1057,11 @@ mod web_vault {
         let db = match open_db().await {
             Ok(db) => db,
             Err(e) => {
+                if web_vault_was_active() {
+                    return set_vault_init_error(format!(
+                        "IndexedDB vault temporarily unavailable while encrypted vault marker exists: {e}"
+                    ));
+                }
                 log::warn!("IndexedDB vault unavailable ({e}); falling back to standard browser storage");
                 STATE.with(|s| {
                     let mut st = s.borrow_mut();
@@ -1059,6 +1084,7 @@ mod web_vault {
         if let Some(ref m) = meta
             && m.mode == VaultMode::Passphrase
         {
+            mark_web_vault_active();
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 st.initialized = true;
@@ -1098,7 +1124,7 @@ mod web_vault {
             {
                 Ok(k) => k,
                 Err(_) => {
-                    if existing_enc_secrets.is_some() {
+                    if existing_enc_secrets.is_some() || web_vault_was_active() {
                         return set_vault_init_error(
                             "Stored WebCrypto device key handle is invalid while encrypted vault data exists"
                                 .to_string(),
@@ -1140,6 +1166,11 @@ mod web_vault {
                         if let Err(e) =
                             db.put_js_value(STORE_KEYS, DEVICE_KEY_ID, k.as_ref()).await
                         {
+                            if web_vault_was_active() {
+                                return set_vault_init_error(format!(
+                                    "Failed to persist WebCrypto device key: {e}"
+                                ));
+                            }
                             log::warn!("Failed to persist WebCrypto device key: {e}");
                             STATE.with(|s| {
                                 let mut st = s.borrow_mut();
@@ -1155,6 +1186,11 @@ mod web_vault {
                         k
                     }
                     Err(e) => {
+                        if web_vault_was_active() {
+                            return set_vault_init_error(format!(
+                                "Failed to generate WebCrypto device key: {e}"
+                            ));
+                        }
                         log::warn!("Failed to generate WebCrypto device key: {e}");
                         STATE.with(|s| {
                             let mut st = s.borrow_mut();
@@ -1189,6 +1225,7 @@ mod web_vault {
         migrate_legacy_local_storage_secrets(&db, &device_key, &mut secrets).await;
         migrate_legacy_mls_blobs(&db, &device_key, &mut secrets).await;
 
+        mark_web_vault_active();
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.initialized = true;
@@ -1226,7 +1263,12 @@ mod web_vault {
     pub fn lookup_secret(key: &str) -> SecretLookup {
         STATE.with(|s| {
             let st = s.borrow();
-            if st.initialized && st.supported {
+            if !st.initialized {
+                return SecretLookup::Error(
+                    "Web vault is not initialized yet — refusing plaintext fallback".to_string(),
+                );
+            }
+            if st.supported {
                 if let Some(ref err) = st.vault_error {
                     return SecretLookup::Error(err.clone());
                 }
@@ -1312,6 +1354,10 @@ mod web_vault {
 
     pub async fn flush_now() -> Result<(), String> {
         let _io_guard = VAULT_IO_LOCK.lock().await;
+        flush_now_locked().await
+    }
+
+    async fn flush_now_locked() -> Result<(), String> {
         let snapshot = STATE.with(|s| {
             let mut st = s.borrow_mut();
             if !st.initialized || !st.supported {
@@ -1339,7 +1385,13 @@ mod web_vault {
     pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
         let use_vault = STATE.with(|s| {
             let mut st = s.borrow_mut();
-            if !st.initialized || !st.supported {
+            if !st.initialized {
+                return Err(
+                    "Web vault is not initialized yet — refusing plaintext storage write"
+                        .to_string(),
+                );
+            }
+            if !st.supported {
                 return Ok(false);
             }
             if let Some(ref err) = st.vault_error {
@@ -1369,7 +1421,13 @@ mod web_vault {
     pub fn delete_secret(key: &str) -> Result<(), String> {
         let use_vault = STATE.with(|s| {
             let mut st = s.borrow_mut();
-            if !st.initialized || !st.supported {
+            if !st.initialized {
+                return Err(
+                    "Web vault is not initialized yet — refusing plaintext storage delete"
+                        .to_string(),
+                );
+            }
+            if !st.supported {
                 return Ok(false);
             }
             if let Some(ref err) = st.vault_error {
@@ -1430,15 +1488,18 @@ mod web_vault {
                     ));
                 }
                 match wc_decrypt(&active_key, &blob_aad(key), &raw_enc).await {
-                    Ok(bytes) => match String::from_utf8(bytes) {
-                        Ok(plain) => return super::BlobLookup::Found(plain),
-                        Err(e) => {
-                            log::warn!("Corrupt UTF-8 in MLS blob `{key}`: {e}");
-                            return super::BlobLookup::Error(format!(
-                                "Corrupt UTF-8 in WebCrypto blob `{key}`: {e}"
-                            ));
+                    Ok(bytes) => {
+                        let mut bytes = zeroize::Zeroizing::new(bytes);
+                        match String::from_utf8(std::mem::take(&mut *bytes)) {
+                            Ok(plain) => return super::BlobLookup::Found(plain),
+                            Err(e) => {
+                                log::warn!("Corrupt UTF-8 in MLS blob `{key}`: {e}");
+                                return super::BlobLookup::Error(format!(
+                                    "Corrupt UTF-8 in WebCrypto blob `{key}`: {e}"
+                                ));
+                            }
                         }
-                    },
+                    }
                     Err(e) => {
                         log::warn!("Failed to decrypt WebCrypto MLS blob `{key}`: {e}");
                         return super::BlobLookup::Error(format!(
@@ -1521,7 +1582,9 @@ mod web_vault {
             if !raw_enc.starts_with(WC_PREFIX) {
                 continue;
             }
-            let plain = wc_decrypt(old_key, &blob_aad(&blob_key), &raw_enc).await?;
+            let plain = zeroize::Zeroizing::new(
+                wc_decrypt(old_key, &blob_aad(&blob_key), &raw_enc).await?,
+            );
             let new_enc = wc_encrypt(new_key, &blob_aad(&blob_key), &plain).await?;
             reencrypted_blobs.push((blob_key, new_enc));
         }
@@ -1750,14 +1813,16 @@ mod web_vault {
     }
 
     pub async fn lock_now_async() -> Result<(), String> {
+        let _io_guard = VAULT_IO_LOCK.lock().await;
         let is_passphrase = STATE.with(|s| s.borrow().mode == VaultMode::Passphrase);
         if !is_passphrase {
             return Err("Enable passphrase/PIN lock first".to_string());
         }
-        if let Err(e) = flush_now().await {
-            log::warn!("Flush before locking web vault failed: {e}");
-        }
-        let _io_guard = VAULT_IO_LOCK.lock().await;
+        // Fail closed on flush error so unflushed secrets are never wiped from RAM
+        // before being durably written to IndexedDB (`D5`).
+        flush_now_locked().await.map_err(|e| {
+            format!("Refusing to lock web vault because flushing secrets to IndexedDB failed: {e}")
+        })?;
         STATE.with(|s| {
             let mut st = s.borrow_mut();
             if st.mode != VaultMode::Passphrase {
@@ -1773,24 +1838,23 @@ mod web_vault {
     }
 
     pub async fn reset_vault() -> Result<(), String> {
-        {
-            let _io_guard = VAULT_IO_LOCK.lock().await;
-            let db = open_db().await?;
-            db.delete_all(&[STORE_BLOBS, STORE_KEYS, STORE_VAULT])
-                .await?;
-            STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                st.epoch = st.epoch.wrapping_add(1);
-                st.secrets.clear();
-                st.active_key = None;
-                st.vault_error = None;
-                st.locked = false;
-                st.mode = VaultMode::Device;
-                st.initialized = false;
-                st.flush_dirty = false;
-            });
-        }
-        init().await;
+        let _io_guard = VAULT_IO_LOCK.lock().await;
+        let db = open_db().await?;
+        db.delete_all(&[STORE_BLOBS, STORE_KEYS, STORE_VAULT])
+            .await?;
+        let _ = crate::storage::delete(WEB_VAULT_ACTIVE_MARKER);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.epoch = st.epoch.wrapping_add(1);
+            st.secrets.clear();
+            st.active_key = None;
+            st.vault_error = None;
+            st.locked = false;
+            st.mode = VaultMode::Device;
+            st.initialized = false;
+            st.flush_dirty = false;
+        });
+        init_locked().await;
         Ok(())
     }
 }
@@ -1946,8 +2010,9 @@ mod backend {
 
     fn load_vault_from_backend() -> Result<LoadedVault, String> {
         let mut keyring_error: Option<keyring::Error> = None;
-        if let Ok(entry) = keyring_entry() {
-            match entry.get_password() {
+        let mut keyring_init_error: Option<String> = None;
+        match keyring_entry() {
+            Ok(entry) => match entry.get_password() {
                 Ok(json) => {
                     let json = ZeroizeString(json);
                     let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
@@ -1961,6 +2026,10 @@ mod backend {
                     log::warn!("OS keyring read error ({e}); checking 0600 fallback file");
                     keyring_error = Some(e);
                 }
+            },
+            Err(err) => {
+                log::warn!("OS keyring init error ({err}); checking 0600 fallback file");
+                keyring_init_error = Some(err);
             }
         }
         let path = fallback_path();
@@ -1979,6 +2048,14 @@ mod backend {
                     if !allow_plaintext_file_fallback(prior_keyring_vault, is_headless_no_service) {
                         return Err(format!(
                             "OS keyring unavailable ({kr_err}); refusing to treat vault as empty"
+                        ));
+                    }
+                    return Ok(LoadedVault::HeadlessUnseeded);
+                }
+                if let Some(init_err) = keyring_init_error {
+                    if keyring_marker_path().exists() {
+                        return Err(format!(
+                            "OS keyring unavailable ({init_err}); refusing to treat active keyring vault as empty"
                         ));
                     }
                     return Ok(LoadedVault::HeadlessUnseeded);

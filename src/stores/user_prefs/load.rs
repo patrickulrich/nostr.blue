@@ -128,23 +128,19 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
         }
     };
 
-    // Step 4: decrypt + apply, under the apply mutex (event-id dedup and
-    // phantom-decrypt prevention — see `apply::check_and_lock`).
+    // Step 4: decrypt + apply, under the apply mutex (event-id dedup,
+    // phantom-decrypt prevention, and timestamp monotonicity — see
+    // `apply::check_and_lock`).
     let event_id = event.id;
-    let guard = check_and_lock(
-        event_id,
-        BlobSource::Relay,
-        slot.event_id,
-        slot.last_published,
-    )
-    .await;
+    let event_ts = event.created_at.as_secs();
+    let guard = check_and_lock(event_id, event_ts, BlobSource::Relay, &slot).await;
     if !crate::stores::auth_store::session_current(generation) {
         log::info!("load {}: session changed, not applying", slot.name);
         return SlotLoad::Unavailable;
     }
     let Some(guard) = guard else {
-        // This very event was applied earlier in the session: the blob is
-        // in the signals, which is what `Loaded` means.
+        // This event was already applied or superseded by a newer one in this
+        // session: the blob is in the signals, which is what `Loaded` means.
         *slot.load_state.write() = Nip78LoadState::Loaded;
         return SlotLoad::Applied(None);
     };
@@ -160,14 +156,13 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
         return SlotLoad::Unavailable;
     }
     blob.apply(BlobSource::Relay);
-    *slot.event_created_at.write() = Some(event.created_at.as_secs());
 
     // Cache only non-secret preference fields in plaintext platform::storage.
     let cacheable = blob.sanitized_for_local_cache();
     if let Ok(json) = serde_json::to_string(&cacheable) {
         let _ = crate::platform::storage::set(&cache_key, &json);
     }
-    mark_applied(guard, slot.event_id, slot.load_state);
+    mark_applied(guard, &slot);
     SlotLoad::Applied(Some(blob))
 }
 

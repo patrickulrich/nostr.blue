@@ -32,9 +32,11 @@
 use openmls::prelude::{Ciphersuite, CredentialWithKey};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_traits::OpenMlsProvider;
 use std::collections::HashMap;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+pub mod convergence;
 mod groups;
 mod messages;
 mod storage;
@@ -153,6 +155,8 @@ pub const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
 
 /// Pair of `(epoch, 32-byte zeroizing exporter secret)` for media encryption/decryption.
 pub type EpochSecretEntry = (u64, Zeroizing<[u8; 32]>);
+/// Map of `mls_group_id_hex -> retained epoch secrets`.
+pub(super) type RetainedEpochKeys = HashMap<String, Vec<EpochSecretEntry>>;
 
 /// Core RFC 9420 OpenMLS + Marmot Nostr transport engine for one Nostr identity.
 pub struct MarmotEngine {
@@ -166,13 +170,22 @@ pub struct MarmotEngine {
     account_identity_proof_v2: Option<Vec<u8>>,
     /// Map from `mls_group_id_hex` -> `MarmotGroupData`.
     group_index: HashMap<String, MarmotGroupData>,
+    /// O(1) index mapping active AND retained-past `nostr_group_id_hex` (`h`-tag)
+    /// -> `mls_group_id_hex`.
+    nostr_route_index: HashMap<String, String>,
     /// Prior rotated `0x8004` `(rotated_at_epoch, old_nostr_group_id_hex)` routes
     /// retained for [`MAX_RETAINED_PAST_ROUTE_EPOCHS`] epochs per group.
     past_nostr_routes: HashMap<String, Vec<(u64, String)>>,
-    /// Retained past-epoch `"group-event"` 32-byte exporter keys per group.
-    retained_group_event_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
-    /// Retained past-epoch `"encrypted-media"` 32-byte exporter secrets per group.
-    retained_media_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
+    /// Retained past-epoch `"group-event"` 32-byte zeroizing exporter keys per group.
+    retained_group_event_keys: RetainedEpochKeys,
+    /// Retained past-epoch `"encrypted-media"` 32-byte zeroizing exporter secrets per group.
+    retained_media_keys: RetainedEpochKeys,
+    /// Per-group live convergence state (epoch anchors, commit history, app
+    /// witnesses, competing branches, and mandatory post-reorg rotation gate).
+    convergence: HashMap<String, convergence::GroupConvergenceState>,
+    /// Metadata captured at `stage_*` time so `commit_pending` records exact
+    /// commit priority and SHA-256 wire digest alongside the OwnCommit checkpoint.
+    staged_commit_meta: HashMap<String, (convergence::CommitOrderingPriority, [u8; 32])>,
     /// Stable random per-device `d`-slot ID for addressable kind-30443 KeyPackages
     /// so multiple devices of the same Nostr account never overwrite each other.
     kp_slot_id: String,
@@ -183,5 +196,19 @@ pub struct MarmotEngine {
     /// Bounded FIFO of accepted/dismissed Welcome wrap event IDs so replayed
     /// Welcomes never resurface or overwrite active group state across restarts.
     handled_welcome_ids: Vec<String>,
+}
+
+impl Drop for MarmotEngine {
+    fn drop(&mut self) {
+        self.identity_pubkey_bytes.zeroize();
+        if let Some(ref mut proof) = self.account_identity_proof_v2 {
+            proof.zeroize();
+        }
+        if let Ok(mut values) = self.provider.storage().values.write() {
+            for (_, mut v) in values.drain() {
+                v.zeroize();
+            }
+        }
+    }
 }
 

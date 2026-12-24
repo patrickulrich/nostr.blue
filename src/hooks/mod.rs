@@ -72,7 +72,7 @@ pub use use_reaction::{format_count, use_reaction, ReactionEmoji, ReactionState,
 #[allow(unused_imports)]
 pub use use_relay_subscription::{
     use_pinned_since, use_relay_subscription, use_relay_subscription_opts,
-    use_relay_subscription_to, use_relay_subscription_to_holder,
+    use_relay_subscription_targets, use_relay_subscription_to, use_relay_subscription_to_holder,
 };
 #[allow(unused_imports)]
 pub use use_unsaved_changes::{

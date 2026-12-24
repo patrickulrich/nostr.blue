@@ -185,6 +185,7 @@ impl fmt::Debug for RestoredBackup {
 pub struct BackupEntry {
     pub file_id: String,
     pub npub: String,
+    pub modified_time: Option<String>,
     pub display_name: Option<String>,
     pub picture: Option<String>,
 }

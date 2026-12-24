@@ -280,6 +280,7 @@ pub fn Notifications() -> Element {
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut visit_started = use_signal(|| false);
     let mut visit_marked_read = use_signal(|| false);
+    let mut loaded_pubkey = use_signal(|| Option::<String>::None);
     let mut show_spam_drawer = use_signal(|| false);
     let mut revealed_outside_ids = use_signal(HashSet::<String>::new);
     let mut perm_banner_dismissed =
@@ -297,9 +298,15 @@ pub fn Notifications() -> Element {
         feed_reset_generation.bump();
     });
 
-    // Mark notifications as read on leave (without scope-bound `spawn` inside `use_drop`).
+    // Mark notifications as read on leave (only if the active account still
+    // matches the account whose notifications were loaded — `D9`).
     use_drop(move || {
-        if !*visit_marked_read.peek() && auth_store::is_authenticated() {
+        let active_pk = auth_store::get_pubkey();
+        if !*visit_marked_read.peek()
+            && auth_store::is_authenticated()
+            && active_pk.is_some()
+            && active_pk == *loaded_pubkey.peek()
+        {
             let now = crate::platform::timestamp::now_secs() as i64;
             notif_store::set_checked_at(now);
         }
@@ -308,10 +315,22 @@ pub fn Notifications() -> Element {
     let mut active_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
-    // Capture visit read watermark once on mount when authenticated, preserving
-    // unread highlights throughout the user's visit until Mark all read or unmount.
+    // Capture visit read watermark once per account session, resetting route-local
+    // notification state whenever the active pubkey changes (`D9`).
     use_effect(move || {
-        let is_auth = auth_store::AUTH_STATE.read().is_authenticated;
+        let auth_state = auth_store::AUTH_STATE.read();
+        let is_auth = auth_state.is_authenticated;
+        let current_pk = auth_state.pubkey.clone();
+        drop(auth_state);
+        if *loaded_pubkey.peek() != current_pk {
+            notifications.set(Vec::new());
+            oldest_timestamp.set(None);
+            has_more.set(true);
+            visit_started.set(false);
+            visit_marked_read.set(false);
+            revealed_outside_ids.write().clear();
+            loaded_pubkey.set(current_pk);
+        }
         if is_auth && !*visit_started.peek() {
             notif_store::begin_notifications_visit();
             visit_started.set(true);

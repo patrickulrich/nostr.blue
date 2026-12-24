@@ -263,6 +263,10 @@ pub static LOADING_SUBSCRIPTIONS: GlobalSignal<bool> = GlobalSignal::new(|| fals
 /// Reset account-scoped topic state (logout / account switch).
 pub fn reset_account_state() {
     clear_anon_session_keys();
+    TOPIC_VOTES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     if dioxus_core::Runtime::try_current().is_some() {
         SUBSCRIBED_TOPICS.write().clear();
     }

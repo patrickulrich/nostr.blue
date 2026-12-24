@@ -101,21 +101,51 @@ pub async fn ensure_close_friends_loaded() -> Result<Vec<String>, String> {
         .into_iter()
         .collect();
 
-    let (pool_res, indexer_res) = tokio::join!(
+    let outbox = relay::nip65::OUTBOX_RELAYS.peek().clone();
+    let mut outbox_ok = false;
+    let outbox_filter = filter.clone();
+    let (pool_res, indexer_res, outbox_events) = tokio::join!(
         nostr_client::fetch_with_client(
             &client,
             nostr_client::FetchTarget::Auto(vec![filter.clone()]),
             nostr_client::FetchProfile::Fast,
         ),
-        relay::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(5))
+        relay::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(5)),
+        async {
+            if outbox.is_empty() {
+                return None;
+            }
+            let connected: Vec<String> =
+                relay::coverage::ensure_gossip_relays_connected(&client, &outbox)
+                    .await
+                    .into_iter()
+                    .map(|u| u.to_string())
+                    .collect();
+            if connected.is_empty() {
+                return Some(Err("No Private Outbox relays connected".to_string()));
+            }
+            Some(
+                relay::connection::fetch_events_from_relays(
+                    &client,
+                    outbox_filter,
+                    connected,
+                    Duration::from_secs(5),
+                )
+                .await,
+            )
+        }
     );
     if !auth_store::session_current(session_gen) {
         return Ok(Vec::new());
     }
-    if let Ok(found) = pool_res {
-        events.extend(found);
+    if let Ok(found) = &pool_res {
+        events.extend(found.iter().cloned());
     }
-    if let Ok(found) = indexer_res {
+    if let Ok(found) = &indexer_res {
+        events.extend(found.iter().cloned());
+    }
+    if let Some(Ok(found)) = outbox_events {
+        outbox_ok = true;
         events.extend(found);
     }
 
@@ -156,6 +186,15 @@ pub async fn ensure_close_friends_loaded() -> Result<Vec<String>, String> {
         }
     }
 
+    // Fail closed when every remote source failed and no cached event was found:
+    // marking Ready with an empty list would let the next add_member wipe the remote list.
+    let any_remote_ok = pool_res.is_ok() || indexer_res.is_ok() || outbox_ok;
+    if !any_remote_ok {
+        let msg = "Could not load Close Friends list from relays".to_string();
+        *CLOSE_FRIENDS_SYNC_STATE.write() = CloseFriendsSyncState::Error(msg.clone());
+        return Err(msg);
+    }
+
     *CLOSE_FRIENDS_SYNC_STATE.write() = CloseFriendsSyncState::Ready;
     Ok(CLOSE_FRIENDS_MEMBERS.peek().clone())
 }
@@ -163,6 +202,9 @@ pub async fn ensure_close_friends_loaded() -> Result<Vec<String>, String> {
 /// Add a pubkey to Close Friends (normalizes, excludes self, caps at 60) and
 /// schedules a debounced encrypted NIP-51 publish.
 pub fn add_member(pubkey_raw: &str) -> Result<(), String> {
+    if !matches!(*CLOSE_FRIENDS_SYNC_STATE.peek(), CloseFriendsSyncState::Ready) {
+        return Err("Close Friends list has not finished syncing from relays yet".to_string());
+    }
     let Some(norm) = PublicKey::parse(pubkey_raw)
         .ok()
         .map(|pk| pk.to_hex())
@@ -192,6 +234,10 @@ pub fn add_member(pubkey_raw: &str) -> Result<(), String> {
 
 /// Remove a pubkey from Close Friends and schedule a debounced encrypted publish.
 pub fn remove_member(pubkey_raw: &str) {
+    if !matches!(*CLOSE_FRIENDS_SYNC_STATE.peek(), CloseFriendsSyncState::Ready) {
+        log::warn!("Refusing to modify Close Friends list before relay sync completes");
+        return;
+    }
     let Some(our_hex) = auth_store::get_pubkey() else {
         return;
     };
@@ -248,23 +294,45 @@ pub async fn publish_close_friends_list_now(
     let builder = EventBuilder::new(Kind::Custom(KIND_FOLLOW_SET), ciphertext)
         .tags([Tag::identifier(CLOSE_FRIENDS_D_TAG)]);
 
-    let (_queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+    // Route strictly to `kind 10013` Private Outbox relays when configured; otherwise
+    // publish to personal non-broadcast WRITE relays (stripping `10088` BROADCAST_RELAYS).
+    // Fail closed if no private/write relays resolve.
+    let outbox = relay::nip65::OUTBOX_RELAYS.peek().clone();
+    let targets = if !outbox.is_empty() {
+        outbox
+    } else {
+        let broadcast: std::collections::HashSet<String> = relay::nip65::BROADCAST_RELAYS
+            .peek()
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+            .collect();
+        if let Some(client) = nostr_client::get_client() {
+            client
+                .relays()
+                .with_capabilities(nostr_sdk::relay::RelayCapabilities::WRITE)
+                .await
+                .keys()
+                .map(|u| u.as_str().trim().trim_end_matches('/').to_string())
+                .filter(|u| !broadcast.contains(&u.to_ascii_lowercase()))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if targets.is_empty() {
+        return Err(
+            "No private outbox or write relays available; refusing to broadcast Close Friends list publicly."
+                .to_string(),
+        );
+    }
+
+    let event = crate::stores::publish_queue::enqueue_builder_targeted(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("close_friends_list".to_string()),
+        targets,
     )
     .await
     .map_err(|e| format!("Failed to sign Close Friends list: {e}"))?;
-
-    // Also advertise to DISCOVERY-only indexers so other devices find the list reliably.
-    if let Some(client) = nostr_client::get_client() {
-        let ev_clone = event.clone();
-        crate::platform::spawn::spawn_forever_catch_unwind(
-            "close_friends_list_indexer_publish",
-            async move {
-                let _ = relay::nip65::publish_event_to_indexers(&client, &ev_clone).await;
-            },
-        );
-    }
 
     Ok(event.id.to_hex())
 }

@@ -31,6 +31,8 @@ pub const MAX_ATTEMPTS: u8 = 2;
 pub const SIGNER_TIMEOUT_MS: u32 = 30_000;
 /// Maximum number of stories tracked in the incoming viewers cache.
 pub const MAX_VIEWED_STORIES: usize = 400;
+/// Maximum number of unique viewers stored per story (bounds memory & storage).
+pub const MAX_VIEWERS_PER_STORY: usize = 500;
 /// Incoming view receipts older than 72 hours are pruned.
 pub const VIEW_RECEIPT_TTL_SECS: u64 = 72 * 60 * 60;
 /// Maximum future clock skew tolerated on incoming view timestamps (5 min).
@@ -79,6 +81,9 @@ pub static STORY_VIEWS: GlobalEntityStore<String, Vec<StoryViewerEntry>> =
 
 /// Monotonic revision counter bumped when incoming story views change.
 pub static STORY_VIEWS_REVISION: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// Generation counter for debounced `STORY_VIEWS` persistence.
+static VIEWS_PERSIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Pure validator for an incoming `kind 1417` view receipt rumor.
 /// Returns `(story_ids, viewer_entry)` when valid, or `None` when spoofed,
@@ -328,6 +333,38 @@ fn persist_views(me: &str) {
     }
 }
 
+fn is_own_story(story_id: &str, me_hex: &str) -> bool {
+    let in_public = super::STORIES.peek().iter().any(|group| {
+        group.author.eq_ignore_ascii_case(me_hex)
+            && group
+                .stories
+                .iter()
+                .any(|s| s.id.eq_ignore_ascii_case(story_id))
+    });
+    if in_public {
+        return true;
+    }
+    crate::stores::close_friends_store::CLOSE_FRIENDS_STORIES
+        .resolve()
+        .peek_entry(story_id)
+        .is_some_and(|s| s.author.eq_ignore_ascii_case(me_hex))
+}
+
+fn schedule_persist_views(me_hex: String) {
+    let persist_gen = VIEWS_PERSIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let session_gen = super::session_generation();
+    spawn_forever_catch_unwind("stories_views_persist", async move {
+        crate::platform::timer::sleep_ms(2_000).await;
+        if VIEWS_PERSIST_GEN.load(std::sync::atomic::Ordering::SeqCst) != persist_gen
+            || super::session_generation() != session_gen
+            || OWNER.peek().as_deref() != Some(me_hex.as_str())
+        {
+            return;
+        }
+        persist_views(&me_hex);
+    });
+}
+
 /// Ingest an unwrapped `kind 1417` story view receipt arriving from the shared
 /// NIP-59 DM gift-wrap stream.
 pub fn ingest_unwrapped_receipt(unwrapped: &nostr::nips::nip59::UnwrappedGift) {
@@ -348,27 +385,34 @@ pub fn ingest_unwrapped_receipt(unwrapped: &nostr::nips::nip59::UnwrappedGift) {
     let store = STORY_VIEWS.resolve();
     let mut changed = false;
     for story_id in story_ids {
+        // Only record view receipts for stories actually owned by the active user
+        // (prevents unauthenticated stranger receipts from evicting real viewer logs).
+        if !is_own_story(&story_id, &me_hex) {
+            continue;
+        }
         let mut viewers = store.peek_entry(&story_id).unwrap_or_default();
+        let mut story_changed = false;
         if let Some(existing) = viewers
             .iter_mut()
             .find(|v| v.pubkey.eq_ignore_ascii_case(&entry.pubkey))
         {
             if entry.viewed_at > existing.viewed_at {
                 existing.viewed_at = entry.viewed_at;
-                changed = true;
+                story_changed = true;
             }
-        } else {
+        } else if viewers.len() < MAX_VIEWERS_PER_STORY {
             viewers.push(entry.clone());
             viewers.sort_by_key(|a| std::cmp::Reverse(a.viewed_at));
-            changed = true;
+            story_changed = true;
         }
-        if changed {
+        if story_changed {
             store.insert_entry(story_id, viewers);
+            changed = true;
         }
     }
     if changed {
         STORY_VIEWS_REVISION.with_mut(|r| *r = r.wrapping_add(1));
-        persist_views(&me_hex);
+        schedule_persist_views(me_hex);
     }
 }
 
@@ -437,6 +481,15 @@ pub fn flush(author: Option<&str>) {
         if crate::stores::auth_store::get_pubkey().as_deref() != Some(me_hex.as_str()) {
             return;
         }
+        // Respect opt-out even for receipts that were queued before the user turned the setting off.
+        if !crate::stores::ui::settings_store::SETTINGS
+            .peek()
+            .story_view_receipts
+        {
+            *PENDING.write() = Pending::default();
+            persist_pending(&me_hex);
+            return;
+        }
         let Ok(me) = PublicKey::parse(&me_hex) else {
             return;
         };
@@ -454,6 +507,9 @@ pub fn flush(author: Option<&str>) {
             if super::session_generation() != session_gen
                 || crate::stores::auth_store::get_pubkey().as_deref() != Some(me_hex.as_str())
                 || OWNER.peek().as_deref() != Some(me_hex.as_str())
+                || !crate::stores::ui::settings_store::SETTINGS
+                    .peek()
+                    .story_view_receipts
             {
                 return;
             }
@@ -533,6 +589,7 @@ pub fn flush(author: Option<&str>) {
 
 /// Pure-memory reset for logout (`stories_store::reset` / `account_reset.rs`).
 pub fn reset_memory() {
+    VIEWS_PERSIST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *PENDING.write() = Pending::default();
     *SENT.write() = Vec::new();
     *OWNER.write() = None;

@@ -163,8 +163,15 @@ pub async fn unwrap_gift_wrap_typed(
         .nip44_decrypt(&seal.pubkey, &seal.content)
         .await
         .map_err(classify_decrypt)?;
-    let mut rumor: UnsignedEvent =
-        serde_json::from_str(&rumor_json).map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    let rumor_val: serde_json::Value = serde_json::from_str(&rumor_json)
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
+    if rumor_val.get("sig").is_some_and(|v| !v.is_null()) {
+        return Err(UnwrapError::Permanent(
+            "NIP-59 inner rumor must be unsigned (unexpected 'sig' field)".to_string(),
+        ));
+    }
+    let mut rumor: UnsignedEvent = serde_json::from_value(rumor_val)
+        .map_err(|e| UnwrapError::Permanent(e.to_string()))?;
     rumor
         .verify_id()
         .map_err(|e| UnwrapError::Permanent(format!("rumor id verification failed: {}", e)))?;

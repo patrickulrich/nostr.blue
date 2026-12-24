@@ -45,10 +45,7 @@ pub static CURRENT_SURAH_HIGHLIGHTS: GlobalSignal<Vec<QuranHighlight>> =
     GlobalSignal::new(Vec::new);
 pub static LOADING_EDITIONS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 pub static QURAN_STORE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static FAVORITE_EDITIONS: GlobalSignal<Vec<String>> = Signal::global(|| {
-    crate::platform::storage::get::<Vec<String>>("nostr_blue_quran_favorite_editions")
-        .unwrap_or_default()
-});
+pub static FAVORITE_EDITIONS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 pub static DOWNLOADED_EDITIONS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 pub static DOWNLOAD_IN_PROGRESS: GlobalSignal<Option<String>> = GlobalSignal::new(|| None);
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,8 +57,32 @@ pub struct QuranReadingPosition {
 }
 
 const MAX_RECENT_POSITIONS: usize = 4;
-const LAST_POSITION_STORAGE_KEY: &str = "nostr_blue_quran_last_position";
-const RECENT_POSITIONS_STORAGE_KEY: &str = "nostr_blue_quran_recent_positions_v1";
+const FAVORITES_STORAGE_KEY_PREFIX: &str = "nostr_blue_quran_favorite_editions";
+const LAST_POSITION_STORAGE_KEY_PREFIX: &str = "nostr_blue_quran_last_position";
+const RECENT_POSITIONS_STORAGE_KEY_PREFIX: &str = "nostr_blue_quran_recent_positions_v1";
+
+fn scoped_quran_key(prefix: &str) -> String {
+    let scope = crate::stores::auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "guest".to_string());
+    format!("{prefix}/{scope}")
+}
+
+/// Delete persisted per-account Quran favorites & reading positions on logout (`D9`).
+pub fn delete_per_pubkey_storage(pubkey: &str) {
+    let pk = pubkey.trim().to_ascii_lowercase();
+    if pk.is_empty() {
+        return;
+    }
+    for prefix in [
+        FAVORITES_STORAGE_KEY_PREFIX,
+        LAST_POSITION_STORAGE_KEY_PREFIX,
+        RECENT_POSITIONS_STORAGE_KEY_PREFIX,
+    ] {
+        let _ = crate::platform::storage::delete(&format!("{prefix}/{pk}"));
+    }
+}
 
 pub static LAST_POSITION: GlobalSignal<Option<(u32, String)>> = GlobalSignal::new(|| None);
 pub static RECENT_POSITIONS: GlobalSignal<Vec<QuranReadingPosition>> = GlobalSignal::new(Vec::new);
@@ -73,12 +94,14 @@ fn upsert_recent_position(list: &mut Vec<QuranReadingPosition>, entry: QuranRead
 }
 
 fn persist_reading_positions(list: &[QuranReadingPosition]) {
-    let _ = crate::platform::storage::set(RECENT_POSITIONS_STORAGE_KEY, list);
+    let recent_key = scoped_quran_key(RECENT_POSITIONS_STORAGE_KEY_PREFIX);
+    let last_key = scoped_quran_key(LAST_POSITION_STORAGE_KEY_PREFIX);
+    let _ = crate::platform::storage::set(&recent_key, list);
     let head = list.first().map(|p| (p.surah, p.edition.clone()));
     if let Some(ref pos) = head {
-        let _ = crate::platform::storage::set(LAST_POSITION_STORAGE_KEY, pos);
+        let _ = crate::platform::storage::set(&last_key, pos);
     } else {
-        let _ = crate::platform::storage::delete(LAST_POSITION_STORAGE_KEY);
+        let _ = crate::platform::storage::delete(&last_key);
     }
     *LAST_POSITION.write() = head;
 }
@@ -93,8 +116,9 @@ pub fn record_reading_position(surah: u32, edition: &str) {
     };
     let mut list = RECENT_POSITIONS.peek().clone();
     if list.is_empty()
-        && let Ok(saved) =
-            crate::platform::storage::get::<Vec<QuranReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+        && let Ok(saved) = crate::platform::storage::get::<Vec<QuranReadingPosition>>(
+            &scoped_quran_key(RECENT_POSITIONS_STORAGE_KEY_PREFIX),
+        )
     {
         list = saved;
     }
@@ -133,9 +157,18 @@ pub fn cached_surah_count() -> usize {
 }
 
 pub async fn initialize() -> StdResult<(), String> {
+    if FAVORITE_EDITIONS.peek().is_empty()
+        && let Ok(favs) = crate::platform::storage::get::<Vec<String>>(
+            &scoped_quran_key(FAVORITES_STORAGE_KEY_PREFIX),
+        )
+        && !favs.is_empty()
+    {
+        *FAVORITE_EDITIONS.write() = favs;
+    }
     if RECENT_POSITIONS.peek().is_empty()
-        && let Ok(saved) =
-            crate::platform::storage::get::<Vec<QuranReadingPosition>>(RECENT_POSITIONS_STORAGE_KEY)
+        && let Ok(saved) = crate::platform::storage::get::<Vec<QuranReadingPosition>>(
+            &scoped_quran_key(RECENT_POSITIONS_STORAGE_KEY_PREFIX),
+        )
         && !saved.is_empty()
     {
         if let Some(first) = saved.first() {
@@ -514,7 +547,10 @@ pub fn toggle_favorite(id: &str) {
     } else {
         favs.push(id.to_string());
     }
-    let _ = crate::platform::storage::set("nostr_blue_quran_favorite_editions", &*favs);
+    let _ = crate::platform::storage::set(
+        &scoped_quran_key(FAVORITES_STORAGE_KEY_PREFIX),
+        &*favs,
+    );
 }
 
 pub fn is_favorite(id: &str) -> bool {
@@ -608,6 +644,7 @@ pub fn clear_store() {
     *TRANSLATION_EDITIONS.write() = Vec::new();
     *AUDIO_EDITIONS.write() = Vec::new();
     *GROUPED_EDITIONS.write() = BTreeMap::new();
+    *FAVORITE_EDITIONS.write() = Vec::new();
     *DOWNLOADED_EDITIONS.write() = Vec::new();
     *DOWNLOAD_IN_PROGRESS.write() = None;
     *CURRENT_TRANSLATION.write() = DEFAULT_TRANSLATION_EDITION.to_string();
