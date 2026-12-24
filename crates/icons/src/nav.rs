@@ -513,28 +513,6 @@ pub fn ChevronRightAlt2Icon(props: IconProps) -> Element {
 }
 
 /// Written inline at 4 sites before it had a name
-/// (`components/viewers/calendar_event_viewer.rs` first).
-#[component]
-pub fn ArrowLeftLineIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path {
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                d: "M10 19l-7-7m0 0l7-7m-7 7h18",
-            }
-    }
-    }
-}
-
-/// Written inline at 4 sites before it had a name
 /// (`routes/bible/mod.rs` first).
 #[component]
 pub fn SearchCircleIcon(props: IconProps) -> Element {
@@ -648,33 +626,6 @@ pub fn ArrowRightLineIcon(props: IconProps) -> Element {
             }
         polyline { points: "12 5 19 12 12 19" }
     }
-    }
-}
-
-/// Written inline at 2 sites before it had a name
-/// (`components/places/map_container.rs` first).
-#[component]
-pub fn MapPinOutlineAlt2Icon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path {
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                d: "M15 10.5a3 3 0 11-6 0 3 3 0 016 0z",
-            }
-        path {
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            d: "M19.5 10.5c0 7.142-7.5 11.25-7.5 11.25S4.5 17.642 4.5 10.5a7.5 7.5 0 1115 0z",
-        }
-}
     }
 }
 

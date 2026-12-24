@@ -13,7 +13,7 @@ pub use embed_cards::{
     MeetingEmbedCard,
 };
 #[allow(unused_imports)]
-pub use event_card::{EventCard, EventCardCompact, EventCardCompactSkeleton, EventCardSkeleton};
+pub use event_card::{EventCard, EventCardCompact, EventCardSkeleton};
 pub use event_map::EventMap;
 pub use mini::MiniCalendar;
 pub use view::{CalendarView, CalendarViewMode, CalendarViewSkeleton};

@@ -191,18 +191,3 @@ pub fn MiniCalendar(props: MiniCalendarProps) -> Element {
         }
     }
 }
-
-/// Skeleton loader
-#[component]
-pub fn MiniCalendarSkeleton() -> Element {
-    rsx! {
-        div { class: "animate-pulse bg-card rounded-xl border border-border p-3",
-            div { class: "h-6 bg-muted rounded mb-3" }
-            div { class: "grid grid-cols-7 gap-1",
-                for _ in 0..42 {
-                    div { class: "w-7 h-7 bg-muted rounded-full mx-auto" }
-                }
-            }
-        }
-    }
-}

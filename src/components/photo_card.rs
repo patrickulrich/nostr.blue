@@ -36,7 +36,6 @@ use crate::stores::nostr_client::{
 };
 use crate::stores::social::content_policy::use_metadata_visibility;
 use crate::stores::{auth_store, profiles};
-use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions, tag_value};
 use crate::utils::{format_relative_time_or, format_sats_compact, truncate_pubkey};
 
 /// Skeleton loader matching the elevated visual moment card geometry (semantic tokens).
@@ -66,50 +65,6 @@ pub fn PhotoCardSkeleton() -> Element {
             }
         }
     }
-}
-
-/// Legacy single-image metadata struct kept for backwards compatibility.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct ImageMeta {
-    pub url: String,
-    pub alt: Option<String>,
-    pub blurhash: Option<String>,
-    pub dim: Option<(u32, u32)>,
-}
-
-/// Parse `imeta` tags from a NIP-68 event (legacy helper kept for compatibility).
-#[allow(dead_code)]
-pub fn parse_imeta_tags(event: &Event) -> Vec<ImageMeta> {
-    imeta_tags(event)
-        .filter_map(|tag| {
-            let mut image = ImageMeta {
-                url: String::new(),
-                alt: None,
-                blurhash: None,
-                dim: None,
-            };
-            for (key, value) in imeta_fields(tag) {
-                match key {
-                    "url" => image.url = value.to_string(),
-                    "alt" => image.alt = Some(value.to_string()),
-                    "blurhash" => image.blurhash = Some(value.to_string()),
-                    "dim" => {
-                        image.dim = parse_dimensions(value)
-                            .and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok()))
-                    }
-                    _ => {}
-                }
-            }
-            (!image.url.is_empty()).then_some(image)
-        })
-        .collect()
-}
-
-/// Get the title tag from a NIP-68 picture event.
-#[allow(dead_code)]
-pub fn get_title(event: &Event) -> Option<String> {
-    tag_value(event, "title")
 }
 
 /// Backwards-compatible NIP-68 `PhotoCard` accepting a raw `Event`.

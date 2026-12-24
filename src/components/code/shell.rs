@@ -53,8 +53,6 @@ pub enum CodeHubTab {
     Notifications,
     Settings,
     Search,
-    #[allow(dead_code)]
-    Other,
 }
 
 /// Unified 52px two-row frosted header + body container for `/code` hub pages.

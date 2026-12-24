@@ -9,7 +9,7 @@
 use crate::overlay::{use_focus_return, use_overlay, OverlayShown};
 use dioxus::prelude::*;
 use dioxus_primitives::dialog::{
-    self, DialogCtx, DialogDescriptionProps, DialogRootProps, DialogTitleProps,
+    self, DialogDescriptionProps, DialogRootProps, DialogTitleProps,
 };
 
 /// The `z-index` of the sheet opened first — where `.sheet-root` sits, above
@@ -158,33 +158,6 @@ pub fn SheetDescription(props: DialogDescriptionProps) -> Element {
             id: props.id,
             attributes: props.attributes,
             {props.children}
-        }
-    }
-}
-
-#[component]
-pub fn SheetClose(
-    #[props(extends = GlobalAttributes)] attributes: Vec<Attribute>,
-    r#as: Option<Callback<Vec<Attribute>, Element>>,
-    children: Element,
-) -> Element {
-    let ctx: DialogCtx = use_context();
-
-    let mut attrs = attributes;
-    attrs.push(Attribute::new(
-        "onclick",
-        dioxus::dioxus_core::AttributeValue::listener(move |_: Event<MouseData>| {
-            ctx.set_open(false);
-        }),
-        None,
-        false,
-    ));
-
-    if let Some(renderer) = r#as {
-        renderer.call(attrs)
-    } else {
-        rsx! {
-            button { ..attrs, {children} }
         }
     }
 }

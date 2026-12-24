@@ -18,8 +18,7 @@ pub use modal::{DialogDescription, DialogTitle, Modal, ModalAnchor, ModalBody, M
 pub use overlay::{use_focus_return, use_overlay, Overlay, OverlayShown};
 pub use popover::{FullScreenLoading, PopoverBackdrop};
 pub use sheet::{
-    Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide,
-    SheetTitle,
+    Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide, SheetTitle,
 };
 pub use toast::{show_queued_toast, ToastProvider};
 pub use use_stale_guard::{use_stale_guard, StaleGuard};

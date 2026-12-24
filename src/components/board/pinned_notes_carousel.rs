@@ -98,26 +98,3 @@ pub fn PinnedNoteCard(props: PinnedNoteCardProps) -> Element {
         }
     }
 }
-
-/// Loading skeleton for the pinned notes carousel.
-#[component]
-pub fn PinnedNotesCarouselSkeleton() -> Element {
-    rsx! {
-        div { class: "flex gap-3 overflow-x-auto pb-2 px-4 scrollbar-hide",
-            for _ in 0..3 {
-                div { class: "min-w-72 max-w-72 bg-card border border-border rounded-xl p-3 animate-pulse shrink-0",
-                    div { class: "flex items-center gap-2 mb-2",
-                        div { class: "w-6 h-6 rounded-full bg-muted" }
-                        div { class: "h-4 w-24 bg-muted rounded" }
-                    }
-                    div { class: "space-y-2 mb-2",
-                        div { class: "h-3 w-full bg-muted rounded" }
-                        div { class: "h-3 w-full bg-muted rounded" }
-                        div { class: "h-3 w-2/3 bg-muted rounded" }
-                    }
-                    div { class: "h-3 w-12 bg-muted rounded" }
-                }
-            }
-        }
-    }
-}

@@ -22,7 +22,7 @@ pub use episode_card::{DisplayEpisode, PodcastEpisodeCard, PodcastEpisodeCardSke
 pub use episode_list::PodcastEpisodeList;
 pub use opml_modal::OpmlModal;
 pub use persons::{InlineCredits, PodcastPersons};
-pub use show_card::{PodcastShow, PodcastShowCard, PodcastShowCardSkeleton};
+pub use show_card::{PodcastShow, PodcastShowCard};
 pub use soundbites::{FeaturedSoundbite, PodcastSoundbites};
 pub use transcript::PodcastTranscript;
-pub use v4v::{V4VBoostButton, V4VInfo};
+pub use v4v::V4VInfo;

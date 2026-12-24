@@ -13,7 +13,6 @@ use nostr::nips::nip19::{FromBech32, Nip19Coordinate, ToBech32};
 use nostrblue_protocol::attestations::AssertionRef;
 use std::time::Duration;
 /// Content type for the menu - determines labels and behavior
-#[expect(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ContentMenuType {
     Article,
@@ -22,10 +21,6 @@ pub enum ContentMenuType {
     Wiki,
     Recipe,
     Publication,
-    Podcast,
-    CalendarEvent,
-    Badge,
-    CodeRepo,
     Citation,
 }
 impl ContentMenuType {
@@ -38,10 +33,6 @@ impl ContentMenuType {
             ContentMenuType::Wiki => "wiki page",
             ContentMenuType::Recipe => "recipe",
             ContentMenuType::Publication => "publication",
-            ContentMenuType::Podcast => "podcast",
-            ContentMenuType::CalendarEvent => "event",
-            ContentMenuType::Badge => "badge",
-            ContentMenuType::CodeRepo => "repository",
             ContentMenuType::Citation => "citation",
         }
     }
@@ -54,10 +45,6 @@ impl ContentMenuType {
             ContentMenuType::Wiki => Some(PinContentType::Wiki),
             ContentMenuType::Recipe => Some(PinContentType::Recipe),
             ContentMenuType::Publication => Some(PinContentType::Publication),
-            ContentMenuType::Podcast => Some(PinContentType::Podcast),
-            ContentMenuType::CalendarEvent => Some(PinContentType::CalendarEvent),
-            ContentMenuType::Badge => Some(PinContentType::Badge),
-            ContentMenuType::CodeRepo => Some(PinContentType::CodeRepo),
             ContentMenuType::Citation => Some(PinContentType::Article),
         }
     }

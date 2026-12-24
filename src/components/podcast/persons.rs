@@ -207,22 +207,18 @@ pub fn PersonCard(props: PersonCardProps) -> Element {
 pub enum AvatarSize {
     Small,
     Medium,
-    #[expect(dead_code)]
-    Large,
 }
 impl AvatarSize {
     fn class(&self) -> &'static str {
         match self {
             AvatarSize::Small => "w-6 h-6",
             AvatarSize::Medium => "w-10 h-10",
-            AvatarSize::Large => "w-16 h-16",
         }
     }
     fn text_class(&self) -> &'static str {
         match self {
             AvatarSize::Small => "text-xs",
             AvatarSize::Medium => "text-sm",
-            AvatarSize::Large => "text-xl",
         }
     }
 }
@@ -268,81 +264,6 @@ pub fn PersonAvatar(props: PersonAvatarProps) -> Element {
             } else {
                 div { class: "w-full h-full flex items-center justify-center {color_class} {text_class} font-semibold",
                     "{initials}"
-                }
-            }
-        }
-    }
-}
-#[derive(Props, Clone, PartialEq)]
-pub struct AvatarStackProps {
-    /// Persons to show
-    pub persons: Vec<Person>,
-    /// Maximum avatars to show
-    #[props(default = 4)]
-    pub max_visible: usize,
-    /// Avatar size
-    #[props(default = AvatarSize::Small)]
-    pub size: AvatarSize,
-}
-/// Stacked avatars with overlap
-#[component]
-pub fn AvatarStack(props: AvatarStackProps) -> Element {
-    if props.persons.is_empty() {
-        return rsx! {};
-    }
-    let visible: Vec<_> = props.persons.iter().take(props.max_visible).collect();
-    let overflow = props.persons.len().saturating_sub(props.max_visible);
-    let size_class = props.size.class();
-    let text_class = props.size.text_class();
-    rsx! {
-        div { class: "flex items-center",
-            div { class: "flex -space-x-2",
-                for (idx , person) in visible.iter().enumerate() {
-                    PersonAvatar {
-                        key: "{idx}",
-                        person: (*person).clone(),
-                        size: props.size,
-                    }
-                }
-                if overflow > 0 {
-                    div { class: "{size_class} rounded-full flex items-center justify-center bg-muted ring-2 ring-background {text_class} font-medium text-muted-foreground",
-                        "+{overflow}"
-                    }
-                }
-            }
-        }
-    }
-}
-#[derive(Props, Clone, PartialEq)]
-pub struct FeaturedPersonProps {
-    /// The person to feature
-    pub person: Person,
-    /// Show extended bio
-    #[props(default = false)]
-    pub show_bio: bool,
-}
-/// Large featured person card for podcast show pages
-#[component]
-pub fn FeaturedPerson(props: FeaturedPersonProps) -> Element {
-    let person = &props.person;
-    let role_display = person.role.as_deref().unwrap_or("Host");
-    rsx! {
-        div { class: "flex items-start gap-4 p-4 rounded-xl bg-muted/50",
-            PersonAvatar { person: person.clone(), size: AvatarSize::Large }
-            div { class: "flex-1",
-                h3 { class: "font-bold text-lg", "{person.name}" }
-                span { class: "inline-flex items-center px-2 py-0.5 rounded-full text-xs bg-primary/10 text-primary capitalize mb-2",
-                    "{role_display}"
-                }
-                if let Some(ref href) = person.href {
-                    a {
-                        href: "{href}",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "flex items-center gap-1 text-sm text-primary hover:underline",
-                        "View Profile"
-                        icons::ExternalLinkIcon { class: "w-3 h-3".to_string() }
-                    }
                 }
             }
         }

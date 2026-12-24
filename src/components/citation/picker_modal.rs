@@ -19,12 +19,6 @@ use dioxus::prelude::*;
 /// Citation selection result.
 #[derive(Clone, Debug)]
 pub struct CitationSelection {
-    /// Canonical citation identifier (`nevent1…`).
-    #[allow(dead_code)]
-    pub identifier: String,
-    /// Selected NKBIP-03 citation style.
-    #[allow(dead_code)]
-    pub style: CitationStyle,
     /// Generated bracketed markup (`[[citation::<style>::nevent1...]]`).
     pub markup: String,
 }
@@ -161,11 +155,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
             let identifier = citation.identifier();
             let style = *selected_style.read();
             let markup = style.format_markup(&identifier);
-            props.on_select.call(CitationSelection {
-                identifier,
-                style,
-                markup,
-            });
+            props.on_select.call(CitationSelection { markup });
             props.show.set(false);
         }
     };

@@ -254,7 +254,7 @@ pub use global_toast_drainer::GlobalToastDrainer;
 pub use blossom_server_select::BlossomServerSelect;
 pub use zap_visibility_selector::ZapVisibilitySelector;
 pub use lightning_invoice_panel::LightningInvoicePanel;
-#[cfg(any(feature = "cashu", feature = "mostro"))]
+#[cfg(any(feature = "cashu", feature = "mostro", feature = "scruple"))]
 pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]
 pub use live::{
@@ -286,8 +286,8 @@ pub use search_input::SearchInput;
 #[allow(unused_imports)]
 pub use sensitive_content::SensitiveContent;
 #[allow(unused_imports)]
-pub use sheet::{    Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide,
-    SheetTitle,
+pub use sheet::{
+    Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide, SheetTitle,
 };
 pub use threaded_comment::ThreadedComment;
 pub use video_card::VideoCard;
@@ -312,7 +312,7 @@ pub use markdown_toolbar::{
 pub use markdown_toolbar::set_textarea_cursor;
 pub mod nostr_mention_dialog;
 #[allow(unused_imports)]
-pub use nostr_mention_dialog::{MentionSelection, MentionType, NostrMentionDialog};
+pub use nostr_mention_dialog::{MentionSelection, NostrMentionDialog};
 pub mod image_upload_dialog;
 pub use emoji_pack_manager_modal::EmojiPackManagerModal;
 pub use emoji_picker::EmojiPicker;
@@ -399,16 +399,16 @@ pub use pwa_update_banner::PwaUpdateBanner;
 pub mod board;
 #[allow(unused_imports)]
 pub use board::{
-    BoardSlideover, DomainBoardsRail, HashtagBadge, PinBoardCard, PinBoardCardCompact,
-    PinBoardGrid, PinBoardMosaicGrid, PinCard, PinCardMosaicSkeleton, PinDetailModal, PinGrid,
-    PinMenu, PinMosaicGrid, PinSaveButton, PinToBoardRequest, PinnedNotesCarousel,
+    BoardSlideover, DomainBoardsRail, HashtagBadge, PinBoardCardCompact, PinBoardMosaicGrid,
+    PinCard, PinCardMosaicSkeleton, PinDetailModal, PinMenu, PinMosaicGrid, PinSaveButton,
+    PinToBoardRequest, PinnedNotesCarousel,
 };
 
 pub mod calendar;
 #[allow(unused_imports)]
 pub use calendar::{
     CalendarView, CalendarViewMode, CalendarViewSkeleton, EventCard, EventCardCompact,
-    EventCardCompactSkeleton, EventCardSkeleton, EventMap, MiniCalendar,
+    EventCardSkeleton, EventMap, MiniCalendar,
 };
 
 pub mod highlight;
@@ -436,10 +436,9 @@ pub mod podcast;
 #[cfg(feature = "podcasts")]
 #[allow(unused_imports)]
 pub use podcast::{
-    DisplayEpisode, FeaturedSoundbite, InlineCredits, OpmlModal, PodcastAddFeedModal, PodcastChapters,
-    PodcastEpisodeCard, PodcastEpisodeCardSkeleton, PodcastEpisodeList, PodcastPersons,
-    PodcastShow, PodcastShowCard, PodcastShowCardSkeleton, PodcastSoundbites, PodcastTranscript,
-    V4VBoostButton, V4VInfo,
+    DisplayEpisode, FeaturedSoundbite, InlineCredits, OpmlModal, PodcastAddFeedModal,
+    PodcastChapters, PodcastEpisodeCard, PodcastEpisodeCardSkeleton, PodcastEpisodeList,
+    PodcastPersons, PodcastShow, PodcastShowCard, PodcastSoundbites, PodcastTranscript, V4VInfo,
 };
 
 pub mod poll;

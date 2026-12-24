@@ -748,20 +748,6 @@ pub fn EventCardSkeleton() -> Element {
     }
 }
 
-/// Skeleton loader for compact event cards.
-#[component]
-pub fn EventCardCompactSkeleton() -> Element {
-    rsx! {
-        div { class: "flex items-center gap-3 p-2.5 animate-pulse",
-            div { class: "w-11 h-11 rounded-lg bg-muted shrink-0" }
-            div { class: "flex-1 min-w-0",
-                div { class: "h-4 bg-muted rounded w-3/4 mb-1" }
-                div { class: "h-3 bg-muted rounded w-1/2" }
-            }
-        }
-    }
-}
-
 /// Format event time (short version for compact cards) using local timezone.
 fn format_event_time_short(event: &UnifiedEvent, use_24h: bool) -> String {
     let ts = event.start_timestamp();

@@ -237,41 +237,6 @@ fn NoReadme() -> Element {
     }
 }
 
-/// Inline README preview (for compact displays).
-#[component]
-pub fn ReadmePreview(content: String) -> Element {
-    let preview_content = {
-        let mut result = String::new();
-        let mut in_mermaid = false;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("```") {
-                let lang = trimmed.trim_start_matches('`').trim().to_ascii_lowercase();
-                if lang.starts_with("mermaid") {
-                    in_mermaid = true;
-                    result.push_str("[Diagram]\n");
-                    continue;
-                }
-            }
-            if in_mermaid {
-                if trimmed.starts_with("```") {
-                    in_mermaid = false;
-                }
-                continue;
-            }
-            result.push_str(line);
-            result.push('\n');
-        }
-        result
-    };
-    rsx! {
-        div {
-            class: "text-sm text-muted-foreground line-clamp-3",
-            dangerous_inner_html: "{render_markdown(&preview_content)}",
-        }
-    }
-}
-
 /// Sanitized Markdown prose renderer for code issues, PRs, discussions, comments,
 /// and release notes. Confines `dangerous_inner_html` to this reviewed module
 /// (`pulldown-cmark` + `ammonia` via `render_markdown`).

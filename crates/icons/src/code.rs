@@ -189,50 +189,6 @@ pub fn GitCommitHorizontalIcon(props: IconProps) -> Element {
 }
 
 /// Written inline at 3 sites before it had a name
-/// (`components/code/repo_action_bar.rs` first).
-#[component]
-pub fn RepoActionBarIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            width: "24",
-            height: "24",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            circle {
-                cx: "12",
-                cy: "12",
-                r: "10",
-                stroke_opacity: "0.25",
-            }
-        path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-    }
-    }
-}
-
-/// Written inline at 3 sites before it had a name
-/// (`routes/blossom/blossom_home.rs` first).
-#[component]
-pub fn FileOutlineIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
-        }
-    }
-}
-
-/// Written inline at 3 sites before it had a name
 /// (`routes/code/code_repo_commits.rs` first).
 #[component]
 pub fn GitCommitIcon(props: IconProps) -> Element {
@@ -250,30 +206,6 @@ pub fn GitCommitIcon(props: IconProps) -> Element {
             stroke_linecap: "round",
             stroke_linejoin: "round",
             circle { cx: "12", cy: "12", r: "3" }
-        }
-    }
-}
-
-/// Written inline at 2 sites before it had a name
-/// (`components/viewers/code_profile_viewer.rs` first).
-#[component]
-pub fn CodeProfileViewerIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            width: "24",
-            height: "24",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            circle { cx: "12", cy: "12", r: "10" }
-            line { x1: "2", y1: "12", x2: "22", y2: "12" }
-            path { d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" }
         }
     }
 }

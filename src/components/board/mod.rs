@@ -13,9 +13,9 @@ pub mod pinned_notes_carousel;
 pub mod slideover;
 pub mod trip_board_panel;
 
-pub use card::{HashtagBadge, PinBoardCard, PinBoardCardCompact, PinBoardGrid, PinBoardMosaicGrid};
+pub use card::{HashtagBadge, PinBoardCardCompact, PinBoardMosaicGrid};
 pub use domain_boards_rail::DomainBoardsRail;
-pub use item_card::{PinCard, PinCardMosaicSkeleton, PinGrid, PinMosaicGrid};
+pub use item_card::{PinCard, PinCardMosaicSkeleton, PinMosaicGrid};
 pub use pin_detail_modal::PinDetailModal;
 pub use pin_menu::{PinMenu, PinToBoardRequest};
 pub use pin_save_button::PinSaveButton;

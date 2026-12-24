@@ -264,49 +264,6 @@ pub fn CitationCardCompact(
     }
 }
 
-/// Mini citation badge for inline display.
-#[component]
-pub fn CitationBadge(
-    citation: CachedCitation,
-    #[props(default = None)] on_click: Option<EventHandler<CachedCitation>>,
-) -> Element {
-    let citation_type = citation.citation.citation_type();
-    let short_display = citation.citation.short_display();
-    let citation_for_click = citation.clone();
-    let citation_for_key = citation.clone();
-    let is_clickable = on_click.is_some();
-    let cursor_class = if is_clickable { "cursor-pointer" } else { "" };
-    let tabindex_val = if is_clickable { "0" } else { "-1" };
-    let role_val = if is_clickable { "button" } else { "" };
-    rsx! {
-        span {
-            class: "inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-full border border-border hover:bg-accent transition {cursor_class}",
-            tabindex: "{tabindex_val}",
-            role: "{role_val}",
-            onclick: move |_| {
-                if let Some(handler) = on_click {
-                    handler.call(citation_for_click.clone());
-                }
-            },
-            onkeydown: move |evt: KeyboardEvent| {
-                let is_activation_key = match evt.key() {
-                    Key::Enter => true,
-                    Key::Character(ref ch) if ch == " " => true,
-                    _ => false,
-                };
-                if on_click.is_some() && is_activation_key {
-                    evt.prevent_default();
-                    if let Some(handler) = on_click {
-                        handler.call(citation_for_key.clone());
-                    }
-                }
-            },
-            CitationTypeIcon { citation_type, class: "w-3 h-3".to_string() }
-            span { class: "truncate max-w-[150px]", "{short_display}" }
-        }
-    }
-}
-
 /// Skeleton loader for citation cards.
 #[component]
 pub fn CitationCardSkeleton() -> Element {
@@ -328,21 +285,6 @@ pub fn CitationCardSkeleton() -> Element {
                     div { class: "h-3 w-32 bg-muted rounded" }
                 }
             }
-        }
-    }
-}
-
-/// Skeleton loader for compact cards.
-#[component]
-pub fn CitationCardCompactSkeleton() -> Element {
-    rsx! {
-        div { class: "flex items-center gap-3 p-3 rounded-xl border border-border/60 animate-pulse",
-            div { class: "w-8 h-8 rounded-full bg-muted" }
-            div { class: "flex-1 space-y-1",
-                div { class: "h-4 bg-muted rounded w-3/4" }
-                div { class: "h-3 bg-muted rounded w-1/2" }
-            }
-            div { class: "w-4 h-4 bg-muted rounded" }
         }
     }
 }

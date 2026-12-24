@@ -9,7 +9,6 @@
 
 #[cfg(any(feature = "cashu", feature = "scruple"))]
 use crate::components::icons::AlertTriangleIcon;
-use crate::components::icons::FileTextIcon;
 #[cfg(feature = "mostro")]
 use crate::components::icons::UsersIcon;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
@@ -42,7 +41,6 @@ pub enum TermsWarning {
 /// Which icon badge sits above the terms dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermsIcon {
-    Document,
     #[cfg(any(feature = "cashu", feature = "scruple"))]
     Warning,
     #[cfg(feature = "mostro")]
@@ -71,10 +69,6 @@ pub struct TermsCopy {
 /// accepting does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Terms {
-    /// Unified app-wide terms (general app use, decentralized relay/UGC
-    /// moderation policy, and self-custodial Cashu/Lightning/Mostro P2P disclaimers).
-    #[allow(dead_code)]
-    AppWide,
     /// The wallet's: it is experimental, and may lose funds.
     #[cfg(feature = "cashu")]
     CashuWallet,
@@ -90,7 +84,6 @@ impl Terms {
     /// Accept: record it on the device, and publish it.
     async fn accept(self) -> Result<(), String> {
         match self {
-            Self::AppWide => crate::stores::onboarding::accept_app_terms_and_sync().await,
             #[cfg(feature = "cashu")]
             Self::CashuWallet => crate::stores::cashu::accept_terms().await,
             #[cfg(feature = "scruple")]
@@ -102,37 +95,6 @@ impl Terms {
 
     fn copy(self) -> TermsCopy {
         match self {
-            Self::AppWide => TermsCopy {
-                icon: TermsIcon::Document,
-                title: "nostr.blue — Terms of Use",
-                title_class: "text-xl font-bold text-center mb-4 text-foreground",
-                paragraphs: vec![
-                    vec![
-                        TermsText::Plain("nostr.blue is a "),
-                        TermsText::Emphasis("decentralized Nostr client"),
-                        TermsText::Plain(
-                            ". Content is served directly from independent relays chosen by you; you can mute, block, and report objectionable content at any time.",
-                        ),
-                    ],
-                    vec![
-                        TermsText::Plain("Financial features (Cashu ecash, Lightning zaps, and Mostro P2P trades) are "),
-                        TermsText::Emphasis("strictly self-custodial"),
-                        TermsText::Plain(
-                            ". nostr.blue never holds your keys or funds and cannot reverse, cancel, or recover lost keys or trades.",
-                        ),
-                    ],
-                ],
-                paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
-                warning: (
-                    TermsWarning::Caution,
-                    "Back up your Nostr key and your 24-word Funds Recovery Phrase safely. Start with small amounts while exploring financial tools."
-                        .to_string(),
-                ),
-                accept_label: "I Agree & Continue",
-                accept_class: "w-full py-3 bg-primary hover:bg-primary/90 \
-                    text-primary-foreground rounded-lg font-semibold transition \
-                    disabled:opacity-50 disabled:cursor-not-allowed",
-            },
             #[cfg(feature = "cashu")]
             Self::CashuWallet => TermsCopy {
                 icon: TermsIcon::Warning,
@@ -295,11 +257,6 @@ pub fn TermsAcceptanceModal(terms: Terms, on_accept: EventHandler<()>) -> Elemen
             class: "w-full max-w-md p-6 rounded-2xl".to_string(),
             div { class: "flex justify-center mb-4",
                 match copy.icon {
-                    TermsIcon::Document => rsx! {
-                        div { class: "w-14 h-14 rounded-full nb-orb-surface flex items-center justify-center text-blue-500",
-                            FileTextIcon { class: "w-7 h-7".to_string() }
-                        }
-                    },
                     #[cfg(any(feature = "cashu", feature = "scruple"))]
                     TermsIcon::Warning => rsx! {
                         div { class: "w-14 h-14 rounded-full bg-destructive/12 border border-destructive/25 flex items-center justify-center text-destructive",

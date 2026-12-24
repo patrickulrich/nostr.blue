@@ -297,28 +297,6 @@ pub fn StarIcon(props: IconProps) -> Element {
 }
 
 /// Written inline at 4 sites before it had a name
-/// (`components/calendar/event_map.rs` first).
-#[component]
-pub fn ExclamationCircleIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "1.5",
-            path {
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-            }
-    }
-    }
-}
-
-/// Written inline at 4 sites before it had a name
 /// (`routes/code/code_bounties.rs` first).
 #[component]
 pub fn UserRoundIcon(props: IconProps) -> Element {

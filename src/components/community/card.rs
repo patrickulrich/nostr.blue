@@ -6,7 +6,7 @@
 
 use super::post_card::UserRoleBadge;
 use crate::components::icons::{
-    ArrowRightLineIcon, ChevronRightAlt2Icon, CloseIcon, PinIcon, ShieldIcon, UsersIcon,
+    ArrowRightLineIcon, CloseIcon, PinIcon, ShieldIcon, UsersIcon,
 };
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::note_card::NoteFollowReportBanner;
@@ -23,57 +23,6 @@ use crate::stores::pinned_communities::{is_community_pinned, pin_community, unpi
 use crate::stores::ui::notices::{push_notice, NoticeLevel, UserNotice};
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-
-#[derive(Props, Clone, PartialEq, Debug)]
-pub struct CommunityCardData {
-    pub a_tag: String,
-    pub naddr: String,
-    pub pubkey: String,
-    pub event_id: String,
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub image: Option<String>,
-    pub banner: Option<String>,
-    pub d_tag: String,
-    pub categories: Vec<String>,
-    pub moderators: Vec<String>,
-}
-
-impl From<&Community> for CommunityCardData {
-    fn from(c: &Community) -> Self {
-        Self {
-            a_tag: c.a_tag.clone(),
-            naddr: c.naddr.clone(),
-            pubkey: c.pubkey.clone(),
-            event_id: c.id.clone(),
-            name: c.name.clone(),
-            description: c.description.clone(),
-            image: c.image.clone(),
-            banner: c.banner.clone(),
-            d_tag: c.d_tag.clone(),
-            categories: c.categories.clone(),
-            moderators: c.moderators.clone(),
-        }
-    }
-}
-
-impl From<Community> for CommunityCardData {
-    fn from(c: Community) -> Self {
-        Self {
-            a_tag: c.a_tag,
-            naddr: c.naddr,
-            pubkey: c.pubkey,
-            event_id: c.id,
-            name: c.name,
-            description: c.description,
-            image: c.image,
-            banner: c.banner,
-            d_tag: c.d_tag,
-            categories: c.categories,
-            moderators: c.moderators,
-        }
-    }
-}
 
 /// Interactive Join / Leave / Status button supporting optional join request notes (`4552`)
 /// and leave requests (`4553`).
@@ -527,95 +476,6 @@ pub fn CommunityCardWithMembership(data: CommunityWithMembership) -> Element {
     }
 }
 
-/// Community card for lightweight/embedded discovery contexts.
-#[component]
-pub fn CommunityCard(community: CommunityCardData) -> Element {
-    let display_name = community
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&community.d_tag)
-        .to_string();
-    let banner_url = community
-        .banner
-        .as_ref()
-        .filter(|u| is_valid_http_url(u))
-        .cloned();
-    let image_url = community
-        .image
-        .as_ref()
-        .filter(|u| is_valid_http_url(u))
-        .cloned();
-
-    rsx! {
-        article { class: "group flex flex-col rounded-2xl border border-border bg-card overflow-hidden hover:border-primary/50 hover:shadow-sm transition",
-            Link {
-                to: Route::CommunityPage {
-                    naddr: community.naddr.clone(),
-                },
-                class: "relative block h-16 w-full bg-muted/60 overflow-hidden shrink-0",
-                if let Some(ref banner) = banner_url {
-                    ResilientImage {
-                        url: banner.clone(),
-                        alt: format!("{display_name} banner"),
-                        class: "w-full h-full object-cover group-hover:scale-[1.02] transition duration-300".to_string(),
-                    }
-                } else {
-                    div { class: "w-full h-full bg-gradient-to-br from-primary/15 via-violet-500/10 to-muted/40" }
-                }
-            }
-            div { class: "p-4 pt-0 flex-1 flex flex-col",
-                div { class: "flex items-end justify-between gap-2 -mt-5 mb-2 relative z-10",
-                    div { class: "w-11 h-11 rounded-xl border-2 border-card bg-card shadow-xs overflow-hidden shrink-0 flex items-center justify-center",
-                        if let Some(ref img) = image_url {
-                            ResilientImage {
-                                url: img.clone(),
-                                alt: display_name.clone(),
-                                class: "w-full h-full object-cover".to_string(),
-                            }
-                        } else {
-                            div { class: "w-full h-full bg-gradient-to-br from-violet-500/20 to-primary/20 text-primary flex items-center justify-center",
-                                UsersIcon { class: "w-5 h-5".to_string() }
-                            }
-                        }
-                    }
-                    div { class: "pt-5",
-                        PinCommunityButton { a_tag: community.a_tag.clone() }
-                    }
-                }
-                h3 { class: "text-base font-bold truncate", "{display_name}" }
-                div { class: "flex items-center gap-1.5 text-xs text-muted-foreground mb-2",
-                    span { class: "font-mono truncate", "n/{community.d_tag}" }
-                    if !community.pubkey.is_empty() {
-                        WotAuthorCue { author_pubkey: community.pubkey.clone() }
-                    }
-                }
-                if let Some(ref desc) = community.description
-                    && !desc.trim().is_empty()
-                {
-                    p { class: "text-sm text-muted-foreground mb-3 line-clamp-2", "{desc}" }
-                }
-                div { class: "mt-auto pt-3 border-t border-border/70 flex items-center justify-between gap-2",
-                    span { class: "inline-flex items-center gap-1 text-xs text-muted-foreground",
-                        ShieldIcon { class: "w-3.5 h-3.5".to_string() }
-                        "{community.moderators.len() + 1} mod"
-                        if !community.moderators.is_empty() { "s" }
-                    }
-                    Link {
-                        to: Route::CommunityPage {
-                            naddr: community.naddr.clone(),
-                        },
-                        class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground font-medium transition text-xs",
-                        "Open"
-                        ArrowRightLineIcon { class: "w-3.5 h-3.5".to_string() }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Rich inline embed card for NIP-72 `naddr1…` (`kind 34550`) mentions and nostr.blue URLs in notes.
 #[component]
 pub fn CommunityEmbedCard(community: Community) -> Element {
@@ -692,39 +552,6 @@ pub fn CommunityEmbedCard(community: Community) -> Element {
                     }
                 }
             }
-        }
-    }
-}
-
-/// Compact community card for smaller displays
-#[component]
-pub fn CommunityCardCompact(community: Community) -> Element {
-    let display_name = community.display_name().to_string();
-    rsx! {
-        Link {
-            to: Route::CommunityPage {
-                naddr: community.naddr.clone(),
-            },
-            class: "flex items-center gap-3 p-3 rounded-xl hover:bg-accent transition",
-            if let Some(image_url) = community.image.as_ref().filter(|u| is_valid_http_url(u)) {
-                ResilientImage {
-                    class: "w-10 h-10 rounded-xl object-cover shrink-0".to_string(),
-                    url: image_url.clone(),
-                    alt: display_name.clone(),
-                }
-            } else {
-                div { class: "w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500/20 to-primary/20 text-primary flex items-center justify-center shrink-0",
-                    UsersIcon { class: "w-5 h-5".to_string() }
-                }
-            }
-            div { class: "flex-1 min-w-0",
-                h4 { class: "font-medium text-sm truncate", "{display_name}" }
-                p { class: "text-xs text-muted-foreground",
-                    "{community.moderators.len() + 1} moderator"
-                    if !community.moderators.is_empty() { "s" }
-                }
-            }
-            ChevronRightAlt2Icon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
         }
     }
 }

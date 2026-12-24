@@ -182,32 +182,3 @@ pub fn PodcastShowCard(props: PodcastShowCardProps) -> Element {
         }
     }
 }
-/// Skeleton loader for podcast show card
-#[component]
-pub fn PodcastShowCardSkeleton() -> Element {
-    rsx! {
-        div { class: "flex items-center gap-3 p-3 rounded-lg animate-pulse",
-            div { class: "w-16 h-16 bg-muted rounded-lg shrink-0" }
-            div { class: "flex-1 min-w-0 space-y-2",
-                div { class: "h-4 bg-muted rounded w-3/4" }
-                div { class: "h-3 bg-muted rounded w-1/2" }
-                div { class: "flex gap-1",
-                    div { class: "h-4 bg-muted rounded w-12" }
-                    div { class: "h-4 bg-muted rounded w-16" }
-                }
-            }
-            div { class: "w-20 h-4 bg-muted rounded shrink-0" }
-        }
-    }
-}
-/// Grid layout for podcast show cards
-#[component]
-pub fn PodcastShowGrid(shows: Vec<PodcastShow>) -> Element {
-    rsx! {
-        div { class: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2",
-            for show in shows {
-                PodcastShowCard { key: "{show.id}", show: show.clone() }
-            }
-        }
-    }
-}

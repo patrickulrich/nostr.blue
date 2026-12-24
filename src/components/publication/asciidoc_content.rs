@@ -23,8 +23,8 @@ use crate::stores::citation_store::fetch_citations_by_identifiers;
 use crate::stores::media::{open_lightbox, LightboxImage};
 use crate::stores::profiles;
 use crate::utils::asciidoc::{
-    content_has_citations, content_to_plain_text, extract_citation_identifiers,
-    render_content_auto_with_options, render_document, ContentFormat, DocumentRenderOptions,
+    content_has_citations, content_to_plain_text, extract_citation_identifiers, render_document,
+    ContentFormat, DocumentRenderOptions,
 };
 use crate::utils::markdown::{ArticleHeading, ArticleHighlightSpan};
 use crate::utils::nip54::extract_wikilinks;
@@ -405,54 +405,6 @@ pub fn AsciiDocContent(
                     class: "citation-endnotes-container mt-8 pt-4 border-t border-border",
                     dangerous_inner_html: "{doc.endnotes_html}",
                 }
-            }
-        }
-    }
-}
-
-/// Compact AsciiDoc/Djot/Markdown content renderer with collapsing support
-#[allow(dead_code)]
-#[component]
-pub fn AsciiDocContentCollapsible(
-    content: String,
-    #[props(default = true)]
-    enable_wikilinks: bool,
-    #[props(default = 24.0)]
-    max_height: f64,
-    #[props(default = String::new())]
-    class: String,
-) -> Element {
-    let mut is_expanded = use_signal(|| false);
-    let is_long_content = content.chars().count() > 800;
-    let rendered = render_content_auto_with_options(&content, enable_wikilinks);
-    if is_long_content {
-        rsx! {
-            div { class: "relative {class}",
-                div {
-                    class: "asciidoc-content nb-article-prose nb-font-editorial overflow-hidden",
-                    style: if *is_expanded.read() { String::new() } else { format!("max-height: {}rem;", max_height) },
-                    dangerous_inner_html: "{rendered}",
-                }
-                if !*is_expanded.read() {
-                    div { class: "absolute bottom-0 left-0 right-0 h-12 bg-gradient-to-t from-background via-background/95 to-transparent flex items-end justify-center pb-1",
-                        button {
-                            r#type: "button",
-                            class: "px-4 py-1.5 text-sm font-medium text-primary border border-border rounded-full bg-background hover:bg-accent transition-colors",
-                            onclick: move |e: MouseEvent| {
-                                e.stop_propagation();
-                                is_expanded.set(true);
-                            },
-                            "Show More"
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        rsx! {
-            div {
-                class: "asciidoc-content nb-article-prose nb-font-editorial {class}",
-                dangerous_inner_html: "{rendered}",
             }
         }
     }

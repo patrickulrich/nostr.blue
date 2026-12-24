@@ -326,28 +326,6 @@ pub fn MagnifierAltIcon(props: IconProps) -> Element {
 }
 
 /// Written inline at 6 sites before it had a name
-/// (`components/places/map_container.rs` first).
-#[component]
-pub fn PlusSignAltIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path {
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                d: "M12 4.5v15m7.5-7.5h-15",
-            }
-    }
-    }
-}
-
-/// Written inline at 6 sites before it had a name
 /// (`components/recipe/detail_view.rs` first).
 #[component]
 pub fn PlusSignAlt2Icon(props: IconProps) -> Element {
@@ -389,24 +367,6 @@ pub fn CheckMarkAltIcon(props: IconProps) -> Element {
     }
 }
 
-/// Written inline at 5 sites before it had a name
-/// (`routes/blossom/blossom_home.rs` first).
-#[component]
-pub fn XMarkAlt4Icon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path { d: "M6 18L18 6M6 6l12 12" }
-        }
-    }
-}
-
 /// Written inline at 4 sites before it had a name
 /// (`components/board/item_selector.rs` first).
 #[component]
@@ -422,28 +382,6 @@ pub fn CheckMarkAlt2Icon(props: IconProps) -> Element {
                 stroke_linecap: "round",
                 stroke_linejoin: "round",
                 stroke_width: "3",
-                d: "M5 13l4 4L19 7",
-            }
-    }
-    }
-}
-
-/// Written inline at 4 sites before it had a name
-/// (`components/cashu/add_mint_modal.rs` first).
-#[component]
-pub fn CheckMarkAlt3Icon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path {
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
                 d: "M5 13l4 4L19 7",
             }
     }
@@ -683,33 +621,6 @@ pub fn Rewind15Icon(props: IconProps) -> Element {
             path { d: "M9 6.8V2m-2 0v4.8" }
             path { d: "M4 7a8 8 0 0 1 8-1" }
             path { d: "M20 12a8 8 0 1 1-3-6.3" }
-        }
-    }
-}
-
-#[component]
-pub fn LoaderIcon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            width: "24",
-            height: "24",
-            view_box: "0 0 24 24",
-            fill: "none",
-            stroke: "currentColor",
-            stroke_width: "2",
-            stroke_linecap: "round",
-            stroke_linejoin: "round",
-            line { x1: "12", y1: "2", x2: "12", y2: "6" }
-            line { x1: "12", y1: "18", x2: "12", y2: "22" }
-            line { x1: "4.93", y1: "4.93", x2: "7.76", y2: "7.76" }
-            line { x1: "16.24", y1: "16.24", x2: "19.07", y2: "19.07" }
-            line { x1: "2", y1: "12", x2: "6", y2: "12" }
-            line { x1: "18", y1: "12", x2: "22", y2: "12" }
-            line { x1: "4.93", y1: "19.07", x2: "7.76", y2: "16.24" }
-            line { x1: "16.24", y1: "7.76", x2: "19.07", y2: "4.93" }
         }
     }
 }

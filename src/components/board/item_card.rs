@@ -419,65 +419,6 @@ fn extract_domain(url: &str) -> String {
         .to_string()
 }
 
-/// Loading skeleton for PinCard
-#[component]
-pub fn PinCardSkeleton() -> Element {
-    rsx! {
-        div { class: "bg-card rounded-xl border border-border overflow-hidden animate-pulse",
-            div { class: "w-full aspect-video bg-muted" }
-            div { class: "p-3 space-y-2",
-                div { class: "h-4 bg-muted rounded w-full" }
-                div { class: "h-4 bg-muted rounded w-3/4" }
-                div { class: "h-3 bg-muted rounded w-full mt-2" }
-            }
-        }
-    }
-}
-
-/// Grid layout for pins (standard responsive grid)
-#[component]
-pub fn PinGrid(
-    pins: Vec<Pin>,
-    #[props(default = false)] is_owner: bool,
-    #[props(default)] current_board_a_tag: Option<String>,
-    #[props(default)] on_delete: Option<EventHandler<String>>,
-    #[props(default = false)] loading: bool,
-    #[props(default = 8)] skeleton_count: usize,
-    #[props(default)] content_type_overrides: HashMap<String, PinContentType>,
-    #[props(default)] metadata_map: HashMap<String, PinMetadata>,
-    #[props(default)] on_pin_to_board: Option<EventHandler<PinToBoardRequest>>,
-    #[props(default)] on_inspect_pin: Option<EventHandler<(Pin, Option<PinMetadata>)>>,
-) -> Element {
-    rsx! {
-        div { class: "grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 auto-rows-auto",
-            for pin in pins.iter() {
-                {
-                    let meta = metadata_map.get(&pin.event_id).cloned();
-                    let override_type = content_type_overrides.get(&pin.event_id).cloned();
-                    rsx! {
-                        PinCard {
-                            key: "{pin.event_id}",
-                            pin: pin.clone(),
-                            is_owner,
-                            current_board_a_tag: current_board_a_tag.clone(),
-                            on_delete,
-                            content_type_override: override_type,
-                            metadata: meta,
-                            on_pin_to_board,
-                            on_inspect_pin,
-                        }
-                    }
-                }
-            }
-            if loading {
-                for i in 0..skeleton_count {
-                    PinCardSkeleton { key: "skeleton-{i}" }
-                }
-            }
-        }
-    }
-}
-
 /// Masonry-style mosaic card for pins with natural image aspect ratios.
 /// Supports `frameless: true` for Moodboard presentation mode (pure photography + hover overlay).
 #[component]

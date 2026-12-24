@@ -18,19 +18,6 @@ use nostr_sdk::prelude::*;
 pub struct MentionSelection {
     /// The nostr: URI to insert (e.g., "nostr:npub1...")
     pub uri: String,
-    /// Display text (for preview purposes) - kept for future mention preview feature
-    #[expect(dead_code)]
-    pub display_text: String,
-    /// Type of mention - kept for future mention type differentiation in UI
-    #[expect(dead_code)]
-    pub mention_type: MentionType,
-}
-/// Type of Nostr mention
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MentionType {
-    User,
-    Note,
-    Article,
 }
 /// Tab selection for the dialog
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -176,12 +163,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
             .to_bech32()
             .unwrap_or_else(|_| profile.pubkey.to_hex());
         let uri = format!("nostr:{}", npub);
-        let display_text = profile.get_display_name();
-        props.on_select.call(MentionSelection {
-            uri,
-            display_text,
-            mention_type: MentionType::User,
-        });
+        props.on_select.call(MentionSelection { uri });
         open.set(false);
     };
     let mut handle_note_select = move |result: ContentSearchResult| {
@@ -190,17 +172,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
             .to_bech32()
             .unwrap_or_else(|_| result.event.id.to_hex());
         let uri = format!("nostr:{}", nevent);
-        let truncated: String = result.event.content.chars().take(50).collect();
-        let display_text = if result.event.content.chars().count() > 50 {
-            format!("{truncated}...")
-        } else {
-            truncated
-        };
-        props.on_select.call(MentionSelection {
-            uri,
-            display_text,
-            mention_type: MentionType::Note,
-        });
+        props.on_select.call(MentionSelection { uri });
         open.set(false);
     };
     let mut handle_article_select = move |result: ContentSearchResult| {
@@ -218,19 +190,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
             .to_bech32()
             .unwrap_or_else(|_| result.event.id.to_hex());
         let uri = format!("nostr:{}", naddr);
-        let title = result
-            .event
-            .tags
-            .iter()
-            .find(|t| t.kind() == "title")
-            .and_then(|t| t.content())
-            .map(String::from)
-            .unwrap_or_else(|| "Untitled".to_string());
-        props.on_select.call(MentionSelection {
-            uri,
-            display_text: title,
-            mention_type: MentionType::Article,
-        });
+        props.on_select.call(MentionSelection { uri });
         open.set(false);
     };
     let close_modal = move |_| {

@@ -124,18 +124,3 @@ pub fn CodeSnippetEmbed(snippet: DisplaySnippet) -> Element {
         }
     }
 }
-
-/// Minimal snippet reference for inline mentions
-#[component]
-pub fn CodeSnippetRef(event_id: String) -> Element {
-    rsx! {
-        Link {
-            to: Route::AddressViewer {
-                address: note_route_id_with_kind(&event_id, None, Some(Kind::CodeSnippet)),
-            },
-            class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-accent/50 hover:bg-accent text-sm transition",
-            crate::components::icons::CodeBracketIcon { class: "w-3.5 h-3.5".to_string() }
-            span { "code snippet" }
-        }
-    }
-}

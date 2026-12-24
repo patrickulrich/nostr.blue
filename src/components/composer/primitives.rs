@@ -1,7 +1,7 @@
 //! Shared form primitives for composers (`ComposerCard`, `ComposerField`,
-//! `ComposerTagChips`, `ComposerSegmentedControl`, `ComposerDraftBanner`).
+//! `ComposerTagChips`, `ComposerSegmentedControl`).
 
-use crate::components::icons::{HashIcon, SparklesIcon, XIcon};
+use crate::components::icons::{HashIcon, XIcon};
 use dioxus::prelude::*;
 
 /// Parse comma/space/newline-separated hashtag text into normalized lowercase
@@ -258,40 +258,6 @@ pub fn ComposerSegmentedControl(
                             "{opt.label}"
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-/// Frosted draft-recovery notice bar for composers with local or NIP-37 drafts.
-#[component]
-pub fn ComposerDraftBanner(
-    message: String,
-    #[props(default = "Resume".to_string())] resume_label: String,
-    on_resume: EventHandler<()>,
-    on_discard: EventHandler<()>,
-) -> Element {
-    rsx! {
-        div { class: "p-3.5 rounded-2xl bg-blue-500/8 border border-blue-500/25 flex flex-wrap items-center justify-between gap-3",
-            div { class: "flex items-center gap-2.5 min-w-0",
-                span { class: "w-7 h-7 rounded-full bg-blue-500/15 text-blue-500 flex items-center justify-center shrink-0",
-                    SparklesIcon { class: "w-4 h-4".to_string() }
-                }
-                span { class: "text-sm text-foreground font-medium truncate", "{message}" }
-            }
-            div { class: "flex items-center gap-2 shrink-0",
-                button {
-                    r#type: "button",
-                    class: "px-3 py-1 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
-                    onclick: move |_| on_discard.call(()),
-                    "Discard"
-                }
-                button {
-                    r#type: "button",
-                    class: "px-3.5 py-1 rounded-full text-xs font-semibold text-white bg-blue-500 hover:bg-blue-600 transition cursor-pointer",
-                    onclick: move |_| on_resume.call(()),
-                    "{resume_label}"
                 }
             }
         }

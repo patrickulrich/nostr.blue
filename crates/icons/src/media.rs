@@ -344,24 +344,6 @@ pub fn PlaySolidIcon(props: IconProps) -> Element {
 }
 
 /// Written inline at 2 sites before it had a name
-/// (`routes/blossom/blossom_home.rs` first).
-#[component]
-pub fn ImageAlt2Icon(props: IconProps) -> Element {
-    rsx! {
-        svg {
-            class: "{props.class}",
-            "aria-hidden": "true",
-            xmlns: "http://www.w3.org/2000/svg",
-            fill: "none",
-            view_box: "0 0 24 24",
-            stroke: "currentColor",
-            stroke_width: "2",
-            path { d: "M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" }
-        }
-    }
-}
-
-/// Written inline at 2 sites before it had a name
 /// (`routes/music/music_home.rs` first).
 #[component]
 pub fn MusicNotesAlt2Icon(props: IconProps) -> Element {

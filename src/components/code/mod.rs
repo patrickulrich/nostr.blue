@@ -36,7 +36,7 @@ pub mod ssh_key_manager;
 pub mod status_badge;
 pub mod user_picker;
 pub mod zap_distribution;
-pub use bounty_badge::{BountyBadge, BountyStatusBadge};
+pub use bounty_badge::BountyStatusBadge;
 pub use bounty_form::BountyForm;
 pub use clone_help_modal::CloneHelpModal;
 pub use contribution_graph::ContributionGraph;

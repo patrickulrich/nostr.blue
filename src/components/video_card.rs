@@ -20,7 +20,6 @@ use crate::routes::Route;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::video_store::video_identity_key;
 use crate::stores::{bookmarks, profiles};
-use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions};
 use crate::utils::format::format_sats_compact;
 use crate::utils::nip36;
 use crate::utils::nips::nip19_urls::{profile_route_id, video_route_id};
@@ -58,65 +57,6 @@ pub fn VideoCardSkeleton() -> Element {
             }
         }
     }
-}
-
-/// Legacy metadata struct kept for backward compatibility with existing callers.
-#[derive(Clone, Debug)]
-#[allow(dead_code)]
-pub struct VideoMeta {
-    pub url: String,
-    pub mime_type: Option<String>,
-    pub duration: Option<f64>,
-    pub dim: Option<(u32, u32)>,
-    pub thumbnail: Option<String>,
-    pub blurhash: Option<String>,
-    pub fallback_urls: Vec<String>,
-}
-
-/// Parse `imeta` tags from NIP-71 video events.
-#[allow(dead_code)]
-pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
-    imeta_tags(event)
-        .filter_map(|tag| {
-            let mut video = VideoMeta {
-                url: String::new(),
-                mime_type: None,
-                duration: None,
-                dim: None,
-                thumbnail: None,
-                blurhash: None,
-                fallback_urls: Vec::new(),
-            };
-            for (key, value) in imeta_fields(tag) {
-                match key {
-                    "url" => video.url = value.to_string(),
-                    "m" => video.mime_type = Some(value.to_string()),
-                    "duration" => video.duration = value.parse().ok(),
-                    "dim" => {
-                        video.dim = parse_dimensions(value)
-                            .and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok()))
-                    }
-                    "image" if video.thumbnail.is_none() => {
-                        video.thumbnail = Some(value.to_string());
-                    }
-                    "blurhash" => {
-                        video.blurhash = Some(value.to_string());
-                    }
-                    "fallback" => {
-                        video.fallback_urls.push(value.to_string());
-                    }
-                    _ => {}
-                }
-            }
-            (!video.url.is_empty()).then_some(video)
-        })
-        .collect()
-}
-
-/// Get the title from NIP-71 video events.
-#[allow(dead_code)]
-pub fn get_video_title(event: &Event) -> Option<String> {
-    parse_video_event(event, PlaybackPreference::Adaptive).title
 }
 
 #[component]

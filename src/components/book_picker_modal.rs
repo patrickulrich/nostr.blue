@@ -88,9 +88,6 @@ fn is_safe_image_url(url: &str) -> bool {
 /// Book selection result
 #[derive(Clone, Debug)]
 pub struct BookSelection {
-    /// The book reference
-    #[allow(dead_code)]
-    pub reference: BookReference,
     /// Generated markup to insert (e.g., "book::bible:genesis 2:4-9 | kjv")
     pub markup: String,
 }
@@ -329,7 +326,7 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
         }
         if let Some(reference) = book_reference.read().clone() {
             let markup = reference.raw.clone();
-            props.on_select.call(BookSelection { reference, markup });
+            props.on_select.call(BookSelection { markup });
             props.show.set(false);
         }
     };
