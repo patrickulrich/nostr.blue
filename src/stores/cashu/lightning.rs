@@ -5,8 +5,9 @@ use super::events::{
     publish_quote_event, sign_event_builder_with_signer,
 };
 use super::internal::{
-    cleanup_spent_proofs_internal, create_ephemeral_wallet, is_token_spent_error_string,
-    remove_melt_quote_from_db,
+    cleanup_spent_proofs_internal, create_ephemeral_wallet, get_non_spent_proofs_for_mint,
+    is_token_spent_error_string, remove_melt_quote_from_db, safe_nip09_deletion_event_ids,
+    snapshot_mint_event_secrets,
 };
 use super::proofs::{
     cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
@@ -370,11 +371,39 @@ pub async fn check_melt_quote_status(
     log::info!("Melt quote {} status: {:?}", quote_id, response.state);
     Ok(response.state)
 }
-/// Melt tokens to pay a lightning invoice
+/// Typed result of [`melt_tokens`] so callers never confuse an in-flight/ambiguous
+/// melt (where proofs remain locked and the Lightning payment may settle) with a
+/// confirmed failure that is safe to retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeltExecutionOutcome {
+    /// Mint confirmed `MeltQuoteState::Paid`.
+    Paid {
+        preimage: Option<String>,
+        fee_paid: u64,
+    },
+    /// Mint reported `MeltQuoteState::Pending` (or returned non-`Paid` after submission);
+    /// quote, recovery metadata, and NIP-60 input events are preserved intact.
+    Pending {
+        quote_id: String,
+        fee_reserve: u64,
+    },
+    /// Confirm returned an error and the mint could not confirm whether the melt settled;
+    /// quote and recovery metadata are preserved intact — callers MUST NOT blindly retry.
+    Ambiguous {
+        quote_id: String,
+        reason: String,
+    },
+    /// Mint confirmed `Unpaid` or `Failed` (melt did not settle); quote cleaned up.
+    Failed {
+        reason: String,
+    },
+}
+
+/// Melt tokens to pay a lightning invoice (or NUT-30 on-chain quote).
 pub async fn melt_tokens(
     mint_url: String,
     quote_id: String,
-) -> Result<(bool, Option<String>, u64), String> {
+) -> Result<MeltExecutionOutcome, String> {
     let mint_url = normalize_mint_url(&mint_url);
     log::info!("Melting tokens to pay invoice via quote: {}", quote_id);
     *MELT_PROGRESS.write() = Some(MeltProgress::PreparingPayment);
@@ -442,7 +471,7 @@ pub async fn melt_tokens(
         ));
     }
     add_in_flight_melt_request(in_flight.clone());
-    let (finalized, keep_proofs) = match super::internal::try_operation_or_recover(
+    let (finalized, keep_proofs, protected_secrets) = match super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
         execute_melt_with_retry(&mint_url, &quote_id, all_proofs, amount_needed),
@@ -458,6 +487,7 @@ pub async fn melt_tokens(
             // + spent-proof reconciliation both succeed cleanly.
             match melt_outcome(&mint_url, &quote_id).await {
                 MeltOutcome::Settled => {
+                    *MELT_PROGRESS.write() = Some(MeltProgress::Failed { error: e.clone() });
                     remove_in_flight_melt_request(&tx_id);
                     if let Err(persist_err) = persist_in_flight_melt_requests().await {
                         log::warn!(
@@ -465,14 +495,21 @@ pub async fn melt_tokens(
                             tx_id, persist_err
                         );
                     }
+                    return Ok(MeltExecutionOutcome::Failed { reason: e });
                 }
                 MeltOutcome::Paid => {
                     // `_lock_guard` is already held for `mint_url`, so run only
                     // lock-free inline recovery helpers here (never
                     // `recover_all_pending_melt_quotes`, which tries to re-acquire
                     // the per-mint lock).
+                    let mut recovered_preimage: Option<String> = None;
                     let inline_ok = match cashu_cdk_bridge::get_wallet(&mint_url).await {
                         Ok(wallet) => {
+                            if let Ok(q) = wallet.check_melt_quote_status(&quote_id).await {
+                                recovered_preimage = q.payment_proof;
+                            }
+                            let _ = wallet.finalize_pending_melts().await;
+                            let _ = wallet.recover_incomplete_sagas().await;
                             let change_ok = super::recovery::recover_melt_change_deduplicated(
                                 &wallet,
                                 &in_flight,
@@ -486,6 +523,12 @@ pub async fn melt_tokens(
                     };
                     if inline_ok {
                         remove_in_flight_melt_request(&tx_id);
+                        let _ = remove_melt_quote_from_db(&quote_id).await;
+                        PENDING_MELT_QUOTES
+                            .resolve()
+                            .data()
+                            .write()
+                            .retain(|q| q.quote_id != quote_id);
                         if let Err(persist_err) = persist_in_flight_melt_requests().await {
                             log::warn!(
                                 "Failed to persist in-flight melt cleanup for tx_id={}: {}",
@@ -499,22 +542,62 @@ pub async fn melt_tokens(
                             tx_id
                         );
                     }
+                    *MELT_PROGRESS.write() = Some(MeltProgress::Completed {
+                        total_paid: quote_info.amount.saturating_add(quote_info.fee_reserve),
+                        fee_paid: quote_info.fee_reserve,
+                        preimage: recovered_preimage.clone(),
+                    });
+                    return Ok(MeltExecutionOutcome::Paid {
+                        preimage: recovered_preimage,
+                        fee_paid: quote_info.fee_reserve,
+                    });
                 }
-                MeltOutcome::Pending | MeltOutcome::Unknown => {
+                MeltOutcome::Pending => {
+                    *MELT_PROGRESS.write() = Some(MeltProgress::WaitingForConfirmation);
                     log::warn!(
-                        "Melt {} outcome unknown (tx_id={}); keeping the recovery record",
+                        "Melt {} still Pending after confirm error (tx_id={}); preserving quote and recovery record",
                         quote_id,
                         tx_id
                     );
+                    return Ok(MeltExecutionOutcome::Pending {
+                        quote_id,
+                        fee_reserve: quote_info.fee_reserve,
+                    });
+                }
+                MeltOutcome::Unknown => {
+                    *MELT_PROGRESS.write() = Some(MeltProgress::WaitingForConfirmation);
+                    log::warn!(
+                        "Melt {} outcome Unknown after confirm error (tx_id={}); preserving quote and recovery record",
+                        quote_id,
+                        tx_id
+                    );
+                    return Ok(MeltExecutionOutcome::Ambiguous {
+                        quote_id,
+                        reason: e,
+                    });
                 }
             }
-            return Err(e);
         }
     };
     let paid = finalized.state() == cdk::nuts::MeltQuoteState::Paid;
     let preimage = finalized.payment_proof().map(|s| s.to_string());
     let fee_paid = u64::from(finalized.fee_paid());
     log::info!("Melt result: paid={}, fee_paid={}", paid, fee_paid);
+    if !paid {
+        // CRITICAL: Never overwrite WALLET_TOKENS, NIP-09 delete input token events,
+        // drop the melt quote, or clear in-flight recovery metadata while the melt is
+        // not confirmed Paid — recovery needs all of them to finalize change or revert.
+        *MELT_PROGRESS.write() = Some(MeltProgress::WaitingForConfirmation);
+        log::info!(
+            "Melt {} returned non-Paid state {:?}; returning Pending early and preserving recovery records",
+            quote_id,
+            finalized.state()
+        );
+        return Ok(MeltExecutionOutcome::Pending {
+            quote_id,
+            fee_reserve: quote_info.fee_reserve,
+        });
+    }
     if fee_paid > quote_info.fee_reserve {
         log::warn!(
             "Fee overcharge detected: paid {} sats but reserve was {} sats ({}% over)",
@@ -523,43 +606,49 @@ pub async fn melt_tokens(
             ((fee_paid as f64 / quote_info.fee_reserve as f64) - 1.0) * 100.0
         );
     }
-    if paid {
-        *MELT_PROGRESS.write() = Some(MeltProgress::Completed {
-            total_paid: quote_info.amount.saturating_add(fee_paid),
-            fee_paid,
-            preimage: preimage.clone(),
-        });
-    } else {
-        *MELT_PROGRESS.write() = Some(MeltProgress::WaitingForConfirmation);
-    }
-    // Re-read active event IDs AFTER retry so any TokenAlreadySpent cleanup
-    // event ID created inside execute_melt_with_retry is included in deletions.
-    let (_, event_ids_to_delete) = get_proofs_and_events_for_mint(&mint_url)?;
+    *MELT_PROGRESS.write() = Some(MeltProgress::Completed {
+        total_paid: quote_info.amount.saturating_add(fee_paid),
+        fee_paid,
+        preimage: preimage.clone(),
+    });
+    // Re-read active event IDs + secrets AFTER retry so any TokenAlreadySpent cleanup
+    // event created inside execute_melt_with_retry is accounted for, and never NIP-09
+    // delete an event that still holds Reserved/Pending/PendingSpent proofs.
+    let event_secrets = snapshot_mint_event_secrets(&mint_url);
+    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_melt(
         &mint_url,
         &keep_proofs,
-        &event_ids_to_delete,
+        &all_event_ids,
         &Some(pending_event_id.clone()),
     )?;
-    let new_event_id =
-        match publish_melt_events(&mint_url, &keep_proofs, &event_ids_to_delete).await {
-            Ok(Some(real_event_id)) => {
+    let (new_event_id, deleted_event_ids) = match publish_melt_events(
+        &mint_url,
+        &keep_proofs,
+        &event_secrets,
+        &protected_secrets,
+    )
+    .await
+    {
+        Ok((Some(real_event_id), deleted)) => {
+            if !real_event_id.starts_with("pending_") {
                 super::events::update_token_event_id(&pending_event_id, &real_event_id);
-                Some(real_event_id)
             }
-            Ok(None) => None,
-            Err(e) => {
-                log::warn!("Nostr melt publish failed, queued for retry: {}", e);
-                Some(pending_event_id.clone())
-            }
-        };
+            (Some(real_event_id), deleted)
+        }
+        Ok((None, deleted)) => (None, deleted),
+        Err(e) => {
+            log::warn!("Nostr melt publish failed, queued for retry: {}", e);
+            (Some(pending_event_id.clone()), Vec::new())
+        }
+    };
     let valid_created: Vec<String> = new_event_id
         .iter()
         .filter(|id| !id.starts_with("pending_"))
         .cloned()
         .collect();
-    let valid_destroyed: Vec<String> = event_ids_to_delete
+    let valid_destroyed: Vec<String> = deleted_event_ids
         .iter()
         .filter(|id| !id.starts_with("pending_") && EventId::from_hex(id).is_ok())
         .cloned()
@@ -602,12 +691,11 @@ pub async fn melt_tokens(
         );
     }
     log::info!(
-        "Melt complete: paid={}, amount={}, fee={}",
-        paid,
+        "Melt complete: paid=true, amount={}, fee={}",
         quote_info.amount,
         fee_paid
     );
-    Ok((paid, preimage, fee_paid))
+    Ok(MeltExecutionOutcome::Paid { preimage, fee_paid })
 }
 /// Get proofs and event IDs for a specific mint
 fn get_proofs_and_events_for_mint(
@@ -638,38 +726,143 @@ pub struct MeltFeePreview {
     pub total_fee: u64,
     pub total_deducted: u64,
 }
-/// Preview exact melt fees by running prepare_melt then cancelling
+/// Preview melt fees strictly read-only without mutating CDK `localstore`, reserving
+/// proofs/quotes, or creating a `WalletSaga`.
 ///
-/// This calls prepare_melt() to get exact fees (swap_fee + input_fee),
-/// then cancels the prepared melt so it can be re-run when user confirms.
-/// The double prepare is idempotent and fast.
+/// Mirrors CDK 0.18.8 `MeltSaga::prepare` fee math (`swap_fee` + `input_fee`) using
+/// read-only `Wallet::select_proofs`, `get_keyset_fees_and_amounts`, `get_proofs_fee`,
+/// and `get_keyset_count_fee`.
 pub async fn preview_melt_fees(
     mint_url: String,
     quote_id: String,
 ) -> Result<MeltFeePreview, String> {
+    use cdk::Amount;
+    use cdk_common::wallet::KeysetLoadPolicy;
+    const MELT_INPUT_FEE_FIXED_POINT_LIMIT: usize = 16;
+
     let mint_url = normalize_mint_url(&mint_url);
-    log::info!("Previewing melt fees for quote {}", quote_id);
+    log::info!("Previewing read-only melt fees for quote {}", quote_id);
     let (all_proofs, _) = get_proofs_and_events_for_mint(&mint_url)?;
     if all_proofs.is_empty() {
         return Err("No tokens found for this mint".to_string());
     }
-    let wallet = create_ephemeral_wallet(&mint_url, all_proofs).await?;
-    let prepared = wallet
-        .prepare_melt(&quote_id, HashMap::new())
+    let wallet = cashu_cdk_bridge::get_wallet(&mint_url).await?;
+    let (quote_amount_u64, fee_reserve_u64) = if let Some(info) = PENDING_MELT_QUOTES
+        .resolve()
+        .data()
+        .read()
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .cloned()
+    {
+        (info.amount, info.fee_reserve)
+    } else if let Some(db) = super::signals::SHARED_LOCALSTORE.read().clone()
+        && let Ok(Some(q)) =
+            cdk_common::database::WalletDatabase::get_melt_quote(&*db, &quote_id).await
+    {
+        (u64::from(q.amount), u64::from(q.fee_reserve))
+    } else {
+        return Err("Melt quote not found".to_string());
+    };
+    let quote_amount = Amount::from(quote_amount_u64);
+    let fee_reserve = Amount::from(fee_reserve_u64);
+    let inputs_needed_amount = quote_amount
+        .checked_add(fee_reserve)
+        .ok_or("Melt amount + fee reserve overflow")?;
+
+    let keysets = wallet
+        .keysets(KeysetLoadPolicy::CacheThenNetwork)
         .await
-        .map_err(|e| format!("Failed to prepare melt for fee preview: {}", e))?;
-    let amount = u64::from(prepared.amount());
-    let swap_fee = u64::from(prepared.swap_fee());
-    let input_fee = u64::from(prepared.input_fee());
-    let total_fee = u64::from(prepared.total_fee());
-    let total_deducted = amount.saturating_add(total_fee);
-    prepared
-        .cancel()
+        .map_err(|e| format!("Failed to load mint keysets: {e}"))?;
+    let active_keyset_ids: Vec<cdk::nuts::Id> = keysets
+        .iter()
+        .filter(|k| k.active == Some(true))
+        .map(|k| k.id)
+        .collect();
+    let fees_and_amounts = wallet
+        .get_keyset_fees_and_amounts()
         .await
-        .map_err(|e| format!("Failed to cancel fee preview: {}", e))?;
+        .map_err(|e| format!("Failed to load keyset fees: {e}"))?;
+    let active_id = active_keyset_ids
+        .first()
+        .copied()
+        .or_else(|| keysets.first().map(|k| k.id))
+        .ok_or_else(|| "Mint has no active keysets".to_string())?;
+    let active_fee_and_amounts = fees_and_amounts
+        .get(&active_id)
+        .ok_or_else(|| "Missing fee schedule for active keyset".to_string())?;
+
+    let exact_input_proofs = cdk::Wallet::select_proofs(
+        inputs_needed_amount,
+        all_proofs.clone(),
+        &active_keyset_ids,
+        &fees_and_amounts,
+        true,
+    )
+    .map_err(|e| format!("Failed to select proofs for melt preview: {e}"))?;
+    let exact_total_u64: u64 = exact_input_proofs
+        .iter()
+        .map(|p| u64::from(p.amount))
+        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
+        .ok_or("Selected proofs balance overflow")?;
+    let exact_total = Amount::from(exact_total_u64);
+    let exact_input_fee = wallet
+        .get_proofs_fee(&exact_input_proofs)
+        .await
+        .map_err(|e| format!("Failed to calculate melt input fee: {e}"))?
+        .total;
+
+    let exact_without_change = exact_total.checked_sub(exact_input_fee) == Some(quote_amount);
+    let (swap_fee, input_fee) = if exact_total == inputs_needed_amount || exact_without_change {
+        (0u64, u64::from(exact_input_fee))
+    } else {
+        let mut estimated_melt_fee = Amount::ZERO;
+        let mut converged = false;
+        for _ in 0..MELT_INPUT_FEE_FIXED_POINT_LIMIT {
+            let target = inputs_needed_amount
+                .checked_add(estimated_melt_fee)
+                .ok_or("Melt swap target overflow")?;
+            let count = target
+                .split(active_fee_and_amounts)
+                .map_err(|e| format!("Failed to split melt swap target: {e}"))?
+                .len() as u64;
+            let fee = wallet
+                .get_keyset_count_fee(&active_id, count)
+                .await
+                .map_err(|e| format!("Failed to estimate melt output fee: {e}"))?;
+            if fee <= estimated_melt_fee {
+                converged = true;
+                break;
+            }
+            estimated_melt_fee = fee;
+        }
+        if !converged {
+            return Err("Insufficient funds to cover mint input fees".to_string());
+        }
+        let selection_amount = inputs_needed_amount
+            .checked_add(estimated_melt_fee)
+            .ok_or("Melt selection amount overflow")?;
+        let swap_inputs = cdk::Wallet::select_proofs(
+            selection_amount,
+            all_proofs,
+            &active_keyset_ids,
+            &fees_and_amounts,
+            true,
+        )
+        .map_err(|e| format!("Insufficient funds for melt swap: {e}"))?;
+        let swap_fee_amt = wallet
+            .get_proofs_fee(&swap_inputs)
+            .await
+            .map_err(|e| format!("Failed to calculate melt swap fee: {e}"))?
+            .total;
+        (u64::from(swap_fee_amt), u64::from(estimated_melt_fee))
+    };
+
+    let total_fee = swap_fee.saturating_add(input_fee);
+    let total_deducted = quote_amount_u64.saturating_add(total_fee);
     log::info!(
-        "Melt fee preview: amount={}, swap_fee={}, input_fee={}, total_fee={}",
-        amount, swap_fee, input_fee, total_fee
+        "Melt fee preview (read-only): amount={}, swap_fee={}, input_fee={}, total_fee={}",
+        quote_amount_u64, swap_fee, input_fee, total_fee
     );
     Ok(MeltFeePreview {
         swap_fee,
@@ -718,7 +911,8 @@ async fn execute_melt_with_retry(
     quote_id: &str,
     all_proofs: Vec<cdk::nuts::Proof>,
     amount_needed: u64,
-) -> Result<(FinalizedMelt, Vec<cdk::nuts::Proof>), String> {
+) -> Result<(FinalizedMelt, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
+    use cdk::nuts::CurrencyUnit;
     let result = async {
         let wallet = create_ephemeral_wallet(mint_url, all_proofs).await?;
         let prepared = wallet
@@ -726,15 +920,17 @@ async fn execute_melt_with_retry(
             .await
             .map_err(|e| e.to_string())?;
         let finalized = prepared.confirm().await.map_err(|e| e.to_string())?;
-        let keep_proofs = wallet
-            .get_unspent_proofs()
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<(FinalizedMelt, Vec<cdk::nuts::Proof>), String>((finalized, keep_proofs))
+        let (keep_proofs, protected_secrets) =
+            get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat).await?;
+        Ok::<(FinalizedMelt, Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String>((
+            finalized,
+            keep_proofs,
+            protected_secrets,
+        ))
     }
     .await;
     match result {
-        Ok((finalized, proofs)) => Ok((finalized, proofs)),
+        Ok((finalized, proofs, protected)) => Ok((finalized, proofs, protected)),
         Err(e) => {
             if is_token_spent_error_string(&e) {
                 log::warn!("Some proofs already spent, cleaning up and retrying...");
@@ -763,12 +959,12 @@ async fn execute_melt_with_retry(
                     .await
                     .map_err(|e| format!("Retry failed: {}", e))?;
                 let finalized = retry_prepared.confirm().await.map_err(|e| format!("Retry failed: {}", e))?;
-                let keep_proofs = retry_wallet
-                    .get_unspent_proofs()
-                    .await
-                    .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
+                let (keep_proofs, protected_secrets) =
+                    get_non_spent_proofs_for_mint(mint_url, CurrencyUnit::Sat)
+                        .await
+                        .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
                 log::info!("Melt succeeded after cleanup and retry");
-                Ok((finalized, keep_proofs))
+                Ok((finalized, keep_proofs, protected_secrets))
             } else {
                 *MELT_PROGRESS.write() = Some(MeltProgress::Failed {
                     error: e.to_string(),
@@ -799,22 +995,26 @@ async fn execute_melt_with_retry(
         }
     }
 }
-/// Publish token and deletion events after melt
+/// Publish token and safe NIP-09 deletion events after a confirmed Paid melt.
+/// Returns `(new_token_event_id, nip09_deleted_event_ids)`.
 async fn publish_melt_events(
     mint_url: &str,
     keep_proofs: &[cdk::nuts::Proof],
-    event_ids_to_delete: &[String],
-) -> Result<Option<String>, String> {
+    event_secrets: &[(String, Vec<String>)],
+    protected_secrets: &std::collections::HashSet<String>,
+) -> Result<(Option<String>, Vec<String>), String> {
     super::events::wallet_signer().await?;
     let client = nostr_client::NOSTR_CLIENT.read().as_ref().cloned();
+    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
     let mut new_event_id: Option<String> = None;
+    let mut replacement_published = keep_proofs.is_empty();
     if !keep_proofs.is_empty() {
         let proof_data: Vec<ProofData> = keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
         let signed_event = super::events::sign_token_event(
             mint_url,
             "sat",
             &proof_data,
-            event_ids_to_delete.to_vec(),
+            all_event_ids,
         )
         .await?;
         // The publish queue owns delivery and retries; its id is the one
@@ -823,6 +1023,7 @@ async fn publish_melt_events(
             Some(client) => match send_signed_builder(client, &signed_event).await {
                 Ok(event_id) => {
                     log::info!("Queued melt-change token event: {}", event_id);
+                    replacement_published = true;
                     new_event_id = Some(event_id.to_hex());
                 }
                 Err(e) => {
@@ -836,13 +1037,21 @@ async fn publish_melt_events(
             }
         }
     }
-    if !event_ids_to_delete.is_empty() {
+    let retained_secrets: std::collections::HashSet<String> =
+        keep_proofs.iter().map(|p| p.secret.to_string()).collect();
+    let nip09_ids = safe_nip09_deletion_event_ids(
+        event_secrets,
+        &retained_secrets,
+        protected_secrets,
+        replacement_published,
+    );
+    if !nip09_ids.is_empty() {
         if client.is_none() {
             log::warn!("Client not initialized, queuing deletion event for retry");
         }
-        super::events::publish_token_deletion(event_ids_to_delete, "Melted token").await?;
+        super::events::publish_token_deletion(&nip09_ids, "Melted token").await?;
     }
-    Ok(new_event_id)
+    Ok((new_event_id, nip09_ids))
 }
 /// Update local state after melt using atomic token replacement
 ///

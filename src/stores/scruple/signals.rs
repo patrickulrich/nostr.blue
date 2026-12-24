@@ -141,10 +141,43 @@ pub static SCRUPLE_WALLET: GlobalStore<ScrupleWalletStore> =
 pub static SCRUPLE_TIP_CONFIG_CACHE: GlobalEntityStore<String, ScrupleTipConfig> =
     Global::new(|| EntityMap::new(500));
 
+/// Federation-verified note commitments (`cm`) from Scruple tips that were either
+/// minted locally by this wallet or verified/claimed against the federation.
+/// Used by feed/notification aggregation to fail closed against forged `kind:9322`
+/// events carrying fabricated `scashA...` tokens.
+static VERIFIED_TIP_COMMITMENTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Record one or more federation-verified Scruple tip note commitments.
+pub fn record_verified_tip_commitments(commitments: &[[u8; 32]]) {
+    let mut guard = VERIFIED_TIP_COMMITMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for &cm in commitments {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(cm);
+    }
+}
+
+/// Whether `cm` has passed federation verification (minted or claimed/confirmed).
+pub fn is_tip_commitment_verified(cm: &[u8; 32]) -> bool {
+    VERIFIED_TIP_COMMITMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(cm)
+}
+
 /// Clear all account-scoped reactive Scruple state (called from `account_reset::reset_account_signals`).
 pub fn reset_scruple_signals() {
     SCRUPLE_WALLET.resolve().set(ScrupleWalletStore::default());
     SCRUPLE_TIP_CONFIG_CACHE.resolve().clear_entries();
+    VERIFIED_TIP_COMMITMENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Evict least-recently-used entries from `SCRUPLE_TIP_CONFIG_CACHE` under memory pressure.

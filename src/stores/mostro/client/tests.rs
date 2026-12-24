@@ -1117,15 +1117,17 @@ fn test_v20_5_payer_and_cashu_and_peer_reputation_actions() {
     );
     assert_eq!(trade.payer_history.as_ref(), Some(&hist));
 
-    let (_, _) = apply_mostro_action_from(
-        &mut trade,
+    let mut cashu_trade = default_test_trade(TradeStatus::WaitingSellerToPay);
+    let (status, _) = apply_mostro_action_from(
+        &mut cashu_trade,
         A::CashuEscrowLocked,
         &None,
         test_sender(),
         &test_sender(),
         "deadbeef",
     );
-    assert_eq!(trade.cashu_escrow_locked, Some(true));
+    assert_eq!(cashu_trade.cashu_escrow_locked, Some(true));
+    assert_eq!(status, Some(TradeStatus::Active));
 }
 
 #[test]

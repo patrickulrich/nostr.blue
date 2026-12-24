@@ -204,9 +204,28 @@ where
 
     pub async fn set_electrum_url(&mut self, url: &str) -> ScrupleResult<()> {
         let trimmed = url.trim().trim_end_matches('/');
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        let allowed = if trimmed.starts_with("https://") {
+            true
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            let authority = rest.split('/').next().unwrap_or("");
+            let host = if authority.starts_with('[') {
+                authority
+                    .split(']')
+                    .next()
+                    .map(|s| s.trim_start_matches('['))
+                    .unwrap_or("")
+            } else {
+                authority.split(':').next().unwrap_or("")
+            };
+            let h = host.to_ascii_lowercase();
+            h == "localhost" || h == "127.0.0.1" || h == "::1" || h.ends_with(".onion")
+        } else {
+            false
+        };
+        if !allowed {
             return Err(ScrupleError::InvalidArgument(
-                "Electrum URL must start with https:// or http://".into(),
+                "Electrum URL must use https:// (http:// is allowed only for loopback or .onion)"
+                    .into(),
             ));
         }
         self.state.electrum_url = trimmed.to_string();
@@ -365,6 +384,21 @@ where
             .frozen_outpoints
             .retain(|k| live_keys.contains(k));
 
+        // Preserve local `spent_in_mempool` flags for inputs referenced by still-unconfirmed
+        // `pending_outgoing` transactions so a lagging Electrum server cannot cause double-spends.
+        let mut utxos = utxos;
+        let pending_spent_keys: BTreeSet<String> = self
+            .state
+            .pending_outgoing
+            .values()
+            .flat_map(|tx| tx.inputs.iter().map(|u| outpoint_key(&u.outpoint)))
+            .collect();
+        for u in &mut utxos {
+            if pending_spent_keys.contains(&outpoint_key(&u.outpoint)) {
+                u.spent_in_mempool = true;
+            }
+        }
+
         self.state.utxos = utxos;
         self.state.history = history;
         self.state.dsproofs = dsproofs;
@@ -424,21 +458,23 @@ where
     }
 
     fn dust_floor(&self) -> u64 {
+        const MAX_DUST_FLOOR_GRAINS: u64 = 100_000;
         self.state
             .chain_tip
             .as_ref()
             .map(|t| t.dust_floor)
             .unwrap_or(L1_DUST_FLOOR_GRAINS)
-            .max(L1_DUST_FLOOR_GRAINS)
+            .clamp(L1_DUST_FLOOR_GRAINS, MAX_DUST_FLOOR_GRAINS)
     }
 
     fn min_fee_rate(&self) -> u64 {
+        const MAX_MIN_FEE_RATE_PER_BYTE: u64 = 10_000;
         self.state
             .chain_tip
             .as_ref()
             .map(|t| t.min_relay_fee_per_byte)
             .unwrap_or(MIN_RELAY_FEE_PER_BYTE)
-            .max(MIN_RELAY_FEE_PER_BYTE)
+            .clamp(MIN_RELAY_FEE_PER_BYTE, MAX_MIN_FEE_RATE_PER_BYTE)
     }
 
     /// Estimate fee & byte size for sending `amount_grains` (or `None` for send-max).
@@ -566,7 +602,22 @@ where
         let input_specs = self.build_input_specs(&sel.selected)?;
         let (tx, actual_fee) = build_and_sign_single_sig_tx(input_specs, outputs)
             .map_err(ScrupleError::Crypto)?;
-        let raw_tx_hex = hex::encode(tx.to_bytes());
+        let raw_bytes = tx.to_bytes();
+        if raw_bytes.len() > crate::onchain::tx::MAX_TX_SIZE {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "serialized transaction size {} exceeds MAX_TX_SIZE ({})",
+                raw_bytes.len(),
+                crate::onchain::tx::MAX_TX_SIZE
+            )));
+        }
+        let min_required_fee = (raw_bytes.len() as u64).saturating_mul(self.min_fee_rate());
+        if actual_fee < min_required_fee {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "signed transaction fee {actual_fee} grains is below min relay fee {min_required_fee} grains for {} bytes",
+                raw_bytes.len()
+            )));
+        }
+        let raw_tx_hex = hex::encode(&raw_bytes);
         let expected_txid = hex::encode(tx.txid());
 
         let client = self.electrum();

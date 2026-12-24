@@ -647,6 +647,105 @@ pub(crate) async fn validate_proofs_with_mint(
 }
 /// Internal cleanup function for spent proofs
 ///
+/// Query ALL non-`Spent` proofs (`Unspent`, `Reserved`, `Pending`, `PendingSpent`)
+/// from the shared CDK localstore for `(mint_url, unit)`.
+///
+/// Unlike `wallet.get_unspent_proofs()` (which returns strictly `State::Unspent`
+/// and silently omits `Reserved`/`Pending`/`PendingSpent` proofs), this preserves
+/// every live proof and also returns the set of `Reserved`/`Pending`/`PendingSpent`
+/// secrets so callers never NIP-09 delete token events that still hold live
+/// in-flight proofs.
+pub(crate) async fn get_non_spent_proofs_for_mint(
+    mint_url: &str,
+    unit: CurrencyUnit,
+) -> Result<(Vec<cdk::nuts::Proof>, std::collections::HashSet<String>), String> {
+    let localstore = SHARED_LOCALSTORE
+        .read()
+        .clone()
+        .ok_or_else(|| "Cashu localstore not initialized".to_string())?;
+    let mint_url_parsed: cdk::mint_url::MintUrl = normalize_mint_url(mint_url)
+        .parse()
+        .map_err(|e| format!("Invalid mint URL '{mint_url}': {e}"))?;
+    let infos = localstore
+        .get_proofs(
+            Some(mint_url_parsed),
+            Some(unit),
+            Some(vec![
+                State::Unspent,
+                State::Reserved,
+                State::Pending,
+                State::PendingSpent,
+            ]),
+            None,
+        )
+        .await
+        .map_err(|e| format!("Failed to query non-spent proofs from localstore: {e}"))?;
+    let mut proofs = Vec::with_capacity(infos.len());
+    let mut seen_secrets = std::collections::HashSet::with_capacity(infos.len());
+    let mut protected_secrets = std::collections::HashSet::new();
+    for info in infos {
+        let secret = info.proof.secret.to_string();
+        if matches!(
+            info.state,
+            State::Reserved | State::Pending | State::PendingSpent
+        ) {
+            protected_secrets.insert(secret.clone());
+        }
+        if seen_secrets.insert(secret) {
+            proofs.push(info.proof);
+        }
+    }
+    Ok((proofs, protected_secrets))
+}
+
+/// Snapshot `(event_id, proof_secrets)` for all token events currently held in
+/// `WALLET_TOKENS` for `mint_url`.
+pub(crate) fn snapshot_mint_event_secrets(mint_url: &str) -> Vec<(String, Vec<String>)> {
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    tokens
+        .iter()
+        .filter(|t| mint_matches(&t.mint, mint_url))
+        .map(|t| {
+            (
+                t.event_id.clone(),
+                t.proofs.iter().map(|p| p.secret.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Filter original token events down to those safe to NIP-09 delete after a send/melt:
+/// - Never NIP-09 delete an event that still contains any `Reserved`/`Pending`/`PendingSpent`
+///   proof (even if copied into a replacement event).
+/// - When `replacement_published` is `false` (replacement event failed to publish or is still
+///   only a local `pending_*` placeholder), also refuse to NIP-09 delete any event that still
+///   holds ANY retained proof in `retained_secrets` so relays never lose the sole backup.
+pub(crate) fn safe_nip09_deletion_event_ids(
+    event_secrets: &[(String, Vec<String>)],
+    retained_secrets: &std::collections::HashSet<String>,
+    protected_secrets: &std::collections::HashSet<String>,
+    replacement_published: bool,
+) -> Vec<String> {
+    event_secrets
+        .iter()
+        .filter(|(_, secrets)| {
+            if secrets.is_empty() {
+                return false;
+            }
+            if secrets.iter().any(|s| protected_secrets.contains(s)) {
+                return false;
+            }
+            if !replacement_published && secrets.iter().any(|s| retained_secrets.contains(s)) {
+                return false;
+            }
+            true
+        })
+        .map(|(event_id, _)| event_id.clone())
+        .collect()
+}
+
 /// Checks proof states with mint and removes spent/reserved/pending proofs.
 /// Returns (count_cleaned, sats_cleaned).
 /// The original token events a cleanup may ask relays to delete (NIP-09):

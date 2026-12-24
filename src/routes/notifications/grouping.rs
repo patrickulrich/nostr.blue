@@ -140,8 +140,9 @@ impl NotificationDisplayItem {
     /// True if this item represents a zap/nutzap (exempt from outside-network collapsing).
     pub fn is_zap_item(&self) -> bool {
         match self {
-            Self::Single(NotificationType::Zap(_))
-            | Self::Single(NotificationType::ScrupleTip(_)) => true,
+            Self::Single(NotificationType::Zap(_)) => true,
+            #[cfg(feature = "scruple")]
+            Self::Single(NotificationType::ScrupleTip(_)) => true,
             #[cfg(feature = "cashu")]
             Self::Single(NotificationType::Nutzap(_)) => true,
             Self::UnifiedSet(m) => !m.zaps.is_empty(),
@@ -234,13 +235,16 @@ pub fn group_notifications(
             NotificationType::Mention(_)
             | NotificationType::Reply(_)
             | NotificationType::Quote(_)
-            | NotificationType::ScrupleTip(_)
             | NotificationType::BadgeAward(_)
             | NotificationType::Highlight(_)
             | NotificationType::WikiMergeRequest(_)
             | NotificationType::AttestationRequest(_)
             | NotificationType::EventInvite(_)
             | NotificationType::EventUpdate(_) => {
+                output.push(NotificationDisplayItem::Single(item.clone()));
+            }
+            #[cfg(feature = "scruple")]
+            NotificationType::ScrupleTip(_) => {
                 output.push(NotificationDisplayItem::Single(item.clone()));
             }
             NotificationType::EventRsvp(ev) => {

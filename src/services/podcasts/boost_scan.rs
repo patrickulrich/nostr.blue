@@ -185,11 +185,18 @@ pub fn classify_boost(event: &Event) -> Option<BoostRecord> {
         return None; // names a podcast but shows no payment evidence
     }
 
+    // Cap untrusted self-reported kind-1 boostagram amounts so a single
+    // spam note cannot overflow or hijack podcast boost leaderboards.
+    const MAX_SELF_REPORTED_BOOST_SATS: u64 = 10_000_000;
+    let capped_sats = sats
+        .or(content_sats)
+        .map(|s| s.min(MAX_SELF_REPORTED_BOOST_SATS));
+
     Some(BoostRecord {
         event_id: event.id.to_hex(),
         booster_pubkey: event.pubkey.to_hex(),
         created_at: event.created_at.as_secs(),
-        sats: sats.or(content_sats),
+        sats: capped_sats,
         podcast_guid,
         item_guid,
         message: if event.content.is_empty() {
@@ -334,7 +341,7 @@ pub fn rollup_shows(records: &[BoostRecord], since: u64) -> Vec<ShowRollup> {
                 boosts: 0,
                 boosters: HashSet::new(),
             });
-        acc.sats += record.sats.unwrap_or(0);
+        acc.sats = acc.sats.saturating_add(record.sats.unwrap_or(0));
         acc.boosts += 1;
         acc.boosters.insert(record.booster_pubkey.clone());
     }
@@ -372,7 +379,7 @@ pub fn rollup_episodes(records: &[BoostRecord], since: u64) -> Vec<EpisodeRollup
                 boosts: 0,
                 boosters: HashSet::new(),
             });
-        acc.sats += record.sats.unwrap_or(0);
+        acc.sats = acc.sats.saturating_add(record.sats.unwrap_or(0));
         acc.boosts += 1;
         acc.boosters.insert(record.booster_pubkey.clone());
     }
@@ -397,7 +404,7 @@ pub fn rollup_boosters(records: &[BoostRecord], since: u64) -> Vec<BoosterRollup
         let acc = by_booster
             .entry(record.booster_pubkey.clone())
             .or_insert((0, 0));
-        acc.0 += record.sats.unwrap_or(0);
+        acc.0 = acc.0.saturating_add(record.sats.unwrap_or(0));
         acc.1 += 1;
     }
     let mut rollups: Vec<BoosterRollup> = by_booster

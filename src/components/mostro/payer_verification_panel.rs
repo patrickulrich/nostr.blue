@@ -97,7 +97,6 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
     let mut holder_name = use_signal(String::new);
     let mut raw_verify = use_signal(String::new);
     let mut declaring = use_signal(|| false);
-    let mut querying_history = use_signal(|| false);
     let mut err_msg = use_signal(|| Option::<String>::None);
     // Reset local PII fields cleanly via use_effect whenever navigating to a different trade.
     {
@@ -114,7 +113,6 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                 holder_name.set(String::new());
                 raw_verify.set(String::new());
                 declaring.set(false);
-                querying_history.set(false);
                 err_msg.set(None);
             }
         }));
@@ -177,7 +175,6 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
     };
 
     let order_id_for_declare = t.order_id.clone();
-    let order_id_for_query = t.order_id.clone();
 
     rsx! {
         div { class: "p-4 sm:p-5 bg-card border border-border rounded-2xl space-y-3",
@@ -291,25 +288,11 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                         }
                     }
 
-                    if matches!(t.status, TradeStatus::Active | TradeStatus::FiatSent | TradeStatus::Dispute) {
-                        div { class: "flex items-center justify-between gap-2",
-                            button {
-                                r#type: "button",
-                                class: "px-2.5 py-1 border border-border rounded text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-50 transition",
-                                disabled: *querying_history.read(),
-                                onclick: move |_| {
-                                    let oid = order_id_for_query.clone();
-                                    querying_history.set(true);
-                                    err_msg.set(None);
-                                    spawn(async move {
-                                        if let Err(e) = crate::stores::mostro::trade_actions::query_payment_history_for_trade(&oid).await {
-                                            err_msg.set(Some(e));
-                                        }
-                                        querying_history.set(false);
-                                    });
-                                },
-                                if *querying_history.read() { "Querying…" } else { "Refresh Payer History" }
-                            }
+                    if t.payer_history.is_none()
+                        && matches!(t.status, TradeStatus::Active | TradeStatus::FiatSent | TradeStatus::Dispute)
+                    {
+                        p { class: "text-[11px] text-muted-foreground",
+                            "Mostro pushes buyer payer history automatically when fiat is marked sent."
                         }
                     }
 

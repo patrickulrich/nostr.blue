@@ -210,6 +210,46 @@ pub async fn pay_via_rail(
     target: &PaymentTarget,
     selected_mint: Option<&str>,
 ) -> CoordinatorPayOutcome {
+    use nostrblue_protocol::wallet_keys::PaymentAssetKind;
+    // Enforce asset match between selected rail and target asset so a BTC rail
+    // can never be dispatched for a Scruple target (or vice versa).
+    if let Some(spec) = find_rail_spec(rail_id) {
+        let asset_matches = matches!(
+            (spec.asset, target.asset),
+            (PaymentAssetKind::BtcSats, PaymentAsset::BtcSats)
+                | (PaymentAssetKind::ScrupleGrains, PaymentAsset::ScrupleGrains)
+                | (PaymentAssetKind::MultiAsset, _)
+        );
+        if !asset_matches {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_id.to_string(),
+                before_publish: true,
+                reason: format!(
+                    "Payment rail '{rail_id}' does not support target asset {:?}.",
+                    target.asset
+                ),
+            };
+        }
+    }
+    // Reject zero-amount payments upfront so no rail ever executes an unverified
+    // amountless invoice without explicit opt-in.
+    match target.asset {
+        PaymentAsset::BtcSats if target.amount_sats == 0 => {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_id.to_string(),
+                before_publish: true,
+                reason: "Refusing to execute zero-sat payment.".to_string(),
+            };
+        }
+        PaymentAsset::ScrupleGrains if target.expected_grains() == 0 => {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_id.to_string(),
+                before_publish: true,
+                reason: "Refusing to execute zero-grain Scruple payment.".to_string(),
+            };
+        }
+        _ => {}
+    }
     match rail_id {
         rail_ids::NWC => rails::lightning::pay_nwc(target).await,
         rail_ids::WEBLN => rails::lightning::pay_webln(target).await,

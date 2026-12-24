@@ -178,13 +178,13 @@ pub fn select_coins(
         let bytes_with_change = estimate_single_sig_tx_bytes(&selected, &with_change);
         let fee_with_change = (bytes_with_change as u64).saturating_mul(fee_rate);
         let change_grains = total_in.saturating_sub(target_out.saturating_add(fee_with_change));
-        if change_grains >= dust {
+        if bytes_with_change <= MAX_TX_SIZE && change_grains >= dust {
             let mut final_outs = recipient_amounts.to_vec();
             final_outs.push(change_grains);
             let final_bytes = estimate_single_sig_tx_bytes(&selected, &final_outs);
             let final_fee = (final_bytes as u64).saturating_mul(fee_rate);
             let final_change = total_in.saturating_sub(target_out.saturating_add(final_fee));
-            if final_change >= dust {
+            if final_bytes <= MAX_TX_SIZE && final_change >= dust {
                 return Ok(CoinSelectionResult {
                     selected,
                     total_input: total_in,

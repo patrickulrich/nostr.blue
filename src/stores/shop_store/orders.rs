@@ -84,10 +84,11 @@ async fn restore_orders_from_db(db: &ShopDatabase) -> Result<bool> {
     let mut buyer_orders = Vec::new();
     let mut seller_orders = Vec::new();
     for order in orders {
-        if order.buyer_pubkey == user_pubkey {
-            buyer_orders.push(order);
-        } else if order.merchant_pubkey == user_pubkey {
-            seller_orders.push(order.clone());
+        if order.buyer_pubkey.eq_ignore_ascii_case(&user_pubkey) {
+            buyer_orders.push(order.clone());
+        }
+        if order.merchant_pubkey.eq_ignore_ascii_case(&user_pubkey) {
+            seller_orders.push(order);
         }
     }
     log::info!(
@@ -574,6 +575,246 @@ pub fn sender_is_merchant(merchant_pubkey: &str, sender: Option<&str>) -> bool {
     sender.is_some_and(|sender| sender.eq_ignore_ascii_case(merchant_pubkey))
 }
 
+/// Whether `sender` is the authenticated buyer of `order` (required before
+/// applying buyer-side payment receipts or payment proofs to a seller order).
+pub fn sender_is_buyer(buyer_pubkey: &str, sender: Option<&str>) -> bool {
+    sender.is_some_and(|sender| sender.eq_ignore_ascii_case(buyer_pubkey))
+}
+
+/// Recompute the merchant's authoritative total (sats or Scruple grains) from
+/// the merchant's own cached product listings and shipping options.
+///
+/// Returns `Some(authoritative_total)` when every item in `items` matches a
+/// listing owned by `merchant_pubkey` in `MY_PRODUCTS`/`PRODUCTS_CACHE` and
+/// converts cleanly in the order's currency.
+fn compute_authoritative_seller_total(
+    items: &[OrderItem],
+    shipping_option: Option<&str>,
+    merchant_pubkey: &str,
+    is_scruple: bool,
+) -> Option<u64> {
+    if items.is_empty() {
+        return None;
+    }
+    let my_products = MY_PRODUCTS.peek().clone();
+    let mut total: u64 = 0;
+    for item in items {
+        if item.quantity == 0 {
+            return None;
+        }
+        let product = my_products
+            .iter()
+            .find(|p| {
+                p.coordinate == item.product_coordinate
+                    && p.pubkey.eq_ignore_ascii_case(merchant_pubkey)
+            })
+            .cloned()
+            .or_else(|| {
+                let cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .iter()
+                    .find(|(_, p)| {
+                        p.coordinate == item.product_coordinate
+                            && p.pubkey.eq_ignore_ascii_case(merchant_pubkey)
+                    })
+                    .map(|(_, p)| p.clone())
+            })?;
+        let unit_minor = if is_scruple {
+            product.price.to_grains()?
+        } else {
+            product.price.to_sats()?
+        };
+        let line_total = unit_minor.checked_mul(item.quantity as u64)?;
+        total = total.checked_add(line_total)?;
+    }
+    if let Some(ship_ref) = shipping_option.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(shipping) = get_cached_shipping(ship_ref)
+    {
+        let ship_cost = if is_scruple {
+            shipping.to_grains()
+        } else {
+            shipping.to_sats()
+        };
+        if let Some(cost) = ship_cost {
+            total = total.checked_add(cost)?;
+        }
+    }
+    Some(total)
+}
+
+/// Cryptographically / economically verify an incoming buyer payment proof
+/// before a seller order may auto-transition to `OrderStatus::Confirmed`.
+///
+/// Fails closed (returns `false`) for manual/unverifiable strings, replayed
+/// TXIDs, mismatched preimages, locked/uninitialized wallets, or underpayments,
+/// keeping the order in `OrderStatus::Pending` for explicit merchant review.
+async fn verify_incoming_seller_payment(
+    order: &ShopOrder,
+    method: Option<&str>,
+    proof: &str,
+) -> bool {
+    let trimmed = proof.trim();
+    if trimmed.is_empty()
+        || trimmed == "manual_payment"
+        || trimmed.starts_with("nwc_settled:")
+    {
+        return false;
+    }
+
+    // 1. Direct Cashu ecash token — claim into our Cashu wallet and check redeemed sats.
+    if trimmed.starts_with("cashu") {
+        #[cfg(feature = "cashu")]
+        {
+            if order.is_scruple() || order.amount_sats == 0 {
+                return false;
+            }
+            match crate::stores::cashu::receive_tokens(trimmed.to_string()).await {
+                Ok(received_sats) if received_sats >= order.amount_sats => return true,
+                Ok(received_sats) => {
+                    log::warn!(
+                        "Seller Cashu proof for order {} underpaid: received {} < expected {} sats",
+                        order.order_id,
+                        received_sats,
+                        order.amount_sats
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Seller Cashu proof verification failed for order {}: {}",
+                        order.order_id,
+                        e
+                    );
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(feature = "cashu"))]
+        {
+            return false;
+        }
+    }
+
+    // 2. Scruple eCash token (`scashA...`) — swap-on-receipt and verify redeemed grains.
+    if trimmed.starts_with("scashA") {
+        #[cfg(feature = "scruple")]
+        {
+            let Some(expected_grains) = order.amount_grains.filter(|&g| g > 0) else {
+                return false;
+            };
+            match crate::stores::scruple::receive_ecash_token(trimmed).await {
+                Ok(note) if note.amount >= expected_grains => return true,
+                Ok(note) => {
+                    log::warn!(
+                        "Seller Scruple eCash proof for order {} underpaid: {} < {} grains",
+                        order.order_id,
+                        note.amount,
+                        expected_grains
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Seller Scruple eCash verification failed for order {}: {}",
+                        order.order_id,
+                        e
+                    );
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(feature = "scruple"))]
+        {
+            return false;
+        }
+    }
+
+    // 3. Scruple L1 on-chain TXID — reject TXIDs already used by another order,
+    //    then confirm on Electrum to the merchant's requested L1 address.
+    let is_scruple_l1 = order.is_scruple()
+        || matches!(method, Some("scruple_onchain") | Some("scruple"));
+    if is_scruple_l1 && trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        #[cfg(feature = "scruple")]
+        {
+            let Some(expected_grains) = order.amount_grains.filter(|&g| g > 0) else {
+                return false;
+            };
+            let already_used = SELLER_ORDERS.peek().iter().any(|o| {
+                o.order_id != order.order_id
+                    && o.payment_proof
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(trimmed))
+            });
+            if already_used {
+                log::warn!(
+                    "Rejected replayed Scruple L1 txid {} on seller order {}",
+                    trimmed,
+                    order.order_id
+                );
+                return false;
+            }
+            let expected_addr = order
+                .scruple_l1_option()
+                .or_else(|| {
+                    order
+                        .payment_request
+                        .clone()
+                        .filter(|a| nostrblue_protocol::scruple_tips::parse_scruple_l1_address(a).is_ok())
+                });
+            let Some(addr) = expected_addr else {
+                return false;
+            };
+            match crate::stores::scruple::verify_l1_payment(trimmed, &addr, expected_grains).await {
+                Ok(Some((paid, true))) if paid >= expected_grains => return true,
+                Ok(other) => {
+                    log::info!(
+                        "Seller Scruple L1 tx {} for order {} not yet confirmed/sufficient: {:?}",
+                        trimmed,
+                        order.order_id,
+                        other
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Seller Scruple L1 verification error for order {}: {}",
+                        order.order_id,
+                        e
+                    );
+                    return false;
+                }
+            }
+        }
+        #[cfg(not(feature = "scruple"))]
+        {
+            return false;
+        }
+    }
+
+    // 4. Lightning preimage — verify SHA-256(preimage) == invoice.payment_hash()
+    //    for the exact BOLT11 invoice the merchant issued for this order, and verify
+    //    the invoice encodes at least `order.amount_sats`.
+    if !order.is_scruple()
+        && order.amount_sats > 0
+        && trimmed.len() == 64
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some(ref bolt11) = order.payment_request
+        && let Ok(invoice) = bolt11.trim().parse::<lightning_invoice::Bolt11Invoice>()
+        && let Some(inv_msats) = invoice.amount_milli_satoshis()
+        && let Some(expected_msats) = order.amount_sats.checked_mul(1000)
+        && inv_msats >= expected_msats
+        && let Ok(preimage_bytes) = hex::decode(trimmed)
+    {
+        use bitcoin::hashes::{Hash as _, sha256::Hash as Sha256};
+        let computed_hash = Sha256::hash(&preimage_bytes);
+        if computed_hash.as_byte_array() == invoice.payment_hash().as_byte_array() {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Send an encrypted order message to a recipient via NIP-17 gift wrap
 pub async fn send_order_message(
     recipient_pubkey: &str,
@@ -746,6 +987,15 @@ fn validate_payment_proof(payment_method: &str, payment_proof: &str) -> Result<(
                 if trimmed == "manual_payment" {
                     continue;
                 }
+                if let Some(hash) = trimmed.strip_prefix("nwc_settled:") {
+                    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(
+                            "Invalid NWC settlement reference: expected 64 hex chars after 'nwc_settled:'"
+                                .to_string(),
+                        );
+                    }
+                    continue;
+                }
                 if trimmed.len() != 64 {
                     return Err(format!(
                         "Invalid Lightning preimage length: expected 64 hex chars, got {}",
@@ -897,17 +1147,23 @@ pub async fn create_shop_order_with_proofs(
         "bitcoin" => "bitcoin".to_string(),
         _ => payment_method.to_string(),
     };
+    let merchant_count = merchants.len();
     for (merchant_pubkey, (merchant_items, subtotal)) in &merchants {
+        let merchant_order_id = if merchant_count > 1 {
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+        } else {
+            order_id.clone()
+        };
         // N-C: resolve the merchant's payment preference to inform the order flow.
         let pref = resolve_merchant_payment(merchant_pubkey);
         log::info!(
             "Order {} → merchant {} prefers {:?} payment",
-            order_id,
+            merchant_order_id,
             truncate_pubkey(merchant_pubkey),
             pref
         );
         let order_msg = OrderMessageContent::new_order(
-            &order_id,
+            &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
             *subtotal,
@@ -919,12 +1175,15 @@ pub async fn create_shop_order_with_proofs(
             .get(merchant_pubkey)
             .cloned()
             .unwrap_or_else(|| payment_proof.to_string());
-        let payment_msg =
-            OrderMessageContent::new_payment(&order_id, payment_method, &merchant_proof);
+        let payment_msg = OrderMessageContent::new_payment(
+            &merchant_order_id,
+            payment_method,
+            &merchant_proof,
+        );
         send_order_message(merchant_pubkey, payment_msg).await?;
         if let Err(e) = send_payment_receipt(
             merchant_pubkey,
-            &order_id,
+            &merchant_order_id,
             *subtotal,
             payment_method,
             &medium_reference,
@@ -936,11 +1195,9 @@ pub async fn create_shop_order_with_proofs(
         }
     }
     let now = now_secs();
-    let merchant_count = merchants.len();
     for (merchant_pubkey, (merchant_items, merchant_total)) in &merchants {
         let merchant_order_id = if merchant_count > 1 {
-            let short_pk = truncate_pubkey(merchant_pubkey);
-            format!("{}-{}", order_id, short_pk)
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
         } else {
             order_id.clone()
         };
@@ -1032,7 +1289,13 @@ pub async fn create_scruple_shop_order_with_proofs(
             .checked_add(item_grains)
             .ok_or_else(|| "Arithmetic overflow calculating merchant Scruple subtotal".to_string())?;
     }
+    let merchant_count = merchants.len();
     for (merchant_pubkey, (merchant_items, subtotal_grains)) in &merchants {
+        let merchant_order_id = if merchant_count > 1 {
+            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
+        } else {
+            order_id.clone()
+        };
         let (merchant_medium, merchant_proof) = merchant_proofs
             .get(merchant_pubkey)
             .cloned()
@@ -1045,7 +1308,7 @@ pub async fn create_scruple_shop_order_with_proofs(
             "onchain"
         };
         let order_msg = OrderMessageContent::new_order_with_currency(
-            &order_id,
+            &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
             0,
@@ -1054,11 +1317,12 @@ pub async fn create_scruple_shop_order_with_proofs(
             shipping_option.clone(),
         );
         send_order_message(merchant_pubkey, order_msg).await?;
-        let payment_msg = OrderMessageContent::new_payment(&order_id, &merchant_medium, &merchant_proof);
+        let payment_msg =
+            OrderMessageContent::new_payment(&merchant_order_id, &merchant_medium, &merchant_proof);
         send_order_message(merchant_pubkey, payment_msg).await?;
         if let Err(e) = send_payment_receipt_with_currency(
             merchant_pubkey,
-            &order_id,
+            &merchant_order_id,
             *subtotal_grains,
             "grains",
             "scruple",
@@ -1071,7 +1335,6 @@ pub async fn create_scruple_shop_order_with_proofs(
         }
     }
     let now = now_secs();
-    let merchant_count = merchants.len();
     for (merchant_pubkey, (merchant_items, subtotal_grains)) in &merchants {
         let merchant_order_id = if merchant_count > 1 {
             format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
@@ -1310,9 +1573,6 @@ pub async fn record_buyer_order_payment(
         order.updated_at = now;
         order.payment_method = Some(payment_method.to_string());
         order.payment_proof = Some(payment_proof.to_string());
-        if order.status == OrderStatus::Pending {
-            order.status = OrderStatus::Confirmed;
-        }
         let scruple = order.is_scruple();
         let amt = if scruple {
             order.amount_grains.unwrap_or(0)
@@ -1393,81 +1653,152 @@ pub async fn process_order_message(
             log::info!("Received new order: {}", order_id);
             if let Some(buyer) = sender_pubkey
                 && let Some(items_value) = msg.payload.get("items")
-                    && let Ok(items) = serde_json::from_value::<Vec<OrderItem>>(items_value.clone())
-                    {
-                        let shipping_address = msg
-                            .payload
-                            .get("shipping_address")
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        let shipping_option = msg
-                            .payload
-                            .get("shipping_option")
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        let total_sats = msg
-                            .payload
-                            .get("amount_sats")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let currency = msg
-                            .payload
-                            .get("currency")
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        let amount_grains = msg
-                            .payload
-                            .get("amount_grains")
-                            .and_then(|v| v.as_u64());
-                        let merchant_pubkey = match nostr_client::get_cached_pubkey() {
-                            Ok(pk) => pk.to_hex(),
-                            Err(_) => {
-                                log::warn!("Deferring order message - not authenticated");
-                                return Err(
-                                    "Not authenticated - order message will be reprocessed"
-                                        .to_string(),
-                                );
-                            }
-                        };
-                        let order = ShopOrder {
-                            order_id: order_id.clone(),
-                            buyer_pubkey: buyer.to_string(),
-                            merchant_pubkey,
-                            items,
-                            amount_sats: total_sats,
-                            currency,
-                            amount_grains,
-                            status: OrderStatus::Pending,
-                            shipping_status: None,
-                            shipping_option,
-                            shipping_address,
-                            tracking_number: None,
-                            carrier: None,
-                            email: None,
-                            phone: None,
-                            created_at: msg.timestamp,
-                            updated_at: msg.timestamp,
-                            paid_at: None,
-                            shipped_at: None,
-                            delivered_at: None,
-                            note: None,
-                            download_url: None,
-                            license_key: None,
-                            payment_method: None,
-                            payment_proof: None,
-                            payment_request: None,
-                            payment_options: Vec::new(),
-                            event_market_coord: None,
-                            event_occurrence_coord: None,
-                            fulfillment_mode: msg
-                                .payload
-                                .get("fulfillment_mode")
-                                .and_then(|v| v.as_str())
-                                .map(String::from),
-                        };
-                        add_seller_order(order).await;
-                        log::info!("Added order {} to seller orders", order_id);
+                && let Ok(items) = serde_json::from_value::<Vec<OrderItem>>(items_value.clone())
+            {
+                if items.is_empty() || items.iter().any(|i| i.quantity == 0) {
+                    log::warn!("Ignoring malformed order {} with empty or zero-qty items", order_id);
+                    return Ok(());
+                }
+                let merchant_pubkey = match nostr_client::get_cached_pubkey() {
+                    Ok(pk) => pk.to_hex(),
+                    Err(_) => {
+                        log::warn!("Deferring order message - not authenticated");
+                        return Err(
+                            "Not authenticated - order message will be reprocessed".to_string(),
+                        );
                     }
+                };
+                // Reject cross-buyer order_id collisions so another user cannot overwrite an existing order.
+                if let Some(existing) = SELLER_ORDERS
+                    .peek()
+                    .iter()
+                    .find(|o| o.order_id == *order_id)
+                    && !existing.buyer_pubkey.eq_ignore_ascii_case(buyer)
+                {
+                    log::warn!(
+                        "Ignoring OrderCreation for {} from {}: order_id already owned by {}",
+                        order_id,
+                        truncate_pubkey(buyer),
+                        truncate_pubkey(&existing.buyer_pubkey)
+                    );
+                    return Ok(());
+                }
+                // Reject items whose NIP-99 coordinate belongs to a different merchant.
+                for item in &items {
+                    let parts: Vec<&str> = item.product_coordinate.splitn(3, ':').collect();
+                    if parts.len() == 3 && !parts[1].eq_ignore_ascii_case(&merchant_pubkey) {
+                        log::warn!(
+                            "Ignoring order {} containing item coordinate {} not owned by merchant",
+                            order_id,
+                            item.product_coordinate
+                        );
+                        return Ok(());
+                    }
+                }
+                let shipping_address = msg
+                    .payload
+                    .get("shipping_address")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let shipping_option = msg
+                    .payload
+                    .get("shipping_option")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let mut total_sats = msg
+                    .payload
+                    .get("amount_sats")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let currency = msg
+                    .payload
+                    .get("currency")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let mut amount_grains = msg
+                    .payload
+                    .get("amount_grains")
+                    .and_then(|v| v.as_u64());
+                let is_scruple = currency
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("grains") || c.eq_ignore_ascii_case("xsl"))
+                    || amount_grains.is_some();
+                let mut note = None;
+                // Recompute authoritative order total from merchant's own catalog listings & shipping.
+                if let Some(authoritative) = compute_authoritative_seller_total(
+                    &items,
+                    shipping_option.as_deref(),
+                    &merchant_pubkey,
+                    is_scruple,
+                ) {
+                    if is_scruple {
+                        let claimed = amount_grains.unwrap_or(0);
+                        if claimed < authoritative {
+                            log::warn!(
+                                "Order {} claimed {} grains < authoritative catalog total {} grains; enforcing catalog total",
+                                order_id,
+                                claimed,
+                                authoritative
+                            );
+                            amount_grains = Some(authoritative);
+                            note = Some(format!(
+                                "Buyer claimed {} grains; enforced catalog total ({} grains).",
+                                claimed, authoritative
+                            ));
+                        }
+                    } else if total_sats < authoritative {
+                        log::warn!(
+                            "Order {} claimed {} sats < authoritative catalog total {} sats; enforcing catalog total",
+                            order_id,
+                            total_sats,
+                            authoritative
+                        );
+                        note = Some(format!(
+                            "Buyer claimed {} sats; enforced catalog total ({} sats).",
+                            total_sats, authoritative
+                        ));
+                        total_sats = authoritative;
+                    }
+                }
+                let order = ShopOrder {
+                    order_id: order_id.clone(),
+                    buyer_pubkey: buyer.to_string(),
+                    merchant_pubkey,
+                    items,
+                    amount_sats: total_sats,
+                    currency,
+                    amount_grains,
+                    status: OrderStatus::Pending,
+                    shipping_status: None,
+                    shipping_option,
+                    shipping_address,
+                    tracking_number: None,
+                    carrier: None,
+                    email: None,
+                    phone: None,
+                    created_at: msg.timestamp,
+                    updated_at: msg.timestamp,
+                    paid_at: None,
+                    shipped_at: None,
+                    delivered_at: None,
+                    note,
+                    download_url: None,
+                    license_key: None,
+                    payment_method: None,
+                    payment_proof: None,
+                    payment_request: None,
+                    payment_options: Vec::new(),
+                    event_market_coord: None,
+                    event_occurrence_coord: None,
+                    fulfillment_mode: msg
+                        .payload
+                        .get("fulfillment_mode")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                };
+                add_seller_order(order).await;
+                log::info!("Added order {} to seller orders", order_id);
+            }
             None
         }
         Some(OrderMessageType::PaymentRequest) => {
@@ -1552,24 +1883,54 @@ pub async fn process_order_message(
                 buyer_update
             } else {
                 // Check seller orders (buyer sent payment proof for an order we are fulfilling).
-                let mut seller_orders = SELLER_ORDERS.write();
-                seller_orders
-                    .iter_mut()
+                // Strictly authenticate `sender == order.buyer_pubkey` and NEVER auto-confirm
+                // without cryptographic/economic settlement verification.
+                let seller_snapshot = SELLER_ORDERS
+                    .peek()
+                    .iter()
                     .find(|o| o.order_id == *order_id)
-                    .map(|order| {
-                        order.paid_at = Some(msg.timestamp);
-                        if order.status == OrderStatus::Pending {
-                            order.status = OrderStatus::Confirmed;
-                        }
-                        if let Some(ref p) = proof_or_req {
-                            order.payment_proof = Some(p.clone());
-                        }
-                        if let Some(ref m) = method {
-                            order.payment_method = Some(m.clone());
-                        }
-                        order.updated_at = msg.timestamp;
-                        order.clone()
-                    })
+                    .cloned();
+                if let Some(order_snap) = seller_snapshot {
+                    if !sender_is_buyer(&order_snap.buyer_pubkey, sender_pubkey) {
+                        log::warn!(
+                            "Ignoring PaymentRequest for seller order {} from {} (not the buyer {})",
+                            order_id,
+                            sender_pubkey.unwrap_or("<unknown>"),
+                            truncate_pubkey(&order_snap.buyer_pubkey)
+                        );
+                        None
+                    } else {
+                        let verified = match proof_or_req.as_deref() {
+                            Some(p) => {
+                                verify_incoming_seller_payment(&order_snap, method.as_deref(), p)
+                                    .await
+                            }
+                            None => false,
+                        };
+                        let mut seller_orders = SELLER_ORDERS.write();
+                        seller_orders
+                            .iter_mut()
+                            .find(|o| o.order_id == *order_id)
+                            .map(|order| {
+                                if verified {
+                                    order.paid_at = Some(msg.timestamp);
+                                    if order.status == OrderStatus::Pending {
+                                        order.status = OrderStatus::Confirmed;
+                                    }
+                                }
+                                if let Some(ref p) = proof_or_req {
+                                    order.payment_proof = Some(p.clone());
+                                }
+                                if let Some(ref m) = method {
+                                    order.payment_method = Some(m.clone());
+                                }
+                                order.updated_at = order.updated_at.max(msg.timestamp);
+                                order.clone()
+                            })
+                    }
+                } else {
+                    None
+                }
             }
         }
         Some(OrderMessageType::StatusUpdate) => {
@@ -1700,12 +2061,11 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
         let ts = rumor.created_at.as_secs();
 
         let target_updated = if is_self_copy {
+            // Own outgoing Kind-17 receipt synced across devices: record our submitted proof
+            // and paid timestamp, but never self-confirm status (only merchant's Kind-16 confirms).
             let mut orders = BUYER_ORDERS.write();
             orders.iter_mut().find(|o| o.order_id == order_id).map(|o| {
-                o.paid_at = Some(ts);
-                if o.status == OrderStatus::Pending {
-                    o.status = OrderStatus::Confirmed;
-                }
+                o.paid_at = o.paid_at.or(Some(ts));
                 if method.is_some() {
                     o.payment_method = method.clone();
                 }
@@ -1716,21 +2076,48 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
                 o.clone()
             })
         } else {
-            let mut orders = SELLER_ORDERS.write();
-            orders.iter_mut().find(|o| o.order_id == order_id).map(|o| {
-                o.paid_at = Some(ts);
-                if o.status == OrderStatus::Pending {
-                    o.status = OrderStatus::Confirmed;
+            let seller_snap = SELLER_ORDERS
+                .peek()
+                .iter()
+                .find(|o| o.order_id == order_id)
+                .cloned();
+            if let Some(order_snap) = seller_snap {
+                if !order_snap.buyer_pubkey.eq_ignore_ascii_case(&sender_hex) {
+                    log::warn!(
+                        "Ignoring Kind-17 receipt for order {} from {} (not the buyer {})",
+                        order_id,
+                        truncate_pubkey(&sender_hex),
+                        truncate_pubkey(&order_snap.buyer_pubkey)
+                    );
+                    None
+                } else {
+                    let verified = match proof.as_deref() {
+                        Some(p) => {
+                            verify_incoming_seller_payment(&order_snap, method.as_deref(), p).await
+                        }
+                        None => false,
+                    };
+                    let mut orders = SELLER_ORDERS.write();
+                    orders.iter_mut().find(|o| o.order_id == order_id).map(|o| {
+                        if verified {
+                            o.paid_at = Some(ts);
+                            if o.status == OrderStatus::Pending {
+                                o.status = OrderStatus::Confirmed;
+                            }
+                        }
+                        if method.is_some() {
+                            o.payment_method = method.clone();
+                        }
+                        if proof.is_some() {
+                            o.payment_proof = proof.clone();
+                        }
+                        o.updated_at = o.updated_at.max(ts);
+                        o.clone()
+                    })
                 }
-                if method.is_some() {
-                    o.payment_method = method.clone();
-                }
-                if proof.is_some() {
-                    o.payment_proof = proof.clone();
-                }
-                o.updated_at = o.updated_at.max(ts);
-                o.clone()
-            })
+            } else {
+                None
+            }
         };
         if let Some(updated) = target_updated {
             let _ = update_persisted_order(&updated).await;
@@ -1947,13 +2334,30 @@ pub async fn update_order_status(
     Ok(())
 }
 
-/// Add an order to seller orders (deduplicating by order_id)
+/// Add an order to seller orders (deduplicating by order_id and rejecting cross-buyer collisions)
 pub async fn add_seller_order(order: ShopOrder) {
+    if let Some(existing) = SELLER_ORDERS
+        .peek()
+        .iter()
+        .find(|o| o.order_id == order.order_id)
+        && !existing.buyer_pubkey.eq_ignore_ascii_case(&order.buyer_pubkey)
+    {
+        log::warn!(
+            "Refusing to overwrite seller order {} owned by buyer {} with order from {}",
+            order.order_id,
+            truncate_pubkey(&existing.buyer_pubkey),
+            truncate_pubkey(&order.buyer_pubkey)
+        );
+        return;
+    }
     if let Err(e) = persist_order(&order).await {
         log::warn!("Failed to persist seller order: {}", e);
     }
     let mut orders = SELLER_ORDERS.write();
     if let Some(existing) = orders.iter_mut().find(|o| o.order_id == order.order_id) {
+        if !existing.buyer_pubkey.eq_ignore_ascii_case(&order.buyer_pubkey) {
+            return;
+        }
         if order.updated_at >= existing.updated_at {
             *existing = order;
         }

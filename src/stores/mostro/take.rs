@@ -255,7 +255,7 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
                 is_privacy_trade,
                 order_uuid,
                 wire_trade_index,
-                effective_buyer_invoice,
+                effective_buyer_invoice.clone(),
                 range_fiat_amount,
             );
             (m, Action::TakeSell)
@@ -317,6 +317,11 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
         .cashu_mint_url
         .clone()
         .or_else(|| if is_cashu_order { node.all_cashu_mint_urls().into_iter().next() } else { None });
+    if matches!(req.order.order_type, crate::utils::nip69::OrderType::Sell)
+        && let Some(ref inv) = effective_buyer_invoice
+    {
+        trade.my_payout_invoice = Some(inv.clone());
+    }
     if let crate::utils::nip69::FiatAmount::Range { min, max } = &req.order.fiat_amount {
         trade.min_fiat = Some(*min);
         trade.max_fiat = Some(*max);

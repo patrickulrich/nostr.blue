@@ -124,15 +124,27 @@ fn OrderExpirationBanner(expires_at: i64, created_at: i64) -> Element {
 /// Cryptographically verifies `SHA-256(preimage) == bolt11.payment_hash()`
 /// and amount consistency before claiming verification.
 #[component]
-fn PayoutProofCard(proof: PayoutProofRecord) -> Element {
+fn PayoutProofCard(
+    proof: PayoutProofRecord,
+    my_payout_invoice: Option<String>,
+    expected_trade_net_sats: Option<u64>,
+    lnd_networks: Vec<String>,
+) -> Element {
     use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
-    use nostrblue_mostro::payout_verify::{verify_payout_proof, PayoutVerificationStatus};
+    use nostrblue_mostro::payout_verify::{verify_payout_proof_full, PayoutVerificationStatus};
 
     let mut copied_field = use_signal(|| Option::<&'static str>::None);
     let preimage_for_copy = proof.preimage.clone();
     let pr_for_copy = proof.payment_request.clone();
     let claimed_sats = (proof.amount > 0).then_some(proof.amount as u64);
-    let verification = verify_payout_proof(&proof.payment_request, &proof.preimage, claimed_sats);
+    let verification = verify_payout_proof_full(
+        &proof.payment_request,
+        &proof.preimage,
+        claimed_sats,
+        expected_trade_net_sats,
+        my_payout_invoice.as_deref(),
+        &lnd_networks,
+    );
 
     let (border_bg, title_cls, badge_cls, heading, subtitle) = match &verification {
         PayoutVerificationStatus::Verified {
@@ -143,7 +155,33 @@ fn PayoutProofCard(proof: PayoutProofRecord) -> Element {
             "text-emerald-600 dark:text-emerald-400",
             "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
             "Cryptographically Verified (SHA-256 match)".to_string(),
-            "SHA-256(preimage) matches this BOLT-11 invoice's payment hash and settlement amount."
+            "SHA-256(preimage) matches this BOLT-11 invoice's payment hash, network, and settlement amount."
+                .to_string(),
+        ),
+        PayoutVerificationStatus::HashVerifiedAmountless { .. } => (
+            "bg-amber-500/10 border-amber-500/40",
+            "text-amber-700 dark:text-amber-300",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+            "Hash Verified (Amountless Invoice)".to_string(),
+            "SHA-256(preimage) matches the invoice payment hash, but the invoice did not encode an amount — verify the received satoshis in your wallet."
+                .to_string(),
+        ),
+        PayoutVerificationStatus::NetworkMismatch { expected, actual } => (
+            "bg-amber-500/10 border-amber-500/40",
+            "text-amber-700 dark:text-amber-300",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+            "Unverified Proof (Network Mismatch)".to_string(),
+            format!(
+                "Proof invoice network ({actual}) does not match daemon network(s) ({}).",
+                expected.join(", ")
+            ),
+        ),
+        PayoutVerificationStatus::InvoiceMismatch { .. } => (
+            "bg-amber-500/10 border-amber-500/40",
+            "text-amber-700 dark:text-amber-300",
+            "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+            "Unverified Proof (Invoice Mismatch)".to_string(),
+            "This receipt's payment hash does NOT match the BOLT-11 invoice you submitted for this trade. Verify receipt directly in your wallet."
                 .to_string(),
         ),
         PayoutVerificationStatus::Verified {
@@ -156,9 +194,9 @@ fn PayoutProofCard(proof: PayoutProofRecord) -> Element {
             "bg-amber-500/15 text-amber-700 dark:text-amber-300",
             "Unverified Proof (Amount Mismatch)".to_string(),
             format!(
-                "Preimage matches payment hash, but invoice encodes {} sats while receipt reports {} sats.",
+                "Preimage matches payment hash, but invoice encodes {} sats while receipt/trade expects {} sats.",
                 invoice_sats.unwrap_or(0),
-                proof.amount.max(0)
+                expected_trade_net_sats.unwrap_or(proof.amount.max(0) as u64)
             ),
         ),
         PayoutVerificationStatus::HashMismatch { .. } => (
@@ -706,12 +744,13 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 let prev_trade_snapshot = t.clone();
                 if let Some((ref next_pk, next_idx)) = next_trade {
                     mostro::upsert_trade(t.clone());
-                    crate::stores::mostro::trade_store::insert_range_child_placeholder(
-                        &t,
-                        next_pk.clone(),
-                        next_idx,
-                    );
-                    inserted_range_child_id = Some(format!("range-child-pending-{next_idx}"));
+                    let placeholder_id =
+                        crate::stores::mostro::trade_store::insert_range_child_placeholder(
+                            &t,
+                            next_pk.clone(),
+                            next_idx,
+                        );
+                    inserted_range_child_id = Some(placeholder_id);
                 }
 
                 let now_secs = crate::platform::timestamp::now_secs();
@@ -749,6 +788,10 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             action_busy.set(false);
                             return;
                         }
+                        // Record our submitted payout invoice on the trade so `PayoutProofCard`
+                        // can pin the receipt's payment hash (for BOLT-11 invoices).
+                        t.my_payout_invoice = Some(trimmed.clone());
+                        mostro::upsert_trade(t.clone());
                         mostro::add_invoice(trade_privacy, order_uuid, idx, trimmed)
                     }
                     TradeAction::AddBondInvoice(input) => {
@@ -1399,6 +1442,15 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                 .sats_amount
                                                 .and_then(|s| u64::try_from(s).ok())
                                                 .filter(|&s| s > 0),
+                                            max_order_notional_sats: t
+                                                .max_fiat
+                                                .filter(|&m| m.is_finite() && m > 0.0)
+                                                .and_then(|max_f| {
+                                                    crate::services::btc_price::fiat_to_sats(
+                                                        max_f,
+                                                        &t.fiat_code,
+                                                    )
+                                                }),
                                         }
                                     }
                                 }
@@ -1498,7 +1550,35 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                 // Verifiable Payout Proof receipt (mostro-core 0.18.0)
                                 if t.status == TradeStatus::Success {
                                     if let Some(ref proof) = t.payout_proof {
-                                        PayoutProofCard { proof: proof.clone() }
+                                        {
+                                            let node_cfg = mostro::node_config::try_get();
+                                            let lnd_nets = node_cfg
+                                                .as_ref()
+                                                .map(|c| c.lnd_networks.clone())
+                                                .unwrap_or_default();
+                                            let fee_rate = node_cfg
+                                                .as_ref()
+                                                .and_then(|c| c.fee)
+                                                .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 0.5)
+                                                .unwrap_or(0.0);
+                                            let expected_net_sats = t
+                                                .sats_amount
+                                                .and_then(|s| u64::try_from(s).ok())
+                                                .filter(|&s| s > 0)
+                                                .map(|gross| {
+                                                    let half_fee =
+                                                        ((gross as f64) * (fee_rate / 2.0)).round() as u64;
+                                                    gross.saturating_sub(half_fee)
+                                                });
+                                            rsx! {
+                                                PayoutProofCard {
+                                                    proof: proof.clone(),
+                                                    my_payout_invoice: t.my_payout_invoice.clone(),
+                                                    expected_trade_net_sats: expected_net_sats,
+                                                    lnd_networks: lnd_nets,
+                                                }
+                                            }
+                                        }
                                     }
                                 }
 

@@ -49,6 +49,8 @@ struct MerchantPayment {
     lud16: String,
     amount_sats: u64,
     amount_grains: u64,
+    cashu_mints: Vec<String>,
+    cashu_p2pk: Option<String>,
     scruple_federations: Vec<(String, String)>,
     scruple_lock_pubkey: Option<String>,
     scruple_l1_address: Option<String>,
@@ -58,6 +60,39 @@ struct MerchantPayment {
     paid: bool,
     preimage: Option<String>,
     payment_medium: Option<String>,
+}
+
+/// Compute intersected NIP-61 Cashu mints + P2PK readiness across every merchant
+/// in the current BTC checkout batch.
+///
+/// Returns `(shared_mints, p2pk)` ONLY when **every** merchant has published an
+/// explicit NIP-61 `kind:10019` P2PK pubkey and at least one common sat mint.
+/// Never falls back to a merchant's Nostr pubkey (which would lock funds to an
+/// unspendable key or an unaccepted mint).
+fn btc_checkout_cashu_target(payments: &[MerchantPayment]) -> (Vec<String>, Option<String>) {
+    if payments.is_empty() {
+        return (Vec::new(), None);
+    }
+    if payments
+        .iter()
+        .any(|m| m.cashu_p2pk.is_none() || m.cashu_mints.is_empty())
+    {
+        return (Vec::new(), None);
+    }
+    let mut common: Vec<String> = payments[0].cashu_mints.clone();
+    for m in payments.iter().skip(1) {
+        common.retain(|url| {
+            let norm = url.trim().trim_end_matches('/');
+            m.cashu_mints
+                .iter()
+                .any(|other| other.trim().trim_end_matches('/').eq_ignore_ascii_case(norm))
+        });
+    }
+    if common.is_empty() {
+        (Vec::new(), None)
+    } else {
+        (common, payments[0].cashu_p2pk.clone())
+    }
 }
 
 /// Account-scoped persisted Lightning receipt so paid preimages are never lost
@@ -220,11 +255,10 @@ async fn submit_paid_shop_order(
 ) {
     payment_processing.set(true);
     let payments = merchant_payments.peek().clone();
-    let items: Vec<CartItem> = CART_ITEMS
-        .read()
+    // Use the immutable item snapshots captured at payment time rather than live CART_ITEMS.
+    let items: Vec<CartItem> = payments
         .iter()
-        .filter(|i| item_payment_asset(i) == asset)
-        .cloned()
+        .flat_map(|p| p.items.iter().cloned())
         .collect();
     let address = shipping_address.peek().clone();
     let shipping = if address.trim().is_empty() {
@@ -328,6 +362,7 @@ async fn process_merchant_payments(
     mut show_scruple_manual_idx: Signal<Option<usize>>,
     mut payment_processing: Signal<bool>,
     mut payment_error: Signal<Option<String>>,
+    mut ambiguous_payment: Signal<Option<String>>,
     mut order_id: Signal<Option<String>>,
     mut order_warning: Signal<Option<String>>,
     pending_order_retry: Signal<bool>,
@@ -417,7 +452,12 @@ async fn process_merchant_payments(
                         continue;
                     }
                     CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                        payment_error.set(Some(reason));
+                        let msg = format!(
+                            "Scruple payment status for {} is uncertain ({}). Check your Scruple wallet before retrying to avoid double payment.",
+                            current.name, reason
+                        );
+                        ambiguous_payment.set(Some(msg.clone()));
+                        payment_error.set(Some(msg));
                         payment_processing.set(false);
                         return;
                     }
@@ -446,13 +486,31 @@ async fn process_merchant_payments(
             return;
         }
 
-        // Direct Cashu ecash (P2PK) path — settles with 0 Lightning routing fee.
+        // Direct Cashu ecash (P2PK) path — requires the merchant's verified NIP-61
+        // `kind:10019` P2PK pubkey and accepted mint list (never falls back to Nostr pubkey).
         #[cfg(feature = "cashu")]
         if chosen_rail == rail_ids::CASHU_DIRECT {
+            let Some(ref p2pk) = current.cashu_p2pk else {
+                payment_error.set(Some(format!(
+                    "{} has not published a NIP-61 Cashu P2PK receiving key; choose another payment rail.",
+                    current.name
+                )));
+                payment_processing.set(false);
+                return;
+            };
+            if current.cashu_mints.is_empty() {
+                payment_error.set(Some(format!(
+                    "{} has not published accepted Cashu mints; choose another payment rail.",
+                    current.name
+                )));
+                payment_processing.set(false);
+                return;
+            }
             let target = PaymentTarget {
                 amount_sats: current.amount_sats,
                 recipient_pubkey: Some(current.pubkey.clone()),
-                recipient_cashu_p2pk: Some(current.pubkey.clone()),
+                recipient_cashu_mints: current.cashu_mints.clone(),
+                recipient_cashu_p2pk: Some(p2pk.clone()),
                 ..Default::default()
             };
             match coordinator::pay_via_rail(rail_ids::CASHU_DIRECT, &target, None).await {
@@ -467,7 +525,12 @@ async fn process_merchant_payments(
                     continue;
                 }
                 CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                    payment_error.set(Some(reason));
+                    let msg = format!(
+                        "Direct Cashu payment status for {} is uncertain ({}). Check your Cashu wallet before retrying.",
+                        current.name, reason
+                    );
+                    ambiguous_payment.set(Some(msg.clone()));
+                    payment_error.set(Some(msg));
                     payment_processing.set(false);
                     return;
                 }
@@ -565,7 +628,12 @@ async fn process_merchant_payments(
                     continue;
                 }
                 CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                    payment_error.set(Some(reason));
+                    let msg = format!(
+                        "Cashu melt status for {} is uncertain ({}). Check your Cashu wallet before retrying so you are not charged twice.",
+                        current.name, reason
+                    );
+                    ambiguous_payment.set(Some(msg.clone()));
+                    payment_error.set(Some(msg));
                     show_invoice_qr.set(false);
                     payment_processing.set(false);
                     return;
@@ -599,8 +667,18 @@ async fn process_merchant_payments(
                     }
                     continue;
                 }
-                CoordinatorPayOutcome::Ambiguous { reason, .. }
-                | CoordinatorPayOutcome::Failed { reason, .. } => {
+                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                    let msg = format!(
+                        "WebLN payment status for {} is uncertain ({}). Check your wallet before retrying so you are not charged twice.",
+                        current.name, reason
+                    );
+                    ambiguous_payment.set(Some(msg.clone()));
+                    payment_error.set(Some(msg));
+                    show_invoice_qr.set(false);
+                    payment_processing.set(false);
+                    return;
+                }
+                CoordinatorPayOutcome::Failed { reason, .. } => {
                     payment_error.set(Some(format!("WebLN declined ({reason}); showing QR fallback.")));
                     show_invoice_qr.set(true);
                     payment_processing.set(false);
@@ -633,10 +711,12 @@ async fn process_merchant_payments(
                         current.name,
                         msg
                     );
-                    payment_error.set(Some(format!(
+                    let msg = format!(
                         "Payment status for {} could not be confirmed ({}). Check your Lightning wallet before retrying so you are not charged twice. Any earlier merchant receipts are preserved below.",
                         current.name, msg
-                    )));
+                    );
+                    ambiguous_payment.set(Some(msg.clone()));
+                    payment_error.set(Some(msg));
                     show_invoice_qr.set(false);
                     payment_processing.set(false);
                     return;
@@ -696,6 +776,7 @@ pub fn ShopCheckout() -> Element {
     let mut shipping_address = use_signal(String::new);
     let mut payment_processing = use_signal(|| false);
     let mut payment_error = use_signal(|| None::<String>);
+    let mut ambiguous_payment = use_signal(|| None::<String>);
     let mut pricing_error = use_signal(|| None::<String>);
     let order_id = use_signal(|| None::<String>);
     let mut order_warning = use_signal(|| None::<String>);
@@ -803,16 +884,46 @@ pub fn ShopCheckout() -> Element {
                     .unwrap_or_else(|| truncate_pubkey(&pk));
                 match eff_asset {
                     PaymentAsset::BtcSats => {
-                        if let Ok(profile) = profile_result
-                            && let Some(ref lud16) = profile.lud16
-                        {
+                        #[cfg(feature = "cashu")]
+                        let (cashu_mints, cashu_p2pk) =
+                            match crate::stores::cashu::fetch_nutzap_info(&pk).await {
+                                Ok(info) => {
+                                    let mints: Vec<String> = info
+                                        .mints
+                                        .into_iter()
+                                        .filter(|m| m.unit.eq_ignore_ascii_case("sat"))
+                                        .map(|m| m.url)
+                                        .collect();
+                                    let p2pk = (!mints.is_empty() && !info.p2pk_pubkey.is_empty())
+                                        .then_some(info.p2pk_pubkey);
+                                    (mints, p2pk)
+                                }
+                                Err(_) => (Vec::new(), None),
+                            };
+                        #[cfg(not(feature = "cashu"))]
+                        let (cashu_mints, cashu_p2pk): (Vec<String>, Option<String>) =
+                            (Vec::new(), None);
+
+                        let lud16_opt = profile_result
+                            .as_ref()
+                            .ok()
+                            .and_then(|p| p.lud16.clone())
+                            .filter(|s| !s.trim().is_empty());
+                        let has_cashu = !cashu_mints.is_empty() && cashu_p2pk.is_some();
+                        if lud16_opt.is_none() {
+                            all_have_direct_route = false;
+                            missing_route.push(name.clone());
+                        }
+                        if lud16_opt.is_some() || has_cashu {
                             payments.push(MerchantPayment {
                                 pubkey: pk.clone(),
                                 name,
                                 asset: PaymentAsset::BtcSats,
-                                lud16: lud16.clone(),
+                                lud16: lud16_opt.unwrap_or_default(),
                                 amount_sats: amount,
                                 amount_grains: 0,
+                                cashu_mints,
+                                cashu_p2pk,
                                 scruple_federations: Vec::new(),
                                 scruple_lock_pubkey: None,
                                 scruple_l1_address: None,
@@ -823,9 +934,6 @@ pub fn ShopCheckout() -> Element {
                                 preimage: None,
                                 payment_medium: None,
                             });
-                        } else {
-                            all_have_direct_route = false;
-                            missing_route.push(name);
                         }
                     }
                     PaymentAsset::ScrupleGrains => {
@@ -869,6 +977,8 @@ pub fn ShopCheckout() -> Element {
                                 lud16: String::new(),
                                 amount_sats: 0,
                                 amount_grains: amount,
+                                cashu_mints: Vec::new(),
+                                cashu_p2pk: None,
                                 scruple_federations: scruple_feds,
                                 scruple_lock_pubkey: scruple_lock_pk,
                                 scruple_l1_address: l1_addr,
@@ -1134,21 +1244,18 @@ pub fn ShopCheckout() -> Element {
                                                 .map(|p| p.amount_sats)
                                                 .sum::<u64>()
                                                 .max(total_sats);
+                                            let (shared_cashu_mints, cashu_p2pk) =
+                                                btc_checkout_cashu_target(&payments_snap);
                                             PaymentTarget {
                                                 asset: PaymentAsset::BtcSats,
                                                 amount_sats: checkout_total,
                                                 recipient_pubkey: first_merchant.map(|m| m.pubkey.clone()),
                                                 recipient_lud16: route_available
                                                     .then(|| first_merchant.map(|m| m.lud16.clone()))
-                                                    .flatten(),
-                                                recipient_cashu_p2pk: first_merchant
-                                                    .filter(|m| {
-                                                        matches!(
-                                                            crate::stores::shop_store::resolve_merchant_payment(&m.pubkey),
-                                                            crate::stores::shop_store::MerchantPaymentPreference::Ecash
-                                                        )
-                                                    })
-                                                    .map(|m| m.pubkey.clone()),
+                                                    .flatten()
+                                                    .filter(|s| !s.is_empty()),
+                                                recipient_cashu_mints: shared_cashu_mints,
+                                                recipient_cashu_p2pk: cashu_p2pk,
                                                 allow_pay_later: true,
                                                 ..Default::default()
                                             }
@@ -1244,7 +1351,21 @@ pub fn ShopCheckout() -> Element {
                                         "{err}"
                                     }
                                 }
-                                if let Some(err) = payment_error.read().as_ref() {
+                                if let Some(ambig) = ambiguous_payment.read().as_ref() {
+                                    div { class: "bg-amber-500/10 border border-amber-500/50 text-amber-700 dark:text-amber-300 rounded-lg p-4 text-sm space-y-2",
+                                        p { class: "font-semibold", "Payment Retry Locked — Verify Wallet First" }
+                                        p { "{ambig}" }
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 rounded-lg text-xs font-semibold border border-amber-500/50 hover:bg-amber-500/20 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                ambiguous_payment.set(None);
+                                                payment_error.set(None);
+                                            },
+                                            "I've Checked My Wallet — Unlock Retry"
+                                        }
+                                    }
+                                } else if let Some(err) = payment_error.read().as_ref() {
                                     div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4 text-sm",
                                         "{err}"
                                     }
@@ -1290,6 +1411,7 @@ pub fn ShopCheckout() -> Element {
                                                             show_scruple_manual_idx,
                                                             payment_processing,
                                                             payment_error,
+                                                            ambiguous_payment,
                                                             order_id,
                                                             order_warning,
                                                             pending_order_retry,
@@ -1344,6 +1466,7 @@ pub fn ShopCheckout() -> Element {
                                                             show_scruple_manual_idx,
                                                             payment_processing,
                                                             payment_error,
+                                                            ambiguous_payment,
                                                             order_id,
                                                             order_warning,
                                                             pending_order_retry,
@@ -1412,7 +1535,8 @@ pub fn ShopCheckout() -> Element {
                                         let payments = merchant_payments.read().clone();
                                         let any_paid = payments.iter().any(|p| p.paid);
                                         let all_paid = !payments.is_empty() && payments.iter().all(|p| p.paid);
-                                        let processing = *payment_processing.read();
+                                        let processing = *payment_processing.read()
+                                            || ambiguous_payment.read().is_some();
                                         let retry_mode = *pending_order_retry.read() || all_paid;
                                         if any_paid {
                                             let next_unpaid_idx = payments.iter().position(|p| !p.paid).unwrap_or(0);
@@ -1454,6 +1578,7 @@ pub fn ShopCheckout() -> Element {
                                                             show_scruple_manual_idx,
                                                             payment_processing,
                                                             payment_error,
+                                                            ambiguous_payment,
                                                             order_id,
                                                             order_warning,
                                                             pending_order_retry,
@@ -1525,6 +1650,8 @@ pub fn ShopCheckout() -> Element {
                                                     } else {
                                                         format!("{total_formatted} sats")
                                                     };
+                                                    let (shared_cashu_mints, cashu_p2pk) =
+                                                        btc_checkout_cashu_target(&payments);
                                                     (
                                                         label,
                                                         PaymentTarget {
@@ -1532,16 +1659,11 @@ pub fn ShopCheckout() -> Element {
                                                             amount_sats: checkout_total.max(total_sats),
                                                             recipient_lud16: route_ready
                                                                 .then(|| first_m.map(|m| m.lud16.clone()))
-                                                                .flatten(),
+                                                                .flatten()
+                                                                .filter(|s| !s.is_empty()),
                                                             recipient_pubkey: first_m.map(|m| m.pubkey.clone()),
-                                                            recipient_cashu_p2pk: first_m
-                                                                .filter(|m| {
-                                                                    matches!(
-                                                                        crate::stores::shop_store::resolve_merchant_payment(&m.pubkey),
-                                                                        crate::stores::shop_store::MerchantPaymentPreference::Ecash
-                                                                    )
-                                                                })
-                                                                .map(|m| m.pubkey.clone()),
+                                                            recipient_cashu_mints: shared_cashu_mints,
+                                                            recipient_cashu_p2pk: cashu_p2pk,
                                                             allow_pay_later: true,
                                                             ..Default::default()
                                                         },
@@ -1556,10 +1678,14 @@ pub fn ShopCheckout() -> Element {
                                                 .or_else(|| coordinator::default_selected_rail(&opts_eval))
                                                 .unwrap_or_else(|| rail_ids::PAY_LATER.to_string());
                                             let is_pay_later = effective_rail == rail_ids::PAY_LATER;
+                                            let cashu_direct_ready =
+                                                !btc_checkout_cashu_target(&payments).0.is_empty();
                                             let can_pay = !has_disallowed_digital
+                                                && ambiguous_payment.read().is_none()
                                                 && (is_pay_later
                                                     || route_ready
-                                                    || effective_rail == rail_ids::CASHU_DIRECT);
+                                                    || (effective_rail == rail_ids::CASHU_DIRECT
+                                                        && cashu_direct_ready));
                                             let rail_label = nostrblue_protocol::wallet_keys::find_rail_spec(&effective_rail)
                                                 .map(|s| s.short_label)
                                                 .unwrap_or("Pay Later");
@@ -1582,6 +1708,7 @@ pub fn ShopCheckout() -> Element {
                                                             show_scruple_manual_idx,
                                                             payment_processing,
                                                             payment_error,
+                                                            ambiguous_payment,
                                                             order_id,
                                                             order_warning,
                                                             pending_order_retry,
@@ -2529,6 +2656,8 @@ mod tests {
                 lud16: "alice@example.com".to_string(),
                 amount_sats: 1000,
                 amount_grains: 0,
+                cashu_mints: Vec::new(),
+                cashu_p2pk: None,
                 scruple_federations: Vec::new(),
                 scruple_lock_pubkey: None,
                 scruple_l1_address: None,
@@ -2546,6 +2675,8 @@ mod tests {
                 lud16: "bob@example.com".to_string(),
                 amount_sats: 2000,
                 amount_grains: 0,
+                cashu_mints: Vec::new(),
+                cashu_p2pk: None,
                 scruple_federations: Vec::new(),
                 scruple_lock_pubkey: None,
                 scruple_l1_address: None,
@@ -2563,6 +2694,8 @@ mod tests {
                 lud16: "carol@example.com".to_string(),
                 amount_sats: 3000,
                 amount_grains: 0,
+                cashu_mints: Vec::new(),
+                cashu_p2pk: None,
                 scruple_federations: Vec::new(),
                 scruple_lock_pubkey: None,
                 scruple_l1_address: None,

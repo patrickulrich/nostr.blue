@@ -65,8 +65,7 @@ pub use lightning::create_history_event_with_type;
 #[allow(unused_imports)]
 pub use lightning::{
     check_mint_quote_status, create_bolt12_melt_quote, create_melt_quote, create_mint_quote,
-    melt_tokens,
-    mint_tokens_from_quote, preview_melt_fees, MeltFeePreview,
+    melt_tokens, mint_tokens_from_quote, preview_melt_fees, MeltExecutionOutcome, MeltFeePreview,
 };
 #[allow(unused_imports)]
 pub use mint_mgmt::{

@@ -336,6 +336,10 @@ pub fn Explore(dvm: Option<String>) -> Element {
                             LightningInvoicePanel {
                                 invoice,
                                 expected_sats: amount_msats.map(|m| m / 1000).filter(|&s| s > 0),
+                                on_failed: move |err: String| {
+                                    *DVM_FEED_ERROR.write() = Some(err.clone());
+                                    *DVM_FEED_STATUS.write() = DvmJobStatus::Error(err);
+                                },
                             }
                         }
                     }

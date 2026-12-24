@@ -223,15 +223,50 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
     use cdk::nuts::MeltQuoteState;
     log::info!("Recovering in-flight melt requests...");
     let in_flight = IN_FLIGHT_MELT_REQUESTS.read().clone();
+    let mut result = MeltRecoveryResult::default();
+    // Drive CDK's saga-aware pending-melt finalization and incomplete saga recovery
+    // across every known wallet mint (even when `IN_FLIGHT_MELT_REQUESTS` is empty,
+    // e.g., after a WS drop/restart mid-`PreparedMelt::confirm`).
+    let mut saga_mints: Vec<String> = super::super::mint_mgmt::get_mints();
+    for req in &in_flight {
+        if !saga_mints.iter().any(|m| super::super::utils::mint_matches(m, &req.mint_url)) {
+            saga_mints.push(req.mint_url.clone());
+        }
+    }
+    for mint_url in saga_mints {
+        let Some(_guard) = try_acquire_mint_lock(&mint_url) else {
+            continue;
+        };
+        if let Ok(wallet) = cashu_cdk_bridge::get_wallet(&mint_url).await {
+            if let Ok(finalized) = wallet.finalize_pending_melts().await
+                && !finalized.is_empty()
+            {
+                log::info!(
+                    "CDK finalize_pending_melts settled {} melt(s) on {}",
+                    finalized.len(),
+                    mint_url
+                );
+            }
+            if let Ok(report) = wallet.recover_incomplete_sagas().await
+                && (report.recovered > 0 || report.compensated > 0)
+            {
+                log::info!(
+                    "CDK recover_incomplete_sagas on {}: recovered={}, compensated={}",
+                    mint_url,
+                    report.recovered,
+                    report.compensated
+                );
+            }
+        }
+    }
     if in_flight.is_empty() {
         log::debug!("No in-flight melt requests to recover");
-        return Ok(MeltRecoveryResult::default());
+        return Ok(result);
     }
     log::info!(
         "Found {} in-flight melt requests to recover",
         in_flight.len()
     );
-    let mut result = MeltRecoveryResult::default();
     for request in in_flight {
         let now = now_secs();
         let age = now.saturating_sub(request.created_at);

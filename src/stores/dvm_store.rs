@@ -51,6 +51,18 @@ const POPULAR_DVM_KINDS: &[&str] = &[
 
 const FAVORITE_DVMS_STORAGE_PREFIX: &str = "nostr_blue_favorite_dvms_";
 const FAVORITE_DVMS_D_TAG: &str = "favorite-dvms";
+/// Upper bound on event/coordinate references hydrated from a single `kind 6300` response.
+const MAX_DVM_FEED_REFS: usize = 200;
+
+/// RAII guard that resets a `GlobalSignal<bool>` loading flag to `false` if an
+/// async fetch is cancelled or dropped mid-flight.
+struct LoadingFlagGuard(&'static GlobalSignal<bool>);
+
+impl Drop for LoadingFlagGuard {
+    fn drop(&mut self) {
+        *self.0.write() = false;
+    }
+}
 
 /// Liveness tier inferred from `kind 11998` heartbeats and recent `kind 6xxx` responses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -408,6 +420,11 @@ pub static FAVORITE_DVMS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 /// Reset per-account DVM state on logout (called by `account_reset.rs`).
 pub fn reset_account_state() {
     *FAVORITE_DVMS.write() = Vec::new();
+    *SELECTED_DVM_PROVIDER.write() = None;
+    *DVM_FEED_EVENTS.write() = Vec::new();
+    *DVM_FEED_LOADING.write() = false;
+    *DVM_FEED_STATUS.write() = DvmJobStatus::Idle;
+    *DVM_FEED_ERROR.write() = None;
 }
 
 fn favorite_storage_key() -> String {
@@ -425,6 +442,7 @@ pub fn load_favorite_dvms() {
 
 /// Sync favorite DVMs from the user's NIP-51 `kind 30003` `d = "favorite-dvms"` set.
 pub async fn sync_favorite_dvms_from_relays() {
+    let session_gen = auth_store::session_generation();
     let Some(pk_hex) = auth_store::get_pubkey() else {
         return;
     };
@@ -440,6 +458,9 @@ pub async fn sync_favorite_dvms_from_relays() {
     else {
         return;
     };
+    if auth_store::session_generation() != session_gen {
+        return;
+    }
     let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) else {
         return;
     };
@@ -597,10 +618,9 @@ pub async fn discover_all_dvms() -> Result<Vec<DvmProvider>, String> {
         }
         *loading = true;
     }
-    let client = nostr_client::get_client().ok_or_else(|| {
-        *DVM_PROVIDERS_LOADING.write() = false;
-        "Client not initialized".to_string()
-    })?;
+    let _loading_guard = LoadingFlagGuard(&DVM_PROVIDERS_LOADING);
+    let session_gen = auth_store::session_generation();
+    let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
     nostr_client::ensure_relays_ready(&client).await;
 
     let filter_tagged = Filter::new()
@@ -619,10 +639,7 @@ pub async fn discover_all_dvms() -> Result<Vec<DvmProvider>, String> {
     let events =
         nostr_client::fetch_with_client(&client, target, nostr_client::FetchProfile::Slow)
             .await
-            .map_err(|e| {
-                *DVM_PROVIDERS_LOADING.write() = false;
-                format!("Failed to fetch DVMs: {e}")
-            })?;
+            .map_err(|e| format!("Failed to fetch DVMs: {e}"))?;
 
     // Deduplicate by composite key `(pubkey, d_tag)` keeping the newest announcement.
     let mut by_key: HashMap<String, DvmProvider> = HashMap::new();
@@ -718,9 +735,11 @@ pub async fn discover_all_dvms() -> Result<Vec<DvmProvider>, String> {
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
+    if auth_store::session_generation() != session_gen {
+        return Ok(providers);
+    }
     log::info!("Discovered {} unique NIP-90 DVM services", providers.len());
     *DVM_PROVIDERS.write() = providers.clone();
-    *DVM_PROVIDERS_LOADING.write() = false;
     Ok(providers)
 }
 
@@ -730,7 +749,20 @@ pub async fn discover_content_dvms() -> Result<Vec<DvmProvider>, String> {
 }
 
 /// Parse a NIP-90 `kind 7000` job feedback event into a [`DvmJobStatus`].
+///
+/// Validates any attached BOLT11 invoice cryptographically (signature, mainnet
+/// currency, expiry, non-zero decoded amount, and match against any `amount` tag).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_job_feedback(event: &Event) -> Option<DvmJobStatus> {
+    parse_job_feedback_with_bid(event, None)
+}
+
+/// Parse a NIP-90 `kind 7000` job feedback event, enforcing an optional
+/// user-approved maximum bid (`max_bid_msats`) and full BOLT11 verification.
+pub fn parse_job_feedback_with_bid(
+    event: &Event,
+    max_bid_msats: Option<u64>,
+) -> Option<DvmJobStatus> {
     if event.kind.as_u16() != KIND_JOB_FEEDBACK {
         return None;
     }
@@ -765,11 +797,77 @@ pub fn parse_job_feedback(event: &Event) -> Option<DvmJobStatus> {
     let message = extra_info.or(content_msg);
 
     match status_kind?.to_ascii_lowercase().as_str() {
-        "payment-required" => Some(DvmJobStatus::PaymentRequired {
-            amount_msats,
-            bolt11,
-            message,
-        }),
+        "payment-required" => {
+            if let Some(ref raw_inv) = bolt11 {
+                let parsed = match crate::utils::bolt11::validate_invoice(
+                    raw_inv,
+                    crate::utils::bolt11::InvoiceExpectation::default(),
+                ) {
+                    Ok(inv) => inv,
+                    Err(e) => {
+                        log::warn!("Rejected invalid DVM payment-required invoice: {e}");
+                        return Some(DvmJobStatus::Error(format!(
+                            "DVM returned an invalid payment invoice: {e}"
+                        )));
+                    }
+                };
+                let Some(decoded_msats) = parsed.amount_milli_satoshis().filter(|&m| m > 0) else {
+                    log::warn!("Rejected amountless or zero-amount DVM BOLT11 invoice");
+                    return Some(DvmJobStatus::Error(
+                        "DVM returned an amountless or zero-amount invoice".to_string(),
+                    ));
+                };
+                if let Some(claimed_msats) = amount_msats
+                    && claimed_msats != decoded_msats
+                {
+                    log::warn!(
+                        "Rejected DVM invoice: tag claimed {} msats, invoice encodes {} msats",
+                        claimed_msats,
+                        decoded_msats
+                    );
+                    return Some(DvmJobStatus::Error(format!(
+                        "DVM invoice amount ({} sats) does not match quoted amount ({} sats)",
+                        decoded_msats / 1000,
+                        claimed_msats / 1000,
+                    )));
+                }
+                if let Some(bid) = max_bid_msats
+                    && decoded_msats > bid
+                {
+                    log::warn!(
+                        "Rejected DVM invoice exceeding max bid: {} > {} msats",
+                        decoded_msats,
+                        bid
+                    );
+                    return Some(DvmJobStatus::Error(format!(
+                        "DVM requested {} sats, exceeding your max bid of {} sats",
+                        decoded_msats.div_ceil(1000),
+                        bid / 1000,
+                    )));
+                }
+                return Some(DvmJobStatus::PaymentRequired {
+                    amount_msats: Some(decoded_msats),
+                    bolt11,
+                    message,
+                });
+            }
+
+            if let (Some(bid), Some(claimed_msats)) = (max_bid_msats, amount_msats)
+                && claimed_msats > bid
+            {
+                return Some(DvmJobStatus::Error(format!(
+                    "DVM requested {} sats, exceeding your max bid of {} sats",
+                    claimed_msats.div_ceil(1000),
+                    bid / 1000,
+                )));
+            }
+
+            Some(DvmJobStatus::PaymentRequired {
+                amount_msats,
+                bolt11,
+                message,
+            })
+        }
         "processing" | "partial" => Some(DvmJobStatus::Processing { message }),
         "error" => Some(DvmJobStatus::Error(
             message.unwrap_or_else(|| "DVM returned an error".to_string()),
@@ -847,12 +945,16 @@ where
 
     // LISTEN FIRST: open ReqWatcher for kind 7000 feedback + kind (job_kind + 1000) result
     // BEFORE publishing the request so fast DVMs cannot race ahead of our subscription.
+    // Both filters are pinned strictly to `provider_pubkey` so third parties cannot
+    // inject spoofed payment-required invoices or bogus job results.
     let feedback_filter = Filter::new()
         .kind(Kind::from(KIND_JOB_FEEDBACK))
+        .author(provider_pubkey)
         .event(request_id)
         .limit(20);
     let result_filter = Filter::new()
         .kind(Kind::from(result_kind))
+        .author(provider_pubkey)
         .event(request_id)
         .limit(5);
     let sub_target = if relay_urls.is_empty() {
@@ -906,25 +1008,31 @@ where
         Error(String),
     }
 
+    let max_bid_msats = input.bid_msats;
+    let req_id_hex = request_id.to_hex();
     let (outcome, _end) = watcher
         .wait(timeout, |ev| {
             let mut next_outcome: Option<WatchOutcome> = None;
-            if ev.kind.as_u16() == result_kind && ev.pubkey == provider_pubkey {
-                next_outcome = Some(WatchOutcome::Result(ev));
-            } else if ev.kind.as_u16() == result_kind {
-                // Accept response even if operator replies from a delegate key when
-                // referencing our exact request_id.
-                next_outcome = Some(WatchOutcome::Result(ev));
-            } else if ev.kind.as_u16() == KIND_JOB_FEEDBACK
-                && let Some(status) = parse_job_feedback(&ev)
-            {
-                match &status {
-                    DvmJobStatus::Error(msg) => {
-                        on_status(status.clone());
-                        next_outcome = Some(WatchOutcome::Error(msg.clone()));
-                    }
-                    _ => {
-                        on_status(status);
+            // Strictly authenticate every response and feedback event against the
+            // requested provider pubkey and request event ID.
+            let references_request = ev.tags.iter().any(|t| {
+                let s = t.as_slice();
+                s.len() >= 2 && s[0] == "e" && s[1].eq_ignore_ascii_case(&req_id_hex)
+            });
+            if ev.pubkey == provider_pubkey && references_request {
+                if ev.kind.as_u16() == result_kind {
+                    next_outcome = Some(WatchOutcome::Result(ev));
+                } else if ev.kind.as_u16() == KIND_JOB_FEEDBACK
+                    && let Some(status) = parse_job_feedback_with_bid(&ev, max_bid_msats)
+                {
+                    match &status {
+                        DvmJobStatus::Error(msg) => {
+                            on_status(status.clone());
+                            next_outcome = Some(WatchOutcome::Error(msg.clone()));
+                        }
+                        _ => {
+                            on_status(status);
+                        }
                     }
                 }
             }
@@ -958,12 +1066,13 @@ where
 /// Uses listen-first `ReqWatcher` with live `DVM_FEED_STATUS` updates when signed in,
 /// or falls back to the provider's latest public `kind 6300` feed when signed out.
 pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Event>, String> {
+    let session_gen = auth_store::session_generation();
     *DVM_FEED_LOADING.write() = true;
+    let _loading_guard = LoadingFlagGuard(&DVM_FEED_LOADING);
     *DVM_FEED_ERROR.write() = None;
     *DVM_FEED_STATUS.write() = DvmJobStatus::Submitting;
 
     let client = nostr_client::get_client().ok_or_else(|| {
-        *DVM_FEED_LOADING.write() = false;
         *DVM_FEED_ERROR.write() = Some("Client not initialized".to_string());
         *DVM_FEED_STATUS.write() = DvmJobStatus::Error("Client not initialized".to_string());
         "Client not initialized".to_string()
@@ -974,7 +1083,7 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
 
     if !*nostr_client::HAS_SIGNER.read() {
         log::info!("No signer available, fetching recent public DVM feed");
-        return fetch_recent_dvm_results(target_pubkey).await;
+        return fetch_recent_dvm_results(target_pubkey, session_gen).await;
     }
 
     let job_result = run_dvm_job(
@@ -983,16 +1092,24 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
         DvmJobInput::default(),
         Duration::from_secs(30),
         |status| {
-            *DVM_FEED_STATUS.write() = status;
+            if auth_store::session_generation() == session_gen {
+                *DVM_FEED_STATUS.write() = status;
+            }
         },
     )
     .await;
 
+    if auth_store::session_generation() != session_gen {
+        return Ok(Vec::new());
+    }
+
     match job_result {
         Ok(res) => {
             let feed_events = parse_feed_response(&res.event, &client).await?;
+            if auth_store::session_generation() != session_gen {
+                return Ok(Vec::new());
+            }
             *DVM_FEED_EVENTS.write() = feed_events.clone();
-            *DVM_FEED_LOADING.write() = false;
             *DVM_FEED_STATUS.write() = DvmJobStatus::Completed;
             Ok(feed_events)
         }
@@ -1000,25 +1117,30 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
             // If personalized request timed out, try latest cached public kind 6300 once
             // before surfacing the error.
             if err.contains("timed out")
-                && let Ok(fallback) = fetch_recent_dvm_results(target_pubkey).await
+                && let Ok(fallback) = fetch_recent_dvm_results(target_pubkey, session_gen).await
                 && !fallback.is_empty()
             {
                 return Ok(fallback);
             }
-            *DVM_FEED_EVENTS.write() = Vec::new();
-            *DVM_FEED_LOADING.write() = false;
-            *DVM_FEED_ERROR.write() = Some(err.clone());
+            if auth_store::session_generation() == session_gen {
+                *DVM_FEED_EVENTS.write() = Vec::new();
+                *DVM_FEED_ERROR.write() = Some(err.clone());
+            }
             Err(err)
         }
     }
 }
 
 /// Fetch recent public `kind 6300` results from a DVM (fallback when signed out or timed out).
-async fn fetch_recent_dvm_results(dvm_pubkey: PublicKey) -> Result<Vec<Event>, String> {
+async fn fetch_recent_dvm_results(
+    dvm_pubkey: PublicKey,
+    session_gen: u64,
+) -> Result<Vec<Event>, String> {
     let client = nostr_client::get_client().ok_or_else(|| {
-        *DVM_FEED_EVENTS.write() = Vec::new();
-        *DVM_FEED_LOADING.write() = false;
-        *DVM_FEED_ERROR.write() = Some("Client not initialized".to_string());
+        if auth_store::session_generation() == session_gen {
+            *DVM_FEED_EVENTS.write() = Vec::new();
+            *DVM_FEED_ERROR.write() = Some("Client not initialized".to_string());
+        }
         "Client not initialized".to_string()
     })?;
     let filter = Filter::new()
@@ -1030,20 +1152,25 @@ async fn fetch_recent_dvm_results(dvm_pubkey: PublicKey) -> Result<Vec<Event>, S
         nostr_client::fetch_with_client(&client, target, nostr_client::FetchProfile::Std)
             .await
             .map_err(|e| {
-                *DVM_FEED_EVENTS.write() = Vec::new();
-                *DVM_FEED_LOADING.write() = false;
-                *DVM_FEED_ERROR.write() = Some(format!("Failed to fetch DVM results: {e}"));
+                if auth_store::session_generation() == session_gen {
+                    *DVM_FEED_EVENTS.write() = Vec::new();
+                    *DVM_FEED_ERROR.write() = Some(format!("Failed to fetch DVM results: {e}"));
+                }
                 format!("Failed to fetch DVM results: {e}")
             })?;
+    if auth_store::session_generation() != session_gen {
+        return Ok(Vec::new());
+    }
     if let Some(response) = responses.into_iter().max_by_key(|e| e.created_at) {
         let feed_events = parse_feed_response(&response, &client).await?;
+        if auth_store::session_generation() != session_gen {
+            return Ok(Vec::new());
+        }
         *DVM_FEED_EVENTS.write() = feed_events.clone();
-        *DVM_FEED_LOADING.write() = false;
         *DVM_FEED_STATUS.write() = DvmJobStatus::Completed;
         return Ok(feed_events);
     }
     *DVM_FEED_EVENTS.write() = Vec::new();
-    *DVM_FEED_LOADING.write() = false;
     *DVM_FEED_ERROR.write() = Some("No recent feed results found for this DVM".to_string());
     *DVM_FEED_STATUS.write() =
         DvmJobStatus::Error("No recent feed results found for this DVM".to_string());
@@ -1077,6 +1204,9 @@ pub fn parse_feed_references(response: &Event) -> Vec<DvmFeedRef> {
             && seen.insert(item.clone())
         {
             ordered.push(item);
+            if ordered.len() >= MAX_DVM_FEED_REFS {
+                break;
+            }
         }
     }
 
@@ -1273,16 +1403,42 @@ mod tests {
         assert_eq!(ordered[2].id, newer_note.id);
     }
 
+    fn build_test_bolt11(msats: Option<u64>) -> String {
+        use bitcoin::hashes::{Hash as _, sha256::Hash as Sha256};
+        use bitcoin::secp256k1::{Message, Secp256k1, SecretKey, ecdsa::RecoverableSignature};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+        let secp = Secp256k1::new();
+        let secret = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let mut builder = InvoiceBuilder::new(Currency::Bitcoin);
+        if let Some(m) = msats {
+            builder = builder.amount_milli_satoshis(m);
+        }
+        builder
+            .description("DVM job payment".to_string())
+            .payment_hash(Sha256::hash(b"dvm test preimage"))
+            .payment_secret(PaymentSecret([0x44; 32]))
+            .duration_since_epoch(Duration::from_secs(platform::timestamp::now_secs()))
+            .expiry_time(Duration::from_secs(3600))
+            .min_final_cltv_expiry_delta(40)
+            .build_signed(|hash: &Message| -> RecoverableSignature {
+                secp.sign_ecdsa_recoverable(hash, &secret)
+            })
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
     fn parse_job_feedback_handles_payment_required_and_processing() {
         let dvm = Keys::generate();
+        let valid_inv = build_test_bolt11(Some(21_000));
         let pay_ev = sign_event(
             &dvm,
             KIND_JOB_FEEDBACK,
             "Please pay 21 sats to continue",
             vec![
                 Tag::parse(["status", "payment-required"]).unwrap(),
-                Tag::parse(["amount", "21000", "lnbc210n1example"]).unwrap(),
+                Tag::parse(["amount", "21000", &valid_inv]).unwrap(),
             ],
             50,
         );
@@ -1290,10 +1446,65 @@ mod tests {
             parse_job_feedback(&pay_ev),
             Some(DvmJobStatus::PaymentRequired {
                 amount_msats: Some(21_000),
-                bolt11: Some("lnbc210n1example".to_string()),
+                bolt11: Some(valid_inv.clone()),
                 message: Some("Please pay 21 sats to continue".to_string()),
             })
         );
+
+        // Invoice exceeding max bid must be rejected
+        assert!(matches!(
+            parse_job_feedback_with_bid(&pay_ev, Some(10_000)),
+            Some(DvmJobStatus::Error(_))
+        ));
+
+        // Forged / mismatched tag amount must be rejected
+        let mismatch_ev = sign_event(
+            &dvm,
+            KIND_JOB_FEEDBACK,
+            "",
+            vec![
+                Tag::parse(["status", "payment-required"]).unwrap(),
+                Tag::parse(["amount", "1000", &valid_inv]).unwrap(),
+            ],
+            50,
+        );
+        assert!(matches!(
+            parse_job_feedback(&mismatch_ev),
+            Some(DvmJobStatus::Error(_))
+        ));
+
+        // Invalid/unparseable bolt11 must be rejected
+        let bogus_ev = sign_event(
+            &dvm,
+            KIND_JOB_FEEDBACK,
+            "",
+            vec![
+                Tag::parse(["status", "payment-required"]).unwrap(),
+                Tag::parse(["amount", "21000", "lnbc210n1example"]).unwrap(),
+            ],
+            50,
+        );
+        assert!(matches!(
+            parse_job_feedback(&bogus_ev),
+            Some(DvmJobStatus::Error(_))
+        ));
+
+        // Amountless bolt11 must be rejected
+        let amountless_inv = build_test_bolt11(None);
+        let amountless_ev = sign_event(
+            &dvm,
+            KIND_JOB_FEEDBACK,
+            "",
+            vec![
+                Tag::parse(["status", "payment-required"]).unwrap(),
+                Tag::parse(["amount", "21000", &amountless_inv]).unwrap(),
+            ],
+            50,
+        );
+        assert!(matches!(
+            parse_job_feedback(&amountless_ev),
+            Some(DvmJobStatus::Error(_))
+        ));
 
         let proc_ev = sign_event(
             &dvm,

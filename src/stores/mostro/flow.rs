@@ -393,10 +393,11 @@ pub fn release(
     )
 }
 
-/// E1: privacy-mode guard for `Payload::NextTrade`. In privacy mode the
-/// maker's identity key would be exposed across all range-order slices
-/// (per the daemon's release.rs:394-444, the next-trade pubkey becomes
-/// the child slice's seller pubkey). Disable to preserve unlinkability.
+/// E1: privacy-mode guard for `Payload::NextTrade`. Range-order continuation
+/// binds the child slice to a maker-supplied `next_trade_pubkey`
+/// (`mostro/src/app/release.rs`), which would correlate child slices across
+/// trades if emitted in privacy mode; drop it in privacy mode to preserve
+/// unlinkability.
 fn sanitize_next_trade(
     privacy_mode: bool,
     next_trade: Option<(String, u32)>,
@@ -407,23 +408,23 @@ fn sanitize_next_trade(
         // the app), and tests need to verify that runtime behavior.
         log::warn!(
             "Dropping NextTrade payload in privacy mode (range order continuation is \
-             incompatible with privacy mode — would leak maker identity across all \
-             child slices; see mostro/src/app/release.rs:394-444)."
+             incompatible with privacy mode — would correlate child slices across trades)."
         );
         return None;
     }
     next_trade
 }
 
-/// Cancel a trade. Works at any state, but the daemon's behavior varies:
+/// Cancel a trade. Works at most pre-settlement states, with daemon behavior:
 ///
 /// - For `Pending` / `WaitingPayment` / `WaitingBuyerInvoice` /
-///   `WaitingTakerBond`: unilateral cancel is accepted. Daemon sends
-///   `Canceled` to the user.
-/// - For `Active` / `FiatSent` / `Dispute` / `SettledHoldInvoice`:
-///   cooperative cancel. Daemon sends `CooperativeCancelInitiatedByYou`
-///   to the user, and waits for the counterparty's `Action::Cancel`.
-///   When both sides have agreed, both receive `Action::Canceled`.
+///   `WaitingTakerBond` / `WaitingMakerBond`: unilateral cancel is accepted.
+///   Daemon sends `Canceled` to the user.
+/// - For `Active` / `FiatSent` / `Dispute`: cooperative cancel. Daemon sends
+///   `CooperativeCancelInitiatedByYou` to the user, and waits for the
+///   counterparty's `Action::Cancel`. When both sides have agreed, both
+///   receive `Action::Canceled`. (`SettledHoldInvoice` is NOT cooperatively
+///   cancelable on `mostrod v0.20.5`.)
 pub fn cancel(privacy_mode: bool, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
@@ -597,6 +598,9 @@ pub fn declare_payer(
 }
 
 /// Seller manually queries aggregate payer history (`Action::PaymentHistory`, `payload: None`).
+/// Retained for protocol completeness; `mostro` v0.20.5 pushes `PaymentHistory` automatically
+/// and does not currently route inbound queries.
+#[allow(dead_code)]
 pub fn query_payment_history(
     privacy_mode: bool,
     order_id: Uuid,

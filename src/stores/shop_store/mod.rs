@@ -568,6 +568,8 @@ pub fn clear_caches() {
     HANDLER_RECS_PUBLISHED.store(false, AtomicOrdering::SeqCst);
     *CART_TOTAL_SATS.write() = 0;
     *CART_TOTAL_GRAINS.write() = 0;
+    *SHOP_DB.write() = None;
+    ORDERS_LOADED_FROM_DB.store(false, AtomicOrdering::SeqCst);
     *SHOP_INITIALIZED.write() = false;
     crate::stores::shop_database::clear_persisted_cart();
 }

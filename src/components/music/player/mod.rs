@@ -128,6 +128,8 @@ pub fn PersistentMusicPlayer() -> Element {
     // Opt-in audible-gated V4V Streaming Sats heartbeat (peeks only — zero root subscriptions).
     {
         use_future(move || async move {
+            let mut last_track_id: Option<String> = None;
+            let mut last_pos_f64: f64 = 0.0;
             loop {
                 crate::platform::timer::sleep_ms(15_000).await;
                 let snapshot = {
@@ -136,20 +138,45 @@ pub fn PersistentMusicPlayer() -> Element {
                         (
                             track,
                             s.is_playing,
+                            s.is_buffering,
                             s.is_muted,
                             s.volume,
                             s.playback_error.is_some(),
-                            s.current_time.max(0.0).floor() as u64,
+                            s.current_time.max(0.0),
                         )
                     })
                 };
-                if let Some((track, is_playing, is_muted, volume, has_error, pos_secs)) = snapshot
-                    && track.value_block.is_some()
+                if let Some((
+                    track,
+                    is_playing,
+                    is_buffering,
+                    is_muted,
+                    volume,
+                    has_error,
+                    pos_f64,
+                )) = snapshot
                 {
-                    crate::stores::audio::v4v_stream::tick_audible_stream(
-                        &track, 15, is_playing, is_muted, volume, has_error, pos_secs,
-                    )
-                    .await;
+                    let same_track = last_track_id.as_deref() == Some(track.id.as_str());
+                    let has_progressed = same_track && pos_f64 > last_pos_f64 + 0.5;
+                    last_track_id = Some(track.id.clone());
+                    last_pos_f64 = pos_f64;
+                    if track.value_block.is_some() {
+                        crate::stores::audio::v4v_stream::tick_audible_stream(
+                            &track,
+                            15,
+                            is_playing,
+                            is_buffering,
+                            has_progressed,
+                            is_muted,
+                            volume,
+                            has_error,
+                            pos_f64.floor() as u64,
+                        )
+                        .await;
+                    }
+                } else {
+                    last_track_id = None;
+                    last_pos_f64 = 0.0;
                 }
             }
         });
@@ -639,14 +666,26 @@ pub fn PersistentMusicPlayer() -> Element {
                                         audio.dataset.bindToken = "{bind_token}";
                                         if ({force_replay}) {{
                                             try {{ audio.currentTime = 0; }} catch (_) {{}}
-                                            audio.play().catch(e => console.log('Play failed:', e));
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
                                         }} else if ({pending_seek} !== null) {{
                                             try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
                                             if ({is_playing} && audio.paused) {{
-                                                audio.play().catch(e => console.log('Play failed:', e));
+                                                try {{ await audio.play(); }} catch (e) {{
+                                                    audio.dataset.isPlaying = 'false';
+                                                    console.log('Play failed:', e);
+                                                    return "play_rejected:" + (e.name || e.message || 'blocked');
+                                                }}
                                             }}
                                         }} else if ({is_playing} && audio.paused) {{
-                                            audio.play().catch(e => console.log('Play failed:', e));
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
                                         }} else if (!{is_playing} && !audio.paused) {{
                                             audio.pause();
                                         }}
@@ -675,7 +714,11 @@ pub fn PersistentMusicPlayer() -> Element {
                                         try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
                                     }}
                                     if ({is_playing}) {{
-                                        audio.play().catch(e => console.log('Play failed:', e));
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
                                     }}
                                     return "bound:" + audio.dataset.currentUrl;
                                 }} catch (e) {{
@@ -696,7 +739,7 @@ pub fn PersistentMusicPlayer() -> Element {
                 } else {
                     format!(
                         r#"
-                            return (function() {{
+                            return (async function() {{
                                 let audio = document.getElementById({audio_id});
                                 if (!audio) return "missing";
                                 audio.dataset.isPlaying = {is_playing};
@@ -749,7 +792,11 @@ pub fn PersistentMusicPlayer() -> Element {
                                             if (seekTarget !== null && audio.currentTime < 1.0) {{
                                                 try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
                                             }}
-                                            audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                            audio.play().catch(e => {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e.name, e.message);
+                                                audio.dispatchEvent(new Event('pause'));
+                                            }});
                                         }};
                                         audio._nostrBlueOnCanPlay = onCanPlay;
                                         audio.dataset.pendingUrl = {media_url};
@@ -761,14 +808,26 @@ pub fn PersistentMusicPlayer() -> Element {
                                     audio.playbackRate = {effective_speed};
                                     if ({force_replay}) {{
                                         try {{ audio.currentTime = 0; }} catch (_) {{}}
-                                        audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e.name, e.message);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
                                     }} else if (seekTarget !== null) {{
                                         try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
                                         if ({is_playing} && audio.paused) {{
-                                            audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e.name, e.message);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
                                         }}
                                     }} else if ({is_playing} && audio.paused) {{
-                                        audio.play().catch(e => console.log('Play failed:', e.name, e.message));
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e.name, e.message);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
                                     }} else if (!{is_playing} && !audio.paused) {{
                                         audio.pause();
                                     }}
@@ -793,6 +852,11 @@ pub fn PersistentMusicPlayer() -> Element {
                             if result == format!("bound:{}", effective_media_url) {
                                 native_source_bound.set(true);
                                 music_player::set_playback_error(None);
+                            } else if result.starts_with("play_rejected:") {
+                                // Clear `is_playing` when browser autoplay or audio.play() rejects
+                                // so V4V streaming and UI state never think stalled audio is playing.
+                                native_source_bound.set(true);
+                                music_player::pause_if_playing();
                             } else {
                                 native_source_bound.set(false);
                                 if result == "cancelled" {
@@ -1190,6 +1254,9 @@ pub fn PersistentMusicPlayer() -> Element {
                 onplaying: move |_| {
                     music_player::set_buffering(false);
                     music_player::set_playback_error(None);
+                },
+                onpause: move |_| {
+                    music_player::pause_if_playing();
                 },
             }
         }

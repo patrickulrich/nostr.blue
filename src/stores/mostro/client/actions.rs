@@ -731,10 +731,13 @@ pub fn apply_mostro_action_from(
             trade.cashu_escrow_locked = Some(true);
             toasts.push(
                 MostroToast::info("Cashu escrow locked")
-                    .body("The 2-of-3 Cashu escrow token is locked on the daemon.")
+                    .body("The 2-of-3 Cashu escrow token is locked on the daemon — trade is now active.")
                     .duration(std::time::Duration::from_secs(5)),
             );
-            None
+            // `mostrod v0.20.5` emits ONLY `Action::CashuEscrowLocked` (payload: None)
+            // when Cashu escrow locks (never `HoldInvoicePaymentAccepted`); advance
+            // `WaitingSellerToPay` -> `Active` so both parties can proceed.
+            Some(S::Active)
         }
         A::CashuPmSignature => {
             if let P::CashuSignatures(sigs) = kind {

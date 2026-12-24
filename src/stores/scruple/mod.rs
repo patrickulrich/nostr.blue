@@ -26,8 +26,9 @@ pub use init::{
 pub use init::verify_l1_payment;
 pub use monitors::stop_background_monitors;
 pub use signals::{
-    peek_tip_config, reset_scruple_signals, trim_tip_config_cache, PendingTipStatus,
-    ScruplePrefsData, ScrupleWalletStatus, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
+    is_tip_commitment_verified, peek_tip_config,
+    reset_scruple_signals, trim_tip_config_cache, PendingTipStatus, ScruplePrefsData,
+    ScrupleWalletStatus, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET,
 };
 pub use storage::purge_account_blobs;
 pub use tips::{

@@ -366,9 +366,15 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .get::<JsValue, _, _>(key.as_str())
             .await
             .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-            .and_then(|v| v.as_string())
         {
-            Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+            Some(v) => {
+                let s = v.as_string().ok_or_else(|| {
+                    Self::make_error("Corrupt keysets entry: value is not a string".to_string())
+                })?;
+                serde_json::from_str(&s).map_err(|e| {
+                    Self::make_error(format!("Corrupt keysets JSON for {key}: {e}"))
+                })?
+            }
             None => Vec::new(),
         };
         let mut merged_by_id: std::collections::HashMap<Id, KeySetInfo> = existing_keysets
@@ -433,12 +439,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let store = tx
             .object_store(STORE_MINT_QUOTES)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let existing: Option<MintQuote> = store
+        let existing: Option<MintQuote> = match store
             .get::<JsValue, _, _>(quote.id.as_str())
             .await
             .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-            .and_then(|v| v.as_string())
-            .and_then(|s| serde_json::from_str(&s).ok());
+        {
+            Some(v) => {
+                let s = v.as_string().ok_or_else(|| {
+                    Self::make_error("Corrupt mint quote: value is not a string".to_string())
+                })?;
+                Some(serde_json::from_str(&s).map_err(|e| {
+                    Self::make_error(format!("Corrupt mint quote JSON for {}: {e}", quote.id))
+                })?)
+            }
+            None => None,
+        };
         let mut quote_to_save = quote;
         if let Some(existing) = existing {
             if existing.version != quote_to_save.version {
@@ -482,12 +497,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let store = tx
             .object_store(STORE_MELT_QUOTES)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let existing: Option<MeltQuote> = store
+        let existing: Option<MeltQuote> = match store
             .get::<JsValue, _, _>(quote.id.as_str())
             .await
             .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-            .and_then(|v| v.as_string())
-            .and_then(|s| serde_json::from_str(&s).ok());
+        {
+            Some(v) => {
+                let s = v.as_string().ok_or_else(|| {
+                    Self::make_error("Corrupt melt quote: value is not a string".to_string())
+                })?;
+                Some(serde_json::from_str(&s).map_err(|e| {
+                    Self::make_error(format!("Corrupt melt quote JSON for {}: {e}", quote.id))
+                })?)
+            }
+            None => None,
+        };
         let mut quote_to_save = quote;
         if let Some(existing) = existing {
             if existing.version != quote_to_save.version {
@@ -653,12 +677,21 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             // (legacy or reconstructed metadata) must not erase a stored
             // index — mirrors cdk-redb's update_proofs.
             if proof_info.derivation_index.is_none() {
-                let stored: Option<ProofInfo> = store
+                let stored: Option<ProofInfo> = match store
                     .get::<JsValue, _, _>(key.as_str())
                     .await
                     .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-                    .and_then(|v| v.as_string())
-                    .and_then(|s| serde_json::from_str(&s).ok());
+                {
+                    Some(v) => {
+                        let s = v.as_string().ok_or_else(|| {
+                            Self::make_error("Corrupt proof row: value is not a string".to_string())
+                        })?;
+                        Some(serde_json::from_str(&s).map_err(|e| {
+                            Self::make_error(format!("Corrupt proof JSON for {key}: {e}"))
+                        })?)
+                    }
+                    None => None,
+                };
                 if let Some(stored) = stored {
                     proof_info.derivation_index = stored.derivation_index;
                 }
@@ -754,22 +787,25 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 .get::<JsValue, _, _>(key.as_str())
                 .await
                 .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?;
-            if let Some(value) = value_opt {
-                let json_str = value
-                    .as_string()
-                    .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
-                let mut proof_info: ProofInfo = serde_json::from_str(&json_str)
-                    .map_err(|e| Self::make_error(format!("JSON deserialization error: {}", e)))?;
-                proof_info.state = state;
-                let updated_json = serde_json::to_string(&proof_info)
-                    .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
-                drop(store
-                    .put(updated_json.as_str())
-                    .with_key(key.as_str())
-                    .without_key_type()
-                    .build()
-                    .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
-            }
+            let Some(value) = value_opt else {
+                drop(store);
+                let _ = tx.abort().await;
+                return Err(database::Error::ProofNotFound);
+            };
+            let json_str = value
+                .as_string()
+                .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+            let mut proof_info: ProofInfo = serde_json::from_str(&json_str)
+                .map_err(|e| Self::make_error(format!("JSON deserialization error: {}", e)))?;
+            proof_info.state = state;
+            let updated_json = serde_json::to_string(&proof_info)
+                .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+            drop(store
+                .put(updated_json.as_str())
+                .with_key(key.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?);
         }
         tx.commit()
             .await
@@ -872,7 +908,10 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     .ok_or_else(|| Self::make_error("Saga value is not a string".to_string()))?;
                 let old: WalletSaga = serde_json::from_str(&json_str)
                     .map_err(|e| Self::make_error(format!("JSON deserialization error: {}", e)))?;
-                if saga.version != old.version + 1 {
+                // Match cdk-redb: caller already incremented saga.version, so compare
+                // against `saga.version.saturating_sub(1)` without overflowing `old.version + 1`.
+                let expected_version = saga.version.saturating_sub(1);
+                if old.version != expected_version {
                     return Ok(false);
                 }
                 let saga_json = serde_json::to_string(&saga)
@@ -923,12 +962,33 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let mut to_write: Vec<ProofInfo> = Vec::with_capacity(ys.len());
         for y in &ys {
             let key = y.to_string();
-            let stored: Option<ProofInfo> = store
+            let stored: Option<ProofInfo> = match store
                 .get::<JsValue, _, _>(key.as_str())
                 .await
                 .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-                .and_then(|v| v.as_string())
-                .and_then(|s| serde_json::from_str(&s).ok());
+            {
+                Some(v) => {
+                    let Some(s) = v.as_string() else {
+                        drop(store);
+                        let _ = tx.abort().await;
+                        return Err(Self::make_error(
+                            "Corrupt proof row during reserve_proofs: value is not a string"
+                                .to_string(),
+                        ));
+                    };
+                    match serde_json::from_str(&s) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            drop(store);
+                            let _ = tx.abort().await;
+                            return Err(Self::make_error(format!(
+                                "Corrupt proof JSON during reserve_proofs for {key}: {e}"
+                            )));
+                        }
+                    }
+                }
+                None => None,
+            };
             let Some(mut proof) = stored else {
                 drop(store);
                 let _ = tx.abort().await;
@@ -1168,12 +1228,32 @@ impl IndexedDbDatabase {
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let existing: Option<serde_json::Value> = store
+        let existing: Option<serde_json::Value> = match store
             .get::<JsValue, _, _>(quote_id)
             .await
             .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
-            .and_then(|v| v.as_string())
-            .and_then(|s| serde_json::from_str(&s).ok());
+        {
+            Some(v) => {
+                let Some(s) = v.as_string() else {
+                    drop(store);
+                    let _ = tx.abort().await;
+                    return Err(Self::make_error(
+                        "Corrupt quote row during reserve_quote: value is not a string".to_string(),
+                    ));
+                };
+                match serde_json::from_str(&s) {
+                    Ok(parsed) => Some(parsed),
+                    Err(e) => {
+                        drop(store);
+                        let _ = tx.abort().await;
+                        return Err(Self::make_error(format!(
+                            "Corrupt quote JSON during reserve_quote for {quote_id}: {e}"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
         let Some(mut quote) = existing else {
             return Err(database::Error::UnknownQuote);
         };

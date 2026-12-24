@@ -70,6 +70,10 @@ struct ResolvedZapGoal {
     title: String,
     target_sats: u64,
     raised_sats: u64,
+    recipient_name: String,
+    lud16: Option<String>,
+    lud06: Option<String>,
+    relays: Vec<String>,
 }
 
 const ANON_ZAPPER_KEY: &str = "anon";
@@ -346,6 +350,17 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                     return;
                 }
                 let goal_ev = located.event;
+                // NIP-75: strictly verify the referenced event is a Kind 9041 Zap Goal
+                // so a malicious stream cannot hijack `goal` to point at an unrelated event.
+                if goal_ev.kind != Kind::Custom(9041) {
+                    log::warn!(
+                        "Ignoring non-9041 event {} (kind {}) referenced by stream goal tag",
+                        gid,
+                        goal_ev.kind.as_u16()
+                    );
+                    resolved_goal.set(None);
+                    return;
+                }
                 let target_msats: u64 = goal_ev
                     .tags
                     .iter()
@@ -372,6 +387,26 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                             trimmed.chars().take(100).collect()
                         }
                     });
+                // Extract NIP-75 `relays` tag for goal zap receipt delivery.
+                let goal_relays: Vec<String> = goal_ev
+                    .tags
+                    .iter()
+                    .filter(|t| t.kind() == "relays")
+                    .flat_map(|t| t.as_slice().iter().skip(1).cloned())
+                    .filter(|r| r.starts_with("wss://") || r.starts_with("ws://"))
+                    .collect();
+                let goal_author_hex = goal_ev.pubkey.to_hex();
+                let goal_profile = profiles::fetch_profile(goal_author_hex.clone()).await.ok();
+                if goal_guard.is_stale(stamp) {
+                    return;
+                }
+                let recipient_name = goal_profile
+                    .as_ref()
+                    .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| truncate_pubkey(&goal_author_hex));
+                let lud16 = goal_profile.as_ref().and_then(|p| p.lud16.clone());
+                let lud06 = goal_profile.as_ref().and_then(|p| p.lud06.clone());
 
                 aggregation::prime_zap_recipient_pubkeys(&[goal_ev.pubkey]).await;
                 let zap_filter = Filter::new()
@@ -404,6 +439,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                     title,
                     target_sats,
                     raised_sats,
+                    recipient_name,
+                    lud16,
+                    lud06,
+                    relays: goal_relays,
                 }));
             });
         }));
@@ -1229,16 +1268,17 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                 }
             }
 
-            // NIP-75 Zap Goal Modal
+            // NIP-75 Zap Goal Modal — route strictly to the goal author's profile & NIP-75 relays.
             if *show_goal_zap_modal.read()
                 && let Some(ref goal) = *resolved_goal.read()
             {
                 ZapModal {
                     recipient_pubkey: goal.event.pubkey.to_hex(),
-                    recipient_name: host_name.clone(),
-                    lud16: host_lud16.clone(),
-                    lud06: host_lud06.clone(),
+                    recipient_name: goal.recipient_name.clone(),
+                    lud16: goal.lud16.clone(),
+                    lud06: goal.lud06.clone(),
                     event_id: Some(goal.event_id.clone()),
+                    relay_hints: (!goal.relays.is_empty()).then(|| goal.relays.clone()),
                     subtitle: Some(goal.title.clone()),
                     on_close: move |_| show_goal_zap_modal.set(false),
                 }

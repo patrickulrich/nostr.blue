@@ -26,11 +26,14 @@ pub struct HoldInvoicePanelProps {
     pub is_bond: bool,
     #[props(default = None)]
     pub bond_payout_deadline: Option<i64>,
-    /// Order satoshi amount (if known and not a bond invoice). Seller hold
-    /// invoices carry `order.amount + order.fee`; used to sanity-bound the
-    /// daemon's invoice before payment.
+    /// Order satoshi amount (if known). Seller hold invoices carry
+    /// `order.amount + order.fee`; bond invoices use this notional amount with
+    /// daemon `bond_amount_pct` / `bond_base_amount_sats` to sanity-bound the bond.
     #[props(default = None)]
     pub expected_order_sats: Option<u64>,
+    /// Optional range-order upper notional bound in sats for maker bond sanity-capping.
+    #[props(default = None)]
+    pub max_order_notional_sats: Option<u64>,
 }
 
 /// Isolated 1-second leaf component so hold-invoice countdown ticks live
@@ -95,12 +98,18 @@ fn currencies_for_lnd_networks(lnd_networks: &[String]) -> Vec<lightning_invoice
     out
 }
 
+const MAX_BOND_INVOICE_ABSOLUTE_SATS: u64 = 5_000_000;
+
+#[allow(clippy::too_many_arguments)]
 fn validate_hold_invoice(
     inv: &str,
     allowed_currencies: &[lightning_invoice::Currency],
     is_bond: bool,
     expected_order_sats: Option<u64>,
+    max_order_notional_sats: Option<u64>,
     daemon_fee_rate: Option<f64>,
+    bond_amount_pct: Option<f64>,
+    bond_base_amount_sats: Option<u64>,
 ) -> Result<u64, String> {
     let parsed = crate::utils::bolt11::validate_invoice(
         inv,
@@ -114,8 +123,42 @@ fn validate_hold_invoice(
         .filter(|&m| m > 0)
         .ok_or_else(|| "Invoice has no non-zero satoshi amount".to_string())?;
     let sats = amount_msats.div_ceil(1000);
-    if !is_bond
-        && let Some(order_sats) = expected_order_sats
+    if is_bond {
+        // Bound bond invoices against the daemon's advertised formula:
+        // `max(bond_amount_pct * notional_sats, bond_base_amount_sats)` + 15% FX/rounding
+        // drift tolerance, capped by an absolute safety ceiling.
+        if sats > MAX_BOND_INVOICE_ABSOLUTE_SATS {
+            return Err(format!(
+                "Bond invoice ({sats} sats) exceeds safety ceiling ({MAX_BOND_INVOICE_ABSOLUTE_SATS} sats)"
+            ));
+        }
+        let notional = max_order_notional_sats
+            .filter(|&s| s > 0)
+            .or_else(|| expected_order_sats.filter(|&s| s > 0));
+        let pct_bond = match (bond_amount_pct.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0), notional) {
+            (Some(pct), Some(n)) => Some(((n as f64) * pct).ceil() as u64),
+            _ => None,
+        };
+        let base_bond = bond_base_amount_sats;
+        let expected_bond = match (pct_bond, base_bond) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) if notional.is_none() => Some(b),
+            _ => None,
+        };
+        if let Some(exp) = expected_bond
+            && exp > 0
+        {
+            let max_bond = exp
+                .saturating_add(((exp as f64) * 0.15).ceil().max(50.0) as u64)
+                .min(MAX_BOND_INVOICE_ABSOLUTE_SATS);
+            if sats > max_bond {
+                return Err(format!(
+                    "Bond invoice ({sats} sats) exceeds expected daemon bond ceiling ({max_bond} sats)"
+                ));
+            }
+        }
+    } else if let Some(order_sats) = expected_order_sats
         && order_sats > 0
     {
         let max_fee_rate = daemon_fee_rate
@@ -237,12 +280,24 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         .unwrap_or_default();
     let allowed_currencies = currencies_for_lnd_networks(&lnd_networks);
 
+    let bond_amount_pct = node_info
+        .as_ref()
+        .and_then(|i| i.bond_amount_pct)
+        .or_else(|| node_cfg.as_ref().and_then(|c| c.bond_amount_pct));
+    let bond_base_amount_sats = node_info
+        .as_ref()
+        .and_then(|i| i.bond_base_amount_sats)
+        .or_else(|| node_cfg.as_ref().and_then(|c| c.bond_base_amount_sats));
+
     let validated_sats = validate_hold_invoice(
         &props.invoice,
         &allowed_currencies,
         props.is_bond,
         props.expected_order_sats,
+        props.max_order_notional_sats,
         daemon_fee_rate,
+        bond_amount_pct,
+        bond_base_amount_sats,
     );
     let invoice_sats = validated_sats.as_ref().ok().copied();
     let invoice_problem = validated_sats.err();
@@ -341,7 +396,10 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         let allowed_for_click = allowed_currencies.clone();
         let is_bond = props.is_bond;
         let expected_order_sats = props.expected_order_sats;
+        let max_order_notional_sats = props.max_order_notional_sats;
         let fee_rate = daemon_fee_rate;
+        let bond_pct = bond_amount_pct;
+        let bond_base = bond_base_amount_sats;
         let rail_id = effective_rail.clone();
         let target_clone = payment_target.clone();
         #[cfg(feature = "cashu")]
@@ -358,7 +416,10 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                 &allowed_for_click,
                 is_bond,
                 expected_order_sats,
+                max_order_notional_sats,
                 fee_rate,
+                bond_pct,
+                bond_base,
             ) {
                 pay_error.set(Some(format!("Refusing to pay: {e}")));
                 return;

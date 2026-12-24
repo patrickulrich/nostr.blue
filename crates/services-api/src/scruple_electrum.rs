@@ -188,6 +188,11 @@ pub enum ScruplePaymentVerification {
         txid: String,
         received_grains: u64,
     },
+    /// Transaction predates the trade/order or is already bound to another trade/order (replay protection).
+    StaleOrReplayed {
+        txid: String,
+        reason: String,
+    },
     /// Confirmed on-chain transaction paying `>= expected_grains` to the seller's `addr_hash`.
     Confirmed {
         txid: String,
@@ -198,6 +203,19 @@ pub enum ScruplePaymentVerification {
     },
 }
 
+/// Optional anti-replay and structural verification constraints for L1 payment evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct ScrupleVerifyConstraints<'a> {
+    /// Expected address witness version (`1` for `xsl1p...` single-sig, `2` for `xsl1z...` multisig).
+    pub expected_addr_version: Option<u8>,
+    /// Reject transactions whose block timestamp predates this Unix timestamp (minus 10m skew).
+    pub min_timestamp_secs: Option<i64>,
+    /// TXIDs already bound to other trades/orders (rejected to prevent cross-trade replay).
+    pub excluded_txids: &'a [String],
+    /// Expected Electrum network string (e.g., `"mainnet"`, `"testnet"`, `"devnet"`).
+    pub expected_network: Option<&'a str>,
+}
+
 /// Pure evaluator matching a decoded [`ScrupleTransaction`] against expected
 /// `addr_hash_hex` and `expected_grains` (`1 XSL = 100,000,000 grains`).
 pub fn evaluate_tx_for_payment(
@@ -205,12 +223,57 @@ pub fn evaluate_tx_for_payment(
     expected_addr_hash_hex: &str,
     expected_grains: u64,
 ) -> ScruplePaymentVerification {
+    evaluate_tx_for_payment_with_constraints(
+        tx,
+        expected_addr_hash_hex,
+        expected_grains,
+        &ScrupleVerifyConstraints::default(),
+    )
+}
+
+/// Pure evaluator with strict anti-replay (`min_timestamp_secs`, `excluded_txids`)
+/// and `addr_version` enforcement.
+pub fn evaluate_tx_for_payment_with_constraints(
+    tx: &ScrupleTransaction,
+    expected_addr_hash_hex: &str,
+    expected_grains: u64,
+    constraints: &ScrupleVerifyConstraints<'_>,
+) -> ScruplePaymentVerification {
+    if expected_grains == 0 {
+        return ScruplePaymentVerification::NotFound;
+    }
+    if constraints
+        .excluded_txids
+        .iter()
+        .any(|seen| seen.trim().eq_ignore_ascii_case(tx.txid.trim()))
+    {
+        return ScruplePaymentVerification::StaleOrReplayed {
+            txid: tx.txid.clone(),
+            reason: "Transaction ID is already linked to another trade or order".to_string(),
+        };
+    }
+    if let (Some(min_ts), Some(tx_ts)) = (constraints.min_timestamp_secs, tx.timestamp)
+        && min_ts > 0
+        && tx_ts > 0
+        && tx_ts < min_ts.saturating_sub(600)
+    {
+        return ScruplePaymentVerification::StaleOrReplayed {
+            txid: tx.txid.clone(),
+            reason: "Transaction timestamp predates this trade (historical TXID replay rejected)"
+                .to_string(),
+        };
+    }
+
     let target_hash = expected_addr_hash_hex.trim().to_ascii_lowercase();
     let mut matched_any = false;
     let mut received_grains: u64 = 0;
 
     for out in &tx.outputs {
-        if out.addr_hash.trim().eq_ignore_ascii_case(&target_hash) {
+        let ver_ok = match constraints.expected_addr_version {
+            Some(ver) if out.addr_version > 0 => out.addr_version == ver,
+            _ => true,
+        };
+        if ver_ok && out.addr_hash.trim().eq_ignore_ascii_case(&target_hash) {
             matched_any = true;
             received_grains = received_grains.saturating_add(out.amount);
         }
@@ -377,12 +440,47 @@ pub async fn verify_xsl_payment(
     expected_grains: u64,
     txid_opt: Option<&str>,
 ) -> Result<ScruplePaymentVerification, String> {
+    verify_xsl_payment_strict(
+        base_url,
+        expected_address,
+        expected_addr_hash_hex,
+        expected_grains,
+        txid_opt,
+        &ScrupleVerifyConstraints::default(),
+    )
+    .await
+}
+
+/// End-to-end verification of an incoming XSL payment with strict anti-replay
+/// (`min_timestamp_secs`, `excluded_txids`), `addr_version`, and Electrum
+/// network verification.
+pub async fn verify_xsl_payment_strict(
+    base_url: &str,
+    expected_address: &str,
+    expected_addr_hash_hex: &str,
+    expected_grains: u64,
+    txid_opt: Option<&str>,
+    constraints: &ScrupleVerifyConstraints<'_>,
+) -> Result<ScruplePaymentVerification, String> {
+    if expected_grains == 0 {
+        return Err("Expected Scruple payment amount must be greater than 0 grains.".to_string());
+    }
+    if let Some(expected_net) = constraints.expected_network.filter(|s| !s.trim().is_empty()) {
+        let health = get_health(base_url).await?;
+        if !health.network.is_empty() && !health.network.eq_ignore_ascii_case(expected_net) {
+            return Err(format!(
+                "Scruple Electrum network mismatch: server reports '{}', expected '{}'",
+                health.network, expected_net
+            ));
+        }
+    }
     if let Some(txid) = txid_opt.map(str::trim).filter(|s| !s.is_empty()) {
         return match get_transaction(base_url, txid).await? {
-            Some(tx) => Ok(evaluate_tx_for_payment(
+            Some(tx) => Ok(evaluate_tx_for_payment_with_constraints(
                 &tx,
                 expected_addr_hash_hex,
                 expected_grains,
+                constraints,
             )),
             None => Ok(ScruplePaymentVerification::NotFound),
         };
@@ -411,7 +509,12 @@ pub async fn verify_xsl_payment(
     let mut best = ScruplePaymentVerification::NotFound;
     for txid in candidate_txids.into_iter().take(MAX_ADDRESS_DISCOVERY_TXS) {
         if let Some(tx) = get_transaction(base_url, &txid).await? {
-            let eval = evaluate_tx_for_payment(&tx, expected_addr_hash_hex, expected_grains);
+            let eval = evaluate_tx_for_payment_with_constraints(
+                &tx,
+                expected_addr_hash_hex,
+                expected_grains,
+                constraints,
+            );
             if matches!(eval, ScruplePaymentVerification::DoubleSpendDetected { .. }) {
                 return Ok(eval);
             }
@@ -426,6 +529,7 @@ pub async fn verify_xsl_payment(
 fn verification_priority(v: &ScruplePaymentVerification) -> u8 {
     match v {
         ScruplePaymentVerification::NotFound => 0,
+        ScruplePaymentVerification::StaleOrReplayed { .. } => 0,
         ScruplePaymentVerification::WrongAddress { .. } => 1,
         ScruplePaymentVerification::Underpaid { .. } => 2,
         ScruplePaymentVerification::Unconfirmed { .. } => 3,

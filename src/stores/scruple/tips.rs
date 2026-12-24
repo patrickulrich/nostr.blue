@@ -320,6 +320,39 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
         res
     };
 
+    // CRITICAL FUND SAFETY (B12): Persist the P2PK-locked `scashA...` tip token
+    // locally IMMEDIATELY after federation minting and BEFORE signing/enqueuing
+    // `kind:9322`, so a signing prompt dismissal, crash, or relay error never
+    // loses the minted irrevocable tip token.
+    let recovery_tip_id = format!("scruple_tip_{}", uuid::Uuid::new_v4());
+    let recovery_key =
+        auth_store::get_pubkey().map(|pk| format!("nostr_blue_unsent_scruple_tips_{pk}"));
+    if let Some(ref key) = recovery_key {
+        let mut saved: Vec<serde_json::Value> =
+            crate::platform::storage::get(key).unwrap_or_default();
+        saved.push(serde_json::json!({
+            "id": recovery_tip_id,
+            "recipient": recipient_hex,
+            "fed_id": send_res.fed_id_hex,
+            "amount_grains": req.amount_grains,
+            "token": send_res.token,
+            "created_at": crate::platform::timestamp::now_secs(),
+        }));
+        let _ = crate::platform::storage::set(key, &saved);
+    }
+
+    // Record our newly minted note commitments as federation-verified for live feed totals.
+    if let Ok(decoded_tok) = nostrblue_protocol::scruple_tips::decode_scash_token_offline(&send_res.token) {
+        let cms: Vec<[u8; 32]> = decoded_tok
+            .notes
+            .iter()
+            .filter_map(|n| n.commitment(&decoded_tok.fed_id).ok())
+            .collect();
+        if !cms.is_empty() {
+            super::signals::record_verified_tip_commitments(&cms);
+        }
+    }
+
     let gateway_hint = config.gateway_for_federation(&send_res.fed_id_hex);
     let target_relays = resolve_recipient_tip_relays(&config).await;
     let first_relay_hint = target_relays.first().map(String::as_str);
@@ -339,9 +372,12 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
     let builder = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP), req.comment).tags(tags);
 
     let _event = if let Some(keys) = ephemeral_keys {
-        let signed = builder
-            .finalize(&keys)
-            .map_err(|e| format!("Failed to sign anonymous tip event: {e}"))?;
+        let signed = builder.finalize(&keys).map_err(|e| {
+            format!(
+                "Failed to sign anonymous tip event ({e}). The P2PK tip token was preserved locally so funds were not lost: {}",
+                send_res.token
+            )
+        })?;
         publish_queue::enqueue_to_relays_and_outbox(
             signed.clone(),
             QueueEventType::Other("scruple".to_string()),
@@ -356,8 +392,25 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
             &target_relays,
         )
         .await
-        .map_err(|e| format!("Failed to publish kind:9322 Scruple tip: {e}"))?
+        .map_err(|e| {
+            format!(
+                "Failed to publish kind:9322 Scruple tip ({e}). The P2PK tip token was preserved locally so funds were not lost: {}",
+                send_res.token
+            )
+        })?
     };
+
+    // Event is now safely queued for relay delivery; remove pre-sign recovery snapshot.
+    if let Some(ref key) = recovery_key
+        && let Ok(mut saved) = crate::platform::storage::get::<Vec<serde_json::Value>>(key)
+    {
+        saved.retain(|entry| entry.get("id").and_then(|v| v.as_str()) != Some(&recovery_tip_id));
+        if saved.is_empty() {
+            let _ = crate::platform::storage::delete(key);
+        } else {
+            let _ = crate::platform::storage::set(key, &saved);
+        }
+    }
 
     Ok(SendScrupleTipResult {
         amount_grains: send_res.amount_grains,
@@ -499,6 +552,18 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
 
         match claim_res {
             Ok(_) => {
+                if let Ok(decoded_tok) =
+                    nostrblue_protocol::scruple_tips::decode_scash_token_offline(&tip.raw_token)
+                {
+                    let cms: Vec<[u8; 32]> = decoded_tok
+                        .notes
+                        .iter()
+                        .filter_map(|n| n.commitment(&decoded_tok.fed_id).ok())
+                        .collect();
+                    if !cms.is_empty() {
+                        super::signals::record_verified_tip_commitments(&cms);
+                    }
+                }
                 CLAIMED_COMMITMENTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

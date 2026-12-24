@@ -491,6 +491,11 @@ impl Drop for MintOperationGuard {
 fn mint_lock_key(mint_url: &str) -> String {
     super::utils::normalize_mint_url(mint_url)
 }
+/// Whether an operation lock is currently held for `mint_url`.
+pub fn is_mint_locked(mint_url: &str) -> bool {
+    let key = mint_lock_key(mint_url);
+    MINT_OPERATION_LOCK.peek().contains(&key)
+}
 /// Try to acquire an operation lock for a mint
 /// Returns None if the mint is already being operated on
 pub fn try_acquire_mint_lock(mint_url: &str) -> Option<MintOperationGuard> {

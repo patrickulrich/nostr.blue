@@ -1,9 +1,17 @@
 use super::*;
 
-/// Local-storage marker (one per account) recording that the shared
-/// database has been imported into that account's database.
-const LEGACY_IMPORT_MARKER: &str = "nostr.blue/cashu_db_imported/";
+/// Device-global local-storage sentinel recording which account claimed (or
+/// confirmed empty) the pre-scoping shared `cashu_wallet_db` database.
+///
+/// Mirrors native `wallet_legacy.claimed`: only the FIRST account to claim the
+/// shared database imports it, and once reconciled the shared database is
+/// cleared and deleted so no subsequent account on the same browser profile can
+/// ever inherit another user's proofs or P2PK keys.
+const LEGACY_CLAIMED_GLOBAL_MARKER: &str = "nostr.blue/cashu_db_legacy_claimed_v1";
 
+/// Legacy per-account marker kept only for backwards detection of devices that
+/// already imported before the global sentinel existed.
+const LEGACY_IMPORT_MARKER: &str = "nostr.blue/cashu_db_imported/";
 
 /// Returns `Ok(true)` when an import happened.
 pub async fn import_legacy_database(
@@ -13,14 +21,27 @@ pub async fn import_legacy_database(
     let Some(prefix) = pubkey_hex.get(..16) else {
         return Ok(false);
     };
+    // Device-global sentinel: if ANY account has already claimed (or confirmed
+    // empty) the shared legacy DB, later accounts must start fresh.
+    if crate::platform::storage::get::<String>(LEGACY_CLAIMED_GLOBAL_MARKER).is_ok() {
+        return Ok(false);
+    }
     let marker = format!("{LEGACY_IMPORT_MARKER}{prefix}");
     if crate::platform::storage::get::<String>(&marker).is_ok() {
+        // Current account already imported under the old per-account marker:
+        // promote to the device-global sentinel and scrub the shared legacy DB.
+        let _ = crate::platform::storage::set(
+            LEGACY_CLAIMED_GLOBAL_MARKER,
+            &format!("claimed:{prefix}:{}", crate::platform::timestamp::now_secs()),
+        );
+        scrub_legacy_database().await;
         return Ok(false);
     }
     let legacy = IndexedDbDatabase::new_with_name(DB_NAME).await?;
     if legacy.all_stores_empty().await? {
-        // Nothing shared to claim (a fresh device, or an already-imported one
-        // whose shared database a later release removed).
+        legacy.close();
+        // Nothing shared to claim (a fresh device, or an already-scrubbed one).
+        let _ = crate::platform::storage::set(LEGACY_CLAIMED_GLOBAL_MARKER, &"empty");
         let _ = crate::platform::storage::set(&marker, &"empty");
         return Ok(false);
     }
@@ -44,17 +65,47 @@ pub async fn import_legacy_database(
         }
     }
     if !mismatches.is_empty() {
+        legacy.close();
+        account.close();
         return Err(IndexedDbDatabase::make_error(format!(
             "record counts differ after import ({})",
             mismatches.join(", ")
         )));
     }
-    let stamp = format!("imported:{}", crate::platform::timestamp::now_secs());
+    let stamp = format!("claimed:{prefix}:{}", crate::platform::timestamp::now_secs());
+    // Persist the global claim sentinel BEFORE scrubbing so a crash mid-scrub
+    // can never let another account re-import the shared database.
+    let _ = crate::platform::storage::set(LEGACY_CLAIMED_GLOBAL_MARKER, &stamp);
     let _ = crate::platform::storage::set(&marker, &stamp);
+
+    // Clear and delete the shared legacy DB so Account A's proofs and P2PK keys
+    // are completely removed from unscoped storage.
+    if let Err(e) = legacy.clear_all_stores_atomic().await {
+        log::warn!("Failed to clear legacy shared wallet stores after import: {e}");
+    }
+    legacy.close();
+    account.close();
+    delete_legacy_db_handle().await;
     log::info!(
-        "Imported the shared wallet database into {account_name} (the shared database is retained)"
+        "Imported the shared wallet database into {account_name} and scrubbed legacy {DB_NAME}"
     );
     Ok(true)
+}
+
+async fn scrub_legacy_database() {
+    if let Ok(legacy) = IndexedDbDatabase::new_with_name(DB_NAME).await {
+        let _ = legacy.clear_all_stores_atomic().await;
+        legacy.close();
+    }
+    delete_legacy_db_handle().await;
+}
+
+async fn delete_legacy_db_handle() {
+    if let Ok(factory) = indexed_db_futures::factory::DBFactory::new()
+        && let Ok(req) = factory.delete_db(DB_NAME)
+    {
+        let _ = req.await;
+    }
 }
 
 impl IndexedDbDatabase {
@@ -168,5 +219,32 @@ impl IndexedDbDatabase {
             }
         }
         Ok(true)
+    }
+
+    /// Clear every object store in a single readwrite transaction.
+    pub(super) async fn clear_all_stores_atomic(&self) -> Result<(), database::Error> {
+        let tx = self
+            .db
+            .transaction(ALL_STORES)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
+            .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
+        for &store_name in ALL_STORES {
+            let store = match tx.object_store(store_name) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.abort().await;
+                    return Err(Self::make_error(format!("Store error ({store_name}): {:?}", e)));
+                }
+            };
+            if let Err(e) = store.clear() {
+                let _ = tx.abort().await;
+                return Err(Self::make_error(format!("Clear error ({store_name}): {:?}", e)));
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
+        Ok(())
     }
 }

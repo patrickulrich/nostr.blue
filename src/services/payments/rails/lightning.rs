@@ -181,12 +181,11 @@ pub async fn pay_webln(target: &PaymentTarget) -> CoordinatorPayOutcome {
 }
 
 pub fn validate_bolt11_for_target(invoice: &str, target: &PaymentTarget) -> Result<(), String> {
-    let mut expected = if target.amount_sats > 0 {
-        InvoiceExpectation::for_sats(target.amount_sats)
-            .map_err(|e| format!("Invalid expected payment amount: {e}"))?
-    } else {
-        InvoiceExpectation::default()
-    };
+    if target.amount_sats == 0 {
+        return Err("Refusing to pay BOLT11 invoice without an expected satoshi amount".to_string());
+    }
+    let mut expected = InvoiceExpectation::for_sats(target.amount_sats)
+        .map_err(|e| format!("Invalid expected payment amount: {e}"))?;
     if let Some(ref currencies) = target.allowed_currencies
         && !currencies.is_empty()
     {

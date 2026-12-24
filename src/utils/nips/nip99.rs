@@ -368,6 +368,10 @@ impl ProductPrice {
             || self.currency.eq_ignore_ascii_case("grain")
             || self.currency.eq_ignore_ascii_case("grains")
     }
+    /// Maximum safe integer minor-unit amount (21,000,000 BTC/XSL = 2.1e15 sats/grains).
+    /// Prevents large/malicious floats from silently saturating to `u64::MAX`.
+    const MAX_SAFE_MINOR_UNITS: u64 = 2_100_000_000_000_000;
+
     /// Get price in Scruple grains (`1 XSL = 100,000,000 grains`).
     /// Returns `None` for non-Scruple currencies (never silently converts BTC/fiat to XSL).
     pub fn to_grains(&self) -> Option<u64> {
@@ -377,11 +381,15 @@ impl ProductPrice {
         if self.currency.eq_ignore_ascii_case("grain")
             || self.currency.eq_ignore_ascii_case("grains")
         {
-            return Some(self.amount.round() as u64);
+            let rounded = self.amount.round();
+            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(rounded as u64);
         }
         if self.currency.eq_ignore_ascii_case("xsl") {
             let grains = (self.amount * 100_000_000.0).round();
-            if grains < 0.0 || !grains.is_finite() || grains > u64::MAX as f64 {
+            if grains < 0.0 || !grains.is_finite() || grains > Self::MAX_SAFE_MINOR_UNITS as f64 {
                 return None;
             }
             return Some(grains as u64);
@@ -397,16 +405,21 @@ impl ProductPrice {
             return None;
         }
         if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            return Some(self.amount.round() as u64);
+            let rounded = self.amount.round();
+            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
+                return None;
+            }
+            return Some(rounded as u64);
         }
         if self.currency.eq_ignore_ascii_case("btc") {
             let sats = (self.amount * 100_000_000.0).round();
-            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
+            if sats < 0.0 || !sats.is_finite() || sats > Self::MAX_SAFE_MINOR_UNITS as f64 {
                 return None;
             }
             return Some(sats as u64);
         }
         crate::services::btc_price::fiat_to_sats(self.amount, &self.currency)
+            .filter(|&s| s <= Self::MAX_SAFE_MINOR_UNITS)
     }
     /// Check if this price is in sats (no conversion needed)
     pub fn is_sats(&self) -> bool {

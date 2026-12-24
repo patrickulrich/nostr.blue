@@ -270,6 +270,13 @@ pub struct Trade {
     /// Cashu 2-of-3 escrow lock confirmation (`Action::CashuEscrowLocked`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cashu_escrow_locked: Option<bool>,
+    /// Dedicated immutable storage for the locked 2-of-3 Cashu escrow token
+    /// (`cashuA...`/`cashuB...`), persisted immediately post-swap before DM send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_escrow_token: Option<String>,
+    /// Optional dedicated Cashu fee token (reserved for future TA-1f daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cashu_fee_token: Option<String>,
     /// Free-form notes the user attached (not sent to the daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -524,6 +531,8 @@ impl Trade {
             payer_declared_by_me: false,
             payer_history: None,
             cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
@@ -605,6 +614,8 @@ impl Trade {
             payer_declared_by_me: false,
             payer_history: None,
             cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
@@ -1029,11 +1040,11 @@ pub fn insert_range_child_placeholder(
     parent: &Trade,
     next_trade_pubkey: String,
     next_trade_index: u32,
-) {
+) -> String {
     let placeholder_id = format!("range-child-pending-{}", uuid::Uuid::new_v4());
     let now = crate::platform::timestamp::now_secs() as i64;
     let placeholder = Trade {
-        order_id: placeholder_id,
+        order_id: placeholder_id.clone(),
         d_tag: String::new(),
         maker_pubkey: parent.maker_pubkey.clone(),
         my_trade_pubkey: Some(next_trade_pubkey),
@@ -1063,6 +1074,8 @@ pub fn insert_range_child_placeholder(
         payer_declared_by_me: false,
         payer_history: None,
         cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
         note: None,
         min_fiat: parent.min_fiat,
         max_fiat: parent.max_fiat,
@@ -1098,6 +1111,7 @@ pub fn insert_range_child_placeholder(
         next_trade_index,
     );
     upsert(placeholder);
+    placeholder_id
 }
 
 /// Verify a NIP-78 event is a valid trades record owned by the user.
@@ -1287,6 +1301,8 @@ pub mod tests {
             payer_declared_by_me: false,
             payer_history: None,
             cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
@@ -1363,6 +1379,8 @@ pub mod tests {
             payer_declared_by_me: false,
             payer_history: None,
             cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,
@@ -1432,6 +1450,8 @@ pub mod tests {
             payer_declared_by_me: false,
             payer_history: None,
             cashu_escrow_locked: None,
+            cashu_escrow_token: None,
+            cashu_fee_token: None,
             note: None,
             min_fiat: None,
             max_fiat: None,

@@ -10,6 +10,9 @@ use nwc::prelude::KeysendTLVRecord;
 
 /// Hard ceiling on LNURL-pay callback JSON responses (256 KiB).
 const MAX_V4V_CALLBACK_JSON_BYTES: usize = 256 * 1024;
+/// Maximum number of V4V recipients processed in a single boost or stream tick
+/// (bounds outbound NWC/LNURL fan-out from untrusted RSS `<podcast:value>` tags).
+pub const MAX_V4V_RECIPIENTS: usize = 20;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecipientSplit {
@@ -100,21 +103,22 @@ pub fn calculate_splits(value_block: &ValueBlock, total_sats: u64) -> Vec<Recipi
     if value_block.recipients.is_empty() || total_sats == 0 {
         return Vec::new();
     }
-    if value_block.recipients.len() == 1 {
+    let recipients = &value_block.recipients[..value_block.recipients.len().min(MAX_V4V_RECIPIENTS)];
+    if recipients.len() == 1 {
         return vec![RecipientSplit {
-            recipient: value_block.recipients[0].clone(),
+            recipient: recipients[0].clone(),
             amount_sats: total_sats,
             percentage: 100,
         }];
     }
 
-    let n = value_block.recipients.len();
+    let n = recipients.len();
     let mut amounts = vec![0u64; n];
     let mut percentages = vec![0u32; n];
 
     let mut fee_entries: Vec<(usize, u32)> = Vec::new();
     let mut normal_entries: Vec<(usize, u32)> = Vec::new();
-    for (idx, recipient) in value_block.recipients.iter().enumerate() {
+    for (idx, recipient) in recipients.iter().enumerate() {
         if recipient.fee == Some(true) {
             fee_entries.push((idx, recipient.split));
         } else {
@@ -177,8 +181,7 @@ pub fn calculate_splits(value_block: &ValueBlock, total_sats: u64) -> Vec<Recipi
         );
     }
 
-    value_block
-        .recipients
+    recipients
         .iter()
         .enumerate()
         .map(|(idx, recipient)| RecipientSplit {
@@ -200,8 +203,8 @@ fn build_boost_metadata(
     };
     BoostMetadata {
         action,
-        value_msat_total: total_sats * 1000,
-        value_msat: split.amount_sats * 1000,
+        value_msat_total: total_sats.saturating_mul(1000),
+        value_msat: split.amount_sats.saturating_mul(1000),
         app_name: Some("nostr.blue".to_string()),
         app_version: None,
         sender_name: ctx.sender_name.clone(),
@@ -224,7 +227,12 @@ fn build_boost_metadata(
 }
 
 async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String, String> {
-    let info = lnurl::get_lnurl_pay_info(Some(address), None)
+    // Use standard LNURL-pay resolution (`fetch_lnurl_pay_info_simple`) rather
+    // than NIP-57 `get_lnurl_pay_info`, since Podcasting 2.0 `type="lnaddress"`
+    // endpoints do not require `allowsNostr: true`.
+    let lnurl_endpoint = lnurl::lud16_to_url(address)
+        .map_err(|e| format!("Invalid Lightning Address '{}': {}", address, e))?;
+    let info = lnurl::fetch_lnurl_pay_info_simple(&lnurl_endpoint)
         .await
         .map_err(|e| format!("LNURL resolution failed for {}: {:?}", address, e))?;
     let amount_msats = amount_sats
@@ -289,7 +297,8 @@ pub async fn pay_recipient_via_nwc_verified(
     ctx: &BoostContext,
 ) -> RecipientPaymentOutcome {
     let meta = build_boost_metadata(split, total_sats, ctx);
-    match split.recipient.recipient_type.as_str() {
+    let recipient_kind = split.recipient.recipient_type.trim().to_ascii_lowercase();
+    match recipient_kind.as_str() {
         "lnaddress" => {
             let invoice = match resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await {
                 Ok(inv) => inv,

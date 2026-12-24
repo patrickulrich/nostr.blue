@@ -1,22 +1,20 @@
 //! Opening and paying Lightning invoices, on whichever of WebLN or the
 //! system's `lightning:` handler the platform has.
 
-/// Open `invoice` in the user's wallet: through WebLN where the page has a
-/// provider, and otherwise through the `lightning:` URI.
+/// Open `invoice` in the user's wallet via the system's `lightning:` URI handler.
+///
+/// Rejects malformed or scheme-injected strings before constructing the URI.
 pub async fn open_lightning_invoice(invoice: &str) -> Result<(), String> {
-    let invoice = invoice.trim();
-    if invoice.is_empty() {
-        return Err("Lightning invoice is empty".to_string());
-    }
+    let clean = sanitize_bolt11_syntax(invoice)?;
 
     #[cfg(feature = "web")]
     {
-        open_lightning_invoice_web(invoice).await
+        open_lightning_invoice_web(&clean).await
     }
 
     #[cfg(feature = "desktop")]
     {
-        let uri = format!("lightning:{invoice}");
+        let uri = format!("lightning:{clean}");
         webbrowser::open(&uri)
             .map(|_| ())
             .map_err(|error| format!("Failed to open Lightning wallet: {error}"))
@@ -24,18 +22,19 @@ pub async fn open_lightning_invoice(invoice: &str) -> Result<(), String> {
 
     #[cfg(all(feature = "mobile_platform", feature = "external_payment_uris"))]
     {
-        let uri = format!("lightning:{invoice}");
+        let uri = format!("lightning:{clean}");
         crate::mobile::open_lightning_uri(&uri)
     }
 
     #[cfg(all(feature = "mobile_platform", not(feature = "external_payment_uris")))]
     {
-        let _ = invoice;
+        let _ = clean;
         Err("External wallet app handoff is disabled in this build — copy or scan the QR code instead".to_string())
     }
 
     #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
     {
+        let _ = clean;
         Err("Lightning invoice opening is not supported on this platform".to_string())
     }
 }
@@ -63,14 +62,37 @@ pub async fn pay_webln(invoice: &str) -> Result<(), String> {
     pay_webln_preimage(invoice).await.map(|_| ())
 }
 
+/// Reject malformed or scheme-injected strings before opening a `lightning:` URI
+/// or forwarding an invoice to WebLN.
+fn sanitize_bolt11_syntax(invoice: &str) -> Result<String, String> {
+    let trimmed = invoice.trim();
+    let stripped = trimmed
+        .strip_prefix("lightning:")
+        .or_else(|| trimmed.strip_prefix("LIGHTNING:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped.len() > 4096 {
+        return Err("Invalid Lightning invoice length".to_string());
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if !(lower.starts_with("lnbc")
+        || lower.starts_with("lntb")
+        || lower.starts_with("lnbcrt")
+        || lower.starts_with("lntbs"))
+    {
+        return Err("Invalid Lightning invoice prefix (expected BOLT11 lnbc/lntb/lnbcrt/lntbs)".to_string());
+    }
+    if !stripped.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("Invalid characters in Lightning invoice".to_string());
+    }
+    Ok(stripped.to_string())
+}
+
 #[cfg(feature = "web")]
 async fn open_lightning_invoice_web(invoice: &str) -> Result<(), String> {
-    // A provider that fails (the user dismissed its prompt) gives way to the URI.
-    if webln_send_payment_web(invoice).await.is_ok() {
-        return Ok(());
-    }
+    let clean = sanitize_bolt11_syntax(invoice)?;
     let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
-    let uri = format!("lightning:{invoice}");
+    let uri = format!("lightning:{clean}");
     window
         .open_with_url(&uri)
         .map_err(|error| format!("Failed to open Lightning wallet: {error:?}"))?;
@@ -146,17 +168,14 @@ fn cancelled_or(what: &str, error: wasm_bindgen::JsValue) -> String {
 /// available — a preimage cannot be obtained from an external wallet, so
 /// callers fall back to QR/manual payment instead.
 pub async fn pay_webln_preimage(invoice: &str) -> Result<String, String> {
-    let invoice = invoice.trim();
-    if invoice.is_empty() {
-        return Err("Lightning invoice is empty".to_string());
-    }
+    let clean = sanitize_bolt11_syntax(invoice)?;
 
     #[cfg(feature = "web")]
     {
         use js_sys::Reflect;
         use wasm_bindgen::JsValue;
 
-        let result = webln_send_payment_web(invoice).await?;
+        let result = webln_send_payment_web(&clean).await?;
         let preimage = Reflect::get(&result, &JsValue::from_str("preimage"))
             .map_err(|error| format!("WebLN result missing preimage: {error:?}"))?;
         let preimage = preimage
@@ -171,7 +190,7 @@ pub async fn pay_webln_preimage(invoice: &str) -> Result<String, String> {
 
     #[cfg(not(feature = "web"))]
     {
-        let _ = invoice;
+        let _ = clean;
         Err("WebLN payments are only available on the web build".to_string())
     }
 }

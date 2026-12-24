@@ -136,7 +136,20 @@ pub async fn connect_nwc(
         .timeout(std::time::Duration::from_secs(60))
         .relay(crate::stores::nostr_client::active_relay_options_with_proxy())
         .build();
-    match nwc.get_info().await {
+    // Wrap `get_info()` in a bounded 20-second timeout because `nwc 0.45.3`'s
+    // internal `get_wallet_cipher()` relay fetch has no upper timeout.
+    let info_result = {
+        use futures::future::{select, Either};
+        let req = std::pin::pin!(async { nwc.get_info().await });
+        let timer = std::pin::pin!(crate::platform::timer::sleep_ms(20_000));
+        match select(req, timer).await {
+            Either::Left((res, _)) => res.map_err(|e| format!("Failed to connect to wallet: {}", e)),
+            Either::Right((_, _)) => {
+                Err("Timed out connecting to NWC wallet (20s)".to_string())
+            }
+        }
+    };
+    match info_result {
         Ok(info) => {
             if !crate::stores::auth_store::session_current(session_gen) {
                 nwc.shutdown().await;
@@ -167,9 +180,8 @@ pub async fn connect_nwc(
             });
             Ok(())
         }
-        Err(e) => {
+        Err(error_msg) => {
             nwc.shutdown().await;
-            let error_msg = format!("Failed to connect to wallet: {}", e);
             if crate::stores::auth_store::session_current(session_gen) {
                 *NWC_STATUS.write() = ConnectionStatus::Error(error_msg.clone());
             }
@@ -320,37 +332,70 @@ fn non_empty_preimage(preimage: &Option<String>) -> Option<String> {
 
 /// Classify a NIP-47 `LookupInvoiceResponse` into a payment outcome, or `None`
 /// when the wallet returned no definitive settlement or failure indicator.
-fn classify_lookup_status(status: &LookupInvoiceResponse) -> Option<NwcPayOutcome> {
+///
+/// Checks `status.state` **first** so failed/pending responses that echo a
+/// sender-generated keysend preimage are never misclassified as `Paid`.
+fn classify_lookup_status(
+    status: &LookupInvoiceResponse,
+    is_keysend: bool,
+) -> Option<NwcPayOutcome> {
     use nostr::nips::nip47::TransactionState;
     let preimage = non_empty_preimage(&status.preimage);
-    if matches!(
-        status.state,
-        Some(TransactionState::Settled | TransactionState::Accepted)
-    ) || status.settled_at.is_some()
-        || preimage.is_some()
-    {
-        return Some(NwcPayOutcome::Paid {
-            preimage,
-            fees_paid: Some(status.fees_paid),
-        });
-    }
     match status.state {
+        Some(TransactionState::Settled | TransactionState::Accepted) => {
+            Some(NwcPayOutcome::Paid {
+                preimage,
+                fees_paid: Some(status.fees_paid),
+            })
+        }
         Some(TransactionState::Pending) => Some(NwcPayOutcome::Ambiguous(
             "NWC payment is still pending at your wallet; check your wallet before retrying to prevent double payment.".to_string(),
         )),
         Some(TransactionState::Failed | TransactionState::Expired) => Some(NwcPayOutcome::Failed(
             "Wallet reported invoice payment failed or expired".to_string(),
         )),
-        None => None,
-        Some(TransactionState::Settled | TransactionState::Accepted) => unreachable!(),
+        None => {
+            if status.settled_at.is_some_and(|t| t.as_secs() > 0) {
+                return Some(NwcPayOutcome::Paid {
+                    preimage,
+                    fees_paid: Some(status.fees_paid),
+                });
+            }
+            if preimage.is_some() {
+                if !is_keysend {
+                    return Some(NwcPayOutcome::Paid {
+                        preimage,
+                        fees_paid: Some(status.fees_paid),
+                    });
+                }
+                // For keysend, the sender supplied the preimage upfront; without
+                // an explicit Settled state or non-zero `settled_at`, treat as Ambiguous.
+                return Some(NwcPayOutcome::Ambiguous(
+                    "Keysend lookup echoed preimage without a settled state or timestamp; check your wallet before retrying.".to_string(),
+                ));
+            }
+            None
+        }
     }
 }
 
 fn is_ambiguous_nwc_error_kind(kind: nwc::error::ErrorKind) -> bool {
     matches!(
         kind,
-        nwc::error::ErrorKind::NoResponse | nwc::error::ErrorKind::Sdk
+        nwc::error::ErrorKind::NoResponse
+            | nwc::error::ErrorKind::Sdk
+            | nwc::error::ErrorKind::UnrelatedResponse
     )
+}
+
+/// Whether an NWC error may have left payment in-flight or settled at the wallet
+/// (covers transport/unrelated-response errors AND NIP-47 `INTERNAL`/`OTHER` codes).
+fn is_ambiguous_nwc_error(kind: nwc::error::ErrorKind, err_msg: &str) -> bool {
+    if is_ambiguous_nwc_error_kind(kind) {
+        return true;
+    }
+    kind == nwc::error::ErrorKind::Protocol
+        && (err_msg.contains("[Internal]") || err_msg.contains("[Other]"))
 }
 
 /// Verify an invoice's settlement state via `lookup_invoice` after a caller-side
@@ -358,7 +403,7 @@ fn is_ambiguous_nwc_error_kind(kind: nwc::error::ErrorKind) -> bool {
 #[cfg_attr(not(feature = "code_hosting"), allow(dead_code))]
 pub async fn verify_invoice_after_timeout(invoice: String, timeout_msg: String) -> NwcPayOutcome {
     match lookup_invoice(Some(invoice), None).await {
-        Ok(status) => match classify_lookup_status(&status) {
+        Ok(status) => match classify_lookup_status(&status, false) {
             Some(outcome @ NwcPayOutcome::Paid { .. }) => {
                 spawn_balance_refresh();
                 outcome
@@ -390,13 +435,14 @@ pub async fn pay_invoice_verified(invoice: String) -> NwcPayOutcome {
             }
         }
         Err(err) => {
-            let ambiguous_transport = is_ambiguous_nwc_error_kind(err.kind());
+            let err_kind = err.kind();
             let err_msg = format_nwc_error(err);
+            let ambiguous_transport = is_ambiguous_nwc_error(err_kind, &err_msg);
             log::warn!(
                 "NWC pay_invoice returned error (ambiguous_transport={ambiguous_transport}): {err_msg}; checking lookup_invoice"
             );
             match lookup_invoice(Some(invoice), None).await {
-                Ok(status) => match classify_lookup_status(&status) {
+                Ok(status) => match classify_lookup_status(&status, false) {
                     Some(outcome @ NwcPayOutcome::Paid { .. }) => {
                         log::info!("NWC lookup_invoice confirmed payment settled/accepted");
                         spawn_balance_refresh();
@@ -466,13 +512,14 @@ pub async fn pay_keysend_verified(
             }
         }
         Err(err) => {
-            let ambiguous_transport = is_ambiguous_nwc_error_kind(err.kind());
+            let err_kind = err.kind();
             let err_msg = format_nwc_error(err);
+            let ambiguous_transport = is_ambiguous_nwc_error(err_kind, &err_msg);
             log::warn!(
                 "NWC pay_keysend returned error (ambiguous_transport={ambiguous_transport}): {err_msg}; checking lookup_invoice by payment_hash"
             );
             match lookup_invoice(None, Some(payment_hash_hex)).await {
-                Ok(status) => match classify_lookup_status(&status) {
+                Ok(status) => match classify_lookup_status(&status, true) {
                     Some(outcome @ NwcPayOutcome::Paid { .. }) => {
                         log::info!("NWC lookup_invoice confirmed keysend payment settled");
                         spawn_balance_refresh();
@@ -605,46 +652,74 @@ mod tests {
     fn classify_lookup_status_handles_all_wallet_representations() {
         // Explicit Settled and Accepted (hold invoice) -> Paid.
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(Some(TransactionState::Settled), Some("abc"), None)),
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Settled), Some("abc"), None), false),
             Some(NwcPayOutcome::Paid { preimage: Some(p), .. }) if p == "abc"
         ));
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(Some(TransactionState::Accepted), None, None)),
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Accepted), None, None), false),
             Some(NwcPayOutcome::Paid { preimage: None, .. })
         ));
-        // Omitted state + settled_at or non-empty preimage -> Paid.
+        // Omitted state + non-zero settled_at or non-empty preimage (non-keysend) -> Paid.
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(None, None, Some(1_700_000_100))),
+            classify_lookup_status(&sample_lookup(None, None, Some(1_700_000_100)), false),
             Some(NwcPayOutcome::Paid { .. })
         ));
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), None)),
+            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), None), false),
             Some(NwcPayOutcome::Paid { preimage: Some(p), .. }) if p == "deadbeef"
+        ));
+        // Keysend with omitted state and echoed preimage (no settled_at) MUST be Ambiguous, not Paid!
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), None), true),
+            Some(NwcPayOutcome::Ambiguous(_))
+        ));
+        // Keysend with explicit Failed state and echoed preimage MUST be Failed, not Paid!
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Failed), Some("deadbeef"), None), true),
+            Some(NwcPayOutcome::Failed(_))
+        ));
+        // Keysend with omitted state and positive settled_at -> Paid.
+        assert!(matches!(
+            classify_lookup_status(&sample_lookup(None, Some("deadbeef"), Some(1_700_000_100)), true),
+            Some(NwcPayOutcome::Paid { .. })
         ));
         // Empty string preimage with state: None must NOT count as Paid!
         assert_eq!(
-            classify_lookup_status(&sample_lookup(None, Some(""), None)),
+            classify_lookup_status(&sample_lookup(None, Some(""), None), false),
             None
         );
         // Pending -> Ambiguous; Failed/Expired -> Failed.
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(Some(TransactionState::Pending), None, None)),
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Pending), None, None), false),
             Some(NwcPayOutcome::Ambiguous(_))
         ));
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(Some(TransactionState::Failed), None, None)),
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Failed), None, None), false),
             Some(NwcPayOutcome::Failed(_))
         ));
         assert!(matches!(
-            classify_lookup_status(&sample_lookup(Some(TransactionState::Expired), None, None)),
+            classify_lookup_status(&sample_lookup(Some(TransactionState::Expired), None, None), false),
             Some(NwcPayOutcome::Failed(_))
         ));
     }
 
     #[test]
-    fn nwc_error_kind_classifies_no_response_and_sdk_as_ambiguous() {
+    fn nwc_error_kind_classifies_no_response_sdk_unrelated_and_internal_as_ambiguous() {
         assert!(is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::NoResponse));
         assert!(is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::Sdk));
+        assert!(is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::UnrelatedResponse));
         assert!(!is_ambiguous_nwc_error_kind(nwc::error::ErrorKind::Protocol));
+        assert!(is_ambiguous_nwc_error(
+            nwc::error::ErrorKind::Protocol,
+            "wallet timeout [Internal]"
+        ));
+        assert!(is_ambiguous_nwc_error(
+            nwc::error::ErrorKind::Protocol,
+            "unknown failure [Other]"
+        ));
+        assert!(!is_ambiguous_nwc_error(
+            nwc::error::ErrorKind::Protocol,
+            "insufficient balance [InsufficientBalance]"
+        ));
     }
 }

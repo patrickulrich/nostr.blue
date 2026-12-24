@@ -165,7 +165,8 @@ pub struct MostroNodeConfig {
 }
 
 fn default_bond_claim_window() -> u32 {
-    30
+    // Matches `mostrod v0.20.5` default `bond_payout_claim_window_days = 15`.
+    15
 }
 
 fn default_protocol_version() -> u8 {
@@ -968,7 +969,7 @@ pub fn validate_against_node_limits(
                     }
                 // Claim window: only relevant if you're the honest party on a
                 // slash, but worth knowing upfront.
-                if cfg.bond_payout_claim_window_days > 0 && cfg.bond_payout_claim_window_days != 30 {
+                if cfg.bond_payout_claim_window_days > 0 && cfg.bond_payout_claim_window_days != 15 {
                     warnings.push(format!(
                         "If a counterparty is slashed, you'll have \
                          {} days to claim your share of their bond.",

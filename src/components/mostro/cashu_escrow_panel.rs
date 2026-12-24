@@ -92,9 +92,15 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let pm_sigs = parse_stored_pm_signatures(&props.trade);
     let local_token = props
         .trade
-        .pending_hold_invoice
+        .cashu_escrow_token
         .clone()
-        .filter(|s| s.starts_with("cashuA") || s.starts_with("cashuB"));
+        .or_else(|| {
+            props
+                .trade
+                .pending_hold_invoice
+                .clone()
+                .filter(|s| s.starts_with("cashuA") || s.starts_with("cashuB"))
+        });
 
     // Determine effective token + external signatures available for sweeping.
     let sweep_token_candidate = detected_bundle

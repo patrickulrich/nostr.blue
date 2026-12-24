@@ -102,11 +102,13 @@ pub fn MusicZapDialog() -> Element {
     let mut v4v_splits = use_signal(Vec::<RecipientSplit>::new);
     let mut publish_boostagram = use_signal(|| true);
     let profile_guard = crate::hooks::use_stale_guard();
+    let boost_guard = crate::hooks::use_stale_guard();
     let preset_amounts = [21, 100, 500, 1000, 2100];
     use_effect(move || {
         let show = *store.show_zap_dialog().read();
         let current_track = store.zap_track().cloned();
         let token = profile_guard.bump();
+        boost_guard.bump();
         invoice.set(None);
         invoice_sats.set(None);
         error_msg.set(None);
@@ -168,6 +170,8 @@ pub fn MusicZapDialog() -> Element {
         let comment_value = comment.read().clone();
         let visibility = *zap_visibility.read();
         let profile = artist_profile.read().clone();
+        let boost_token = boost_guard.bump();
+        let session_gen = crate::stores::auth_store::session_generation();
         is_generating.set(true);
         error_msg.set(None);
         invoice.set(None);
@@ -239,6 +243,9 @@ pub fn MusicZapDialog() -> Element {
                                 &track_artist,
                                 v4v_statuses,
                                 v4v_splits,
+                                boost_guard,
+                                boost_token,
+                                session_gen,
                             )
                             .await
                             .map(|()| InvoiceResult::V4vDirectPaid)
@@ -265,6 +272,9 @@ pub fn MusicZapDialog() -> Element {
                                 &track_artist,
                                 v4v_statuses,
                                 v4v_splits,
+                                boost_guard,
+                                boost_token,
+                                session_gen,
                             )
                             .await
                             .map(|()| InvoiceResult::V4vDirectPaid)
@@ -855,6 +865,7 @@ async fn generate_nostr_zap_invoice(
             .map_err(|e| format!("Failed to get zap invoice: {}", e))?;
     Ok(invoice_response.pr)
 }
+#[allow(clippy::too_many_arguments)]
 async fn execute_v4v_boost_with_status(
     value_block: &ValueBlock,
     amount_sats: u64,
@@ -863,6 +874,9 @@ async fn execute_v4v_boost_with_status(
     track_artist: &str,
     mut v4v_statuses: Signal<Vec<RecipientPaymentStatus>>,
     mut v4v_splits: Signal<Vec<RecipientSplit>>,
+    boost_guard: crate::hooks::StaleGuard,
+    boost_token: u64,
+    session_gen: u64,
 ) -> Result<(), String> {
     let ctx = BoostContext {
         podcast_name: Some(track_artist.to_string()),
@@ -897,22 +911,44 @@ async fn execute_v4v_boost_with_status(
         .try_fold(0u64, |acc, r| acc.checked_add(r.split as u64))
         .unwrap_or(0);
     for (idx, split) in splits.iter().enumerate() {
+        if boost_guard.is_stale(boost_token)
+            || !crate::stores::auth_store::session_current(session_gen)
+            || !nwc_store::is_connected()
+        {
+            return Err("Boost cancelled (dialog closed or wallet session changed)".to_string());
+        }
         if split.amount_sats == 0 {
-            v4v_statuses.write()[idx] = RecipientPaymentStatus::Skipped("Amount too small".to_string());
+            if let Some(slot) = v4v_statuses.write().get_mut(idx) {
+                *slot = RecipientPaymentStatus::Skipped("Amount too small".to_string());
+            }
             continue;
         }
-        v4v_statuses.write()[idx] = RecipientPaymentStatus::Paying;
-        match v4v_payment::pay_recipient_via_nwc_verified(split, amount_sats, &ctx).await {
+        if let Some(slot) = v4v_statuses.write().get_mut(idx) {
+            *slot = RecipientPaymentStatus::Paying;
+        }
+        let outcome = v4v_payment::pay_recipient_via_nwc_verified(split, amount_sats, &ctx).await;
+        if boost_guard.is_stale(boost_token)
+            || !crate::stores::auth_store::session_current(session_gen)
+        {
+            return Err("Boost interrupted (dialog closed or wallet session changed)".to_string());
+        }
+        match outcome {
             v4v_payment::RecipientPaymentOutcome::Paid => {
-                v4v_statuses.write()[idx] = RecipientPaymentStatus::Success;
+                if let Some(slot) = v4v_statuses.write().get_mut(idx) {
+                    *slot = RecipientPaymentStatus::Success;
+                }
             }
             v4v_payment::RecipientPaymentOutcome::Uncertain(msg) => {
                 log::warn!("V4V payment uncertain for {}: {}", split.recipient.address, msg);
-                v4v_statuses.write()[idx] = RecipientPaymentStatus::Uncertain(msg);
+                if let Some(slot) = v4v_statuses.write().get_mut(idx) {
+                    *slot = RecipientPaymentStatus::Uncertain(msg);
+                }
             }
             v4v_payment::RecipientPaymentOutcome::Failed(e) => {
                 log::error!("V4V payment failed for {}: {}", split.recipient.address, e);
-                v4v_statuses.write()[idx] = RecipientPaymentStatus::Failed(e);
+                if let Some(slot) = v4v_statuses.write().get_mut(idx) {
+                    *slot = RecipientPaymentStatus::Failed(e);
+                }
             }
         }
     }
@@ -970,17 +1006,35 @@ async fn generate_v4v_single_invoice(
         ));
     }
     let lnaddress = &recipient.address;
-    let total_split = recipient.split.max(1);
-    let recipient_share = (amount_sats * recipient.split as u64) / total_split as u64;
+    // Single recipient receives 100% of `amount_sats` (no overflow risk from `amount_sats * split`).
+    let recipient_share = amount_sats;
+    if recipient_share == 0 {
+        return Err("Boost amount must be greater than 0 sats".to_string());
+    }
+    let amount_msats = recipient_share
+        .checked_mul(1000)
+        .ok_or_else(|| format!("Boost amount {recipient_share} sats overflows msats"))?;
     let recipient_name = recipient.name.as_deref().unwrap_or("Podcast Creator");
     let full_comment = if comment.is_empty() {
         format!("V4V boost to {}", recipient_name)
     } else {
         comment.to_string()
     };
-    let (pay_info, amount_msats) = lnurl::prepare_zap(Some(lnaddress), None, recipient_share)
+    // Resolve standard LNURL-pay endpoint without requiring NIP-57 `allowsNostr: true`.
+    let lnurl_url = lnurl::lud16_to_url(lnaddress)
+        .map_err(|e| format!("Invalid Lightning Address '{}': {}", lnaddress, e))?;
+    let pay_info = lnurl::fetch_lnurl_pay_info_simple(&lnurl_url)
         .await
         .map_err(|e| format!("Failed to resolve Lightning Address '{}': {}", lnaddress, e))?;
+    if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
+        return Err(format!(
+            "Amount {} sats out of range for '{}' (min {} / max {} sats)",
+            recipient_share,
+            lnaddress,
+            pay_info.min_sendable.div_ceil(1000),
+            pay_info.max_sendable / 1000
+        ));
+    }
     lnurl::validate_url(&pay_info.callback)
         .map_err(|e| format!("Unsafe LNURL callback URL: {}", e))?;
     let mut callback_url = pay_info.callback.clone();

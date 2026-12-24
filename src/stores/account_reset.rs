@@ -460,7 +460,12 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/audio/podcast_favorites.rs", "PC20_FAVORITES", "stores/audio/podcast_favorites.rs"),
     ("stores/audio/podcast_subscription.rs", "PODCAST_SUBS", "stores/audio/podcast_subscription.rs"),
     ("stores/audio/radio_favorites.rs", "RADIO_FAVORITES", "stores/audio/radio_favorites.rs"),
+    ("stores/dvm_store.rs", "DVM_FEED_ERROR", "stores/dvm_store.rs"),
+    ("stores/dvm_store.rs", "DVM_FEED_EVENTS", "stores/dvm_store.rs"),
+    ("stores/dvm_store.rs", "DVM_FEED_LOADING", "stores/dvm_store.rs"),
+    ("stores/dvm_store.rs", "DVM_FEED_STATUS", "stores/dvm_store.rs"),
     ("stores/dvm_store.rs", "FAVORITE_DVMS", "stores/dvm_store.rs"),
+    ("stores/dvm_store.rs", "SELECTED_DVM_PROVIDER", "stores/dvm_store.rs"),
     ("stores/audio/v4v_stream.rs", "V4V_STREAM", "stores/audio/v4v_stream.rs"),
     ("stores/auth_store/mod.rs", "AUTH_STATE", "stores/auth_store/mod.rs"),
     ("stores/auth_store/mod.rs", "GOOGLE_BACKUP_STATE", "stores/account_reset.rs"),
@@ -668,6 +673,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/shop_store/mod.rs", "MY_PRODUCTS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "MY_SHIPPING_OPTIONS", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "SELLER_ORDERS", "stores/shop_store/mod.rs"),
+    ("stores/shop_store/mod.rs", "SHOP_DB", "stores/shop_store/mod.rs"),
     ("stores/shop_store/mod.rs", "SHOP_INITIALIZED", "stores/shop_store/mod.rs"),
     ("stores/signer.rs", "CURRENT_SIGNER", "stores/signer.rs"),
     ("stores/signer.rs", "SIGNER_INFO", "stores/signer.rs"),
@@ -819,13 +825,8 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/downloads/maps.rs", "MAP_DOWNLOAD_PROGRESS"),
     ("stores/downloads/maps.rs", "MAP_PACKS"),
     ("stores/downloads/store.rs", "DOWNLOADS"),
-    ("stores/dvm_store.rs", "DVM_FEED_ERROR"),
-    ("stores/dvm_store.rs", "DVM_FEED_EVENTS"),
-    ("stores/dvm_store.rs", "DVM_FEED_LOADING"),
-    ("stores/dvm_store.rs", "DVM_FEED_STATUS"),
     ("stores/dvm_store.rs", "DVM_PROVIDERS"),
     ("stores/dvm_store.rs", "DVM_PROVIDERS_LOADING"),
-    ("stores/dvm_store.rs", "SELECTED_DVM_PROVIDER"),
     ("stores/edit_cache.rs", "EDIT_VERSION"),
     ("stores/media/active_media.rs", "ACTIVE_MEDIA"),
     ("stores/media/active_media.rs", "MEDIA_ASPECT_CACHE"),
@@ -876,7 +877,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/relay/signals.rs", "RELAY_CONNECTED"),
     ("stores/relay/signals.rs", "RELAY_POOL"),
     ("stores/relay/suggestions.rs", "RELAY_SUGGESTIONS"),
-    ("stores/shop_store/mod.rs", "SHOP_DB"),
     ("stores/social/community_store/mod.rs", "APPROVED_MEMBERS_CACHE"),
     ("stores/fitness_store.rs", "PERSONAL_WORKOUTS_LOADING"),
     ("stores/social/channel_store.rs", "CHANNELS_STORE"),
@@ -2233,9 +2233,21 @@ mod tests {
 
     fn seed_favorite_dvms() {
         *crate::stores::dvm_store::FAVORITE_DVMS.write() = vec!["pubkey:feed".to_string()];
+        *crate::stores::dvm_store::SELECTED_DVM_PROVIDER.write() =
+            Some(nostr::prelude::Keys::generate().public_key());
+        *crate::stores::dvm_store::DVM_FEED_LOADING.write() = true;
+        *crate::stores::dvm_store::DVM_FEED_ERROR.write() = Some("err".to_string());
+        *crate::stores::dvm_store::DVM_FEED_STATUS.write() =
+            crate::stores::dvm_store::DvmJobStatus::WaitingForResponse;
     }
     fn favorite_dvms_cleared() -> bool {
         crate::stores::dvm_store::FAVORITE_DVMS.peek().is_empty()
+            && crate::stores::dvm_store::SELECTED_DVM_PROVIDER.peek().is_none()
+            && crate::stores::dvm_store::DVM_FEED_EVENTS.peek().is_empty()
+            && !*crate::stores::dvm_store::DVM_FEED_LOADING.peek()
+            && crate::stores::dvm_store::DVM_FEED_ERROR.peek().is_none()
+            && *crate::stores::dvm_store::DVM_FEED_STATUS.peek()
+                == crate::stores::dvm_store::DvmJobStatus::Idle
     }
 
     fn seed_interaction_caches() {

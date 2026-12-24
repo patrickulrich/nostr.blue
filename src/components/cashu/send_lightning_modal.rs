@@ -277,17 +277,48 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     });
                     spawn(async move {
                         match melt_tokens(mint, quote_id).await {
-                            Ok((paid, preimage, fee)) => {
-                                payment_result.set(Some((paid, preimage, fee)));
+                            Ok(crate::stores::cashu::MeltExecutionOutcome::Paid {
+                                preimage,
+                                fee_paid,
+                            }) => {
+                                payment_result.set(Some((true, preimage, fee_paid)));
                                 is_paying.set(false);
                                 melt_status.set(None);
                                 *MELT_PROGRESS.write() = None;
-                                if paid {
-                                    spawn(async move {
-                                        crate::platform::timer::sleep_ms(3000).await;
-                                        on_close.call(());
-                                    });
-                                }
+                                spawn(async move {
+                                    crate::platform::timer::sleep_ms(3000).await;
+                                    on_close.call(());
+                                });
+                            }
+                            Ok(crate::stores::cashu::MeltExecutionOutcome::Pending {
+                                fee_reserve,
+                                ..
+                            }) => {
+                                payment_result.set(Some((false, None, fee_reserve)));
+                                is_paying.set(false);
+                                melt_status.set(Some(
+                                    "Payment pending at mint — do not retry; wallet recovery will track confirmation."
+                                        .to_string(),
+                                ));
+                                *MELT_PROGRESS.write() = None;
+                            }
+                            Ok(crate::stores::cashu::MeltExecutionOutcome::Ambiguous {
+                                reason,
+                                ..
+                            }) => {
+                                error_message.set(Some(format!(
+                                    "Payment status uncertain (do not retry until recovery finishes): {}",
+                                    reason
+                                )));
+                                is_paying.set(false);
+                                melt_status.set(None);
+                                *MELT_PROGRESS.write() = None;
+                            }
+                            Ok(crate::stores::cashu::MeltExecutionOutcome::Failed { reason }) => {
+                                error_message.set(Some(format!("Payment failed: {}", reason)));
+                                is_paying.set(false);
+                                melt_status.set(None);
+                                *MELT_PROGRESS.write() = None;
                             }
                             Err(e) => {
                                 error_message.set(Some(format!("Payment failed: {}", e)));

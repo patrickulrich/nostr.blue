@@ -20,9 +20,10 @@ use uuid::Uuid;
 /// (sent strictly peer-to-peer over NIP-44 trade chat — never via Mostro).
 pub const CASHU_PEER_BUNDLE_PREFIX: &str = "mostro-cashu-escrow-bundle:";
 
-/// Default locktime floor in days when a Cashu daemon doesn't advertise one.
+/// Default locktime floor in days when a Cashu daemon doesn't advertise one
+/// (matches `mostrod v0.20.5` default `cashu_escrow_locktime_days = 15`).
 #[cfg(feature = "cashu")]
-const DEFAULT_LOCKTIME_DAYS: u64 = 7;
+const DEFAULT_LOCKTIME_DAYS: u64 = 15;
 
 /// Extra safety buffer (1 hour) added above `cashu_escrow_locktime_days` so
 /// clock skew or relay latency never trips the daemon's minimum locktime check.
@@ -106,6 +107,9 @@ pub async fn submit_cashu_escrow_proof(
         mostro_keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)?;
     let seller_pubkey = trade_keys.public_key().to_hex();
 
+    let clean_fee_token = fee_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut lock_proof = CashuLockProof::new(
         token.clone(),
         mint_url.clone(),
@@ -113,9 +117,20 @@ pub async fn submit_cashu_escrow_proof(
         seller_pubkey,
         node_pk.to_hex(),
     );
-    if let Some(ft) = fee_token.filter(|s| !s.trim().is_empty()) {
-        lock_proof = lock_proof.with_fee_token(ft.trim().to_string());
+    if let Some(ref ft) = clean_fee_token {
+        lock_proof = lock_proof.with_fee_token(ft.clone());
     }
+
+    // CRITICAL FUND SAFETY (B14): Persist the locked 2-of-3 Cashu token and mint
+    // into dedicated immutable `Trade` fields BEFORE sending the Nostr DM so a
+    // relay/PoW/signing failure never loses the already-swapped ecash token.
+    trade.cashu_escrow_token = Some(token.clone());
+    if clean_fee_token.is_some() {
+        trade.cashu_fee_token = clean_fee_token;
+    }
+    trade.cashu_mint_url = Some(mint_url.clone());
+    trade_store::upsert(trade.clone());
+    let _ = trade_store::publish().await;
 
     let message = flow::add_cashu_escrow(
         trade.privacy_mode,
@@ -138,12 +153,6 @@ pub async fn submit_cashu_escrow_proof(
     )
     .await?;
 
-    // Persist the locked escrow token & mint locally so the seller can sign
-    // Track B release witnesses or reclaim post-locktime without re-entering it.
-    trade.pending_hold_invoice = Some(token);
-    trade.cashu_mint_url = Some(mint_url);
-    trade_store::upsert(trade);
-    let _ = trade_store::publish().await;
     Ok(())
 }
 
@@ -213,8 +222,16 @@ pub async fn lock_escrow_from_wallet(order_id: &str, mint_url: &str) -> Result<S
         .filter(|s| !s.is_empty())
         .ok_or("Buyer trade pubkey not yet received from daemon.")?;
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized.")?;
-    let node = node_config::try_get().ok_or("Mostro daemon not configured.")?;
+    let mut node = node_config::try_get().ok_or("Mostro daemon not configured.")?;
     let node_pk = parse_node_pubkey(&node.pubkey)?;
+    // Refresh kind-38385 daemon capabilities when `cashu_escrow_locktime_days`
+    // is unhydrated so we match the daemon's live locktime floor (default 15d).
+    if node.cashu_escrow_locktime_days.is_none() {
+        let _ = super::client::fetch_and_apply_daemon_info(node_pk, &node.relays).await;
+        if let Some(refreshed) = node_config::try_get() {
+            node = refreshed;
+        }
+    }
     let trade_keys =
         mostro_keys.get_trade_key_for_trade(trade.trade_index, trade.privacy_mode)?;
     let seller_pk = trade_keys.public_key().to_hex();
@@ -239,34 +256,19 @@ pub async fn lock_escrow_from_wallet(order_id: &str, mint_url: &str) -> Result<S
     )
     .await?;
 
-    // Optional separate fee token locked 1-of-1 to Mostro `P_M` when daemon fee > 0.
-    let split_fee_sats = node
-        .fee
-        .filter(|&f| f.is_finite() && f > 0.0)
-        .map(|f| ((order_sats as f64) * f / 2.0).round() as u64)
-        .unwrap_or(0);
-    let fee_token = if split_fee_sats > 0 {
-        match crate::stores::cashu::send::send_tokens_p2pk(
-            mint_url.to_string(),
-            split_fee_sats,
-            node_pk.to_hex(),
-            None,
-            false,
-        )
-        .await
-        {
-            Ok(ft) => Some(ft),
-            Err(e) => {
-                log::warn!("Mostro Cashu fee token minting skipped ({split_fee_sats} sats): {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // Persist the swapped 2-of-3 token IMMEDIATELY before attempting DM submission
+    // so a failure in `submit_cashu_escrow_proof` can never orphan seller funds.
+    if let Some(mut saved_trade) = trade_store::find_by_order_id(order_id) {
+        saved_trade.cashu_escrow_token = Some(escrow_token.clone());
+        saved_trade.cashu_mint_url = Some(mint_url.to_string());
+        trade_store::upsert(saved_trade);
+        let _ = trade_store::publish().await;
+    }
 
-    submit_cashu_escrow_proof(order_id, escrow_token.clone(), mint_url.to_string(), fee_token)
-        .await?;
+    // Do NOT mint a separate 1-of-1 `fee_token`: `mostrod v0.20.5` ignores
+    // `CashuLockProof.fee_token` completely (TA-1f not implemented), so locking
+    // sats to `node_pk` would silently burn seller funds.
+    submit_cashu_escrow_proof(order_id, escrow_token.clone(), mint_url.to_string(), None).await?;
     Ok(escrow_token)
 }
 

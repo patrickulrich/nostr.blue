@@ -198,49 +198,98 @@ impl ScrupleTipAccumulator {
         counts_map: &mut HashMap<String, InteractionCounts>,
         current_user_pk: Option<nostr::key::PublicKey>,
     ) {
-        self.finalize_with_config_lookup(counts_map, current_user_pk, cached_scruple_tip_config);
+        self.finalize_with_verifiers(
+            counts_map,
+            current_user_pk,
+            cached_scruple_tip_config,
+            scruple_tip_commitment_verified,
+        );
     }
 
-    pub(super) fn finalize_with_config_lookup<F>(
+    pub(super) fn finalize_with_verifiers<F, V>(
         self,
         counts_map: &mut HashMap<String, InteractionCounts>,
         current_user_pk: Option<nostr::key::PublicKey>,
         lookup_config: F,
+        commitment_verified: V,
     ) where
         F: Fn(&str) -> Option<nostrblue_protocol::scruple_tips::ScrupleTipConfig>,
+        V: Fn(&[u8; 32]) -> bool,
     {
         for ((event_key, recipient_pk), tip_events) in self.by_target_and_recipient {
-            let tally = match lookup_config(&recipient_pk) {
-                Some(cfg) => {
-                    nostrblue_protocol::scruple_tips::collect_verified_tips(&tip_events, &cfg)
-                }
-                None => nostrblue_protocol::scruple_tips::collect_verified_tips_offline(
-                    &tip_events,
-                    &recipient_pk,
-                ),
+            // Fail closed matching NIP-57: never display Scruple tip totals unless
+            // the recipient's `kind:10022` config is primed AND every counted note
+            // commitment has passed federation verification (suppresses forged tips,
+            // including on `playstore`).
+            let Some(cfg) = lookup_config(&recipient_pk) else {
+                continue;
             };
+            let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(&tip_events, &cfg);
             if tally.tip_count == 0 {
                 continue;
             }
-            let counts = counts_map.entry(event_key).or_default();
-            counts.scruple_tips += tally.tip_count;
-            counts.scruple_tip_grains = counts
-                .scruple_tip_grains
-                .saturating_add(tally.total_grains);
-            if let Some(me) = current_user_pk {
-                let attributed_set: HashSet<&str> = tally
-                    .attributed_event_ids
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                if tip_events
-                    .iter()
-                    .any(|ev| ev.pubkey == me && attributed_set.contains(ev.id.to_hex().as_str()))
-                {
-                    counts.user_scruple_tipped = Some(true);
+            let verified_cms: HashSet<[u8; 32]> = tally
+                .unique_commitments
+                .into_iter()
+                .filter(|cm| commitment_verified(cm))
+                .collect();
+            if verified_cms.is_empty() {
+                continue;
+            }
+            let attributed_set: HashSet<&str> = tally
+                .attributed_event_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut verified_grains = 0u64;
+            let mut verified_event_ids: HashSet<String> = HashSet::new();
+            let mut seen_cms: HashSet<[u8; 32]> = HashSet::new();
+            for ev in &tip_events {
+                let ev_id = ev.id.to_hex();
+                if !attributed_set.contains(ev_id.as_str()) {
+                    continue;
+                }
+                let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(ev) else {
+                    continue;
+                };
+                for note in &parsed.token.notes {
+                    let Ok(cm) = note.commitment(&parsed.token.fed_id) else {
+                        continue;
+                    };
+                    if verified_cms.contains(&cm) && seen_cms.insert(cm) {
+                        verified_grains = verified_grains.saturating_add(note.amount);
+                        verified_event_ids.insert(ev_id.clone());
+                    }
                 }
             }
+            if verified_event_ids.is_empty() || verified_grains == 0 {
+                continue;
+            }
+            let counts = counts_map.entry(event_key).or_default();
+            counts.scruple_tips += verified_event_ids.len();
+            counts.scruple_tip_grains = counts
+                .scruple_tip_grains
+                .saturating_add(verified_grains);
+            if let Some(me) = current_user_pk
+                && tip_events
+                    .iter()
+                    .any(|ev| ev.pubkey == me && verified_event_ids.contains(&ev.id.to_hex()))
+            {
+                counts.user_scruple_tipped = Some(true);
+            }
         }
+    }
+}
+
+fn scruple_tip_commitment_verified(cm: &[u8; 32]) -> bool {
+    #[cfg(feature = "scruple")]
+    {
+        crate::stores::scruple::is_tip_commitment_verified(cm)
+    }
+    #[cfg(not(feature = "scruple"))]
+    {
+        let _ = cm;
+        false
     }
 }
 
@@ -258,30 +307,32 @@ fn cached_scruple_tip_config(
     }
 }
 
-/// Verify a single live-streamed `kind:9322` Scruple Tip event against cached
-/// `kind:10022` config (when available), `locktime == 0`, and stream-scoped
-/// commitment (`cm`) deduplication. Returns verified newly-seen grains, or `None`.
+/// Verify a single live-streamed `kind:9322` Scruple Tip event fail-closed
+/// against primed `kind:10022` config, federation commitment verification,
+/// `locktime == 0`, and stream-scoped commitment (`cm`) deduplication.
+/// Returns verified newly-seen grains, or `None`.
 pub(crate) fn verify_live_scruple_tip(
     event: &Event,
     recipient_pk: &str,
     seen_commitments: &mut HashSet<[u8; 32]>,
 ) -> Option<u64> {
     let parsed = nostrblue_protocol::scruple_tips::parse_tip_event(event).ok()?;
-    let cfg = cached_scruple_tip_config(recipient_pk);
-    let tally = match cfg.as_ref() {
-        Some(c) => nostrblue_protocol::scruple_tips::collect_verified_tips(
-            std::slice::from_ref(event),
-            c,
-        ),
-        None => nostrblue_protocol::scruple_tips::collect_verified_tips_offline(
-            std::slice::from_ref(event),
-            recipient_pk,
-        ),
-    };
+    let cfg = cached_scruple_tip_config(recipient_pk)?;
+    let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
+        std::slice::from_ref(event),
+        &cfg,
+    );
     if tally.tip_count == 0 {
         return None;
     }
-    let valid_cms: HashSet<[u8; 32]> = tally.unique_commitments.into_iter().collect();
+    let valid_cms: HashSet<[u8; 32]> = tally
+        .unique_commitments
+        .into_iter()
+        .filter(scruple_tip_commitment_verified)
+        .collect();
+    if valid_cms.is_empty() {
+        return None;
+    }
     let mut new_grains = 0u64;
     let mut saw_new_note = false;
     for note in &parsed.token.notes {

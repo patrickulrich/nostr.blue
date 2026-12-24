@@ -416,20 +416,71 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     }
                 }
             }
+            // Snapshot local non-unspent proof states (Reserved/Pending/PendingSpent)
+            // from `SHARED_LOCALSTORE` so relay sync never resets active saga proofs
+            // back to `ProofState::Unspent`.
+            let mut local_proof_states: std::collections::HashMap<String, ProofState> =
+                std::collections::HashMap::new();
+            if let Some(ref ls) = localstore {
+                use cdk::nuts::State;
+                use cdk_common::database::WalletDatabase;
+                if let Ok(non_unspent) = ls
+                    .get_proofs(
+                        None,
+                        None,
+                        Some(vec![State::Reserved, State::Pending, State::PendingSpent]),
+                        None,
+                    )
+                    .await
+                {
+                    for pi in non_unspent {
+                        let st = match pi.state {
+                            State::Reserved => ProofState::Reserved,
+                            State::Pending => ProofState::Pending,
+                            State::PendingSpent => ProofState::PendingSpent,
+                            State::Unspent | State::Spent => continue,
+                        };
+                        local_proof_states.insert(pi.proof.secret.to_string(), st);
+                    }
+                }
+            }
+            let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
+            // Mints currently holding an operation lock must not be overwritten by a
+            // concurrent relay sync.
+            let locked_mints: HashSet<String> = existing_tokens
+                .iter()
+                .map(|t| normalize_mint_url(&t.mint))
+                .filter(|m| super::signals::is_mint_locked(m))
+                .collect();
+            for t in &mut tokens {
+                for p in &mut t.proofs {
+                    if let Some(&st) = local_proof_states.get(&p.secret) {
+                        p.state = st;
+                    }
+                }
+            }
             if is_incremental {
                 let new_token_count = tokens.len();
-                let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
                 let existing_event_ids: HashSet<String> =
                     existing_tokens.iter().map(|t| t.event_id.clone()).collect();
                 let mut merged_tokens: Vec<TokenData> = existing_tokens
                     .into_iter()
-                    .filter(|t| !all_deleted_events.contains(&t.event_id))
+                    .filter(|t| {
+                        let mint_norm = normalize_mint_url(&t.mint);
+                        locked_mints.contains(&mint_norm)
+                            || t.event_id.starts_with("pending_")
+                            || !all_deleted_events.contains(&t.event_id)
+                    })
                     .collect();
                 let mut existing_secrets: HashSet<String> = merged_tokens
                     .iter()
                     .flat_map(|t| t.proofs.iter().map(|p| p.secret.clone()))
                     .collect();
                 for mut token in tokens {
+                    let mint_norm = normalize_mint_url(&token.mint);
+                    if locked_mints.contains(&mint_norm) || super::signals::is_mint_locked(&mint_norm) {
+                        continue;
+                    }
                     if !existing_event_ids.contains(&token.event_id) {
                         token.proofs.retain(|p| existing_secrets.insert(p.secret.clone()));
                         if !token.proofs.is_empty() {
@@ -451,16 +502,66 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 );
                 *WALLET_TOKENS.resolve().data().write() = merged_tokens;
             } else {
+                // Full sync: preserve entries for locked mints and any local `pending_*`
+                // entries whose proofs are not yet superseded by a confirmed relay event.
+                let mut final_tokens: Vec<TokenData> = Vec::new();
+                let mut final_secrets: HashSet<String> = HashSet::new();
+                for existing in &existing_tokens {
+                    let mint_norm = normalize_mint_url(&existing.mint);
+                    if locked_mints.contains(&mint_norm) {
+                        for p in &existing.proofs {
+                            final_secrets.insert(p.secret.clone());
+                        }
+                        final_tokens.push(existing.clone());
+                    }
+                }
+                for mut token in tokens {
+                    let mint_norm = normalize_mint_url(&token.mint);
+                    if locked_mints.contains(&mint_norm) || super::signals::is_mint_locked(&mint_norm) {
+                        continue;
+                    }
+                    token.proofs.retain(|p| final_secrets.insert(p.secret.clone()));
+                    if !token.proofs.is_empty() {
+                        final_tokens.push(token);
+                    }
+                }
+                for existing in &existing_tokens {
+                    let mint_norm = normalize_mint_url(&existing.mint);
+                    if locked_mints.contains(&mint_norm) || !existing.event_id.starts_with("pending_") {
+                        continue;
+                    }
+                    let unconfirmed: Vec<ProofData> = existing
+                        .proofs
+                        .iter()
+                        .filter(|p| final_secrets.insert(p.secret.clone()))
+                        .cloned()
+                        .collect();
+                    if !unconfirmed.is_empty() {
+                        final_tokens.push(TokenData {
+                            event_id: existing.event_id.clone(),
+                            mint: existing.mint.clone(),
+                            unit: existing.unit.clone(),
+                            proofs: unconfirmed,
+                            created_at: existing.created_at,
+                        });
+                    }
+                }
+                total_balance = final_tokens
+                    .iter()
+                    .flat_map(|t| &t.proofs)
+                    .map(|p| p.amount)
+                    .try_fold(0u64, |acc, amount| acc.checked_add(amount))
+                    .ok_or("Balance calculation overflow in full sync")?;
                 log::info!(
                     "Full sync: {} token events with {} sats",
-                    tokens.len(),
+                    final_tokens.len(),
                     total_balance
                 );
-                *WALLET_TOKENS.resolve().data().write() = tokens;
+                *WALLET_TOKENS.resolve().data().write() = final_tokens;
             }
             super::proofs::rebuild_proof_event_map();
             super::signals::update_wallet_balances();
-            let new_sync_ts = Timestamp::now().as_secs().saturating_sub(300);
+            let new_sync_ts = crate::platform::timestamp::now_secs().saturating_sub(300);
             let known_ids: HashSet<String> = WALLET_TOKENS
                 .resolve()
                 .data()

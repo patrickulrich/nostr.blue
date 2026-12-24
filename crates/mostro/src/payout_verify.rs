@@ -4,21 +4,40 @@
 //! Per `mostro-core`, clients MUST verify `SHA-256(preimage) == invoice.payment_hash()`
 //! before displaying a payout receipt as verified.
 
-use lightning_invoice::Bolt11Invoice;
+use lightning_invoice::{Bolt11Invoice, Currency};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
 /// Result of cryptographically verifying a Lightning payout proof against its
-/// BOLT-11 payment request and claimed settlement amount.
+/// BOLT-11 payment request, daemon network, buyer's submitted invoice, and
+/// claimed settlement amount.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PayoutVerificationStatus {
-    /// `SHA-256(preimage) == bolt11.payment_hash()` and the invoice signature is valid.
+    /// `SHA-256(preimage) == bolt11.payment_hash()`, invoice signature & network
+    /// match, any pinned buyer BOLT-11 matches, and the invoice carries an explicit
+    /// satoshi amount (`amount_matches` checks equality with claimed/expected sats).
     Verified {
         payment_hash_hex: String,
         invoice_sats: Option<u64>,
-        /// True when `claimed_sats` is `None`, the invoice is amountless, or the
-        /// invoice's whole-sat amount matches `claimed_sats`.
+        /// True when the explicit invoice amount matches both `claimed_sats`
+        /// (if present) and `expected_trade_net_sats` (if present).
         amount_matches: bool,
+    },
+    /// `SHA-256(preimage) == bolt11.payment_hash()` and network/invoice pin match,
+    /// but the BOLT-11 invoice is **amountless** (allowed by `mostrod`), so the
+    /// settled satoshi amount cannot be proven from the invoice alone.
+    HashVerifiedAmountless {
+        payment_hash_hex: String,
+    },
+    /// Invoice currency/network (e.g. testnet/signet) does not match the daemon's `lnd_networks`.
+    NetworkMismatch {
+        expected: Vec<String>,
+        actual: String,
+    },
+    /// Proof invoice's `payment_hash` does not match the BOLT-11 invoice the buyer submitted.
+    InvoiceMismatch {
+        expected_hash_hex: String,
+        actual_hash_hex: String,
     },
     /// The BOLT-11 invoice parsed, but `SHA-256(preimage)` did not match its `payment_hash`.
     HashMismatch {
@@ -33,7 +52,7 @@ pub enum PayoutVerificationStatus {
 
 impl PayoutVerificationStatus {
     /// Returns `true` only when the preimage cryptographically matches the invoice
-    /// payment hash and (if both amounts are present) the satoshi amount matches.
+    /// payment hash, network/pin match, and the explicit satoshi amount matches.
     pub fn is_verified(&self) -> bool {
         matches!(
             self,
@@ -44,25 +63,71 @@ impl PayoutVerificationStatus {
         )
     }
 
-    /// Returns `true` when the preimage matches the payment hash even if the
-    /// claimed amount differs from the invoice amount.
+    /// Returns `true` when the preimage matches the payment hash (including amountless invoices).
     #[cfg(test)]
     pub fn is_hash_verified(&self) -> bool {
-        matches!(self, PayoutVerificationStatus::Verified { .. })
+        matches!(
+            self,
+            PayoutVerificationStatus::Verified { .. }
+                | PayoutVerificationStatus::HashVerifiedAmountless { .. }
+        )
     }
 }
 
+fn allowed_currencies_from_lnd_networks(lnd_networks: &[String]) -> Vec<Currency> {
+    if lnd_networks.is_empty() {
+        return vec![Currency::Bitcoin];
+    }
+    let mut out = Vec::new();
+    for net in lnd_networks {
+        let mapped = match net.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "bitcoin" => Some(Currency::Bitcoin),
+            "testnet" | "testnet3" | "testnet4" => Some(Currency::BitcoinTestnet),
+            "signet" => Some(Currency::Signet),
+            "regtest" => Some(Currency::Regtest),
+            _ => None,
+        };
+        if let Some(c) = mapped
+            && !out.contains(&c)
+        {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        out.push(Currency::Bitcoin);
+    }
+    out
+}
+
 /// Verify that `preimage_hex` is the 32-byte SHA-256 preimage for `payment_request`.
-///
-/// Strips an optional `lightning:` URI prefix from `payment_request`. When
-/// `claimed_sats` is `Some(sats)` and the invoice specifies an amount, checks
-/// that `invoice_msats == sats * 1000`.
 pub fn verify_payout_proof(
     payment_request: &str,
     preimage_hex: &str,
     claimed_sats: Option<u64>,
 ) -> PayoutVerificationStatus {
-    let trimmed_preimage = preimage_hex.trim().strip_prefix("0x").unwrap_or(preimage_hex.trim());
+    verify_payout_proof_full(payment_request, preimage_hex, claimed_sats, None, None, &[])
+}
+
+/// Full Mostro payout proof verification:
+/// 1. Validates 32-byte hex preimage & BOLT-11 signature.
+/// 2. Enforces `invoice.currency()` against the daemon's `lnd_networks` (default mainnet).
+/// 3. When `my_payout_invoice` is a BOLT-11 invoice (not a Lightning Address / LNURL),
+///    pins `invoice.payment_hash() == my_invoice.payment_hash()`.
+/// 4. Verifies `SHA-256(preimage) == invoice.payment_hash()`.
+/// 5. When `invoice.amount_milli_satoshis()` is `Some`, checks both `claimed_sats`
+///    and `expected_trade_net_sats`; when `None`, returns [`PayoutVerificationStatus::HashVerifiedAmountless`].
+pub fn verify_payout_proof_full(
+    payment_request: &str,
+    preimage_hex: &str,
+    claimed_sats: Option<u64>,
+    expected_trade_net_sats: Option<u64>,
+    my_payout_invoice: Option<&str>,
+    lnd_networks: &[String],
+) -> PayoutVerificationStatus {
+    let trimmed_preimage = preimage_hex
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or(preimage_hex.trim());
     let preimage_bytes = match hex::decode(trimmed_preimage) {
         Ok(b) if b.len() == 32 => b,
         Ok(b) => {
@@ -87,9 +152,45 @@ pub fn verify_payout_proof(
     let invoice = match Bolt11Invoice::from_str(pr_no_scheme) {
         Ok(inv) => inv,
         Err(e) => {
-            return PayoutVerificationStatus::InvalidInvoice(format!("Invalid BOLT-11 invoice: {e}"));
+            return PayoutVerificationStatus::InvalidInvoice(format!(
+                "Invalid BOLT-11 invoice: {e}"
+            ));
         }
     };
+
+    // Enforce Lightning network matches daemon's `lnd_networks` (default mainnet).
+    let allowed = allowed_currencies_from_lnd_networks(lnd_networks);
+    if !allowed.contains(&invoice.currency()) {
+        let expected_names = if lnd_networks.is_empty() {
+            vec!["mainnet".to_string()]
+        } else {
+            lnd_networks.to_vec()
+        };
+        return PayoutVerificationStatus::NetworkMismatch {
+            expected: expected_names,
+            actual: format!("{:?}", invoice.currency()),
+        };
+    }
+
+    // Pin payment_hash against buyer's submitted BOLT-11 (skipping Lightning Address / LNURL
+    // since Mostro resolves a fresh invoice at payout time).
+    if let Some(mine_raw) = my_payout_invoice.map(str::trim).filter(|s| !s.is_empty()) {
+        let mine_no_scheme = mine_raw
+            .strip_prefix("lightning:")
+            .or_else(|| mine_raw.strip_prefix("LIGHTNING:"))
+            .unwrap_or(mine_raw);
+        let lower = mine_no_scheme.to_ascii_lowercase();
+        let is_lnaddr_or_lnurl = lower.contains('@') || lower.starts_with("lnurl");
+        if !is_lnaddr_or_lnurl
+            && let Ok(my_inv) = Bolt11Invoice::from_str(mine_no_scheme)
+            && my_inv.payment_hash() != invoice.payment_hash()
+        {
+            return PayoutVerificationStatus::InvoiceMismatch {
+                expected_hash_hex: hex::encode(my_inv.payment_hash().as_ref() as &[u8]),
+                actual_hash_hex: hex::encode(invoice.payment_hash().as_ref() as &[u8]),
+            };
+        }
+    }
 
     let computed = Sha256::digest(&preimage_bytes);
     let computed_bytes: &[u8] = computed.as_slice();
@@ -102,17 +203,24 @@ pub fn verify_payout_proof(
         };
     }
 
-    let invoice_msats = invoice.amount_milli_satoshis();
-    let invoice_sats = invoice_msats.map(|m| m / 1000);
-    let amount_matches = match (claimed_sats, invoice_msats) {
-        (Some(claimed), Some(actual_msats)) => claimed.checked_mul(1000) == Some(actual_msats),
+    let payment_hash_hex = hex::encode(expected_bytes);
+    let Some(actual_msats) = invoice.amount_milli_satoshis() else {
+        return PayoutVerificationStatus::HashVerifiedAmountless { payment_hash_hex };
+    };
+    let invoice_sats = actual_msats / 1000;
+    let claimed_ok = match claimed_sats {
+        Some(claimed) => claimed.checked_mul(1000) == Some(actual_msats),
+        None => true,
+    };
+    let trade_net_ok = match expected_trade_net_sats {
+        Some(net) if net > 0 => invoice_sats.abs_diff(net) <= 1,
         _ => true,
     };
 
     PayoutVerificationStatus::Verified {
-        payment_hash_hex: hex::encode(expected_bytes),
-        invoice_sats,
-        amount_matches,
+        payment_hash_hex,
+        invoice_sats: Some(invoice_sats),
+        amount_matches: claimed_ok && trade_net_ok,
     }
 }
 
@@ -202,5 +310,70 @@ mod tests {
             verify_payout_proof("not-an-invoice", &hex::encode([0x11; 32]), None),
             PayoutVerificationStatus::InvalidInvoice(_)
         ));
+    }
+
+    #[test]
+    fn full_verification_handles_amountless_network_and_invoice_pin() {
+        let preimage = [0x55; 32];
+        let hash: [u8; 32] = Sha256::digest(preimage).into();
+        let amountless_pr = build_signed_invoice(hash, None);
+
+        // Amountless invoice returns distinct HashVerifiedAmountless instead of falsely claiming amount match.
+        let status = verify_payout_proof_full(
+            &amountless_pr,
+            &hex::encode(preimage),
+            Some(50_000),
+            Some(50_000),
+            Some(&amountless_pr),
+            &["mainnet".to_string()],
+        );
+        assert!(matches!(
+            status,
+            PayoutVerificationStatus::HashVerifiedAmountless { .. }
+        ));
+        assert!(!status.is_verified());
+        assert!(status.is_hash_verified());
+
+        // Network mismatch is rejected when daemon is on signet/testnet.
+        let pr = build_signed_invoice(hash, Some(50_000_000));
+        let net_err = verify_payout_proof_full(
+            &pr,
+            &hex::encode(preimage),
+            Some(50_000),
+            Some(50_000),
+            None,
+            &["signet".to_string()],
+        );
+        assert!(matches!(
+            net_err,
+            PayoutVerificationStatus::NetworkMismatch { .. }
+        ));
+
+        // Different submitted BOLT-11 payment_hash is rejected.
+        let other_hash: [u8; 32] = Sha256::digest([0x99; 32]).into();
+        let my_other_pr = build_signed_invoice(other_hash, Some(50_000_000));
+        let pin_err = verify_payout_proof_full(
+            &pr,
+            &hex::encode(preimage),
+            Some(50_000),
+            Some(50_000),
+            Some(&my_other_pr),
+            &["mainnet".to_string()],
+        );
+        assert!(matches!(
+            pin_err,
+            PayoutVerificationStatus::InvoiceMismatch { .. }
+        ));
+
+        // Lightning Address skips BOLT-11 payment_hash pinning (Mostro resolves a fresh invoice).
+        let lnaddr_ok = verify_payout_proof_full(
+            &pr,
+            &hex::encode(preimage),
+            Some(50_000),
+            Some(50_000),
+            Some("buyer@example.com"),
+            &["mainnet".to_string()],
+        );
+        assert!(lnaddr_ok.is_verified());
     }
 }

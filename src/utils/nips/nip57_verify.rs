@@ -173,6 +173,7 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
     // present MUST match the invoice amount exactly.
     let invoice_msats = invoice
         .amount_milli_satoshis()
+        .filter(|&msats| msats > 0)
         .ok_or(ZapError::AmountMismatch)?;
     if let Some(amount_tag) = request.tags.iter().find(|tag| tag.kind() == "amount") {
         let request_amount: u64 = amount_tag

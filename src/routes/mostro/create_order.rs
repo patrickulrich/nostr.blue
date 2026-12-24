@@ -819,6 +819,11 @@ pub fn MostroCreateOrder() -> Element {
             trade.expires_at = expires_at;
             trade.daemon_pubkey = node.pubkey.clone();
             trade.cashu_mint_url = chosen_cashu_mint.clone();
+            if let Some(ref inv) = order.buyer_invoice
+                && !inv.trim().is_empty()
+            {
+                trade.my_payout_invoice = Some(inv.trim().to_string());
+            }
             if let Some(bolt11) = maker_bond_invoice {
                 trade.status = crate::stores::mostro::TradeStatus::WaitingMakerBond;
                 trade.pending_hold_invoice = Some(bolt11);

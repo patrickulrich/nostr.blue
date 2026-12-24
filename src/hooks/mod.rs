@@ -42,7 +42,7 @@ pub mod use_file_picker;
 pub mod use_mostro_chat_channel;
 #[cfg(feature = "ai_chat")]
 pub mod use_provider_state_sync;
-pub use nostrblue_ui::use_stale_guard;
+pub use nostrblue_ui::{use_stale_guard, StaleGuard};
 pub mod use_windowed_list;
 #[cfg(feature = "mostro")]
 pub mod use_mostro_session;

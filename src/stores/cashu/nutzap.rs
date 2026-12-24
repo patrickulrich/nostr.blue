@@ -461,6 +461,34 @@ pub async fn send_nutzap(
         .await
         .map_err(|e| format!("Swap failed: {}", e))?
         .ok_or("Swap returned no proofs")?;
+    let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
+    // CRITICAL FUND SAFETY: persist the P2PK-locked send token locally IMMEDIATELY
+    // after swap succeeds (before updating local state, signing, or enqueuing) so
+    // any crash, reload, or signing error never loses the swapped proofs.
+    let recovery_token = mint_url
+        .parse::<cdk::mint_url::MintUrl>()
+        .ok()
+        .map(|url| {
+            let unit = <cdk::nuts::CurrencyUnit as std::str::FromStr>::from_str(
+                &compatible_mint.unit,
+            )
+            .unwrap_or(cdk::nuts::CurrencyUnit::Sat);
+            cdk::nuts::Token::new(url, send_proofs.clone(), None, unit).to_string()
+        });
+    let recovery_storage_key = auth_store::get_pubkey().map(|pk| format!("nostr_blue_unsent_nutzaps_{pk}"));
+    if let (Some(key), Some(tok)) = (&recovery_storage_key, &recovery_token) {
+        let mut saved: Vec<serde_json::Value> =
+            crate::platform::storage::get(key).unwrap_or_default();
+        saved.push(serde_json::json!({
+            "id": pending_event_id,
+            "recipient": recipient_pubkey,
+            "mint": mint_url,
+            "amount": amount,
+            "token": tok,
+            "created_at": crate::platform::timestamp::now_secs(),
+        }));
+        let _ = crate::platform::storage::set(key, &saved);
+    }
     let send_secrets: std::collections::HashSet<String> =
         send_proofs.iter().map(|p| p.secret.to_string()).collect();
     let swap_change: Vec<_> = wallet
@@ -475,7 +503,6 @@ pub async fn send_nutzap(
         .collect();
     let mut keep_proofs = unselected_proofs;
     keep_proofs.extend(swap_change);
-    let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     let event_ids_to_delete = get_event_ids_for_mint(&mint_url, &compatible_mint.unit);
     update_local_state_after_nutzap_send(
         &mint_url,
@@ -511,37 +538,8 @@ pub async fn send_nutzap(
     let signed_event = match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
         Ok(e) => e,
         Err(e) => {
-            // CRITICAL FUND SAFETY: `send_proofs` have ALREADY been swapped at
-            // the mint and locked to the recipient's P2PK pubkey. Persist the
-            // encoded Cashu token + metadata locally so the user never loses
-            // these locked proofs when NIP-07/46/55 signing is dismissed or
-            // times out.
-            let recovery_token = mint_url
-                .parse::<cdk::mint_url::MintUrl>()
-                .ok()
-                .map(|url| {
-                    let unit = <cdk::nuts::CurrencyUnit as std::str::FromStr>::from_str(
-                        &compatible_mint.unit,
-                    )
-                    .unwrap_or(cdk::nuts::CurrencyUnit::Sat);
-                    cdk::nuts::Token::new(url, send_proofs.clone(), None, unit).to_string()
-                });
-            if let (Some(pk), Some(tok)) = (auth_store::get_pubkey(), &recovery_token) {
-                let key = format!("nostr_blue_unsent_nutzaps_{pk}");
-                let mut saved: Vec<serde_json::Value> =
-                    crate::platform::storage::get(&key).unwrap_or_default();
-                saved.push(serde_json::json!({
-                    "id": pending_event_id,
-                    "recipient": recipient_pubkey,
-                    "mint": mint_url,
-                    "amount": amount,
-                    "token": tok,
-                    "created_at": crate::platform::timestamp::now_secs(),
-                }));
-                let _ = crate::platform::storage::set(&key, &saved);
-            }
             log::error!(
-                "Failed to sign kind-9321 nutzap after swap ({}). Saved recovery token locally (id={}).",
+                "Failed to sign kind-9321 nutzap after swap ({}). Recovery token remains preserved locally (id={}).",
                 e,
                 pending_event_id
             );
@@ -573,6 +571,18 @@ pub async fn send_nutzap(
             std::collections::HashMap::new(),
         )
         .await;
+    }
+    // Now that the signed kind-9321 event is safely in the durable publish queue,
+    // remove the pre-sign recovery snapshot for this send.
+    if let Some(ref key) = recovery_storage_key
+        && let Ok(mut saved) = crate::platform::storage::get::<Vec<serde_json::Value>>(key)
+    {
+        saved.retain(|entry| entry.get("id").and_then(|v| v.as_str()) != Some(&pending_event_id));
+        if saved.is_empty() {
+            let _ = crate::platform::storage::delete(key);
+        } else {
+            let _ = crate::platform::storage::set(key, &saved);
+        }
     }
     log::info!("Queued nutzap event: {}", event_id);
     if let Err(e) =
@@ -930,9 +940,11 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
             }
         }
         // Inspect optional NUT-11 spending condition tags to reject unsafe
-        // conditions (multisig n_sigs > 1, SIG_ALL, or expired/imminent
-        // locktime with a third-party refund key).
+        // conditions (multisig n_sigs > 1, SIG_ALL, or any unparseable/expired/
+        // imminent locktime — in NUT-10/11 a locktime with NO refund key becomes
+        // anyone-can-spend once expired!).
         if let Some(tags) = secret.get(1).and_then(|obj| obj.get("tags")).and_then(|t| t.as_array()) {
+            let mut has_locktime = false;
             let mut locktime_val: Option<u64> = None;
             let mut has_refund = false;
             for tag in tags {
@@ -951,6 +963,7 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
                         }
                     }
                     "locktime" => {
+                        has_locktime = true;
                         locktime_val = arr.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok());
                     }
                     "refund" if arr.len() > 1 => {
@@ -959,11 +972,13 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
                     _ => {}
                 }
             }
-            if has_refund {
+            if has_locktime {
                 let now = crate::platform::timestamp::now_secs();
                 if locktime_val.is_none_or(|lt| lt <= now.saturating_add(60)) {
-                    return Err("Nutzap proof has expired or imminent refund locktime".to_string());
+                    return Err("Nutzap proof has unparseable, expired, or imminent locktime".to_string());
                 }
+            } else if has_refund {
+                return Err("Nutzap proof has refund tag without valid locktime".to_string());
             }
         }
     }

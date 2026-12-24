@@ -329,6 +329,9 @@ pub fn DvmJobRunnerSheet(
                                         LightningInvoicePanel {
                                             invoice,
                                             expected_sats,
+                                            on_failed: move |err: String| {
+                                                live_status.set(DvmJobStatus::Error(err));
+                                            },
                                         }
                                     }
                                 }

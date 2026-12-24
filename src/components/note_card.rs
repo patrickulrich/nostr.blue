@@ -1755,7 +1755,10 @@ fn NoteActionBar(
                 }
             }
             {
+                #[cfg(feature = "scruple")]
                 let scruple_grains = *scruple_tip_grains.read();
+                #[cfg(not(feature = "scruple"))]
+                let scruple_grains = 0u64;
                 if scruple_grains > 0 {
                     let scruple_cls = if *is_scruple_tipped.read() {
                         "flex items-center gap-1 text-teal-600 dark:text-teal-400 transition px-2 py-1.5 rounded"

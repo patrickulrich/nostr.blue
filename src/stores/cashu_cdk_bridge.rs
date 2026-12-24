@@ -7,9 +7,9 @@ use super::cashu::{
     DleqData, ProofData, ProofState, TokenData, WalletStatus, WalletTokensStoreStoreExt,
     WALLET_STATE, WALLET_STATUS, WALLET_TOKENS,
 };
-use cdk::nuts::CurrencyUnit;
+use cdk::nuts::{CurrencyUnit, State};
 use cdk::wallet::{WalletRepository, WalletRepositoryBuilder};
-use cdk_common::wallet::WalletKey;
+use cdk_common::database::WalletDatabase;
 use dioxus::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -189,8 +189,14 @@ pub async fn has_mint(mint_url: &str) -> bool {
 }
 /// Sync CDK state to Dioxus signals
 ///
-/// This should be called after any CDK operation that changes wallet state.
-/// It updates WALLET_TOKENS and WALLET_BALANCES.
+/// Scopes reconciliation per unlocked mint against `SHARED_LOCALSTORE` so:
+/// 1. Mints currently holding an active `MintOperationGuard` keep their in-flight
+///    `WALLET_TOKENS` entries untouched (preventing sync races from clobbering
+///    active sends/melts).
+/// 2. All non-`Spent` proofs (`Unspent`, `Reserved`, `Pending`, `PendingSpent`)
+///    are retained with their true `ProofState` (CDK's `WalletRepository::list_proofs()`
+///    only returns `State::Unspent`).
+/// 3. Local `pending_*` entries not yet confirmed on relays are preserved.
 pub async fn sync_wallet_state() -> Result<(), String> {
     let repo = match MULTI_WALLET.read().as_ref() {
         Some(w) => w.clone(),
@@ -199,18 +205,43 @@ pub async fn sync_wallet_state() -> Result<(), String> {
             return Ok(());
         }
     };
-    let proofs_map: BTreeMap<WalletKey, Vec<cdk_common::Proof>> = repo
-        .list_proofs()
+    let localstore = match super::cashu::signals::SHARED_LOCALSTORE.read().clone() {
+        Some(ls) => ls,
+        None => {
+            log::debug!("sync_wallet_state: SHARED_LOCALSTORE not initialized");
+            return Ok(());
+        }
+    };
+    let all_non_spent = localstore
+        .get_proofs(
+            None,
+            None,
+            Some(vec![
+                State::Unspent,
+                State::Reserved,
+                State::Pending,
+                State::PendingSpent,
+            ]),
+            None,
+        )
         .await
-        .map_err(|e| format!("Failed to list proofs: {}", e))?;
+        .map_err(|e| format!("Failed to list non-spent proofs from localstore: {}", e))?;
+
     let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
-    // Map every proof secret currently tracked under a NIP-60 event_id back to
-    // its owning TokenData metadata so reconciling CDK proofs preserves
-    // distinct NIP-60 event IDs, created_at timestamps, and currency units
-    // rather than collapsing multiple token events per mint into one.
+    // Preserve every TokenData entry belonging to a mint with an active operation lock,
+    // and collect secret -> (event_id, created_at) metadata for unlocked mints.
     let mut secret_to_owner: std::collections::HashMap<String, (String, u64)> =
         std::collections::HashMap::new();
+    let mut tokens: Vec<TokenData> = Vec::new();
+    let mut preserved_locked_mints: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for existing in &existing_tokens {
+        let mint_norm = super::cashu::normalize_mint_url(&existing.mint);
+        if super::cashu::signals::is_mint_locked(&mint_norm) {
+            preserved_locked_mints.insert(mint_norm);
+            tokens.push(existing.clone());
+            continue;
+        }
         if !existing.event_id.is_empty() {
             for p in &existing.proofs {
                 secret_to_owner.insert(
@@ -220,22 +251,39 @@ pub async fn sync_wallet_state() -> Result<(), String> {
             }
         }
     }
-    let mut tokens: Vec<TokenData> = Vec::new();
-    for (wallet_key, proofs) in proofs_map {
-        if proofs.is_empty() {
+
+    type GroupedMintProofs = BTreeMap<(String, String), BTreeMap<(String, u64), Vec<ProofData>>>;
+    // Group unlocked-mint non-spent proofs by (mint_url, unit) -> (event_id, created_at).
+    let mut by_mint_unit: GroupedMintProofs = BTreeMap::new();
+    let mut synced_secrets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for info in all_non_spent {
+        let mint_str = super::cashu::normalize_mint_url(&info.mint_url.to_string());
+        if preserved_locked_mints.contains(&mint_str)
+            || super::cashu::signals::is_mint_locked(&mint_str)
+        {
             continue;
         }
-        let mint_str = super::cashu::normalize_mint_url(&wallet_key.mint_url.to_string());
-        let unit_str = wallet_key.unit.to_string();
-        let mut grouped: std::collections::BTreeMap<(String, u64), Vec<ProofData>> =
-            std::collections::BTreeMap::new();
-        for p in &proofs {
-            let secret_str = p.secret.to_string();
-            let owner = secret_to_owner
-                .get(&secret_str)
-                .cloned()
-                .unwrap_or_else(|| (String::new(), 0));
-            grouped.entry(owner).or_default().push(ProofData {
+        let unit_str = info.unit.to_string();
+        let p = &info.proof;
+        let secret_str = p.secret.to_string();
+        synced_secrets.insert(secret_str.clone());
+        let owner = secret_to_owner
+            .get(&secret_str)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), 0));
+        let proof_state = match info.state {
+            State::Unspent => ProofState::Unspent,
+            State::Reserved => ProofState::Reserved,
+            State::Pending => ProofState::Pending,
+            State::PendingSpent => ProofState::PendingSpent,
+            State::Spent => continue,
+        };
+        by_mint_unit
+            .entry((mint_str, unit_str))
+            .or_default()
+            .entry(owner)
+            .or_default()
+            .push(ProofData {
                 id: p.keyset_id.to_string(),
                 amount: u64::from(p.amount),
                 secret: secret_str,
@@ -260,11 +308,13 @@ pub async fn sync_wallet_state() -> Result<(), String> {
                     r: d.r.to_secret_hex(),
                 }),
                 p2pk_e: p.p2pk_e.map(|pk| pk.to_hex()),
-                state: ProofState::Unspent,
+                state: proof_state,
                 transaction_id: None,
                 state_set_at: None,
             });
-        }
+    }
+
+    for ((mint_str, unit_str), grouped) in by_mint_unit {
         for ((event_id, created_at), proof_data) in grouped {
             tokens.push(TokenData {
                 event_id,
@@ -275,6 +325,34 @@ pub async fn sync_wallet_state() -> Result<(), String> {
             });
         }
     }
+
+    // Preserve any local `pending_*` entries on unlocked mints whose proofs have
+    // not yet been recorded in localstore or confirmed on relays.
+    for existing in &existing_tokens {
+        let mint_norm = super::cashu::normalize_mint_url(&existing.mint);
+        if preserved_locked_mints.contains(&mint_norm)
+            || !existing.event_id.starts_with("pending_")
+        {
+            continue;
+        }
+        let missing_proofs: Vec<ProofData> = existing
+            .proofs
+            .iter()
+            .filter(|p| !synced_secrets.contains(&p.secret))
+            .cloned()
+            .collect();
+        if !missing_proofs.is_empty() {
+            tokens.push(TokenData {
+                event_id: existing.event_id.clone(),
+                mint: existing.mint.clone(),
+                unit: existing.unit.clone(),
+                proofs: missing_proofs,
+                created_at: existing.created_at,
+            });
+        }
+    }
+
+    let _ = repo;
     *WALLET_TOKENS.resolve().data().write() = tokens;
     super::cashu::proofs::rebuild_proof_event_map();
     super::cashu::signals::update_wallet_balances();

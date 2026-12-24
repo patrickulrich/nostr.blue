@@ -174,7 +174,8 @@ pub fn parse_xsl_to_grains(input: &str) -> Result<u64, String> {
 /// Validate a Bech32m-encoded Scruple L1 address (`xsl1p...` single-sig v1 or
 /// `xsl1z...` multisig v2; also recognizes `txsl1...` testnet and `dxsl1...` devnet).
 ///
-/// Verifies Bech32m checksum (BIP-350) and exact 33-byte payload (`[version_u8; 1] || [addr_hash; 32]`).
+/// Verifies BIP-350 SegWit Bech32m checksum, witness version (`Fe32::P` = v1, `Fe32::Z` = v2),
+/// and exact 32-byte witness program (`addr_hash`).
 pub fn is_valid_scruple_l1_address(addr: &str) -> bool {
     parse_scruple_l1_address(addr).is_ok()
 }
@@ -186,30 +187,30 @@ pub fn parse_scruple_l1_address(addr: &str) -> Result<(String, u8, [u8; 32]), St
         .strip_prefix("scruple:")
         .or_else(|| trimmed.strip_prefix("SCRUPLE:"))
         .unwrap_or(trimmed);
-    let (hrp, payload) = bech32::decode(stripped)
+    let (hrp, witness_version, program) = bech32::segwit::decode(stripped)
         .map_err(|e| format!("Invalid Bech32m Scruple address: {e}"))?;
     let hrp_str = hrp.as_str().to_ascii_lowercase();
     if !matches!(hrp_str.as_str(), "xsl" | "txsl" | "dxsl") {
         return Err(format!("Unsupported Scruple address HRP '{hrp_str}'"));
     }
-    // Verify Bech32m checksum specifically (reject legacy Bech32).
-    let reencoded = bech32::encode::<bech32::Bech32m>(hrp, &payload)
-        .map_err(|e| format!("Bech32m re-encode failed: {e}"))?;
-    if !reencoded.eq_ignore_ascii_case(stripped) {
-        return Err("Scruple address must use Bech32m checksum".to_string());
-    }
-    if payload.len() != 33 {
+    let version = if witness_version == bech32::Fe32::P {
+        1u8
+    } else if witness_version == bech32::Fe32::Z {
+        2u8
+    } else {
         return Err(format!(
-            "Invalid Scruple address payload length {} (expected 33 bytes)",
-            payload.len()
+            "Unsupported Scruple address witness version '{}' (expected v1 'p' or v2 'z')",
+            witness_version.to_char()
+        ));
+    };
+    if program.len() != 32 {
+        return Err(format!(
+            "Invalid Scruple address program length {} (expected 32 bytes)",
+            program.len()
         ));
     }
-    let version = payload[0];
-    if version != 1 && version != 2 {
-        return Err(format!("Unsupported Scruple address version {version}"));
-    }
     let mut hash = [0u8; 32];
-    hash.copy_from_slice(&payload[1..33]);
+    hash.copy_from_slice(&program);
     Ok((hrp_str, version, hash))
 }
 
@@ -353,6 +354,9 @@ pub fn parse_tip_config(event: &Event) -> Result<ScrupleTipConfig, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid signature on kind:10022 Scruple tip config: {e}"))?;
 
     let mut active_pk: Option<String> = None;
     let mut prev_pks: Vec<String> = Vec::new();
@@ -921,6 +925,9 @@ pub fn parse_tip_event(event: &Event) -> Result<ParsedScrupleTip, String> {
             event.kind.as_u16()
         ));
     }
+    event
+        .verify()
+        .map_err(|e| format!("Invalid signature on kind:9322 Scruple tip event: {e}"))?;
     let raw_token = tag_value(event, "scash")
         .ok_or_else(|| "kind:9322 missing required 'scash' tag".to_string())?;
     let recipient_pubkey = tag_value(event, "p")
@@ -1285,18 +1292,54 @@ mod tests {
 
     #[test]
     fn bech32m_scruple_address_validation() {
-        let mut payload = [0u8; 33];
-        payload[0] = 1;
-        payload[1..].fill(0x42);
-        let hrp = bech32::Hrp::parse("xsl").unwrap();
-        let valid_v1 = bech32::encode::<bech32::Bech32m>(hrp, &payload).unwrap();
-        assert!(valid_v1.starts_with("xsl1"));
+        let program = [0x42u8; 32];
+        let xsl_hrp = bech32::Hrp::parse("xsl").unwrap();
+        let txsl_hrp = bech32::Hrp::parse("txsl").unwrap();
+        let dxsl_hrp = bech32::Hrp::parse("dxsl").unwrap();
+
+        let valid_v1 = bech32::segwit::encode(xsl_hrp, bech32::Fe32::P, &program).unwrap();
+        assert!(valid_v1.starts_with("xsl1p"), "got {valid_v1}");
+        assert_eq!(
+            parse_scruple_l1_address(&valid_v1).unwrap(),
+            ("xsl".to_string(), 1, program)
+        );
         assert!(is_valid_scruple_l1_address(&valid_v1));
         assert!(is_valid_scruple_l1_address(&format!("scruple:{valid_v1}")));
+        assert!(is_valid_scruple_l1_address(&format!(
+            "SCRUPLE:{}",
+            valid_v1.to_ascii_uppercase()
+        )));
 
-        let legacy_bech32 = bech32::encode::<bech32::Bech32>(hrp, &payload).unwrap();
-        assert!(!is_valid_scruple_l1_address(&legacy_bech32));
+        let valid_v2 = bech32::segwit::encode(xsl_hrp, bech32::Fe32::Z, &program).unwrap();
+        assert!(valid_v2.starts_with("xsl1z"), "got {valid_v2}");
+        assert_eq!(
+            parse_scruple_l1_address(&valid_v2).unwrap(),
+            ("xsl".to_string(), 2, program)
+        );
+
+        let valid_testnet = bech32::segwit::encode(txsl_hrp, bech32::Fe32::P, &program).unwrap();
+        assert_eq!(
+            parse_scruple_l1_address(&valid_testnet).unwrap(),
+            ("txsl".to_string(), 1, program)
+        );
+        let valid_devnet = bech32::segwit::encode(dxsl_hrp, bech32::Fe32::Z, &program).unwrap();
+        assert_eq!(
+            parse_scruple_l1_address(&valid_devnet).unwrap(),
+            ("dxsl".to_string(), 2, program)
+        );
+
+        // Reject witness v0 (Bech32), wrong witness versions, wrong lengths, and Bitcoin HRPs.
+        let v0_bech32 = bech32::segwit::encode(xsl_hrp, bech32::Fe32::Q, &program).unwrap();
+        assert!(!is_valid_scruple_l1_address(&v0_bech32));
+        let bad_ver = bech32::segwit::encode(xsl_hrp, bech32::Fe32::R, &program).unwrap();
+        assert!(!is_valid_scruple_l1_address(&bad_ver));
+        let short_prog = bech32::segwit::encode(xsl_hrp, bech32::Fe32::P, &[0x42u8; 20]).unwrap();
+        assert!(!is_valid_scruple_l1_address(&short_prog));
         assert!(!is_valid_scruple_l1_address("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"));
+        let btc_taproot =
+            bech32::segwit::encode(bech32::Hrp::parse("bc").unwrap(), bech32::Fe32::P, &program)
+                .unwrap();
+        assert!(!is_valid_scruple_l1_address(&btc_taproot));
     }
 
     #[test]

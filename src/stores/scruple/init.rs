@@ -149,6 +149,13 @@ pub fn resolve_scruple_mnemonic() -> Result<Option<ZeroizeString>, String> {
     let fresh = onboarding::generate_funds_mnemonic()?;
     onboarding::store_funds_mnemonic(&fresh)?;
     onboarding::set_funds_schema_version(onboarding::FUNDS_SCHEMA_V3);
+    // Flush the encrypted Web vault to IndexedDB immediately so the newly generated
+    // 24-word Funding Key is durable before any Scruple wallet state is initialized.
+    crate::platform::spawn::spawn_forever_catch_unwind("scruple_vault_flush", async {
+        if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+            log::warn!("Failed to flush Web vault after Scruple mnemonic creation: {e}");
+        }
+    });
     crate::platform::spawn::spawn_forever_catch_unwind(
         "scruple_funds_v3_enqueue",
         user_prefs::sidecar::enqueue_main_from_signals(),
@@ -314,7 +321,14 @@ pub async fn init_wallet() -> Result<(), String> {
     clear_error_banners();
 
     let mnemonic = match resolve_scruple_mnemonic() {
-        Ok(Some(m)) => m,
+        Ok(Some(m)) => {
+            // Ensure any newly created mnemonic is flushed durably to Web vault IndexedDB
+            // before opening wallet engines and deriving addresses/notes.
+            if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+                log::warn!("Web vault flush before Scruple init failed: {e}");
+            }
+            m
+        }
         Ok(None) => {
             SCRUPLE_WALLET
                 .resolve()
@@ -884,6 +898,9 @@ pub async fn verify_l1_payment(
     expected_address: &str,
     min_amount_grains: u64,
 ) -> Result<Option<(u64, bool)>, String> {
+    if min_amount_grains == 0 {
+        return Err("Expected Scruple L1 payment amount must be greater than 0 grains".into());
+    }
     let guard = SCRUPLE_ENGINES.lock().await;
     if let Some(pair) = guard.as_ref() {
         return pair

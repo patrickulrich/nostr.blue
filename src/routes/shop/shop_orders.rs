@@ -27,6 +27,7 @@ pub fn ShopOrders() -> Element {
     let mut selected_pay_rail = use_signal(|| None::<String>);
     let mut paying_order = use_signal(|| false);
     let mut pay_order_error = use_signal(|| None::<String>);
+    let mut ambiguous_order_lock = use_signal(|| None::<(String, String)>);
     let mut show_manual_invoice = use_signal(|| None::<String>);
     let mut show_manual_scruple_l1 = use_signal(|| None::<String>);
     let mut manual_scruple_txid = use_signal(String::new);
@@ -204,6 +205,15 @@ pub fn ShopOrders() -> Element {
                                     .filter(|r| options.iter().any(|o| &o.rail_id == r))
                                     .or_else(|| coordinator::default_selected_rail(&options));
                                 let order_id_for_pay = order.order_id.clone();
+                                let is_ambiguous_locked = ambiguous_order_lock
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|(oid, _)| oid == &order.order_id);
+                                let ambiguous_reason = ambiguous_order_lock
+                                    .read()
+                                    .as_ref()
+                                    .filter(|(oid, _)| oid == &order.order_id)
+                                    .map(|(_, r)| r.clone());
                                 rsx! {
                                     div { class: "border-t border-border pt-4 space-y-3",
                                         div { class: "flex items-center gap-2 text-sm font-semibold text-foreground",
@@ -216,7 +226,21 @@ pub fn ShopOrders() -> Element {
                                                 }
                                             }
                                         }
-                                        if let Some(ref err) = *pay_order_error.read() {
+                                        if let Some(ref ambig) = ambiguous_reason {
+                                            div { class: "text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/40 p-3 rounded-lg space-y-2",
+                                                p { class: "font-semibold", "Payment Retry Locked — Verify Wallet First" }
+                                                p { "{ambig}" }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded border border-amber-500/50 text-[11px] font-semibold hover:bg-amber-500/20 transition cursor-pointer",
+                                                    onclick: move |_| {
+                                                        ambiguous_order_lock.set(None);
+                                                        pay_order_error.set(None);
+                                                    },
+                                                    "I've Checked My Wallet — Unlock Retry"
+                                                }
+                                            }
+                                        } else if let Some(ref err) = *pay_order_error.read() {
                                             p { class: "text-xs text-destructive bg-destructive/10 p-2.5 rounded-lg", "{err}" }
                                         }
                                         if let Some(ref l1_addr) = *show_manual_scruple_l1.read() {
@@ -311,7 +335,7 @@ pub fn ShopOrders() -> Element {
                                                 rsx! {
                                                     button {
                                                         r#type: "button",
-                                                        disabled: *paying_order.read() || rail_to_run.is_none(),
+                                                        disabled: *paying_order.read() || is_ambiguous_locked || rail_to_run.is_none(),
                                                         class: "w-full py-2.5 rounded-xl text-xs font-semibold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 transition cursor-pointer",
                                                         onclick: move |_| {
                                                             let Some(rail) = rail_to_run.clone() else { return; };
@@ -331,8 +355,11 @@ pub fn ShopOrders() -> Element {
                                                                         let _ = shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await;
                                                                         selected_order.set(None);
                                                                     }
-                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. }
-                                                                    | CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                                                        ambiguous_order_lock.set(Some((oid.clone(), reason.clone())));
+                                                                        pay_order_error.set(Some(reason));
+                                                                    }
+                                                                    CoordinatorPayOutcome::Failed { reason, .. } => {
                                                                         pay_order_error.set(Some(reason));
                                                                     }
                                                                 }
@@ -358,7 +385,7 @@ pub fn ShopOrders() -> Element {
                                                 rsx! {
                                                     button {
                                                         r#type: "button",
-                                                        disabled: *paying_order.read() || rail_to_run.is_none(),
+                                                        disabled: *paying_order.read() || is_ambiguous_locked || rail_to_run.is_none(),
                                                         class: "w-full py-2.5 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                                                         onclick: move |_| {
                                                             let Some(rail) = rail_to_run.clone() else { return; };
@@ -376,8 +403,11 @@ pub fn ShopOrders() -> Element {
                                                                         let _ = shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await;
                                                                         selected_order.set(None);
                                                                     }
-                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. }
-                                                                    | CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                                    CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                                                        ambiguous_order_lock.set(Some((oid.clone(), reason.clone())));
+                                                                        pay_order_error.set(Some(reason));
+                                                                    }
+                                                                    CoordinatorPayOutcome::Failed { reason, .. } => {
                                                                         pay_order_error.set(Some(reason));
                                                                     }
                                                                 }

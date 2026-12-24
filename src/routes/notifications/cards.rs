@@ -5,8 +5,10 @@ use super::NotificationType;
 use crate::components::icons::{
     AlertTriangleIcon, AtSignIcon, AwardIcon, BoltIcon, CalendarIcon, ChevronDownIcon,
     ChevronUpIcon, GitMergeIcon, HeartIcon, HighlighterIcon, LockIcon, MessageCircleIcon,
-    QuoteIcon, Repeat2Icon, ScrupleIcon, ShieldIcon,
+    QuoteIcon, Repeat2Icon, ShieldIcon,
 };
+#[cfg(feature = "scruple")]
+use crate::components::icons::ScrupleIcon;
 use crate::components::note_card::NoteFollowReportBanner;
 use crate::components::{
     ArticleCard, NoteCard, PhotoCard, PollCard, UserAvatar, VideoCard, VoiceMessageCard,
@@ -362,6 +364,7 @@ fn render_notification(
                 event: event.clone(),
             }
         },
+        #[cfg(feature = "scruple")]
         NotificationType::ScrupleTip(event) => rsx! {
             ScrupleTipNotification {
                 key: "{event.id}",
@@ -1226,12 +1229,17 @@ fn ZapNotification(event: NostrEvent) -> Element {
     let is_profile_zap = validated_zapped_eid.is_none();
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
 
-    // DIP-03 private zap decryption (runs once per private zap card).
+    // DIP-03 private zap decryption (runs once per VERIFIED private zap card;
+    // fail closed until NIP-57 receipt verification succeeds).
     {
+        let is_verified_receipt = verified.is_some();
         let zap_request_for_decrypt = zap_request_event.clone();
         let mut resolved_sig = private_zap_resolved;
         let mut failed_sig = private_zap_failed;
         use_effect(move || {
+            if !is_verified_receipt {
+                return;
+            }
             let Some(zap_request) = zap_request_for_decrypt.clone() else {
                 return;
             };
@@ -1522,11 +1530,26 @@ fn NutzapNotification(event: NostrEvent) -> Element {
     }
 }
 
+#[cfg(feature = "scruple")]
 #[component]
 fn ScrupleTipNotification(event: NostrEvent) -> Element {
     let sender_pk = event.pubkey.to_hex();
-    let parsed = nostrblue_protocol::scruple_tips::parse_tip_event(&event).ok();
-    let grains = parsed.as_ref().map(|p| p.total_grains);
+    // Fail closed: only render a verified Scruple grain amount when the recipient's
+    // `kind:10022` config is primed and the note commitment is federation-verified.
+    let grains: Option<u64> = crate::stores::auth_store::get_pubkey()
+        .and_then(|pk| crate::stores::scruple::peek_tip_config(&pk))
+        .and_then(|cfg| {
+            let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
+                std::slice::from_ref(&event),
+                &cfg,
+            );
+            let verified = tally
+                .unique_commitments
+                .iter()
+                .any(crate::stores::scruple::is_tip_commitment_verified);
+            (tally.tip_count > 0 && verified && tally.total_grains > 0)
+                .then_some(tally.total_grains)
+        });
     let validated_eid = first_e_tag_validated(&event);
     let meta = profiles::get_profile_tracked(&sender_pk);
     let pk_for_queue = sender_pk.clone();

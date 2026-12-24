@@ -52,7 +52,6 @@ pub(super) fn get_event(notification: &NotificationType) -> &NostrEvent {
         | NotificationType::Repost(e)
         | NotificationType::Quote(e)
         | NotificationType::Zap(e)
-        | NotificationType::ScrupleTip(e)
         | NotificationType::BadgeAward(e)
         | NotificationType::Highlight(e)
         | NotificationType::WikiMergeRequest(e)
@@ -62,6 +61,8 @@ pub(super) fn get_event(notification: &NotificationType) -> &NostrEvent {
         | NotificationType::EventUpdate(e) => e,
         #[cfg(feature = "cashu")]
         NotificationType::Nutzap(e) => e,
+        #[cfg(feature = "scruple")]
+        NotificationType::ScrupleTip(e) => e,
     }
 }
 
@@ -131,9 +132,28 @@ pub(super) fn classify_notification(
         #[cfg(feature = "cashu")]
         Kind::Custom(9321) => Some(NotificationType::Nutzap(event.clone())),
         Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
-            if nostrblue_protocol::scruple_tips::parse_tip_event(event).is_ok() {
-                Some(NotificationType::ScrupleTip(event.clone()))
-            } else {
+            // Fail closed matching NIP-57: suppress Scruple tip notifications unless
+            // `feature = "scruple"` is enabled, the signed-in user's `kind:10022` config
+            // is primed, the event matches it, and at least one note commitment is verified.
+            #[cfg(feature = "scruple")]
+            {
+                let cfg = crate::stores::scruple::peek_tip_config(my_pubkey)?;
+                let tally = nostrblue_protocol::scruple_tips::collect_verified_tips(
+                    std::slice::from_ref(event),
+                    &cfg,
+                );
+                let has_verified_cm = tally
+                    .unique_commitments
+                    .iter()
+                    .any(crate::stores::scruple::is_tip_commitment_verified);
+                if tally.tip_count > 0 && has_verified_cm {
+                    Some(NotificationType::ScrupleTip(event.clone()))
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
                 None
             }
         }
@@ -340,11 +360,12 @@ pub(super) async fn prefetch_notification_posts(notifications: &[NotificationTyp
             | NotificationType::Repost(e)
             | NotificationType::Quote(e)
             | NotificationType::Zap(e)
-            | NotificationType::ScrupleTip(e)
             | NotificationType::Reply(e)
             | NotificationType::Highlight(e) => e,
             #[cfg(feature = "cashu")]
             NotificationType::Nutzap(e) => e,
+            #[cfg(feature = "scruple")]
+            NotificationType::ScrupleTip(e) => e,
             _ => continue,
         };
         for tag in event.tags.iter() {

@@ -170,6 +170,8 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
 }
 
 /// Seller manually queries aggregate payer history (`Action::PaymentHistory`, `payload: None`).
+/// Retained for protocol completeness; UI trigger hidden while `mostro` v0.20.5 only pushes.
+#[allow(dead_code)]
 pub async fn query_payment_history_for_trade(order_id: &str) -> Result<(), String> {
     let trade = super::trade_store::find_by_order_id(order_id)
         .ok_or_else(|| "Trade not found locally".to_string())?;

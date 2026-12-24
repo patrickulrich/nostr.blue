@@ -1387,7 +1387,7 @@ where
         }
 
         let pending_rx_key = format!("{fed_key}:{in_tree_id}:{}", hex::encode(pre_nullifiers[0]));
-        let (out_tree_id, rx_counter, request_id, effective_fee, effective_out) =
+        let (out_tree_id, rx_counter, request_id, effective_fee, effective_out, persisted_hints, persisted_bind) =
             if let Some(prev) = self.state.pending_receives.get(&pending_rx_key).cloned() {
                 (
                     prev.out_tree_id,
@@ -1395,6 +1395,8 @@ where
                     prev.request_id,
                     prev.fee_grains,
                     prev.out_amount,
+                    prev.recovery_hints,
+                    prev.bind_digest,
                 )
             } else {
                 let out_tid = info.trees.active_tree_id;
@@ -1414,16 +1416,23 @@ where
                         out_amount,
                         out_commitments: vec![derived.commitment],
                         bind_digest: Some(bind),
-                        recovery_hints: hints,
+                        recovery_hints: hints.clone(),
                     },
                 );
                 self.save().await?;
-                (out_tid, counter, req_id, swap_fee, out_amount)
+                (out_tid, counter, req_id, swap_fee, out_amount, hints, Some(bind))
             };
 
         let derived = self.derive_hd_output(&fed_id, out_tree_id, rx_counter, effective_out)?;
-        let recovery_hints = vec![derived.recovery_hint];
-        let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
+        // Reuse persisted `recovery_hints` and `bind_digest` on retry so the
+        // federation's idempotent `/v1/swap` lookup sees the exact original digest.
+        let recovery_hints = if !persisted_hints.is_empty() {
+            persisted_hints
+        } else {
+            vec![derived.recovery_hint]
+        };
+        let bind_digest =
+            persisted_bind.unwrap_or_else(|| compute_swap_bind_digest(&request_id, &recovery_hints));
         let out_commitments = vec![derived.commitment];
 
         let mut lock_witnesses = Vec::new();
@@ -1581,6 +1590,16 @@ where
             return Err(ScrupleError::InvalidResponse(
                 "melt quote parameters do not match request".into(),
             ));
+        }
+        // Cap gateway-quoted L1 fee reserve so a malicious federation cannot drain
+        // the wallet via an absurd `fee_reserve_grains` value (max(50k grains, 20% of amount), capped at 5M grains / 0.05 XSL).
+        const MAX_MELT_FEE_RESERVE_CEILING: u64 = 5_000_000;
+        let max_allowed_reserve = (amount_grains / 5).clamp(50_000, MAX_MELT_FEE_RESERVE_CEILING);
+        if quote.fee_reserve_grains > max_allowed_reserve {
+            return Err(ScrupleError::InvalidResponse(format!(
+                "melt quote fee_reserve_grains ({}) exceeds safety ceiling ({max_allowed_reserve})",
+                quote.fee_reserve_grains
+            )));
         }
 
         let melt_amount = quote
@@ -1816,7 +1835,17 @@ where
 
         match quote.state {
             MeltState::Confirmed => {
-                // Import any change notes before marking inputs Spent.
+                // Verify and import EVERY change note BEFORE marking inputs Spent or
+                // removing `pending_melts`. Propagating `?` guarantees transient network
+                // errors keep the pending melt record intact for the next poll/recovery.
+                if rec.pending_change_notes.len() > quote.change_leaf_indices.len() {
+                    return Err(ScrupleError::InvalidResponse(format!(
+                        "confirmed melt quote returned {} change leaf indices for {} expected change notes",
+                        quote.change_leaf_indices.len(),
+                        rec.pending_change_notes.len()
+                    )));
+                }
+                let mut verified_change = Vec::with_capacity(rec.pending_change_notes.len());
                 for (pending_note, &leaf_idx) in rec
                     .pending_change_notes
                     .iter()
@@ -1829,29 +1858,35 @@ where
                         &pending_note.lock_hash,
                         &compute_note_id(&pending_note.secret),
                     )?;
-                    if let Ok((p, r)) = self
+                    let (p, r) = self
                         .fetch_verified_subtree_path(fed_id, pending_note.tree_id, leaf_idx, &cm, None)
-                        .await
-                    {
-                        let _ = self.insert_unspent_note_if_absent(
-                            *fed_id,
-                            pending_note.tree_id,
-                            leaf_idx,
-                            pending_note.amount,
-                            pending_note.lock_hash,
-                            pending_note.secret,
-                            Some(pending_note.hd_counter),
-                            p,
-                            r,
-                        );
-                    }
+                        .await?;
+                    verified_change.push((pending_note, leaf_idx, p, r));
+                }
+                for (pending_note, leaf_idx, p, r) in verified_change {
+                    let _ = self.insert_unspent_note_if_absent(
+                        *fed_id,
+                        pending_note.tree_id,
+                        leaf_idx,
+                        pending_note.amount,
+                        pending_note.lock_hash,
+                        pending_note.secret,
+                        Some(pending_note.hd_counter),
+                        p,
+                        r,
+                    );
                 }
                 self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
                 self.state.pending_melts.remove(quote_id);
                 self.save().await?;
             }
             MeltState::Refunded => {
-                if let (Some(rf), Some(leaf_idx)) = (&rec.pending_refund_note, quote.refund_leaf_index) {
+                if let Some(rf) = &rec.pending_refund_note {
+                    let leaf_idx = quote.refund_leaf_index.ok_or_else(|| {
+                        ScrupleError::InvalidResponse(
+                            "refunded melt quote missing refund_leaf_index".into(),
+                        )
+                    })?;
                     let cm = compute_commitment(
                         fed_id,
                         rf.tree_id,
@@ -1859,22 +1894,20 @@ where
                         &rf.lock_hash,
                         &compute_note_id(&rf.secret),
                     )?;
-                    if let Ok((p, r)) = self
+                    let (p, r) = self
                         .fetch_verified_subtree_path(fed_id, rf.tree_id, leaf_idx, &cm, None)
-                        .await
-                    {
-                        let _ = self.insert_unspent_note_if_absent(
-                            *fed_id,
-                            rf.tree_id,
-                            leaf_idx,
-                            rf.amount,
-                            rf.lock_hash,
-                            rf.secret,
-                            Some(rf.hd_counter),
-                            p,
-                            r,
-                        );
-                    }
+                        .await?;
+                    let _ = self.insert_unspent_note_if_absent(
+                        *fed_id,
+                        rf.tree_id,
+                        leaf_idx,
+                        rf.amount,
+                        rf.lock_hash,
+                        rf.secret,
+                        Some(rf.hd_counter),
+                        p,
+                        r,
+                    );
                     self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
                 } else {
                     // Path A rollback: inputs remain unspent.
@@ -2173,6 +2206,17 @@ where
                 let req_id = random_request_id("migrate");
                 let bind_digest = compute_swap_bind_digest(&req_id, &hints);
                 let out_commitments = vec![derived.commitment];
+                let ids: Vec<String> = chunk.iter().map(|n| n.id.clone()).collect();
+                // Write-ahead persist the allocated counter and PendingSend marker BEFORE
+                // submitting `/v1/swap` so a crash/failure mid-migration never reuses `cc`
+                // or loses track of in-flight inputs.
+                self.set_notes_state(
+                    &ids,
+                    EcashNoteState::PendingSend {
+                        request_id: req_id.clone(),
+                    },
+                );
+                self.save().await?;
 
                 let prove_req = StarkProveRequest {
                     federation_id_hex: hex::encode(fed_id),
@@ -2240,7 +2284,6 @@ where
                     )
                     .await?;
 
-                let ids: Vec<String> = chunk.iter().map(|n| n.id.clone()).collect();
                 self.set_notes_state(&ids, EcashNoteState::Spent);
                 let _ = self.insert_unspent_note_if_absent(
                     *fed_id,
@@ -2265,10 +2308,9 @@ where
                     memo: format!("Migrated tree {in_tree_id} -> {active_tree}"),
                     reference: Some(req_id),
                 });
+                // Commit every migrated chunk durably before moving to the next chunk.
+                self.save().await?;
             }
-        }
-        if migrated > 0 {
-            self.save().await?;
         }
         Ok(migrated)
     }
@@ -2562,8 +2604,30 @@ where
 
 fn normalize_guardian_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    if trimmed.starts_with("https://") {
         Some(trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        // Plaintext HTTP is permitted only for loopback development gateways or `.onion`.
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = if authority.starts_with('[') {
+            authority
+                .split(']')
+                .next()
+                .map(|s| s.trim_start_matches('['))
+                .unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower == "localhost"
+            || host_lower == "127.0.0.1"
+            || host_lower == "::1"
+            || host_lower.ends_with(".onion")
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
     } else {
         None
     }
