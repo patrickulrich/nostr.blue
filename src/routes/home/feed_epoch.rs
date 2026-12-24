@@ -82,6 +82,8 @@ pub(super) struct HomeEpochKey {
     pub(super) pubkey: String,
     pub(super) content_types: HomeContentTypes,
     pub(super) open_wot_only: bool,
+    pub(super) client_gen: u64,
+    pub(super) session_gen: u64,
 }
 
 /// Everything the shared feed network phase needs. `Copy` so the initial
@@ -663,18 +665,24 @@ async fn fetch_feed_page(
             if !page.added_relays.is_empty() {
                 if ctx.stale.is_stale(ctx.token) {
                     if let Some(client) = nostr_client::get_client() {
-                        for url in &page.added_relays {
-                            let _ = client.remove_relay(url.as_str()).force().await;
-                        }
+                        crate::stores::relay::room_relays::cleanup_room_relays(
+                            &client,
+                            &page.added_relays,
+                        )
+                        .await;
                     }
                 } else {
                     let mut tracked = ctx.relay_feed_ephemeral_urls;
                     let mut guard = tracked.write();
+                    let mut newly_tracked = Vec::new();
                     for url in page.added_relays {
                         if !guard.contains(&url) {
+                            newly_tracked.push(url.clone());
                             guard.push(url);
                         }
                     }
+                    drop(guard);
+                    crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
                 }
             }
             Ok(FetchedFeed {
@@ -691,18 +699,24 @@ async fn fetch_feed_page(
             if !page.added_relays.is_empty() {
                 if ctx.stale.is_stale(ctx.token) {
                     if let Some(client) = nostr_client::get_client() {
-                        for url in &page.added_relays {
-                            let _ = client.remove_relay(url.as_str()).force().await;
-                        }
+                        crate::stores::relay::room_relays::cleanup_room_relays(
+                            &client,
+                            &page.added_relays,
+                        )
+                        .await;
                     }
                 } else {
                     let mut tracked = ctx.relay_feed_ephemeral_urls;
                     let mut guard = tracked.write();
+                    let mut newly_tracked = Vec::new();
                     for url in page.added_relays {
                         if !guard.contains(&url) {
+                            newly_tracked.push(url.clone());
                             guard.push(url);
                         }
                     }
+                    drop(guard);
+                    crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
                 }
             }
             Ok(FetchedFeed {

@@ -1125,13 +1125,16 @@ impl BlossomClient {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // nostr.blue: upstream 7163d31b + c3bf1208 — require the blob SHA256
-            // inside the redirect URL's *path* (not query string), and permanently
-            // drop `Authorization` and BUD-07 payment headers once a redirect leaves
-            // the trusted origin or downgrades from HTTPS to plain HTTP.
+            // nostr.blue: upstream 7163d31b + c3bf1208 + A4 SSRF/downgrade hardening:
+            // require the blob SHA256 inside the redirect URL's *path*, forbid
+            // HTTPS->HTTP downgrades, forbid redirects from public hosts to
+            // private/loopback/link-local/metadata hosts, forbid embedded
+            // credentials, and permanently drop `Authorization` and BUD-07
+            // payment headers once a redirect leaves the trusted origin.
             let mut current_headers = headers;
             let mut trusted_origin = Some(self.base_url.origin());
             let initial_https = self.base_url.scheme() == "https";
+            let base_is_public = Self::is_public_blossom_host(&self.base_url);
             for _ in 0..10 {
                 if !response.status().is_redirection() {
                     break;
@@ -1144,6 +1147,29 @@ impl BlossomClient {
                     )
                 })?;
                 let next_url = response.url().join(location.to_str()?)?;
+                if !matches!(next_url.scheme(), "http" | "https")
+                    || !next_url.username().is_empty()
+                    || next_url.password().is_some()
+                {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "Redirect target has disallowed scheme or embedded credentials",
+                    ));
+                }
+                if initial_https && next_url.scheme() != "https" {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "Redirect downgraded from HTTPS to insecure scheme",
+                    ));
+                }
+                if !Self::is_public_blossom_host(&next_url)
+                    && (base_is_public || next_url.origin() != self.base_url.origin())
+                {
+                    return Err(Error::with_static_message(
+                        ErrorKind::Invalid,
+                        "Redirect targeted a private or local host",
+                    ));
+                }
                 if extract_sha256(next_url.path()) != Some(sha256) {
                     return Err(Error::with_static_message(
                         ErrorKind::Invalid,
@@ -1151,8 +1177,7 @@ impl BlossomClient {
                     ));
                 }
 
-                let is_trusted = trusted_origin.as_ref() == Some(&next_url.origin())
-                    && (!initial_https || next_url.scheme() == "https");
+                let is_trusted = trusted_origin.as_ref() == Some(&next_url.origin());
                 if !is_trusted {
                     current_headers.remove(AUTHORIZATION);
                     if let Some(payment) = payment {
@@ -1792,7 +1817,13 @@ impl BlossomClient {
         // Content-Length already exceeds the cap, and aborts the streamed
         // read the moment the cap is exceeded.
         let cap = effective_fetch_cap(uri.size, BLOB_FETCH_HARD_CAP);
+        let base_is_public = Self::is_public_blossom_host(&self.base_url);
         for candidate in uri.candidate_urls(author_servers, fallback_servers) {
+            if !Self::is_public_blossom_host(&candidate)
+                && (base_is_public || candidate.origin() != self.base_url.origin())
+            {
+                continue;
+            }
             let Ok(response) = self
                 .client
                 .get(candidate)
@@ -1825,6 +1856,76 @@ impl BlossomClient {
             ErrorKind::Invalid,
             "Blob could not be resolved from any server",
         ))
+    }
+
+    // nostr.blue: SSRF host guard mirroring `nostrblue_protocol::validation::is_public_host`.
+    fn is_public_blossom_host(url: &Url) -> bool {
+        fn is_public_v4(addr: &std::net::Ipv4Addr) -> bool {
+            if addr.is_unspecified()
+                || addr.is_loopback()
+                || addr.is_private()
+                || addr.is_link_local()
+                || addr.is_documentation()
+            {
+                return false;
+            }
+            let o = addr.octets();
+            !(o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 224)
+        }
+        fn is_public_v6(addr: &std::net::Ipv6Addr) -> bool {
+            if addr.is_loopback() || addr.is_unspecified() {
+                return false;
+            }
+            if let Some(v4) = addr.to_ipv4_mapped() {
+                return is_public_v4(&v4);
+            }
+            let s = addr.segments();
+            !((s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] & 0xff00) == 0xff00
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
+                || (s[0] == 0x2001 && s[1] == 0x0000)
+                || s[0] == 0x2002
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0x0064
+                    && s[1] == 0xff9b
+                    && s[2] == 0
+                    && s[3] == 0
+                    && s[4] == 0
+                    && s[5] == 0)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0))
+        }
+        match url.host() {
+            Some(url::Host::Domain(domain)) => {
+                let d = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
+                if d.is_empty() || !d.contains('.') {
+                    return false;
+                }
+                !(d == "localhost"
+                    || d == "0.0.0.0"
+                    || d.ends_with(".localhost")
+                    || d.ends_with(".local")
+                    || d.ends_with(".localdomain")
+                    || d.ends_with(".internal")
+                    || d.ends_with(".home.arpa")
+                    || d.ends_with(".lan")
+                    || d.starts_with("127.")
+                    || d.starts_with("10.")
+                    || d.starts_with("192.168.")
+                    || d.starts_with("169.254."))
+            }
+            Some(url::Host::Ipv4(addr)) => is_public_v4(&addr),
+            Some(url::Host::Ipv6(addr)) => is_public_v6(&addr),
+            None => false,
+        }
     }
 
     // nostr.blue: upstream signature — the preflight endpoint mirrors

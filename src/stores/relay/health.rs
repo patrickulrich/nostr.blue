@@ -143,16 +143,18 @@ pub(crate) fn next_failure_streak(
 /// Returns the number of connected relays.
 pub async fn poll_relay_health(client: &Client) -> usize {
     let relays = client.relays().await;
-    let mut connected = 0usize;
+    let connected = relays.values().filter(|r| r.status().is_connected()).count();
+    let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+    // E5: Never accrue consecutive failure streaks while offline or when zero
+    // relays are connected (full network outage / device sleep), otherwise a
+    // 20-minute offline window permanently evicts every relay in the pool.
+    let freeze_failures = !is_online || connected == 0;
     let mut new_state = RelayHealthState::default();
 
     for (url, relay) in &relays {
         let url_str = url.to_string();
         let status = relay.status();
         let is_connected = status.is_connected();
-        if is_connected {
-            connected += 1;
-        }
 
         let prev = RELAY_HEALTH
             .peek()
@@ -161,14 +163,17 @@ pub async fn poll_relay_health(client: &Client) -> usize {
             .cloned()
             .unwrap_or_default();
 
-        // R4: only genuine outage states accrue failures — a `Sleeping`
-        // (idle backoff), `Initialized` or `Pending` relay is healthy.
-        let (consecutive_failures, consecutive_connecting_polls) =
+        // R4 + E5: only genuine outage states accrue failures, and only when
+        // the device is online with at least one reachable relay.
+        let (consecutive_failures, consecutive_connecting_polls) = if freeze_failures {
+            (prev.consecutive_failures, prev.consecutive_connecting_polls)
+        } else {
             next_failure_streak(
                 status,
                 prev.consecutive_failures,
                 prev.consecutive_connecting_polls,
-            );
+            )
+        };
 
         let last_connected_at = if is_connected {
             Some(now_millis())
@@ -199,12 +204,36 @@ pub async fn poll_relay_health(client: &Client) -> usize {
 ///   (10s -> 60s with jitter) continues retrying automatically.
 ///
 /// Tier 2 (REMOVE_THRESHOLD = 20 failures / 10 min):
-///   Active removal via `client.remove_relay(url)`. Uses the SDK's
-///   `can_remove_relay()` logic: GOSSIP relays get downgraded (READ/WRITE
-///   flags removed, stay in pool), others fully removed + disconnected.
-///   NOT disconnect_relay() which permanently sets Terminated and caused
-///   browser WebSocket "Insufficient resources" exhaustion.
+///   Active removal via `client.remove_relay(url)`. In `nostr-sdk 0.45.7`,
+///   `remove_relay` returns `Ok(())` both when removing a relay and when
+///   downgrading a GOSSIP relay (removing its READ/WRITE flags).
+///   NOT `disconnect_relay()`, which sets `Terminated` without removing it.
+///
+/// E5 safety invariants:
+/// - Skips all quarantine/removal whenever offline or `connected == 0`.
+/// - Never removes the last READ or last WRITE relay in the pool.
 pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
+    if !*crate::stores::ui::online_status::ONLINE_STATUS.peek() {
+        return Vec::new();
+    }
+    let pool_relays = client.relays().await;
+    let connected_count = pool_relays
+        .values()
+        .filter(|r| r.status().is_connected())
+        .count();
+    if connected_count == 0 {
+        return Vec::new();
+    }
+
+    let mut remaining_read = pool_relays
+        .values()
+        .filter(|r| r.capabilities().has_read())
+        .count();
+    let mut remaining_write = pool_relays
+        .values()
+        .filter(|r| r.capabilities().has_write())
+        .count();
+
     let mut to_soft_quarantine: Vec<String> = Vec::new();
     let mut to_remove: Vec<String> = Vec::new();
 
@@ -234,18 +263,41 @@ pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
         );
     }
 
+    let mut actually_removed: Vec<String> = Vec::new();
     for url in &to_remove {
+        // Maintain a minimum floor of 1 READ relay and 1 WRITE relay in the pool.
+        let (is_read, is_write) = nostr::types::url::RelayUrl::parse(url)
+            .ok()
+            .and_then(|u| pool_relays.get(&u))
+            .map(|r| {
+                let caps = r.capabilities();
+                (caps.has_read(), caps.has_write())
+            })
+            .unwrap_or((false, false));
+        if (is_read && remaining_read <= 1) || (is_write && remaining_write <= 1) {
+            log::debug!(
+                "Skipping removal of dead relay {} to preserve min READ/WRITE pool floor (read={}, write={})",
+                url,
+                remaining_read,
+                remaining_write
+            );
+            continue;
+        }
         log::warn!(
             "Relay {} has {}+ consecutive failures, removing from pool",
             url,
             REMOVE_THRESHOLD
         );
         if let Err(e) = client.remove_relay(url).await {
-            log::debug!(
-                "Relay {} couldn't be fully removed (likely GOSSIP-only, downgraded): {:?}",
-                url,
-                e
-            );
+            log::debug!("Relay {} removal returned error: {:?}", url, e);
+        } else {
+            if is_read {
+                remaining_read = remaining_read.saturating_sub(1);
+            }
+            if is_write {
+                remaining_write = remaining_write.saturating_sub(1);
+            }
+            actually_removed.push(url.clone());
         }
     }
 
@@ -256,27 +308,78 @@ pub async fn quarantine_dead_relays(client: &Client) -> Vec<String> {
                 entry.quarantine_count = 1;
             }
         }
-        for url in &to_remove {
+        for url in &actually_removed {
             if let Some(entry) = state.relays.get_mut(url) {
                 entry.quarantine_count = 2;
             }
         }
     }
 
-    let total = to_soft_quarantine.len() + to_remove.len();
+    let total = to_soft_quarantine.len() + actually_removed.len();
     if total > 0 {
         log::info!(
             "Quarantined {} relays (soft: {}, removed: {})",
             total,
             to_soft_quarantine.len(),
-            to_remove.len()
+            actually_removed.len()
         );
     }
 
     to_soft_quarantine
         .into_iter()
-        .chain(to_remove)
+        .chain(actually_removed)
         .collect()
+}
+
+/// Ensure the pool still has READ and WRITE relays upon online recovery (`E5`):
+/// if an extended outage or prior cleanup left zero READ or WRITE relays,
+/// re-apply `USER_RELAY_METADATA` (or `DEFAULT_RELAYS`) before reconnecting.
+pub async fn ensure_min_relays_on_recovery(client: &Client) {
+    let relays = client.relays().await;
+    let has_read = relays.values().any(|r| r.capabilities().has_read());
+    let has_write = relays.values().any(|r| r.capabilities().has_write());
+    if has_read && has_write {
+        return;
+    }
+    log::warn!(
+        "Online recovery detected empty relay floor (has_read={has_read}, has_write={has_write}); re-applying relays"
+    );
+    let user_relays = super::nip65::USER_RELAY_METADATA
+        .peek()
+        .as_ref()
+        .map(|m| m.relays.clone())
+        .filter(|list| !list.is_empty());
+    if let Some(list) = user_relays {
+        for cfg in list {
+            if !super::coverage::is_connectable_relay_url(&cfg.url) {
+                continue;
+            }
+            if let Ok(url) = nostr::types::url::RelayUrl::parse(&cfg.url) {
+                let caps = match (cfg.read, cfg.write) {
+                    (true, true) => Some(
+                        nostr_sdk::relay::RelayCapabilities::READ
+                            | nostr_sdk::relay::RelayCapabilities::WRITE,
+                    ),
+                    (true, false) => Some(nostr_sdk::relay::RelayCapabilities::READ),
+                    (false, true) => Some(nostr_sdk::relay::RelayCapabilities::WRITE),
+                    (false, false) => None,
+                };
+                if let Some(caps) = caps {
+                    let _ = client.add_relay(url).capabilities(caps).await;
+                }
+            }
+        }
+    } else {
+        for url in super::pool::DEFAULT_RELAYS {
+            let _ = client
+                .add_relay(*url)
+                .capabilities(
+                    nostr_sdk::relay::RelayCapabilities::READ
+                        | nostr_sdk::relay::RelayCapabilities::WRITE,
+                )
+                .await;
+        }
+    }
 }
 
 /// Prune unconnectable relays (ws:// or .onion) found in the pool.

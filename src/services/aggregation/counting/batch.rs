@@ -284,10 +284,11 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
             .collect()
     };
     let mut event_map: HashMap<EventId, Event> = HashMap::new();
-    // A chunk hitting its own budget means its observation may be
-    // truncated (the pagination loop stops at the cap) — the union is
-    // then not a complete relay observation.
+    // A chunk hitting its own budget, truncating at max_pages/max_total, or
+    // falling back to local DB after a relay failure means the union is not a
+    // complete relay observation (`E9`).
     let mut any_chunk_hit_cap = false;
+    let mut any_relay_failed = false;
     let batch_futures: Vec<_> = uncached_ids
         .chunks(INTERACTION_EVENT_BATCH_SIZE)
         .map(|batch| {
@@ -305,12 +306,13 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         })
         .collect();
     let batch_results = futures::future::join_all(batch_futures).await;
-    for batch_events in batch_results {
-        let batch_events = batch_events?;
-        if batch_events.len() >= max_total {
+    for batch_res in batch_results {
+        let batch_res = batch_res?;
+        if batch_res.truncated || batch_res.events.len() >= max_total {
             any_chunk_hit_cap = true;
         }
-        for event in batch_events {
+        any_relay_failed |= batch_res.relay_failed;
+        for event in batch_res.events {
             event_map.insert(event.id, event);
         }
     }
@@ -333,12 +335,13 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         })
         .collect();
     let quote_results = futures::future::join_all(quote_futures).await;
-    for batch_events in quote_results {
-        let batch_events = batch_events?;
-        if batch_events.len() >= max_total {
+    for batch_res in quote_results {
+        let batch_res = batch_res?;
+        if batch_res.truncated || batch_res.events.len() >= max_total {
             any_chunk_hit_cap = true;
         }
-        for event in batch_events {
+        any_relay_failed |= batch_res.relay_failed;
+        for event in batch_res.events {
             event_map.insert(event.id, event);
         }
     }
@@ -365,7 +368,13 @@ pub(super) async fn fetch_interaction_counts_batch_with_limits(
         events.truncate(union_total);
         union_truncated = true;
     }
-    let complete = !union_truncated && !any_chunk_hit_cap;
+    // E9: Also require every uncached anchor to have locally resolved recipient
+    // bindings (otherwise zap/scruple totals were dropped as unbound) and zero
+    // relay fetch fallbacks before pinning counts into L2 for 5 minutes.
+    let all_anchors_bound = uncached_ids
+        .iter()
+        .all(|id| anchor_recipients.contains_key(&id.to_hex()));
+    let complete = !union_truncated && !any_chunk_hit_cap && !any_relay_failed && all_anchors_bound;
     // Phase 1 evidence: per-kind mix of the backfill batch — quantifies what
     // the kinds-trim lever actually removes (TextNote/Comment carry the
     // heavy bodies; reactions/zaps are tiny).

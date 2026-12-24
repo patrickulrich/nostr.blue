@@ -284,14 +284,12 @@ impl NotificationDispatcher {
                     // ends; re-read `get_client()` and continue with the new
                     // client instead of exiting.
                     loop {
-                        // Read generation BEFORE client so a concurrent rebuild
-                        // (which bumps CLIENT_GENERATION before swapping
-                        // NOSTR_CLIENT) cannot tag an old client with the new
-                        // generation.
-                        let generation = crate::stores::nostr_client::client_generation();
-                        let Some(client) =
-                            crate::stores::nostr_client::get_client()
-                        else {
+                        // Read `(generation, client)` atomically under one lock so
+                        // a concurrent rebuild cannot tag an old client with the
+                        // new generation or vice versa.
+                        let (generation, maybe_client) =
+                            crate::stores::nostr_client::get_client_with_generation();
+                        let Some(client) = maybe_client else {
                             crate::platform::timer::sleep_ms(1000).await;
                             continue;
                         };
@@ -545,9 +543,10 @@ impl NotificationDispatcher {
             // the old client shuts down its notification stream ends; re-read
             // `get_client()` and continue with the new client.
             loop {
-                // Read generation BEFORE client (see native loop).
-                let generation = crate::stores::nostr_client::client_generation();
-                let Some(client) = crate::stores::nostr_client::get_client() else {
+                // Read `(generation, client)` atomically (see native loop).
+                let (generation, maybe_client) =
+                    crate::stores::nostr_client::get_client_with_generation();
+                let Some(client) = maybe_client else {
                     crate::platform::timer::sleep_ms(1000).await;
                     continue;
                 };

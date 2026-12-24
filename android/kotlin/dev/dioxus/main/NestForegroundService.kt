@@ -74,10 +74,7 @@ class NestForegroundService : Service() {
         val muted = intent?.getBooleanExtra(EXTRA_MUTED, true) ?: true
 
         val targetRoute = if (naddr != null) "/$naddr" else "/nests"
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            this.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("nostr_blue_route", targetRoute)
-        }
+        val launchIntent = MainActivity.createInternalRouteIntent(this, targetRoute)
         val contentPi = PendingIntent.getActivity(
             this,
             REQ_CONTENT,

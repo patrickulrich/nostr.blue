@@ -31,6 +31,10 @@ pub struct SharedLocalstore {
     concrete: std::sync::Arc<crate::stores::indexeddb_database::IndexedDbDatabase>,
     #[cfg(feature = "cashu_native")]
     concrete: std::sync::Arc<cdk_redb::WalletRedbDatabase>,
+    /// Serializes read-modify-write updates to `KEY_PENDING_EVENTS` in the
+    /// native redb KV store so concurrent removes/reads never race (`E13`).
+    #[cfg(feature = "cashu_native")]
+    pending_events_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Clone for SharedLocalstore {
@@ -38,6 +42,8 @@ impl Clone for SharedLocalstore {
         Self {
             erased: self.erased.clone(),
             concrete: self.concrete.clone(),
+            #[cfg(feature = "cashu_native")]
+            pending_events_lock: self.pending_events_lock.clone(),
         }
     }
 }
@@ -83,6 +89,7 @@ impl SharedLocalstore {
         Self {
             erased: store.clone(),
             concrete: store,
+            pending_events_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -151,6 +158,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
+            let _guard = self.pending_events_lock.lock().await;
             let mut events: Vec<crate::stores::cashu::types::PendingNostrEvent> =
                 kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
                     .await?
@@ -176,6 +184,7 @@ impl SharedLocalstore {
         }
         #[cfg(feature = "cashu_native")]
         {
+            let _guard = self.pending_events_lock.lock().await;
             Ok(kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
                 .await?
                 .unwrap_or_default())

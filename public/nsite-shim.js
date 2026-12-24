@@ -5,20 +5,23 @@
   if (window.__nbNsiteShimInstalled) return;
   window.__nbNsiteShimInstalled = true;
 
-  // Read handshake nonce from query string or script data attribute, then scrub it from URL.
+  // Read handshake nonce from ephemeral <meta name="nb-nsite-nonce"> (or inline
+  // script data-nonce attribute) and immediately scrub it from the DOM before
+  // any guest page script executes. Never rely on URL query strings, which stay
+  // readable in opaque-origin iframes where history.replaceState throws.
   var nonce = '';
   try {
-    var params = new URLSearchParams(window.location.search || '');
-    nonce = params.get('_nb_nonce') || '';
-    if (nonce && window.history && typeof window.history.replaceState === 'function') {
-      params.delete('_nb_nonce');
-      var qs = params.toString();
-      var clean = window.location.pathname + (qs ? '?' + qs : '') + (window.location.hash || '');
-      window.history.replaceState(null, '', clean);
+    var meta = document.querySelector('meta[name="nb-nsite-nonce"]');
+    if (meta) {
+      nonce = meta.getAttribute('content') || '';
+      meta.remove();
     }
   } catch (_) {}
   if (!nonce && document.currentScript) {
-    nonce = document.currentScript.getAttribute('data-nonce') || '';
+    try {
+      nonce = document.currentScript.getAttribute('data-nonce') || '';
+      document.currentScript.removeAttribute('data-nonce');
+    } catch (_) {}
   }
 
   // Opaque-origin localStorage / sessionStorage polyfill (prevents SecurityError

@@ -937,7 +937,7 @@ pub async fn run_poll_votes_coalescer_loop() {
 pub async fn run_poll_votes_live_loop() {
     let mut active_guard: Option<crate::stores::subscription_manager::SpawnedSubscription> = None;
     let mut retained_relays: Vec<String> = Vec::new();
-    let mut last_signature: (Vec<EventId>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut last_signature: (Vec<EventId>, Vec<String>, u64) = (Vec::new(), Vec::new(), 0);
 
     loop {
         POLL_LIVE_NOTIFY.notified().await;
@@ -962,7 +962,12 @@ pub async fn run_poll_votes_live_loop() {
         };
         poll_relays.sort();
 
-        let signature = (active_ids.clone(), poll_relays.clone());
+        // E11: Include `client_gen` + `session_gen` in the dedup signature so
+        // client rebuilds always re-arm `polls:live` on the new pool.
+        let (client_gen, maybe_client) = crate::stores::nostr_client::get_client_with_generation();
+        let session_gen = crate::stores::auth_store::session_generation();
+        let sig_gen = client_gen.wrapping_mul(31).wrapping_add(session_gen);
+        let signature = (active_ids.clone(), poll_relays.clone(), sig_gen);
         if signature == last_signature {
             continue;
         }
@@ -983,8 +988,8 @@ pub async fn run_poll_votes_live_loop() {
         if active_ids.is_empty() {
             continue;
         }
-        let Some(client) = crate::stores::nostr_client::get_client() else {
-            last_signature = (Vec::new(), Vec::new());
+        let Some(client) = maybe_client else {
+            last_signature = (Vec::new(), Vec::new(), 0);
             continue;
         };
 
@@ -1046,7 +1051,7 @@ pub async fn run_poll_votes_live_loop() {
             }
             Err(e) => {
                 log::debug!("polls:live coalesced subscription failed: {e}");
-                last_signature = (Vec::new(), Vec::new());
+                last_signature = (Vec::new(), Vec::new(), 0);
             }
         }
     }
@@ -1069,10 +1074,16 @@ pub struct RelayCursors {
 impl RelayCursors {
     /// Record a monotonic EOSE timestamp for `(holder_id, relay_url)`.
     pub fn record_eose(&mut self, holder_id: &str, relay_url: RelayUrl, ts_secs: u64) {
-        if !self.holders.contains_key(holder_id) && self.holders.len() >= MAX_CURSOR_HOLDERS
-            && let Some(evict_key) = self.holders.keys().next().cloned() {
-                self.holders.remove(&evict_key);
-            }
+        if !self.holders.contains_key(holder_id)
+            && self.holders.len() >= MAX_CURSOR_HOLDERS
+            && let Some(evict_key) = self
+                .holders
+                .iter()
+                .min_by_key(|(_, relays)| relays.values().copied().max().unwrap_or(0))
+                .map(|(k, _)| k.clone())
+        {
+            self.holders.remove(&evict_key);
+        }
         let relays = self.holders.entry(holder_id.to_string()).or_default();
         if !relays.contains_key(&relay_url) && relays.len() >= MAX_RELAYS_PER_HOLDER
             && let Some(oldest_url) = relays

@@ -233,11 +233,6 @@ pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
     pairs
 }
 
-/// Batch hydration for load paths without extra dynamic rule filtering.
-pub async fn hydrate_repost_batch(reposts: Vec<Event>) -> Vec<FeedItem> {
-    hydrate_repost_batch_filtered(reposts, None).await
-}
-
 /// Batch hydration for load paths applying optional [`DynamicFeedRules`] so
 /// hydrated NIP-18 reposts enforce identical author/WoT/keyword/hashtag/kind
 /// filters as inline embedded reposts.

@@ -5,7 +5,11 @@
     <meta charset="UTF-8">
     <script src="/disable-create-task.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' https://cdn.jsdelivr.net https://accounts.google.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests">
+    <!-- 'unsafe-eval' and 'wasm-unsafe-eval' MUST remain enabled: Dioxus 0.7's
+         WebDocument (`document::eval` and `WebDocument::set_title`) uses
+         `Function::new_with_args("dioxus", &code)` internally. Mermaid & hls.js
+         are vendored locally under /vendor/ so external CDN origins are removed. -->
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' https://accounts.google.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests">
     <meta name="referrer" content="no-referrer">
     <meta name="description" content="Decentralized social network on the Nostr protocol">
     <title>{app_title}</title>

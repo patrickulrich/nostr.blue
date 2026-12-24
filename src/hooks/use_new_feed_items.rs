@@ -139,6 +139,43 @@ pub fn use_new_feed_items_typed<T: 'static, K: Eq + Hash + 'static>(
     )
 }
 
+/// Compute a deterministic holder ID from the live subscription filter shape
+/// (`E11`) so remounting the same screen reuses its `RELAY_CURSORS` and
+/// `ASSEMBLER` state instead of leaking random UUID keys and evicting active
+/// holders.
+fn deterministic_holder_id(filter: Option<&LiveSubscriptionFilter>) -> String {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match filter {
+        None => "new_items:none".to_string(),
+        Some(LiveSubscriptionFilter::Global(f)) => {
+            if let Some(ref kinds) = f.kinds {
+                let mut ks: Vec<u16> = kinds.iter().map(|k| k.as_u16()).collect();
+                ks.sort_unstable();
+                ks.hash(&mut hasher);
+            }
+            for (tag, vals) in &f.generic_tags {
+                tag.to_string().hash(&mut hasher);
+                for v in vals {
+                    v.hash(&mut hasher);
+                }
+            }
+            format!("new_items:global:{:016x}", hasher.finish())
+        }
+        Some(LiveSubscriptionFilter::Following { base, authors }) => {
+            if let Some(ref kinds) = base.kinds {
+                let mut ks: Vec<u16> = kinds.iter().map(|k| k.as_u16()).collect();
+                ks.sort_unstable();
+                ks.hash(&mut hasher);
+            }
+            let mut pks: Vec<[u8; 32]> = authors.iter().map(|p| p.to_bytes()).collect();
+            pks.sort_unstable();
+            pks.hash(&mut hasher);
+            format!("new_items:following:{:016x}", hasher.finish())
+        }
+    }
+}
+
 /// Watch for newly published events matching `filter` for any custom/bespoke
 /// feed backed by `(items, settled, list_generation, refresh)`.
 ///
@@ -166,7 +203,7 @@ pub fn use_new_feed_items_for_list<T: 'static, K: Eq + Hash + 'static>(
     #[cfg(test)]
     let subscribed_sig = use_signal(|| false);
 
-    let holder_base = use_hook(|| format!("new_items:{}", uuid::Uuid::new_v4()));
+    let holder_base = deterministic_holder_id(filter.as_ref());
     let counter: Rc<RefCell<ArrivalCounter<K>>> =
         use_hook(|| Rc::new(RefCell::new(ArrivalCounter::new(0))));
     let shown_cache: ShownCache<K> = use_hook(|| Rc::new(RefCell::new((None, HashSet::new()))));

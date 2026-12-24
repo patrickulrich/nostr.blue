@@ -96,6 +96,9 @@ impl TakenLive {
         for guard in self.guards {
             guard.shutdown().await;
         }
+        if !self.relay_feed_relays.is_empty() {
+            crate::stores::relay::room_relays::release_view_relays(&self.relay_feed_relays);
+        }
         if let Some(client) = nostr_client::get_client() {
             if !self.ids.is_empty() {
                 log::info!(
@@ -104,8 +107,12 @@ impl TakenLive {
                 );
                 subscription_manager::unsubscribe_all(&client, &self.ids).await;
             }
-            for url in &self.relay_feed_relays {
-                let _ = client.remove_relay(url).force().await;
+            if !self.relay_feed_relays.is_empty() {
+                crate::stores::relay::room_relays::cleanup_room_relays(
+                    &client,
+                    &self.relay_feed_relays,
+                )
+                .await;
             }
         }
         #[cfg(feature = "native")]

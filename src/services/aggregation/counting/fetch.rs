@@ -12,6 +12,13 @@ pub(super) struct FetchEventsPage {
     pub(super) events: Vec<Event>,
     pub(super) relay_page_len: usize,
     pub(super) relay_oldest_created_at: Option<u64>,
+    pub(super) relay_failed: bool,
+}
+
+pub(super) struct PaginatedFetchResult {
+    pub(super) events: Vec<Event>,
+    pub(super) relay_failed: bool,
+    pub(super) truncated: bool,
 }
 
 /// R5a: caps concurrent count-backfill fetches. The SDK parses + saves
@@ -86,8 +93,8 @@ pub(super) async fn fetch_events_for_filter(
         }
     };
 
-    let relay_events: Vec<Event> = match relay_result {
-        Ok(events) => events,
+    let (relay_events, relay_failed): (Vec<Event>, bool) = match relay_result {
+        Ok(events) => (events, false),
         Err(e) => {
             if !db_events.is_empty() {
                 log::warn!(
@@ -95,7 +102,7 @@ pub(super) async fn fetch_events_for_filter(
                     db_events.len(),
                     e
                 );
-                Vec::new()
+                (Vec::new(), true)
             } else {
                 return Err(e);
             }
@@ -118,6 +125,7 @@ pub(super) async fn fetch_events_for_filter(
         events: event_map.into_values().collect(),
         relay_page_len,
         relay_oldest_created_at,
+        relay_failed,
     })
 }
 
@@ -132,7 +140,7 @@ pub(super) async fn fetch_paginated_interaction_events(
     max_total: usize,
     authors: &[nostr::key::PublicKey],
     until_ceiling: Option<Timestamp>,
-) -> Result<Vec<Event>, String> {
+) -> Result<PaginatedFetchResult, String> {
     let kinds = kinds.to_vec();
     paginate_count_fetch(
         client,
@@ -170,7 +178,7 @@ pub(super) async fn fetch_paginated_quote_events(
     max_total: usize,
     authors: &[nostr::key::PublicKey],
     until_ceiling: Option<Timestamp>,
-) -> Result<Vec<Event>, String> {
+) -> Result<PaginatedFetchResult, String> {
     paginate_count_fetch(
         client,
         event_ids,
@@ -211,7 +219,7 @@ pub(super) async fn paginate_count_fetch<F>(
     authors: &[nostr::key::PublicKey],
     until_ceiling: Option<Timestamp>,
     make_filter: F,
-) -> Result<Vec<Event>, String>
+) -> Result<PaginatedFetchResult, String>
 where
     F: Fn(&[EventId], Option<Timestamp>) -> Filter,
 {
@@ -223,9 +231,12 @@ where
     let mut until: Option<Timestamp> = until_ceiling;
     let mut previous_oldest_created_at = None;
     let mut pages = 0usize;
+    let mut relay_failed = false;
+    let mut truncated = false;
 
     loop {
         if pages >= max_pages || all_events.len() >= max_total {
+            truncated = true;
             break;
         }
         pages += 1;
@@ -233,6 +244,7 @@ where
 
         let foreground = event_ids.len() <= FOREGROUND_ANCHOR_THRESHOLD;
         let page = fetch_events_for_filter(client, filter, timeout, authors, foreground).await?;
+        relay_failed |= page.relay_failed;
         if page.events.is_empty() {
             break;
         }
@@ -253,6 +265,7 @@ where
         // (keep newest) so the documented burst bound is the enforced one.
         if all_events.len() > max_total {
             enforce_max_total(&mut all_events, max_total);
+            truncated = true;
             break;
         }
 
@@ -267,11 +280,20 @@ where
             break;
         }
 
+        if pages >= max_pages || all_events.len() >= max_total {
+            truncated = true;
+            break;
+        }
+
         previous_oldest_created_at = Some(oldest_created_at);
         until = Some(Timestamp::from(oldest_created_at.saturating_sub(1)));
     }
 
-    Ok(all_events.into_values().collect())
+    Ok(PaginatedFetchResult {
+        events: all_events.into_values().collect(),
+        relay_failed,
+        truncated,
+    })
 }
 
 /// Trim an accumulated interaction map to `max_total` events, keeping the
@@ -310,7 +332,8 @@ pub(super) async fn fetch_zap_receipt_counts(
         &anchor_authors,
         None,
     )
-    .await?;
+    .await?
+    .events;
     let allowed: &[nostr::key::PublicKey] = anchor_recipients
         .get(&event_id.to_hex())
         .map(Vec::as_slice)
@@ -329,7 +352,7 @@ pub(super) async fn fetch_zap_receipt_counts(
         if let Some(zap) = verified_zap_for_recipients(&event, Some(event_id), allowed) {
             counts.zaps += 1;
             counts.zap_amount_sats += zap.amount_sats();
-            if current_user_pk == zap.sender {
+            if current_user_pk.is_some() && current_user_pk == zap.sender {
                 counts.user_zapped = Some(true);
             }
         }

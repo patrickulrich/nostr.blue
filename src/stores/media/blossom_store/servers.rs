@@ -403,8 +403,23 @@ pub async fn publish_user_servers() -> Result<String, String> {
 
 /// Probe a single Blossom server for live RTT health + BUD-01 `OPTIONS` capabilities.
 pub async fn probe_server(server_url: &str) -> ServerHealthInfo {
-    let normalized = crate::utils::validation::validate_blossom_server_url(server_url)
-        .unwrap_or_else(|_| server_url.trim().trim_end_matches('/').to_string());
+    let normalized = match crate::utils::validation::validate_blossom_server_url(server_url) {
+        Ok(valid) => valid,
+        Err(reason) => {
+            let trimmed = server_url.trim().trim_end_matches('/').to_string();
+            let key = trimmed.to_ascii_lowercase();
+            let info = ServerHealthInfo {
+                url: trimmed,
+                health: ServerHealth::Offline {
+                    reason: format!("Invalid Blossom server URL: {reason}"),
+                },
+                capabilities: BlossomServerCapabilities::default(),
+                checked_at: crate::platform::timestamp::now_secs(),
+            };
+            SERVER_HEALTH.resolve().insert_entry(key, info.clone());
+            return info;
+        }
+    };
     let key = normalized.to_ascii_lowercase();
 
     SERVER_HEALTH.resolve().insert_entry(

@@ -228,7 +228,10 @@ fn custom_emoji_map(tags: &[Tag]) -> HashMap<String, String> {
             ..
         }) = Nip30Tag::try_from(tag)
         {
-            map.insert(shortcode.to_string(), image_url.to_string());
+            let url_str = image_url.to_string();
+            if crate::utils::validation::is_public_media_url(&url_str) {
+                map.insert(shortcode.to_string(), url_str);
+            }
         }
     }
     map

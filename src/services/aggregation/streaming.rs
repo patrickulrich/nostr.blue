@@ -503,6 +503,12 @@ async fn stream_interaction_counts_since_inner(
         // Stream-scoped Scruple Tip commitment (`cm`) set so replayed notes across
         // distinct kind:9322 events never inflate live interaction counters.
         let mut seen_scruple_commitments: HashSet<[u8; 32]> = HashSet::new();
+        // E9: Bounded event-ID and per-author reaction dedup caches so
+        // multi-relay replays and own-reaction live echoes never double-count.
+        let mut seen_event_ids: lru::LruCache<EventId, ()> =
+            lru::LruCache::new(std::num::NonZeroUsize::new(8_192).expect("non-zero"));
+        let mut seen_reactions: lru::LruCache<(String, nostr::key::PublicKey), ()> =
+            lru::LruCache::new(std::num::NonZeroUsize::new(8_192).expect("non-zero"));
         // App-enforced lifetime cap replacing SDK `.close_on(...)` so
         // `unsubscribe()` always sends an immediate `CLOSE` frame while idle
         // tabs still release relay REQs after `timeout`.
@@ -521,6 +527,9 @@ async fn stream_interaction_counts_since_inner(
                     }
                 }
             };
+            if seen_event_ids.put(event.id, ()).is_some() {
+                continue;
+            }
             let referenced_ids = extract_referenced_events_for_streaming(&event, &tracked_ids);
             if referenced_ids.is_empty() {
                 continue;
@@ -637,6 +646,30 @@ async fn stream_interaction_counts_since_inner(
                 } else {
                     (base_is_current_user, None)
                 };
+                // E9: Deduplicate NIP-25 reactions per (anchor, author), and
+                // skip incrementing when the current user's own reaction echo
+                // arrives for a note already marked `user_liked == Some(true)`
+                // by an optimistic local reaction.
+                if event.kind == Kind::Reaction {
+                    if seen_reactions
+                        .put((referenced_id.clone(), event.pubkey), ())
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if is_current_user {
+                        let already_liked_locally = interaction_counts
+                            .as_ref()
+                            .and_then(|sig| sig.peek().get(&referenced_id).and_then(|c| c.user_liked))
+                            .unwrap_or(false)
+                            || crate::hooks::peek_global_interaction(&referenced_id)
+                                .and_then(|c| c.user_liked)
+                                .unwrap_or(false);
+                        if already_liked_locally {
+                            continue;
+                        }
+                    }
+                }
                 let delta = counter_delta(event.kind, content, is_quote, zap_amount);
                 let updated_counts = if let Some(cached_updated) = increment_cached_counts(
                     &referenced_id,
@@ -650,14 +683,14 @@ async fn stream_interaction_counts_since_inner(
                     crate::hooks::merge_global_interaction_max(&referenced_id, &cached_updated);
                     cached_updated
                 } else {
-                    // L2 cache miss (e.g. Home where COUNTS_FIRST_LOAD_BACKFILL=false, or
-                    // right after `use_reaction` invalidated L2): apply the delta directly to
-                    // `INTERACTION_REGISTRY` seeded from the current signal map, and populate
-                    // L2 so subsequent live ticks accumulate seamlessly instead of dropping.
+                    // E9: L2 cache miss — update `INTERACTION_REGISTRY` + route
+                    // signal only; NEVER insert partial live deltas into
+                    // `COUNTS_CACHE`, which would poison L2 with under-counts
+                    // for the full 5-minute TTL.
                     let seed = interaction_counts
                         .as_ref()
                         .and_then(|sig| sig.peek().get(&referenced_id).cloned());
-                    let next = crate::hooks::apply_global_interaction_delta(
+                    crate::hooks::apply_global_interaction_delta(
                         &referenced_id,
                         &delta,
                         event.kind,
@@ -666,15 +699,7 @@ async fn stream_interaction_counts_since_inner(
                         repost_id.as_deref(),
                         is_quote,
                         seed.as_ref(),
-                    );
-                    {
-                        let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                            log::warn!("Counts cache mutex was poisoned, recovering");
-                            poisoned.into_inner()
-                        });
-                        cache.insert(referenced_id.clone(), next.clone());
-                    }
-                    next
+                    )
                 };
                 // R4 review: record the applied increment in the caller's delta ledger
                 // BEFORE merging, so a later relay-truth batch replace can re-apply it.
@@ -699,22 +724,22 @@ async fn stream_interaction_counts_since_inner(
                 );
                 if event.kind.as_u16() == 1010
                     && let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
+                    && event.tags.event_ids().next() == Some(original_id)
+                {
+                    // E9: Restrict NIP-41 edit attribution strictly to the
+                    // canonical first `e` tag, verify authorship from the stored
+                    // original, and require `edit.created_at >= original.created_at`.
+                    if let Ok(Some(original)) =
+                        client.database().event_by_id(&original_id).await
+                        && event.created_at >= original.created_at
                     {
-                        // Only the original author may edit a note. The
-                        // author is taken from the stored original event —
-                        // never from the edit event itself — and an edit
-                        // whose original is unknown cannot be verified, so
-                        // it is skipped rather than applied.
-                        if let Ok(Some(original)) =
-                            client.database().event_by_id(&original_id).await
-                        {
-                            crate::stores::edit_cache::process_edit_event(
-                                &original_id,
-                                &event,
-                                original.pubkey,
-                            );
-                        }
+                        crate::stores::edit_cache::process_edit_event(
+                            &original_id,
+                            &event,
+                            original.pubkey,
+                        );
                     }
+                }
             }
         }
         // The stream ended (client shut down / dropped, or the channel's

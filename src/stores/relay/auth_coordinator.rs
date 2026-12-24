@@ -103,6 +103,22 @@ static PENDING_SNAPSHOT_TX: LazyLock<watch::Sender<Vec<PendingAuthRequest>>> =
 /// so headless unit tests never block for 60s awaiting a non-existent UI.
 static INTERACTIVE_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Runtime-free mirror of whether the active main `Client` has a signer
+/// attached (`E6`). Defaults to `true` in unit tests so isolated coordinator
+/// tests can exercise Tier-3 prompting without standing up a full `Client`.
+static AUTH_AVAILABLE: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// Update whether the main `Client` currently has an active signer capable of
+/// answering NIP-42 AUTH challenges.
+pub fn set_auth_available(available: bool) {
+    AUTH_AVAILABLE.store(available, Ordering::SeqCst);
+}
+
+/// Whether NIP-42 AUTH signing is currently available on the main `Client`.
+pub fn is_auth_available() -> bool {
+    AUTH_AVAILABLE.load(Ordering::SeqCst)
+}
+
 fn storage_key(pubkey_hex: &str) -> String {
     format!("{STORAGE_KEY_PREFIX}{}", pubkey_hex.to_ascii_lowercase())
 }
@@ -227,6 +243,7 @@ pub fn set_persisted_decision(relay_url_or_key: &str, decision: PersistedAuthDec
     let key = relay_key(relay_url_or_key);
     let to_persist = {
         let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
+        let approved = matches!(decision, PersistedAuthDecision::Always);
         match decision {
             PersistedAuthDecision::Always => {
                 state.session_denied.remove(&key);
@@ -237,7 +254,12 @@ pub fn set_persisted_decision(relay_url_or_key: &str, decision: PersistedAuthDec
                 state.session_denied.insert(key.clone());
             }
         }
-        state.persisted.insert(key, decision);
+        state.persisted.insert(key.clone(), decision);
+        // Resolve and dismiss any matching pending banner/waiter entry (`E6`).
+        if let Some(entry) = state.pending.remove(&key) {
+            entry.decision_tx.send_replace(Some(approved));
+            publish_snapshot(&state);
+        }
         state
             .active_pubkey
             .clone()
@@ -294,6 +316,11 @@ async fn admit_auth_challenge_with_timeout(
     relay_url: &RelayUrl,
     timeout: Duration,
 ) -> AdmitStatus {
+    // Defense-in-depth (`E6`): never auto-allow or prompt when no signer is attached.
+    if !is_auth_available() {
+        log::debug!("Refused NIP-42 AUTH for {relay_url}: no active signer");
+        return AdmitStatus::rejected("No active signer for authentication");
+    }
     let key = relay_key(relay_url.as_str());
 
     // Tier 2: blocked relays and persisted "Never" are always denied immediately.
@@ -438,11 +465,14 @@ async fn admit_auth_challenge_with_timeout(
         }
         Some(false) => AdmitStatus::rejected("User declined relay authentication"),
         None => {
-            // Timed out waiting for user click: keep the entry visible in the
-            // banner marked `timed_out = true` so a late approval triggers a
-            // reconnect & fresh AUTH handshake.
+            // Drop our receiver FIRST so `receiver_count()` reflects only
+            // remaining coalesced waiters (`E6`): never mark the banner
+            // `timed_out = true` while a sibling waiter is still active!
+            drop(rx);
             let mut state = STATE.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = state.pending.get_mut(&key) {
+            if let Some(entry) = state.pending.get_mut(&key)
+                && entry.decision_tx.receiver_count() == 0
+            {
                 entry.timed_out = true;
                 publish_snapshot(&state);
             }

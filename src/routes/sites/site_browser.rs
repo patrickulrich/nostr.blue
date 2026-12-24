@@ -125,6 +125,8 @@ pub fn SiteBrowser(address: String) -> Element {
                 let nonce = generate_bridge_nonce();
                 let site_key = manifest.site_key();
                 let site_title = manifest.display_title();
+                let iframe_id = format!("nb-nsite-frame-{site_key}-{reload_stamp}");
+                crate::stores::nsite::manifests::set_active_site_bridge_nonce(&site_key, &nonce);
 
                 // Prepare iframe source per platform.
                 let prepared_source = prepare_frame_source(&manifest, &target.path, &nonce).await;
@@ -140,6 +142,7 @@ pub fn SiteBrowser(address: String) -> Element {
                         bridge_close_tx.set(Some(tx));
                         spawn_host_bridge(
                             nonce,
+                            iframe_id,
                             site_key,
                             site_title,
                             rx,
@@ -499,29 +502,34 @@ pub fn SiteBrowser(address: String) -> Element {
                         }
                     }
                 } else if let Some(ref src) = *frame_src.read() {
-                    match src {
-                        HostFrameSource::Url(url) => rsx! {
-                            iframe {
-                                key: "nsite-frame-{reload_stamp}-{url}",
-                                src: "{url}",
-                                title: "{title}",
-                                "sandbox": "{sandbox_attr}",
-                                allow: "fullscreen; clipboard-write",
-                                referrerpolicy: "no-referrer",
-                                class: "w-full h-full border-0 bg-white",
-                            }
-                        },
-                        HostFrameSource::SrcDoc(html) => rsx! {
-                            iframe {
-                                key: "nsite-srcdoc-{reload_stamp}",
-                                srcdoc: "{html}",
-                                title: "{title}",
-                                "sandbox": "{sandbox_attr}",
-                                allow: "fullscreen; clipboard-write",
-                                referrerpolicy: "no-referrer",
-                                class: "w-full h-full border-0 bg-white",
-                            }
-                        },
+                    {
+                        let frame_dom_id = format!("nb-nsite-frame-{site_key}-{reload_stamp}");
+                        match src {
+                            HostFrameSource::Url(url) => rsx! {
+                                iframe {
+                                    key: "nsite-frame-{reload_stamp}-{url}",
+                                    id: "{frame_dom_id}",
+                                    src: "{url}",
+                                    title: "{title}",
+                                    "sandbox": "{sandbox_attr}",
+                                    allow: "fullscreen; clipboard-write",
+                                    referrerpolicy: "no-referrer",
+                                    class: "w-full h-full border-0 bg-white",
+                                }
+                            },
+                            HostFrameSource::SrcDoc(html) => rsx! {
+                                iframe {
+                                    key: "nsite-srcdoc-{reload_stamp}",
+                                    id: "{frame_dom_id}",
+                                    srcdoc: "{html}",
+                                    title: "{title}",
+                                    "sandbox": "{sandbox_attr}",
+                                    allow: "fullscreen; clipboard-write",
+                                    referrerpolicy: "no-referrer",
+                                    class: "w-full h-full border-0 bg-white",
+                                }
+                            },
+                        }
                     }
                 }
             }
@@ -538,9 +546,11 @@ async fn prepare_frame_source(
 
     #[cfg(not(feature = "web"))]
     {
+        let _ = nonce;
         // Native Desktop (`nsite://s-<hash>/...`) and Android (`https://nsite.localhost/s-<hash>/...`)
-        // serve every asset directly through the registered asynchronous WRY custom protocol handler.
-        let url = iframe_url_for_site(&site_key, initial_path, nonce);
+        // serve every asset directly through the registered asynchronous WRY custom protocol handler
+        // (injecting the ephemeral bridge nonce via `<meta>` instead of query string).
+        let url = iframe_url_for_site(&site_key, initial_path);
         Ok(HostFrameSource::Url(url))
     }
 
@@ -587,12 +597,12 @@ async fn prepare_frame_source(
             // Prefetch sibling assets into SW CacheStorage before mounting the iframe
             // (bounded inside `prefetch_site_for_offline`).
             let _ = prefetch_site_for_offline(manifest).await;
-            let url = iframe_url_for_site(&site_key, initial_path, nonce);
+            let url = iframe_url_for_site(&site_key, initial_path);
             Ok(HostFrameSource::Url(url))
         } else {
             // Fallback when Service Worker is unavailable (e.g. private browsing / dev HTTP):
             // render verified HTML via `srcdoc` with inline nonce-authenticated shim.
-            let injected = inject_shim_into_html(&entry_bytes, "", Some(nonce));
+            let injected = inject_shim_into_html(&entry_bytes, "", Some(nonce), true);
             let html = String::from_utf8_lossy(&injected).into_owned();
             Ok(HostFrameSource::SrcDoc(html))
         }
@@ -601,14 +611,23 @@ async fn prepare_frame_source(
 
 fn spawn_host_bridge(
     nonce: String,
+    iframe_id: String,
     site_key: String,
     site_title: String,
     mut close_rx: oneshot::Receiver<()>,
     mut connected_sig: Signal<bool>,
 ) {
+    let expected_origin = crate::services::nsite::expected_iframe_origin(&site_key);
     spawn(async move {
         let mut eval = document::eval(NSITE_HOST_BRIDGE_JS);
-        if eval.send(serde_json::json!({ "nonce": nonce })).is_err() {
+        if eval
+            .send(serde_json::json!({
+                "nonce": nonce,
+                "iframeId": iframe_id,
+                "expectedOrigin": expected_origin,
+            }))
+            .is_err()
+        {
             return;
         }
         loop {

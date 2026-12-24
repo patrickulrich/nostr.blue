@@ -9,67 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{LazyLock, Mutex, RwLock};
-use lru::LruCache;
+use std::sync::{LazyLock, RwLock};
 use nostr_sdk::error::Error as SdkError;
 use nostr_sdk::policy::{AdmitPolicy, AdmitStatus};
 use nostr_sdk::prelude::*;
-
-/// Maximum entries tracked in [`VERIFIED_EVENT_SIGS`].
-///
-/// Strictly exceeds `nostr-sdk 0.45.4`'s internal `MAX_VERIFICATION_CACHE_SIZE`
-/// (128,000) so no event ID still cached by the SDK can be evicted from our
-/// `(EventId -> Signature)` integrity mirror first. Backed by
-/// `LruCache::unbounded()` + manual eviction so cold-start memory is zero.
-const MAX_VERIFIED_SIG_CACHE_ENTRIES: usize = 131_072;
-
-static VERIFIED_EVENT_SIGS: LazyLock<Mutex<LruCache<EventId, nostr::event::Signature>>> =
-    LazyLock::new(|| Mutex::new(LruCache::unbounded()));
-
-/// Verify event ID integrity and guard against signature substitution on
-/// cached event IDs.
-///
-/// `nostr-sdk 0.45.4`'s `verify_and_cache` stores `LruCache<EventId, ()>` and
-/// returns `Ok(())` on cache hit without checking `event.verify_id()` or
-/// `event.sig`. Running lock-free `event.verify_id()` here ensures no field
-/// (`pubkey`, `created_at`, `kind`, `tags`, `content`) was tampered with on a
-/// cached ID, and comparing `event.sig` against our `(EventId -> Signature)`
-/// mirror forces off-lock `event.verify_signature()` if a different signature
-/// ever arrives for the same ID (zero extra Schnorr cost on valid traffic).
-fn verify_event_integrity(event: &Event) -> Result<(), &'static str> {
-    if !event.verify_id() {
-        return Err("Event ID mismatch");
-    }
-    let cached_sig = {
-        let mut cache = VERIFIED_EVENT_SIGS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.get(&event.id).copied()
-    };
-    match cached_sig {
-        Some(prev_sig) if prev_sig == event.sig => Ok(()),
-        Some(_) => {
-            if !event.verify_signature() {
-                return Err("Invalid event signature");
-            }
-            let mut cache = VERIFIED_EVENT_SIGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.put(event.id, event.sig);
-            Ok(())
-        }
-        None => {
-            let mut cache = VERIFIED_EVENT_SIGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.put(event.id, event.sig);
-            while cache.len() > MAX_VERIFIED_SIG_CACHE_ENTRIES {
-                let _ = cache.pop_lru();
-            }
-            Ok(())
-        }
-    }
-}
 
 /// Default maximum accepted `content` length, in bytes.
 const MAX_CONTENT_BYTES: usize = 100_000;
@@ -598,13 +541,60 @@ fn approximate_size(event: &Event) -> usize {
         + event.content.len()
 }
 
+/// Shared event size/tag/content admission check used by both
+/// [`NostrBlueAdmissionPolicy`] and [`EphemeralAdmissionPolicy`].
+///
+/// Note (`E12`): `nostr-sdk 0.45.7` already verifies `event.verify_id()` and
+/// caches `(EventId -> Signature)` before invoking `admit_event`, so no
+/// duplicate SHA-256 hash or 131k-entry signature mirror is needed here.
+fn admit_event_size_limits(relay_url: &RelayUrl, event: &Event) -> AdmitStatus {
+    let max_content = max_content_bytes_for_kind(event.kind);
+    if event.content.len() > max_content {
+        log::warn!(
+            "Rejected oversized event {} (kind {}) from {} ({} > {} bytes of content)",
+            event.id,
+            event.kind.as_u16(),
+            relay_url,
+            event.content.len(),
+            max_content,
+        );
+        return AdmitStatus::rejected("Event content too large");
+    }
+    let max_tags = max_tags_for_kind(event.kind);
+    if event.tags.len() > max_tags {
+        log::warn!(
+            "Rejected event {} (kind {}) from {} ({} > {} tags)",
+            event.id,
+            event.kind.as_u16(),
+            relay_url,
+            event.tags.len(),
+            max_tags,
+        );
+        return AdmitStatus::rejected("Event has too many tags");
+    }
+    let max_serialized = max_serialized_bytes_for_kind(event.kind);
+    let size = approximate_size(event);
+    if size > max_serialized {
+        log::warn!(
+            "Rejected oversized event {} (kind {}) from {} (~{} > {} bytes)",
+            event.id,
+            event.kind.as_u16(),
+            relay_url,
+            size,
+            max_serialized,
+        );
+        return AdmitStatus::rejected("Event too large");
+    }
+    AdmitStatus::success()
+}
+
 /// Custom admission policy for nostr.blue
 ///
 /// Gates events by size, refuses connections to blocked relays, and answers
-/// NIP-42 AUTH only for approved relays. Signature validity and NIP-40
-/// expiry are already enforced by the SDK before `admit_event` runs; NIP-70
-/// protected events are governed on the publish side only — reading them is
-/// never refused.
+/// NIP-42 AUTH only for approved relays. Event ID/signature verification and
+/// NIP-40 expiry are already enforced by `nostr-sdk 0.45.7` before
+/// `admit_event` runs; NIP-70 protected events are governed on the publish side
+/// only — reading them is never refused.
 #[derive(Debug, Default)]
 pub struct NostrBlueAdmissionPolicy;
 
@@ -615,56 +605,7 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
         _subscription_id: &'a SubscriptionId,
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
-        Box::pin(async move {
-            if let Err(reason) = verify_event_integrity(event) {
-                log::warn!(
-                    "Rejected tampered event {} (kind {}) from {}: {}",
-                    event.id,
-                    event.kind.as_u16(),
-                    relay_url,
-                    reason,
-                );
-                return Ok(AdmitStatus::rejected(reason));
-            }
-            let max_content = max_content_bytes_for_kind(event.kind);
-            if event.content.len() > max_content {
-                log::warn!(
-                    "Rejected oversized event {} (kind {}) from {} ({} > {} bytes of content)",
-                    event.id,
-                    event.kind.as_u16(),
-                    relay_url,
-                    event.content.len(),
-                    max_content,
-                );
-                return Ok(AdmitStatus::rejected("Event content too large"));
-            }
-            let max_tags = max_tags_for_kind(event.kind);
-            if event.tags.len() > max_tags {
-                log::warn!(
-                    "Rejected event {} (kind {}) from {} ({} > {} tags)",
-                    event.id,
-                    event.kind.as_u16(),
-                    relay_url,
-                    event.tags.len(),
-                    max_tags,
-                );
-                return Ok(AdmitStatus::rejected("Event has too many tags"));
-            }
-            let max_serialized = max_serialized_bytes_for_kind(event.kind);
-            let size = approximate_size(event);
-            if size > max_serialized {
-                log::warn!(
-                    "Rejected oversized event {} (kind {}) from {} (~{} > {} bytes)",
-                    event.id,
-                    event.kind.as_u16(),
-                    relay_url,
-                    size,
-                    max_serialized,
-                );
-                return Ok(AdmitStatus::rejected("Event too large"));
-            }
-            Ok(AdmitStatus::success())
-        })
+        Box::pin(async move { Ok(admit_event_size_limits(relay_url, event)) })
     }
 
     fn admit_relay<'a>(
@@ -703,6 +644,65 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
         Box::pin(async move {
             Ok(crate::stores::relay::auth_coordinator::admit_auth_challenge(relay_url).await)
+        })
+    }
+}
+
+/// Non-interactive admission policy for single-purpose [`crate::stores::nostr_client::ephemeral::ephemeral_client`]
+/// instances: enforces the same event-size, blocked-relay, and connectable-URL
+/// rules as [`NostrBlueAdmissionPolicy`], while always rejecting NIP-42 AUTH
+/// without touching [`crate::stores::relay::auth_coordinator`] or popping UI
+/// banners.
+#[derive(Debug, Default)]
+pub struct EphemeralAdmissionPolicy;
+
+impl AdmitPolicy for EphemeralAdmissionPolicy {
+    fn admit_event<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+        _subscription_id: &'a SubscriptionId,
+        event: &'a Event,
+    ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
+        Box::pin(async move { Ok(admit_event_size_limits(relay_url, event)) })
+    }
+
+    fn admit_relay<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+    ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
+        Box::pin(async move {
+            if is_blocked(relay_url) {
+                log::info!("Refused ephemeral pool insertion for blocked relay {relay_url}");
+                return Ok(AdmitStatus::rejected("Relay is blocked"));
+            }
+            if !crate::stores::relay::coverage::is_connectable_relay_url(relay_url.as_str()) {
+                log::debug!("Refused ephemeral pool insertion for unconnectable relay {relay_url}");
+                return Ok(AdmitStatus::rejected("Relay URL is not connectable"));
+            }
+            Ok(AdmitStatus::success())
+        })
+    }
+
+    fn admit_connection<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+    ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
+        Box::pin(async move {
+            if is_blocked(relay_url) {
+                log::info!("Refused ephemeral connection to blocked relay {relay_url}");
+                return Ok(AdmitStatus::rejected("Relay is blocked"));
+            }
+            Ok(AdmitStatus::success())
+        })
+    }
+
+    fn admit_auth<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+    ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
+        Box::pin(async move {
+            log::debug!("Refused NIP-42 AUTH on ephemeral client for {relay_url}");
+            Ok(AdmitStatus::rejected("Ephemeral client does not authenticate"))
         })
     }
 }
@@ -864,36 +864,12 @@ mod tests {
     }
 
     #[test]
-    fn tampered_content_or_sig_reusing_cached_id_is_rejected() {
-        use nostr::event::FinalizeEvent;
-        let policy = policy();
-        let relay = url("wss://relay.example");
-        let sub = SubscriptionId::new("test");
-        let keys = nostr::key::Keys::generate();
-        let valid = nostr::event::EventBuilder::new(Kind::TextNote, "authentic")
-            .finalize(&keys)
-            .unwrap();
-        assert_eq!(
-            futures::executor::block_on(policy.admit_event(&relay, &sub, &valid)).unwrap(),
-            AdmitStatus::Success
-        );
-
-        // Tampered content keeping the verified EventId must be rejected.
-        let mut forged_content = valid.clone();
-        forged_content.content = "forged payload".to_string();
+    fn ephemeral_policy_always_rejects_auth_even_for_approved_relays() {
+        let _lock = mirror_lock();
+        seed_relays_for_tests(&["wss://default.example/"], &[]);
+        let eph = EphemeralAdmissionPolicy;
         assert_ne!(
-            futures::executor::block_on(policy.admit_event(&relay, &sub, &forged_content)).unwrap(),
-            AdmitStatus::Success
-        );
-
-        // Tampered signature keeping the verified EventId and fields must be rejected.
-        let other = nostr::event::EventBuilder::new(Kind::TextNote, "other")
-            .finalize(&keys)
-            .unwrap();
-        let mut forged_sig = valid.clone();
-        forged_sig.sig = other.sig;
-        assert_ne!(
-            futures::executor::block_on(policy.admit_event(&relay, &sub, &forged_sig)).unwrap(),
+            futures::executor::block_on(eph.admit_auth(&url("wss://default.example"))).unwrap(),
             AdmitStatus::Success
         );
     }

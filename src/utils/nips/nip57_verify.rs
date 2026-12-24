@@ -185,6 +185,27 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
         }
     }
 
+    // Per NIP-57 (`E9`), a zap request MUST target at most one event (`e` tag)
+    // and at most one addressable coordinate (`a` tag); rejecting multi-`e` /
+    // multi-`a` requests prevents a single 1-sat zap from amplifying totals
+    // across dozens of unrelated notes.
+    let mut e_tags = request.tags.event_ids();
+    if let Some(first_e) = e_tags.next()
+        && e_tags.any(|other| other != first_e)
+    {
+        return Err(ZapError::InvalidZapRequest);
+    }
+    let mut a_tags = request
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "a")
+        .filter_map(|tag| tag.content());
+    if let Some(first_a) = a_tags.next()
+        && a_tags.any(|other| other != first_a)
+    {
+        return Err(ZapError::InvalidZapRequest);
+    }
+
     if let Some(target) = expected.target_event
         && !request.tags.event_ids().any(|id| id == *target) {
             return Err(ZapError::TargetMismatch);

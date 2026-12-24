@@ -57,17 +57,30 @@ struct SubState {
 fn spawn_dispatched_listener(
     rx: tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>,
     on_event: OnEvent,
+    generation: Arc<AtomicU64>,
+    my_generation: u64,
+    cancelled: Arc<AtomicBool>,
 ) {
     crate::platform::spawn::spawn_catch_unwind("relay_dispatch", async move {
         let mut rx = rx;
         let mut buffer = Vec::new();
         while let Some(event) = rx.recv().await {
+            if cancelled.load(Ordering::Relaxed)
+                || generation.load(Ordering::SeqCst) != my_generation
+            {
+                break;
+            }
             buffer.push(event);
             while let Ok(event) = rx.try_recv() {
                 buffer.push(event);
             }
             if let Ok(mut cb) = on_event.lock() {
                 for event in &buffer {
+                    if cancelled.load(Ordering::Relaxed)
+                        || generation.load(Ordering::SeqCst) != my_generation
+                    {
+                        return;
+                    }
                     cb(event);
                 }
             }
@@ -200,6 +213,7 @@ fn use_relay_subscription_inner(
             spawn(async move {
                 let stale = {
                     let cancelled = cancelled.clone();
+                    let generation = generation.clone();
                     move || {
                         cancelled.load(Ordering::Relaxed)
                             || generation.load(Ordering::SeqCst) != my_generation
@@ -254,7 +268,13 @@ fn use_relay_subscription_inner(
                     );
                 }
                 let handle = DispatcherHandle::create(sub_id.clone()).map(|(handle, rx)| {
-                    spawn_dispatched_listener(rx, on_event.clone());
+                    spawn_dispatched_listener(
+                        rx,
+                        on_event.clone(),
+                        generation.clone(),
+                        my_generation,
+                        cancelled.clone(),
+                    );
                     handle
                 });
                 let fallback_cancel = if handle.is_none() {
@@ -262,6 +282,9 @@ fn use_relay_subscription_inner(
                         client.clone(),
                         sub_id.clone(),
                         on_event.clone(),
+                        generation.clone(),
+                        my_generation,
+                        cancelled.clone(),
                     ))
                 } else {
                     None
@@ -502,6 +525,9 @@ fn spawn_fallback_listener(
     client: Arc<Client>,
     sub_id: SubscriptionId,
     on_event: OnEvent,
+    generation: Arc<AtomicU64>,
+    my_generation: u64,
+    cancelled_flag: Arc<AtomicBool>,
 ) -> tokio::sync::oneshot::Sender<()> {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     crate::platform::spawn::spawn_catch_unwind("relay_fallback", async move {
@@ -509,6 +535,11 @@ fn spawn_fallback_listener(
         let mut notifications = client.notifications();
         let mut recent = crate::stores::notification_dispatcher::RecentEvents::new();
         loop {
+            if cancelled_flag.load(Ordering::Relaxed)
+                || generation.load(Ordering::SeqCst) != my_generation
+            {
+                break;
+            }
             let next_notif = notifications.next().fuse();
             let cancelled = (&mut cancel_rx).fuse();
             futures::pin_mut!(next_notif, cancelled);
@@ -516,6 +547,11 @@ fn spawn_fallback_listener(
                 item = next_notif => item,
                 _ = cancelled => break,
             };
+            if cancelled_flag.load(Ordering::Relaxed)
+                || generation.load(Ordering::SeqCst) != my_generation
+            {
+                break;
+            }
             match notif {
                 Some(nostr_sdk::client::ClientNotification::Event {
                     subscription_id,

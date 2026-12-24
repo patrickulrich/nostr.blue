@@ -43,6 +43,32 @@ enum TwitchEmbedType {
 }
 
 #[component]
+fn ProxyBlockedEmbedCard(provider: &'static str, external_url: String) -> Element {
+    let safe_href = crate::utils::validation::safe_external_href(&external_url);
+    rsx! {
+        div {
+            class: "my-2 rounded-lg border border-border bg-muted/50 p-4 flex items-center justify-between gap-3 text-sm",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            div { class: "min-w-0",
+                p { class: "font-medium text-foreground", "{provider} embed paused" }
+                p { class: "text-xs text-muted-foreground",
+                    "Blocked in full proxy mode to prevent direct WebView clearnet requests."
+                }
+            }
+            if let Some(href) = safe_href {
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border bg-card hover:bg-accent text-foreground shrink-0",
+                    "Open externally ↗"
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
     let mut is_visible = use_signal(|| false);
     let parent_domain = {
@@ -78,6 +104,10 @@ fn TwitchEmbedRenderer(embed_type: TwitchEmbedType) -> Element {
             "Click to load video",
         ),
     };
+
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Twitch", external_url } };
+    }
 
     rsx! {
         div {
@@ -147,6 +177,9 @@ pub(super) fn KickStreamRenderer(channel: String) -> Element {
     let mut is_visible = use_signal(|| false);
     let embed_url = format!("https://player.kick.com/{channel}");
     let external_url = format!("https://kick.com/{channel}");
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Kick", external_url } };
+    }
     let url_valid = Url::parse(&embed_url)
         .map(|u| u.scheme() == "https" && u.host_str() == Some("player.kick.com"))
         .unwrap_or(false);
@@ -739,6 +772,14 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
 pub(super) fn YouTubeRenderer(video_id: String) -> Element {
     let mut is_visible = use_signal(|| false);
     let mut tried_fallback = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! {
+            ProxyBlockedEmbedCard {
+                provider: "YouTube",
+                external_url: format!("https://www.youtube.com/watch?v={video_id}"),
+            }
+        };
+    }
     let video_id_for_fallback = video_id.clone();
     let thumbnail_url = format!("https://img.youtube.com/vi/{}/maxresdefault.jpg", video_id,);
     let fallback_url = format!("https://img.youtube.com/vi/{}/hqdefault.jpg", video_id);
@@ -801,6 +842,14 @@ pub(super) fn YouTubeRenderer(video_id: String) -> Element {
 #[component]
 pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! {
+            ProxyBlockedEmbedCard {
+                provider: "Spotify",
+                external_url: format!("https://open.spotify.com/{content_type}/{content_id}"),
+            }
+        };
+    }
     let embed_url = format!(
         "https://open.spotify.com/embed/{}/{}?utm_source=generator&theme=0",
         content_type, content_id,
@@ -862,6 +911,9 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
 #[component]
 pub(super) fn SoundCloudRenderer(url: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "SoundCloud", external_url: url } };
+    }
     let encoded_url = urlencoding::encode(&url);
     let embed_url = format!(
         "https://w.soundcloud.com/player/?url={}&color=%23ff5500&auto_play=false&hide_related=false&show_comments=true&show_user=true&show_reposts=false&show_teaser=true&visual=true",
@@ -923,6 +975,9 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
 #[component]
 pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Apple Music", external_url: embed_url } };
+    }
     let final_embed_url = if embed_url.contains("embed.music.apple.com") {
         embed_url.clone()
     } else {
@@ -988,6 +1043,14 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
 #[component]
 pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! {
+            ProxyBlockedEmbedCard {
+                provider: "MixCloud",
+                external_url: format!("https://www.mixcloud.com/{username}/{mix_name}/"),
+            }
+        };
+    }
     let path = format!("/{}/{}/", username, mix_name);
     let encoded_path = urlencoding::encode(&path);
     let embed_url = format!(
@@ -1046,6 +1109,9 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
 #[component]
 pub(super) fn RumbleRenderer(embed_url: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Rumble", external_url: embed_url } };
+    }
     let final_embed_url = if embed_url.contains("/embed/") {
         embed_url.clone()
     } else if let Some(start) = embed_url.find("/v") {
@@ -1106,6 +1172,9 @@ pub(super) fn RumbleRenderer(embed_url: String) -> Element {
 #[component]
 pub(super) fn TidalRenderer(embed_url: String) -> Element {
     let mut is_visible = use_signal(|| false);
+    if crate::platform::http::is_full_proxy_active() {
+        return rsx! { ProxyBlockedEmbedCard { provider: "Tidal", external_url: embed_url } };
+    }
     let final_embed_url = if embed_url.contains("embed.tidal.com") {
         embed_url.clone()
     } else if embed_url.contains("tidal.com/browse/track/") {

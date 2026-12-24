@@ -148,9 +148,10 @@ pub use relay_publishing::{
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_for_event_tracked};
 pub use signals::{
-    ensure_mute_list_hydrated, get_client, invalidate_contacts_cache, invalidate_mute_block_cache,
-    set_nostr_client, SharedMuteList, CLIENT_INITIALIZED, CONTACTS_VERSION, CURRENT_SIGNER,
-    HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE, NOSTR_CLIENT,
+    ensure_mute_list_hydrated, get_client, get_client_with_generation, invalidate_contacts_cache,
+    invalidate_mute_block_cache, SharedMuteList, CLIENT_INITIALIZED,
+    CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE,
+    NOSTR_CLIENT,
 };
 pub(crate) use signals::mute_list_hydration_ready;
 #[cfg(test)]
@@ -1283,12 +1284,14 @@ async fn rebuild_client(
     let pre_rx = new_client.notifications();
     bootstrap_relay_pool(&new_client).await;
     new_client.connect().await;
-    let old = NOSTR_CLIENT.read().clone();
-    // Increment before swapping the signal so every reactive observer woken
-    // by `NOSTR_CLIENT` immediately reads the incremented generation.
-    let new_gen = CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let old = get_client();
+    // Compute the next generation, stash the pre-connect notification stream
+    // first, then publish `(new_gen, new_client)` atomically under `CLIENT_HANDLE`
+    // so `get_client_with_generation()` and `CLIENT_GENERATION` never observe a
+    // split generation/client pair.
+    let new_gen = client_generation().saturating_add(1);
     stash_initial_notification_stream(new_gen, &new_client, pre_rx);
-    set_nostr_client(Some(new_client.clone()));
+    signals::set_nostr_client_with_generation(new_gen, Some(new_client.clone()));
     CLIENT_REBUILT.notify_waiters();
     if let Some(old_client) = old {
         // Give re-readers a moment to observe the new signal, then stop the
@@ -1367,11 +1370,12 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
                 }
         });
     }
-    // Bump CLIENT_GENERATION on initial client creation too so hooks/watchers
-    // keyed on generation re-run once the initial client attaches.
-    let init_gen = CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // Bump generation on initial client creation too so hooks/watchers keyed on
+    // generation re-run once the initial client attaches, publishing
+    // `(init_gen, client)` atomically after stashing the notification stream.
+    let init_gen = client_generation().saturating_add(1);
     stash_initial_notification_stream(init_gen, &client, pre_rx);
-    set_nostr_client(Some(client.clone()));
+    signals::set_nostr_client_with_generation(init_gen, Some(client.clone()));
     *CLIENT_INITIALIZED.write() = true;
     CLIENT_REBUILT.notify_waiters();
     notify_readiness_gates();
@@ -1465,6 +1469,7 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     if let Some(pk) = cached_pk {
         crate::stores::relay::auth_coordinator::load_for_account(&pk.to_hex());
     }
+    crate::stores::relay::auth_coordinator::set_auth_available(true);
     *HAS_SIGNER.write() = true;
     *CURRENT_SIGNER.write() = Some(signer.clone());
     notify_readiness_gates();
@@ -1476,6 +1481,7 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
     )))
     .await
     {
+        crate::stores::relay::auth_coordinator::set_auth_available(prev_has_signer);
         *HAS_SIGNER.write() = prev_has_signer;
         *CURRENT_SIGNER.write() = prev_signer;
         notify_readiness_gates();
@@ -1495,14 +1501,13 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
 /// Switch to read-only mode (removes signer)
 pub async fn set_read_only() -> std::result::Result<(), String> {
     log::info!("Switching to read-only mode");
-    crate::stores::relay::auth_coordinator::reset_for_logout();
-    crate::stores::relay::refusal::reset_for_session(false);
     get_client().ok_or("Client not initialized")?;
-    // Deliver the publish queue while the signer's relay pool still exists:
-    // the queued events are already signed, but the client rebuilt below has
-    // neither the signer's write relays nor a signer for NIP-42 AUTH. The
-    // drain is bounded; whatever remains stays queued (per account) and is
-    // retried at the next login.
+    // Deliver the publish queue while the signer's relay pool (and persisted
+    // NIP-42 DenyAlways / AllowAlways decisions) still exists: the queued
+    // events are already signed, and resetting auth_coordinator BEFORE draining
+    // would wipe persisted DenyAlways policies while the outgoing client still
+    // has its authenticator attached. The drain is bounded; whatever remains
+    // stays queued (per account) and is retried at the next login.
     let undelivered =
         crate::stores::publish_queue::drain_before_shutdown(std::time::Duration::from_secs(8)).await;
     if undelivered > 0 {
@@ -1515,6 +1520,11 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
     // memory for the next login to merge into and publish.
     crate::stores::publish_queue::forget_in_memory();
     rebuild_client(None).await?;
+    // Now that the rebuilt client has no authenticator, disable NIP-42 AUTH
+    // handling and clear the departing account's auth/refusal state.
+    crate::stores::relay::auth_coordinator::set_auth_available(false);
+    crate::stores::relay::auth_coordinator::reset_for_logout();
+    crate::stores::relay::refusal::reset_for_session(false);
     *HAS_SIGNER.write() = false;
     *CURRENT_SIGNER.write() = None;
     *relay::USER_RELAYS_APPLIED.write() = false;

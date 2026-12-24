@@ -108,6 +108,122 @@ fn verify_dns_public_host(raw_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a git branch/tag ref name before interpolating it into a refspec.
+fn is_safe_git_ref_name(r: &str) -> bool {
+    if r.is_empty()
+        || r.len() > 256
+        || r.starts_with('-')
+        || r.starts_with('/')
+        || r.ends_with('/')
+        || r.ends_with('.')
+        || r.ends_with(".lock")
+        || r.contains("..")
+        || r.contains("@{")
+        || r.contains("//")
+    {
+        return false;
+    }
+    !r.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    })
+}
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+const NATIVE_GIT_MAX_BYTES: usize = 100 * 1024 * 1024;
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+const NATIVE_GIT_MAX_OBJECTS: usize = 50_000;
+
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+fn native_repo_lock(dir: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let mut map = CLONE_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(dir.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Build hardened `git2::FetchOptions` shared by both `ensure_cloned` and
+/// `fetch_ref`: enforces fail-closed proxy routing (refusing clearnet fallback
+/// when SOCKS5/onion proxy is active), disables HTTP redirects, verifies public
+/// DNS when direct, and caps downloaded bytes & object counts.
+#[cfg(all(
+    not(feature = "web"),
+    any(feature = "desktop", feature = "mobile_platform")
+))]
+fn build_native_fetch_options(
+    clone_url: &str,
+    active_proxy: Option<&str>,
+    depth: i32,
+) -> Result<(git2::FetchOptions<'static>, std::sync::Arc<std::sync::atomic::AtomicBool>), String> {
+    let mut fetch_opts = git2::FetchOptions::new();
+    fetch_opts.depth(depth);
+    // Block HTTP 301/302 redirect SSRF to private/loopback hosts.
+    fetch_opts.follow_redirects(git2::RemoteRedirect::None);
+    let mut using_proxy = false;
+    if let Some(spec) = active_proxy {
+        let trimmed = spec.trim();
+        let is_onion_target = url::Url::parse(clone_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| h.ends_with(".onion"));
+        let proxy_url_for_git = if let Some(rest) = trimmed.strip_prefix("onion://") {
+            is_onion_target.then(|| format!("socks5h://{rest}"))
+        } else if !trimmed.is_empty() {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+        if let Some(p_url) = proxy_url_for_git {
+            let lower = p_url.to_ascii_lowercase();
+            if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                return Err(
+                    "Native Git network operations require an HTTP CONNECT proxy (e.g. Tor HTTPTunnelPort http://127.0.0.1:8118); libgit2 does not support SOCKS5 proxies and refuses to connect directly."
+                        .to_string(),
+                );
+            }
+            let mut proxy_opts = git2::ProxyOptions::new();
+            proxy_opts.url(&p_url);
+            fetch_opts.proxy_options(proxy_opts);
+            using_proxy = true;
+        }
+    }
+    if !using_proxy {
+        verify_dns_public_host(clone_url)?;
+    }
+    let limit_exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let limit_flag = limit_exceeded.clone();
+    let mut callbacks = git2::RemoteCallbacks::new();
+    callbacks.transfer_progress(move |stats| {
+        if stats.received_bytes() > NATIVE_GIT_MAX_BYTES
+            || stats.received_objects() > NATIVE_GIT_MAX_OBJECTS
+            || stats.total_objects() > NATIVE_GIT_MAX_OBJECTS
+        {
+            limit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        }
+        true
+    });
+    fetch_opts.remote_callbacks(callbacks);
+    Ok((fetch_opts, limit_exceeded))
+}
+
 /// Opportunistic LRU eviction of native bare git caches so cache_dir stays bounded.
 #[cfg(all(
     not(feature = "web"),
@@ -275,19 +391,7 @@ impl GitService {
             any(feature = "desktop", feature = "mobile_platform")
         ))]
         {
-            use std::collections::HashMap;
-            use std::sync::{Arc, Mutex, OnceLock};
-            static CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-                OnceLock::new();
-            let repo_lock = {
-                let mut map = CLONE_LOCKS
-                    .get_or_init(|| Mutex::new(HashMap::new()))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.entry(dir.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                    .clone()
-            };
+            let repo_lock = native_repo_lock(&dir);
             let _guard = repo_lock.lock().await;
             let native_dir = Self::native_path(&dir);
             let is_cloned_repo = |p: &std::path::Path| -> bool {
@@ -304,57 +408,8 @@ impl GitService {
                 if is_cloned_repo(path) {
                     return Ok(());
                 }
-                let mut fetch_opts = git2::FetchOptions::new();
-                fetch_opts.depth(1);
-                // Block HTTP 301/302 redirect SSRF to private/loopback hosts.
-                fetch_opts.follow_redirects(git2::RemoteRedirect::None);
-                let mut using_proxy = false;
-                if let Some(ref spec) = active_proxy {
-                    let trimmed = spec.trim();
-                    let is_onion_target = url::Url::parse(&clone_url)
-                        .ok()
-                        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                        .is_some_and(|h| h.ends_with(".onion"));
-                    let proxy_url_for_git = if let Some(rest) = trimmed.strip_prefix("onion://") {
-                        is_onion_target.then(|| format!("socks5h://{rest}"))
-                    } else if !trimmed.is_empty() {
-                        Some(trimmed.to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(p_url) = proxy_url_for_git {
-                        let lower = p_url.to_ascii_lowercase();
-                        if !lower.starts_with("http://") && !lower.starts_with("https://") {
-                            return Err(
-                                "Native Git cloning requires an HTTP CONNECT proxy (e.g. Tor HTTPTunnelPort http://127.0.0.1:8118); libgit2 does not support SOCKS5 proxies and refuses to connect directly."
-                                    .to_string(),
-                            );
-                        }
-                        let mut proxy_opts = git2::ProxyOptions::new();
-                        proxy_opts.url(&p_url);
-                        fetch_opts.proxy_options(proxy_opts);
-                        using_proxy = true;
-                    }
-                }
-                if !using_proxy {
-                    verify_dns_public_host(&clone_url)?;
-                }
-                const MAX_CLONE_BYTES: usize = 100 * 1024 * 1024;
-                const MAX_CLONE_OBJECTS: usize = 50_000;
-                let limit_exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let limit_flag = limit_exceeded.clone();
-                let mut callbacks = git2::RemoteCallbacks::new();
-                callbacks.transfer_progress(move |stats| {
-                    if stats.received_bytes() > MAX_CLONE_BYTES
-                        || stats.received_objects() > MAX_CLONE_OBJECTS
-                        || stats.total_objects() > MAX_CLONE_OBJECTS
-                    {
-                        limit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return false;
-                    }
-                    true
-                });
-                fetch_opts.remote_callbacks(callbacks);
+                let (fetch_opts, limit_exceeded) =
+                    build_native_fetch_options(&clone_url, active_proxy.as_deref(), 1)?;
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                     evict_native_git_cache_if_needed(parent, path);
@@ -370,8 +425,8 @@ impl GitService {
                         if limit_exceeded.load(std::sync::atomic::Ordering::SeqCst) {
                             Err(format!(
                                 "Repository clone aborted: exceeds safety limit ({} MiB / {} objects)",
-                                MAX_CLONE_BYTES / (1024 * 1024),
-                                MAX_CLONE_OBJECTS
+                                NATIVE_GIT_MAX_BYTES / (1024 * 1024),
+                                NATIVE_GIT_MAX_OBJECTS
                             ))
                         } else {
                             Err(e.to_string())
@@ -397,9 +452,22 @@ impl GitService {
         git_ref: Option<&str>,
         depth: u32,
     ) -> Result<(), String> {
+        if let Some(r) = git_ref
+            && !r.is_empty()
+            && r != "HEAD"
+            && !is_safe_git_ref_name(r)
+        {
+            return Err("Invalid git reference name".to_string());
+        }
         let dir = self.ensure_cloned(repo).await?;
         let clone_url =
             Self::select_clone_url(repo).ok_or_else(|| "No clone URL available".to_string())?;
+        if !nostrblue_protocol::validation::is_public_media_url(&clone_url) {
+            return Err(format!(
+                "Refusing to fetch repository from non-public or non-HTTPS URL: {}",
+                redact_url_for_log(&clone_url)
+            ));
+        }
         #[cfg(feature = "web")]
         {
             GitWorkerManager::fetch_ref(&clone_url, &dir, git_ref, depth).await
@@ -409,27 +477,14 @@ impl GitService {
             any(feature = "desktop", feature = "mobile_platform")
         ))]
         {
+            let repo_lock = native_repo_lock(&dir);
+            let _guard = repo_lock.lock().await;
             let dir_clone = Self::native_path(&dir);
             let ref_owned = git_ref.map(ToString::to_string);
             let active_proxy = crate::stores::ui::settings_store::get_proxy_url();
             tokio::task::spawn_blocking(move || {
-                let mut fetch_opts = git2::FetchOptions::new();
-                fetch_opts.depth(depth as i32);
-                fetch_opts.follow_redirects(git2::RemoteRedirect::None);
-                let mut using_proxy = false;
-                if let Some(ref spec) = active_proxy {
-                    let trimmed = spec.trim();
-                    let lower = trimmed.to_ascii_lowercase();
-                    if lower.starts_with("http://") || lower.starts_with("https://") {
-                        let mut proxy_opts = git2::ProxyOptions::new();
-                        proxy_opts.url(trimmed);
-                        fetch_opts.proxy_options(proxy_opts);
-                        using_proxy = true;
-                    }
-                }
-                if !using_proxy {
-                    verify_dns_public_host(&clone_url)?;
-                }
+                let (mut fetch_opts, limit_exceeded) =
+                    build_native_fetch_options(&clone_url, active_proxy.as_deref(), depth as i32)?;
                 let git_repo = git2::Repository::open(&dir_clone).map_err(|e| e.to_string())?;
                 let mut remote = git_repo
                     .find_remote("origin")
@@ -443,9 +498,20 @@ impl GitService {
                     _ => vec!["+refs/heads/*:refs/remotes/origin/*".to_string()],
                 };
                 let refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
-                remote
-                    .fetch(&refs, Some(&mut fetch_opts), None)
-                    .map_err(|e| e.to_string())
+                match remote.fetch(&refs, Some(&mut fetch_opts), None) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        if limit_exceeded.load(std::sync::atomic::Ordering::SeqCst) {
+                            Err(format!(
+                                "Repository fetch aborted: exceeds safety limit ({} MiB / {} objects)",
+                                NATIVE_GIT_MAX_BYTES / (1024 * 1024),
+                                NATIVE_GIT_MAX_OBJECTS
+                            ))
+                        } else {
+                            Err(e.to_string())
+                        }
+                    }
+                }
             })
             .await
             .map_err(|e| e.to_string())?

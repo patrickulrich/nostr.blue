@@ -21,6 +21,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
@@ -588,15 +589,24 @@ object NativeAudioBridge {
         player: ExoPlayer
     ): MediaLibraryService.MediaLibrarySession {
         val context = appContext ?: service.applicationContext
+        val okHttpDataSourceFactory = OkHttpDataSource.Factory(
+            okhttp3.Call.Factory { request -> MainActivity.getMediaHttpClient().newCall(request) }
+        )
+        val bitmapLoader = DataSourceBitmapLoader.Builder(context)
+            .setDataSourceFactory(DefaultDataSource.Factory(context, okHttpDataSourceFactory))
+            .build()
         return MediaLibraryService.MediaLibrarySession.Builder(
             service, player, libraryCallback
-        ).setSessionActivity(
-            PendingIntent.getActivity(
-                context, 0,
-                Intent(context, Class.forName("dev.dioxus.main.MainActivity")),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+            .setBitmapLoader(bitmapLoader)
+            .setSessionActivity(
+                PendingIntent.getActivity(
+                    context, 0,
+                    Intent(context, Class.forName("dev.dioxus.main.MainActivity")),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
             )
-        ).build()
+            .build()
     }
 
     private val playerListener = object : Player.Listener {

@@ -337,10 +337,10 @@ fn is_public_hostname(domain: &str) -> bool {
         || domain.starts_with("169.254."))
 }
 
-/// Public unicast IPv4: everything except the unspecified, loopback, RFC 1918
-/// private, link-local, shared (100.64.0.0/10), benchmarking (198.18.0.0/15)
-/// and documentation (TEST-NET) ranges, and the reserved/multicast/broadcast
-/// block (224.0.0.0 and above).
+/// Public unicast IPv4: everything except "this network" (0.0.0.0/8), loopback,
+/// RFC 1918 private, link-local, shared (100.64.0.0/10), IETF protocol
+/// assignments (192.0.0.0/24), benchmarking (198.18.0.0/15), documentation
+/// (TEST-NET) ranges, and the reserved/multicast/broadcast block (224.0.0.0+).
 fn is_public_ipv4(addr: &std::net::Ipv4Addr) -> bool {
     if addr.is_unspecified()
         || addr.is_loopback()
@@ -351,20 +351,56 @@ fn is_public_ipv4(addr: &std::net::Ipv4Addr) -> bool {
         return false;
     }
     let o = addr.octets();
-    !(o[0] == 100 && (o[1] & 0xc0) == 64
-        || o[0] == 198 && (o[1] == 18 || o[1] == 19)
+    !(o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || o[0] >= 224)
 }
 
-/// Public unicast IPv6: everything except loopback, the unspecified address,
-/// unique-local (fc00::/7), link-local (fe80::/10) and multicast (ff00::/8).
-/// IPv4-mapped addresses are classified by their embedded IPv4 address.
+/// Public unicast IPv6: rejects loopback, unspecified, unique-local (fc00::/7),
+/// link-local (fe80::/10), deprecated site-local (fec0::/10), multicast
+/// (ff00::/8), documentation (2001:db8::/32), benchmarking (2001:2::/48),
+/// discard-only (100::/64), Teredo (2001::/32), 6to4 (2002::/16), NAT64
+/// (64:ff9b::/96 and 64:ff9b:1::/48), IPv4-translated (::ffff:0:0:0/96), and
+/// deprecated IPv4-compatible (::/96) ranges.
+/// IPv4-mapped addresses (::ffff:0:0/96) are classified by their embedded IPv4
+/// address in [`is_public_host`].
 fn is_public_ipv6(addr: &std::net::Ipv6Addr) -> bool {
     if addr.is_loopback() || addr.is_unspecified() {
         return false;
     }
     let s = addr.segments();
-    !((s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00)
+    let is_ula = (s[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (s[0] & 0xffc0) == 0xfec0;
+    let is_multicast = (s[0] & 0xff00) == 0xff00;
+    let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000;
+    let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+    let is_6to4 = s[0] == 0x2002;
+    let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+    let is_nat64_well_known =
+        s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    let is_ipv4_translated =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
+    let is_ipv4_compatible =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+
+    !(is_ula
+        || is_link_local
+        || is_site_local
+        || is_multicast
+        || is_documentation
+        || is_benchmarking
+        || is_teredo
+        || is_6to4
+        || is_discard
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_ipv4_translated
+        || is_ipv4_compatible)
 }
 
 static CSS_DIMENSION_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
@@ -478,6 +514,16 @@ mod tests {
             "https://192.168.1.1/abc.jpg",
             "https://169.254.169.254/latest/meta-data",
             "https://100.64.0.1/abc.jpg",
+            "https://0.1.2.3/abc.jpg",
+            "https://[64:ff9b::127.0.0.1]/abc.jpg",
+            "https://[64:ff9b:1::10.0.0.1]/abc.jpg",
+            "https://[2002:7f00:0001::1]/abc.jpg",
+            "https://[2001:0::1]/abc.jpg",
+            "https://[fec0::1]/abc.jpg",
+            "https://[2001:db8::1]/abc.jpg",
+            "https://[2001:2::1]/abc.jpg",
+            "https://[::ffff:0:127.0.0.1]/abc.jpg",
+            "https://[::127.0.0.1]/abc.jpg",
             "https://100.127.255.254/abc.jpg",
             "https://[fe80::1]/abc.jpg",
             "https://[fc00::1]/abc.jpg",

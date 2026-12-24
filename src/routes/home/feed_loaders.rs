@@ -72,6 +72,11 @@ pub fn current_home_content_types() -> HomeContentTypes {
 pub struct FeedPage {
     pub items: Vec<FeedItem>,
     pub raw_floor: Option<u64>,
+    /// Number of raw events returned by relays/DB BEFORE classification & spam
+    /// filtering. Lets `BackwardPageCursor::fold_page_with_density` detect
+    /// dense/classified-away pages accurately without mistaking them for an
+    /// empty/exhausted relay.
+    pub raw_count: usize,
     /// GOSSIP-only relays newly added to the pool while fetching this page
     /// (e.g. for a `RelayFeed`) so the route's `Keep::NOTHING` teardown can
     /// remove them even if realtime never finished subscribing.
@@ -79,26 +84,30 @@ pub struct FeedPage {
 }
 
 impl FeedPage {
-    /// Classify `events` under `rules`, recording the raw floor first.
+    /// Classify `events` under `rules`, recording the raw floor and count first.
     #[cfg(test)]
     pub fn from_events(events: Vec<nostr::event::Event>, rules: FeedRules) -> Self {
+        let raw_count = events.len();
         let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
         Self {
             items: classify_events(events, rules),
             raw_floor,
+            raw_count,
             added_relays: Vec::new(),
         }
     }
 
-    /// Classify `events` under [`DynamicFeedRules`], recording the raw floor first.
+    /// Classify `events` under [`DynamicFeedRules`], recording the raw floor and count first.
     pub fn from_events_dynamic(
         events: Vec<nostr::event::Event>,
         rules: &DynamicFeedRules,
     ) -> Self {
+        let raw_count = events.len();
         let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
         Self {
             items: classify_events_dynamic(events, rules),
             raw_floor,
+            raw_count,
             added_relays: Vec::new(),
         }
     }
@@ -256,8 +265,9 @@ pub fn build_global_feed_filter(until: Option<u64>, cached_cursor: Option<u64>) 
         .kinds(feed_kinds())
         .limit(limit);
     if let Some(until_ts) = until {
+        // Backward pagination omits `.since(...)` so sparse feeds across >24h
+        // quiet periods do not hit an artificial empty page and terminate early.
         filter = filter.until(Timestamp::from(until_ts));
-        filter = filter.since(Timestamp::from(pagination_since_floor(until_ts, None)));
     } else {
         let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(86400);
         if let Some(since) = resolve_since(adaptive_since, cached_cursor) {
@@ -285,11 +295,9 @@ pub fn build_following_feed_filter(
         .limit(limit);
 
     if let Some(until_ts) = until {
+        // Backward pagination omits `.since(...)` so sparse follow graphs can
+        // walk across multi-day quiet gaps without premature exhaustion.
         filter = filter.until(Timestamp::from(until_ts));
-        filter = filter.since(Timestamp::from(pagination_since_floor(
-            until_ts,
-            Some(author_count),
-        )));
     } else {
         let window = adaptive_since_window(author_count);
         let adaptive_since = now.as_secs().saturating_sub(window);
@@ -1114,9 +1122,10 @@ where
     // without this the feed cursor stays pinned below them and every load
     // re-fetches and re-drops them.
     if !dropped.events.is_empty() {
-        let hydrated = crate::feeds::repost_hydration::hydrate_repost_batch(std::mem::take(
-            &mut dropped.events,
-        ))
+        let hydrated = crate::feeds::repost_hydration::hydrate_repost_batch_filtered(
+            std::mem::take(&mut dropped.events),
+            Some(&rules),
+        )
         .await;
         let mut hydrated_count = 0usize;
         for item in hydrated {
@@ -1142,10 +1151,12 @@ where
     // Initial-load path: `raw_floor` is a pagination concern (the cursor
     // session starts from the first pagination page's floor), so it stays
     // `None` here.
+    let raw_count = all_items.len();
     Ok((
         FeedPage {
             items: all_items,
             raw_floor: None,
+            raw_count,
             added_relays: Vec::new(),
         },
         false,
@@ -1324,6 +1335,7 @@ pub async fn load_global_feed_with_wot(
         return Err(NostrBlueError::Other(format!("Failed to load feed: {}", e)));
     }
     log::info!("Loaded {} global events", events.len());
+    let raw_count = events.len();
     let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
     let filtered: Vec<_> = events
         .into_iter()
@@ -1338,6 +1350,7 @@ pub async fn load_global_feed_with_wot(
     let mut dynamic = DynamicFeedRules::for_home(FeedRules::BROADCAST, current_home_content_types());
     dynamic.wot_only = wot_only;
     let mut page = feed_page_with_hydration_rules(filtered, dynamic).await;
+    page.raw_count = raw_count;
     if raw_floor.is_some() {
         page.raw_floor = raw_floor;
     }
@@ -1427,10 +1440,6 @@ pub async fn load_people_list_feed(
         .limit(limit);
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
-        filter = filter.since(Timestamp::from(pagination_since_floor(
-            until_ts,
-            Some(member_count),
-        )));
     } else {
         let window = adaptive_since_window(member_count);
         let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(window);
@@ -1515,7 +1524,6 @@ pub async fn load_relay_feed(
     let mut filter = Filter::new().kinds(feed_kinds()).limit(RELAY_FEED_LIMIT);
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
-        filter = filter.since(Timestamp::from(pagination_since_floor(until_ts, None)));
     } else {
         let adaptive_since = crate::platform::timestamp::now_secs().saturating_sub(86400);
         if let Some(since) = resolve_since(adaptive_since, cached_cursor) {
@@ -1540,6 +1548,7 @@ pub async fn load_relay_feed(
     match fetched {
         Ok(events) => {
             log::info!("Relay feed: received {} events", events.len());
+            let raw_count = events.len();
             let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
             let filtered: Vec<_> = events
                 .into_iter()
@@ -1555,6 +1564,7 @@ pub async fn load_relay_feed(
                 DynamicFeedRules::for_home(FeedRules::BROADCAST, current_home_content_types());
             dynamic.wot_only = wot_only;
             let mut page = feed_page_with_hydration_rules(filtered, dynamic).await;
+            page.raw_count = raw_count;
             if raw_floor.is_some() {
                 page.raw_floor = raw_floor;
             }
@@ -1616,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn following_filter_paginated_load_uses_until_with_since_floor() {
+    fn following_filter_paginated_load_omits_since_floor() {
         let now = Timestamp::from(200_000);
         let author = test_author();
 
@@ -1625,29 +1635,26 @@ mod tests {
         assert_eq!(filter.authors.as_ref().map(|a| a.len()), Some(1));
         assert_eq!(filter.limit, Some(PAGINATION_LIMIT));
         assert_eq!(filter.until, Some(Timestamp::from(10_000_000)));
-        // Single author: adaptive window (7d) exceeds the 24h pagination
-        // window, so the floor is the adaptive window.
-        assert_eq!(filter.since, Some(Timestamp::from(10_000_000 - 7 * 86400)));
+        assert_eq!(filter.since, None);
     }
 
     #[test]
-    fn following_filter_paginated_floor_widens_with_author_count() {
+    fn following_filter_paginated_load_many_authors_omits_since() {
         let now = Timestamp::from(200_000);
         let authors: Vec<PublicKey> = (0..200).map(|_| test_author()).collect();
 
         let filter = build_following_feed_filter(authors, Some(1_000_000), now, None);
 
-        // 200 authors: adaptive window (1d) loses to the 24h pagination
-        // window, so the floor is the pagination window.
-        assert_eq!(filter.since, Some(Timestamp::from(1_000_000 - 24 * 3600)));
+        assert_eq!(filter.until, Some(Timestamp::from(1_000_000)));
+        assert_eq!(filter.since, None);
     }
 
     #[test]
-    fn global_filter_paginated_load_uses_since_floor() {
+    fn global_filter_paginated_load_omits_since_floor() {
         let filter = build_global_feed_filter(Some(500_000), None);
 
         assert_eq!(filter.until, Some(Timestamp::from(500_000)));
-        assert_eq!(filter.since, Some(Timestamp::from(500_000 - 24 * 3600)));
+        assert_eq!(filter.since, None);
         assert_eq!(filter.limit, Some(PAGINATION_LIMIT));
     }
 

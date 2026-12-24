@@ -416,15 +416,30 @@ pub async fn fetch_events_quorum_multi(
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     use crate::stores::notification_dispatcher::SubFrameStream;
 
-    // Multi-author filters bypass `nostr-sdk 0.45.4`'s `GossipRelayResolver`
-    // (whose `HashMap::extend` overwrites `BTreeSet<PublicKey>` on relay
-    // collisions) by planning explicit per-relay `Manual` outbox targets via
-    // `coverage::plan_and_connect_outbox_relays`.
+    // Multi-author and multi-`#p` filters bypass `nostr-sdk 0.45.7`'s
+    // `GossipRelayResolver` (whose `HashMap::extend` overwrites
+    // `BTreeSet<PublicKey>` on relay collisions for BOTH `outbox` and `inbox`
+    // hints — `resolver.rs:219-220`) by planning explicit per-relay `Manual`
+    // targets (`E7`).
+    let p_tag_key = SingleLetterTag::LOWERCASE_P;
+    let extract_p_pubkeys = |f: &Filter| -> Vec<PublicKey> {
+        f.generic_tags
+            .get(&p_tag_key)
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(|v| PublicKey::from_hex(v).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let has_multi_author = filters
         .iter()
         .any(|f| f.authors.as_ref().is_some_and(|a| a.len() > 1));
-    if has_multi_author {
+    let has_multi_p = filters.iter().any(|f| extract_p_pubkeys(f).len() > 1);
+    if has_multi_author || has_multi_p {
         let mut all_authors: std::collections::BTreeSet<PublicKey> =
+            std::collections::BTreeSet::new();
+        let mut all_p_targets: std::collections::BTreeSet<PublicKey> =
             std::collections::BTreeSet::new();
         for f in &filters {
             if let Some(ref authors) = f.authors
@@ -432,14 +447,184 @@ pub async fn fetch_events_quorum_multi(
             {
                 all_authors.extend(authors.iter().copied());
             }
+            let pks = extract_p_pubkeys(f);
+            if pks.len() > 1 {
+                all_p_targets.extend(pks);
+            }
         }
         let author_vec: Vec<PublicKey> = all_authors.into_iter().collect();
-        let plan = crate::stores::relay::coverage::plan_and_connect_outbox_relays(
-            client,
-            &author_vec,
-            false,
-        )
-        .await;
+        let author_plan = if !author_vec.is_empty() {
+            crate::stores::relay::coverage::plan_and_connect_outbox_relays(
+                client,
+                &author_vec,
+                false,
+            )
+            .await
+        } else {
+            crate::stores::relay::coverage::FollowOutboxPlan::default()
+        };
+
+        // Plan inbox coverage for multi-`#p` targets from NIP-65 read relays
+        // (falling back to connected READ relays for uncovered pubkeys).
+        let mut p_relay_targets: std::collections::BTreeMap<
+            RelayUrl,
+            std::collections::BTreeSet<PublicKey>,
+        > = std::collections::BTreeMap::new();
+        if !all_p_targets.is_empty() {
+            let mut inbox_urls_to_connect: Vec<String> = Vec::new();
+            let mut seen_connect: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let blocked: std::collections::HashSet<String> =
+                crate::stores::relay::nip65::BLOCKED_RELAYS
+                    .peek()
+                    .iter()
+                    .cloned()
+                    .collect();
+            {
+                for pk in &all_p_targets {
+                    let pk_hex = pk.to_hex();
+                    let urls =
+                        crate::stores::relay::coverage::get_known_inbox_relays_for_pubkey(&pk_hex);
+                    for u in urls.into_iter().take(2) {
+                        if blocked.contains(&u)
+                            || !crate::stores::relay::coverage::is_connectable_relay_url(&u)
+                        {
+                            continue;
+                        }
+                        if let Ok(parsed) = RelayUrl::parse(&u) {
+                            p_relay_targets.entry(parsed).or_default().insert(*pk);
+                            if seen_connect.insert(u.clone()) {
+                                inbox_urls_to_connect.push(u);
+                            }
+                        }
+                    }
+                }
+            }
+            // Keep ephemeral guard alive for the duration of the targeted fetch below.
+            let _inbox_ephemeral = if !inbox_urls_to_connect.is_empty() {
+                Some(
+                    crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                        client,
+                        &inbox_urls_to_connect,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let pool_all = client.relays().all().await;
+            p_relay_targets.retain(|url, _| {
+                pool_all
+                    .get(url)
+                    .is_some_and(|r| r.status().is_connected())
+            });
+
+            let read_relays_map = client
+                .relays()
+                .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+                .await;
+            let connected_read: Vec<RelayUrl> = read_relays_map
+                .iter()
+                .filter(|(_, r)| r.status().is_connected())
+                .map(|(u, _)| u.clone())
+                .collect();
+            let fallback_read: Vec<RelayUrl> = if !connected_read.is_empty() {
+                connected_read
+            } else {
+                read_relays_map.into_keys().collect()
+            };
+
+            let mut by_relay: std::collections::BTreeMap<RelayUrl, Vec<Filter>> =
+                std::collections::BTreeMap::new();
+            for f in filters {
+                if let Some(ref authors) = f.authors
+                    && authors.len() > 1
+                {
+                    let mut covered: std::collections::HashSet<PublicKey> =
+                        std::collections::HashSet::new();
+                    for (url, assigned) in &author_plan.relay_authors {
+                        let subset: Vec<PublicKey> = assigned
+                            .iter()
+                            .copied()
+                            .filter(|pk| authors.contains(pk))
+                            .collect();
+                        if !subset.is_empty() {
+                            covered.extend(subset.iter().copied());
+                            let mut rf = f.clone();
+                            rf.authors = Some(subset.into_iter().collect());
+                            by_relay.entry(url.clone()).or_default().push(rf);
+                        }
+                    }
+                    let uncovered: Vec<PublicKey> = authors
+                        .iter()
+                        .copied()
+                        .filter(|pk| !covered.contains(pk))
+                        .collect();
+                    if !uncovered.is_empty() {
+                        for url in &fallback_read {
+                            let mut rf = f.clone();
+                            rf.authors = Some(uncovered.iter().copied().collect());
+                            by_relay.entry(url.clone()).or_default().push(rf);
+                        }
+                    }
+                } else {
+                    let pks = extract_p_pubkeys(&f);
+                    if pks.len() > 1 {
+                        let p_set: std::collections::HashSet<PublicKey> =
+                            pks.iter().copied().collect();
+                        let mut covered: std::collections::HashSet<PublicKey> =
+                            std::collections::HashSet::new();
+                        for (url, assigned) in &p_relay_targets {
+                            let subset: Vec<PublicKey> = assigned
+                                .iter()
+                                .copied()
+                                .filter(|pk| p_set.contains(pk))
+                                .collect();
+                            if !subset.is_empty() {
+                                covered.extend(subset.iter().copied());
+                                let mut rf = f.clone();
+                                rf.generic_tags.insert(
+                                    p_tag_key,
+                                    subset.into_iter().map(|pk| pk.to_hex()).collect(),
+                                );
+                                by_relay.entry(url.clone()).or_default().push(rf);
+                            }
+                        }
+                        let uncovered: Vec<PublicKey> = pks
+                            .into_iter()
+                            .filter(|pk| !covered.contains(pk))
+                            .collect();
+                        if !uncovered.is_empty() {
+                            for url in &fallback_read {
+                                let mut rf = f.clone();
+                                rf.generic_tags.insert(
+                                    p_tag_key,
+                                    uncovered.iter().map(|pk| pk.to_hex()).collect(),
+                                );
+                                by_relay.entry(url.clone()).or_default().push(rf);
+                            }
+                        }
+                    } else {
+                        for url in &fallback_read {
+                            by_relay.entry(url.clone()).or_default().push(f.clone());
+                        }
+                    }
+                }
+            }
+
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = by_relay.into_iter().collect();
+            if !targets.is_empty() {
+                return fetch_events_quorum_targeted(
+                    client,
+                    targets,
+                    timeout,
+                    max_events,
+                    min_collect,
+                )
+                .await;
+            }
+            return Ok(Vec::new());
+        }
 
         let read_relays_map = client
             .relays()
@@ -464,7 +649,7 @@ pub async fn fetch_events_quorum_multi(
             {
                 let mut covered: std::collections::HashSet<PublicKey> =
                     std::collections::HashSet::new();
-                for (url, assigned) in &plan.relay_authors {
+                for (url, assigned) in &author_plan.relay_authors {
                     let subset: Vec<PublicKey> = assigned
                         .iter()
                         .copied()
@@ -508,21 +693,33 @@ pub async fn fetch_events_quorum_multi(
     // issuing the REQ so fast relays answering in the same tick are never missed.
     let sub_id = SubscriptionId::generate();
     let frames = SubFrameStream::open(client, sub_id.clone());
+    // E7: Restrict the manual READ-relay rewrite (`any_custom`) strictly to
+    // non-gossip filters so single-author / single-`#p` filters never lose SDK
+    // outbox/inbox gossip routing just because one READ relay has a learned
+    // limit or temporary refusal.
+    let any_gossip_filter = filters.iter().any(|f| {
+        f.authors.as_ref().is_some_and(|a| !a.is_empty()) || !extract_p_pubkeys(f).is_empty()
+    });
     // Skip currently rate-limited or refused READ relays (or clamp per-relay
     // learned max limits) when healthy READ relays are available.
-    let read_relays: Vec<RelayUrl> = client
-        .relays()
-        .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
-        .await
-        .into_iter()
-        .filter(|(_, r)| r.status().is_connected())
-        .map(|(u, _)| u)
-        .collect();
-    let any_custom = read_relays.iter().any(|u| {
-        crate::stores::relay::refusal::is_rate_limited(u)
-            || crate::stores::relay::refusal::is_recently_refused(u)
-            || crate::stores::relay::refusal::learned_max_limit(u).is_some()
-    });
+    let read_relays: Vec<RelayUrl> = if any_gossip_filter {
+        Vec::new()
+    } else {
+        client
+            .relays()
+            .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
+            .await
+            .into_iter()
+            .filter(|(_, r)| r.status().is_connected())
+            .map(|(u, _)| u)
+            .collect()
+    };
+    let any_custom = !any_gossip_filter
+        && read_relays.iter().any(|u| {
+            crate::stores::relay::refusal::is_rate_limited(u)
+                || crate::stores::relay::refusal::is_recently_refused(u)
+                || crate::stores::relay::refusal::learned_max_limit(u).is_some()
+        });
     let sub_output = if any_custom && !read_relays.is_empty() {
         let filtered = crate::stores::relay::refusal::filter_available_relays(read_relays);
         if filtered.is_empty() {

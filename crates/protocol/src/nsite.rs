@@ -402,7 +402,7 @@ pub struct NsiteManifest {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Optional aggregate `x` digest of sorted `path:sha256\n` entries.
+    /// Optional NIP-5A aggregate `x` digest of sorted `<sha256> <path>\n` entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate_x: Option<String>,
     /// NIP-5D required capabilities (`R` tags).
@@ -414,7 +414,10 @@ pub struct NsiteManifest {
     /// Lineage coordinates (`a` / `A` tags).
     #[serde(default)]
     pub parent_lineage: Vec<String>,
-    /// Topic / app category tags (`app`, `t`).
+    /// Upstream app descriptor references (`app` tags per NIP-5A: `<kind>:<pubkey>:<d-tag>`).
+    #[serde(default)]
+    pub app_descriptors: Vec<String>,
+    /// Topic category tags (`t`).
     #[serde(default)]
     pub tags: Vec<String>,
     /// Explicit `icon` tag or auto-detected favicon path inside `paths`.
@@ -560,22 +563,25 @@ impl NsiteManifest {
     }
 }
 
-/// Deterministic SHA-256 over sorted `path:sha256\n` lines.
+/// Deterministic NIP-5A aggregate SHA-256 over lexicographically sorted
+/// `<sha256> <absolute-path>\n` lines (strictly per `assets/docs/nips/nip_5A.md`).
 pub fn compute_paths_aggregate_hash(paths: &[(String, String)]) -> String {
-    let mut map = BTreeMap::new();
+    let mut deduped = BTreeMap::new();
     for (p, h) in paths {
         if let Ok(norm) = normalize_and_validate_path(p)
             && is_valid_sha256_hex(h)
         {
-            map.insert(norm, h.to_ascii_lowercase());
+            deduped.insert(norm, h.to_ascii_lowercase());
         }
     }
+    let mut lines: Vec<String> = deduped
+        .into_iter()
+        .map(|(path, hash)| format!("{hash} {path}\n"))
+        .collect();
+    lines.sort();
     let mut hasher = Sha256::new();
-    for (p, h) in map {
-        hasher.update(p.as_bytes());
-        hasher.update(b":");
-        hasher.update(h.as_bytes());
-        hasher.update(b"\n");
+    for line in lines {
+        hasher.update(line.as_bytes());
     }
     hex::encode(hasher.finalize())
 }
@@ -598,6 +604,7 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
     let mut required_capabilities = Vec::new();
     let mut optional_capabilities = Vec::new();
     let mut parent_lineage = Vec::new();
+    let mut app_descriptors = Vec::new();
     let mut tags = Vec::new();
     let mut icon_path = None;
 
@@ -674,7 +681,16 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
                 }
             }
             "x" => {
-                if let Some(v) = slice.get(1).map(|s| s.trim())
+                // NIP-5A canonical format: ["x", "<sha256-hex>", "aggregate"].
+                // Ignore unrelated `x` tags that carry a different marker, but
+                // still verify any unmarked 2-element `x` tag so tampered hashes
+                // cannot silently bypass verification.
+                let marker_ok = slice
+                    .get(2)
+                    .map(|m| m.trim().eq_ignore_ascii_case("aggregate"))
+                    .unwrap_or(true);
+                if marker_ok
+                    && let Some(v) = slice.get(1).map(|s| s.trim())
                     && is_valid_sha256_hex(v)
                 {
                     aggregate_x = Some(v.to_ascii_lowercase());
@@ -705,7 +721,15 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
                     parent_lineage.push(v.to_string());
                 }
             }
-            "app" | "t" => {
+            "app" => {
+                if let Some(v) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let s = v.to_string();
+                    if !app_descriptors.contains(&s) {
+                        app_descriptors.push(s);
+                    }
+                }
+            }
+            "t" => {
                 if let Some(v) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     let lower = v.to_ascii_lowercase();
                     if !tags.contains(&lower) {
@@ -740,6 +764,7 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
         required_capabilities,
         optional_capabilities,
         parent_lineage,
+        app_descriptors,
         tags,
         icon_path,
     })
@@ -778,7 +803,7 @@ pub fn build_nsite_manifest_tags(
     }
     if !validated_paths.is_empty() {
         let agg = compute_paths_aggregate_hash(&validated_paths);
-        tags.push(Tag::custom("x", vec![agg]));
+        tags.push(Tag::custom("x", vec![agg, "aggregate".to_string()]));
     }
     for srv in servers {
         let trimmed = srv.trim().trim_end_matches('/');
@@ -897,6 +922,7 @@ mod tests {
             required_capabilities: vec![],
             optional_capabilities: vec![],
             parent_lineage: vec![],
+            app_descriptors: vec![],
             tags: vec![],
             icon_path: None,
         };
@@ -953,6 +979,13 @@ mod tests {
         assert!(parsed.is_napplet());
         assert_eq!(parsed.d_tag.as_deref(), Some("arcade"));
         assert!(parsed.verify_aggregate_hash());
+        // Verify emitted `x` tag strictly includes the NIP-5A "aggregate" marker.
+        assert!(ev.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.first().map(String::as_str) == Some("x")
+                && s.get(1).map(String::as_str) == parsed.aggregate_x.as_deref()
+                && s.get(2).map(String::as_str) == Some("aggregate")
+        }));
         assert_eq!(parsed.icon_blob(), Some(("/favicon.png", h_icon.as_str())));
         assert_eq!(parsed.required_capabilities.len(), 2);
         assert_eq!(parsed.optional_capabilities, vec![NappletCapability::ValuePayment]);
@@ -963,5 +996,44 @@ mod tests {
         let decoded = parse_address_param(&route_addr).unwrap();
         assert_eq!(decoded.address_key(), parsed.address_key());
         assert_eq!(decoded.site_key(), parsed.site_key());
+    }
+
+    #[test]
+    fn aggregate_hash_matches_nip5a_spec_vector_and_separates_app_descriptors() {
+        // Exact spec example from `assets/docs/nips/nip_5A.md:87-102`:
+        // lines sorted lexicographically as `<sha256> <path>\n`.
+        let h1 = "186ea5fd14e88fd1ac49351759e7ab906fa94892002b60bf7f5a428f28ca1c99";
+        let h2 = "fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321";
+        let expected_input = format!("{h1} /index.html\n{h2} /favicon.ico\n");
+        let expected_hash = hex::encode(Sha256::digest(expected_input.as_bytes()));
+
+        // Reverse input order — hash must be identical and sorted by `<hash> <path>\n`
+        // (note `/favicon.ico` sorts before `/index.html` by path, but `186e...` sorts
+        // before `fedc...` by hash, proving `<sha256> <path>\n` sorting!).
+        let computed = compute_paths_aggregate_hash(&[
+            ("/favicon.ico".to_string(), h2.to_string()),
+            ("/index.html".to_string(), h1.to_string()),
+        ]);
+        assert_eq!(computed, expected_hash);
+
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(Kind::from(KIND_NSITE_ROOT), "")
+            .tag(Tag::custom("path", ["/favicon.ico", h2]))
+            .tag(Tag::custom("path", ["/index.html", h1]))
+            .tag(Tag::custom("x", [expected_hash.as_str(), "aggregate"]))
+            .tag(Tag::custom(
+                "app",
+                ["31990:1111111111111111111111111111111111111111111111111111111111111111:demo", "wss://relay.example"],
+            ))
+            .tag(Tag::custom("t", ["Docs"]))
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_manifest_event(&ev).expect("spec-compliant manifest");
+        assert!(parsed.verify_aggregate_hash());
+        assert_eq!(
+            parsed.app_descriptors,
+            vec!["31990:1111111111111111111111111111111111111111111111111111111111111111:demo"]
+        );
+        assert_eq!(parsed.tags, vec!["docs"]);
     }
 }

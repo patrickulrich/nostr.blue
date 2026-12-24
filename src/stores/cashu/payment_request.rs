@@ -391,7 +391,7 @@ pub async fn pay_payment_request(
                     .map(|r| r.to_string())
                     .collect();
                 let client = crate::stores::nostr_client::ephemeral::ephemeral_client(
-                    ephemeral_keys.clone(),
+                    Some(ephemeral_keys.clone()),
                     &relay_urls,
                     nostr_sdk::relay::RelayCapabilities::WRITE,
                 )
@@ -572,7 +572,7 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
         .ok_or("No pending request found for this ID")?;
     let keys = nostr::key::Keys::new(wait_info.secret_key);
     let client = crate::stores::nostr_client::ephemeral::ephemeral_client(
-        keys.clone(),
+        None,
         &wait_info.relays,
         nostr_sdk::relay::RelayCapabilities::READ,
     )

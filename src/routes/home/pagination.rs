@@ -99,6 +99,7 @@ async fn union_page_for_feed(
                 .await
                 .map_err(NostrBlueError::Other)?;
             Ok(FeedPage {
+                raw_count: page.items.len(),
                 items: page.items,
                 raw_floor: page.raw_floor,
                 added_relays: page.added_relays,
@@ -449,10 +450,11 @@ fn spawn_network_page_fetch(mut ctx: HomePaginationCtx, reveal_on_finish: bool) 
         let finish_union_page = move |mut ctx: HomePaginationCtx,
                                       page: FeedPage,
                                       request_bound: Option<u64>| {
+            let at_limit = page.raw_count >= PAGINATION_LIMIT;
             let advanced = ctx
                 .backward_cursor
                 .write()
-                .fold_page(page.raw_floor, request_bound);
+                .fold_page_with_density(page.raw_floor, request_bound, at_limit);
             let next_until = ctx.backward_cursor.peek().next_until();
             if !advanced {
                 log::info!(
@@ -495,12 +497,17 @@ fn spawn_network_page_fetch(mut ctx: HomePaginationCtx, reveal_on_finish: bool) 
             PageFetch::Union(result) => match result {
                 Ok(mut page) => {
                     if !page.added_relays.is_empty() {
-                        let mut tracked = ctx.relay_feed_ephemeral_urls.write();
-                        for url in std::mem::take(&mut page.added_relays) {
-                            if !tracked.contains(&url) {
-                                tracked.push(url);
+                        let mut newly_tracked = Vec::new();
+                        {
+                            let mut tracked = ctx.relay_feed_ephemeral_urls.write();
+                            for url in std::mem::take(&mut page.added_relays) {
+                                if !tracked.contains(&url) {
+                                    newly_tracked.push(url.clone());
+                                    tracked.push(url);
+                                }
                             }
                         }
+                        crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
                     }
                     finish_union_page(ctx, page, until);
                 }
@@ -562,19 +569,26 @@ fn spawn_network_page_fetch(mut ctx: HomePaginationCtx, reveal_on_finish: bool) 
                             if !page.added_relays.is_empty()
                                 && let Some(client) = nostr_client::get_client()
                             {
-                                for url in &page.added_relays {
-                                    let _ = client.remove_relay(url.as_str()).force().await;
-                                }
+                                crate::stores::relay::room_relays::cleanup_room_relays(
+                                    &client,
+                                    &page.added_relays,
+                                )
+                                .await;
                             }
                             return;
                         }
                         if !page.added_relays.is_empty() {
-                            let mut tracked = ctx.relay_feed_ephemeral_urls.write();
-                            for url in std::mem::take(&mut page.added_relays) {
-                                if !tracked.contains(&url) {
-                                    tracked.push(url);
+                            let mut newly_tracked = Vec::new();
+                            {
+                                let mut tracked = ctx.relay_feed_ephemeral_urls.write();
+                                for url in std::mem::take(&mut page.added_relays) {
+                                    if !tracked.contains(&url) {
+                                        newly_tracked.push(url.clone());
+                                        tracked.push(url);
+                                    }
                                 }
                             }
+                            crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
                         }
                         finish_union_page(ctx, page, until);
                     }

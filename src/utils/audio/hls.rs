@@ -45,6 +45,15 @@ pub(crate) async fn ensure_hls_manager() -> Result<(), String> {
     }
     #[cfg(feature = "native")]
     {
+        // Fail closed when full Tor/SOCKS5 proxy is active: WebView XHR/media
+        // fetches inside hls.js bypass the Rust SOCKS5 proxy and would leak
+        // clearnet requests.
+        if crate::platform::http::is_full_proxy_active() {
+            return Err(
+                "WebView HLS playback is disabled while full proxy mode is active to prevent clearnet leaks."
+                    .to_string(),
+            );
+        }
         log::info!("[HLS] Ensuring HLS manager is available in WebView");
         let ready = document::eval(HLS_MANAGER_INJECT_SCRIPT)
             .await

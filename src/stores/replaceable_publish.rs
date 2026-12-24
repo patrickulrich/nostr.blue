@@ -250,9 +250,11 @@ pub(crate) fn apply_mutation(
         }
     }
     if base.is_none()
-        && let Some(d) = d_tag {
-            tags.insert(0, Tag::identifier(d));
-        }
+        && let Some(d) = d_tag
+        && !tags.iter().any(|t| t.kind() == "d")
+    {
+        tags.insert(0, Tag::identifier(d));
+    }
     let content = base.map(|event| event.content.clone()).unwrap_or_default();
     let changed = tags != original;
     (tags, content, changed)
@@ -278,6 +280,16 @@ fn remember_published(key: &str, event: &Event) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(key.to_string(), event.clone());
+}
+
+/// Remove a remembered `LAST_PUBLISHED` entry when its queued publish fails
+/// terminally (rejected by relays or retries exhausted), preventing rolled-back
+/// mutations from resurrecting as the base of subsequent list updates (`E8`).
+pub(crate) fn forget_failed_publish(event_id_hex: &str) {
+    let mut map = LAST_PUBLISHED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, ev| ev.id.to_hex() != event_id_hex);
 }
 
 /// Per-event mutation locks: mutations of the same event are serialized.
@@ -1162,6 +1174,26 @@ pub async fn publish_verified_private_list_mutation(
         record_rebase(&key, &added, &mutation.remove);
     }
     remember_published(&key, &event);
+    if rebased {
+        let removed_keys: std::collections::HashSet<String> = original_public
+            .iter()
+            .filter(|t| !public_tags.contains(t))
+            .map(tag_key)
+            .collect();
+        let remove_preds: Vec<TagPredicate> = if removed_keys.is_empty() {
+            Vec::new()
+        } else {
+            vec![Box::new(move |t: &Tag| removed_keys.contains(&tag_key(t)))]
+        };
+        let added_public: Vec<Tag> = public_tags
+            .iter()
+            .filter(|t| !original_public.contains(t))
+            .cloned()
+            .collect();
+        if !added_public.is_empty() || !remove_preds.is_empty() {
+            record_rebase(&key, &added_public, &remove_preds);
+        }
+    }
     let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
     log::info!(
         "Published private list {} {} (rebased: {rebased})",
@@ -1485,6 +1517,26 @@ where
         return Err(VerifiedPublishError::SessionChanged);
     }
     remember_published(&key, &event);
+    if rebased {
+        let removed_keys: std::collections::HashSet<String> = original_public
+            .iter()
+            .filter(|t| !public_tags.contains(t))
+            .map(tag_key)
+            .collect();
+        let remove_preds: Vec<TagPredicate> = if removed_keys.is_empty() {
+            Vec::new()
+        } else {
+            vec![Box::new(move |t: &Tag| removed_keys.contains(&tag_key(t)))]
+        };
+        let added_public: Vec<Tag> = public_tags
+            .iter()
+            .filter(|t| !original_public.contains(t))
+            .cloned()
+            .collect();
+        if !added_public.is_empty() || !remove_preds.is_empty() {
+            record_rebase(&key, &added_public, &remove_preds);
+        }
+    }
     let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
     Ok(Published {
         event_id,
@@ -1823,6 +1875,7 @@ impl<L: OptimisticList> OptimisticListSync<L> {
         match result {
             Ok(published) => {
                 if let Err(err) = wait_for_delivery(published.event_id, L::NAME).await {
+                    forget_failed_publish(&published.event_id.to_hex());
                     if !crate::stores::auth_store::session_current(session_gen) {
                         return Err(VerifiedPublishError::SessionChanged);
                     }

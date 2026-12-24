@@ -33,6 +33,9 @@ pub struct ActiveSiteEntry {
     pub fallback_blossom_servers: Vec<String>,
     pub account_partition: String,
     pub max_cache_bytes: u64,
+    /// Ephemeral bridge handshake nonce injected as `<meta name="nb-nsite-nonce">`
+    /// into HTML served for this site (avoiding URL query-string nonce leaks).
+    pub bridge_nonce: Option<String>,
 }
 
 static ACTIVE_SITE_REGISTRY: LazyLock<RwLock<HashMap<String, ActiveSiteEntry>>> =
@@ -47,6 +50,7 @@ pub fn register_active_site_manifest(manifest: NsiteManifest) {
     let max_cache_bytes = super::pinned::NSITE_PREFS.peek().max_cache_bytes();
 
     if let Ok(mut reg) = ACTIVE_SITE_REGISTRY.write() {
+        let existing_nonce = reg.get(&site_key).and_then(|e| e.bridge_nonce.clone());
         reg.insert(
             site_key,
             ActiveSiteEntry {
@@ -54,6 +58,7 @@ pub fn register_active_site_manifest(manifest: NsiteManifest) {
                 fallback_blossom_servers,
                 account_partition,
                 max_cache_bytes,
+                bridge_nonce: existing_nonce,
             },
         );
     }
@@ -63,6 +68,25 @@ pub fn register_active_site_manifest(manifest: NsiteManifest) {
             .resolve()
             .insert_entry(manifest.address_key(), manifest);
     }
+}
+
+/// Bind a fresh ephemeral bridge nonce to an active site so HTML responses
+/// inject `<meta name="nb-nsite-nonce" ...>` instead of passing `?_nb_nonce=`.
+pub fn set_active_site_bridge_nonce(site_key: &str, nonce: &str) {
+    if let Ok(mut reg) = ACTIVE_SITE_REGISTRY.write()
+        && let Some(entry) = reg.get_mut(site_key)
+    {
+        entry.bridge_nonce = Some(nonce.to_string());
+    }
+}
+
+/// Read the active ephemeral bridge nonce for `site_key` (used by Web SW caching).
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+pub fn get_active_site_bridge_nonce(site_key: &str) -> Option<String> {
+    ACTIVE_SITE_REGISTRY
+        .read()
+        .ok()
+        .and_then(|reg| reg.get(site_key).and_then(|e| e.bridge_nonce.clone()))
 }
 
 /// Look up an active site entry by `site_key` (safe from any thread).
@@ -304,14 +328,14 @@ mod tests {
 
         let valid_ev = EventBuilder::new(Kind::from(nsite::KIND_NSITE_ROOT), "")
             .tag(Tag::custom("path", ["/index.html", file_hash.as_str()]))
-            .tag(Tag::custom("x", [good_x.as_str()]))
+            .tag(Tag::custom("x", [good_x.as_str(), "aggregate"]))
             .finalize(&keys)
             .unwrap();
         assert!(parse_verified_manifest(&valid_ev).is_some());
 
         let tampered_ev = EventBuilder::new(Kind::from(nsite::KIND_NSITE_ROOT), "")
             .tag(Tag::custom("path", ["/index.html", file_hash.as_str()]))
-            .tag(Tag::custom("x", [bad_x.as_str()]))
+            .tag(Tag::custom("x", [bad_x.as_str(), "aggregate"]))
             .finalize(&keys)
             .unwrap();
         assert!(parse_verified_manifest(&tampered_ev).is_none());

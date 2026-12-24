@@ -196,22 +196,26 @@ pub fn search_cached_profiles(
 pub async fn resolve_nip05_profile(
     address: &str,
 ) -> std::result::Result<Option<Nip05Resolution>, String> {
+    // Respect native full-proxy mode so background typeahead never leaks
+    // third-party domain probes.
+    if crate::platform::http::is_full_proxy_active() {
+        return Ok(None);
+    }
     let parsed = Nip05Address::parse(address).map_err(|e| e.to_string())?;
+    let _ = crate::utils::validation::validate_public_domain(parsed.domain())?;
     let url = parsed.url().to_string();
+    let _ = crate::platform::http::validate_outbound_url(&url, true)?;
 
     let client = crate::platform::http::http_client().map_err(|e| e.to_string())?;
-    let resp = client
+    let req = client
         .get(&url)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("NIP-05 fetch failed: {e}"))?;
+        .header("Accept", "application/json");
+    let resp = crate::platform::http::send_with_timeout(req, "fetch NIP-05 profile").await?;
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let body = resp
-        .text()
+    const MAX_NIP05_BODY_BYTES: usize = 512 * 1024;
+    let body = crate::platform::http::read_response_text_bounded(resp, MAX_NIP05_BODY_BYTES)
         .await
         .map_err(|e| format!("NIP-05 body read failed: {e}"))?;
     let profile = Nip05Profile::from_raw_json(&parsed, &body)

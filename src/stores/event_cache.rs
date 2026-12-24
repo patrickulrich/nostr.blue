@@ -107,6 +107,13 @@ pub static ADDRESSABLES: GlobalEntityStore<CoordinateKey, Rc<NoteEntity>> =
 pub static DELETED_EVENTS: GlobalEntityStore<EventId, HashSet<PublicKey>> =
     Global::new(|| EntityMap::new(DELETED_EVENTS_CAP));
 
+/// Author-verified live NIP-09 coordinate deletion tombstones (`E11`): maps
+/// deleted addressable/replaceable [`CoordinateKey`] to the highest deletion
+/// `created_at` (seconds) so out-of-order replays of a deleted coordinate are
+/// suppressed immediately upon ingestion.
+pub static DELETED_COORDINATES: GlobalEntityStore<CoordinateKey, u64> =
+    Global::new(|| EntityMap::new(DELETED_EVENTS_CAP));
+
 /// Live NIP-62 global (`ALL_RELAYS`) vanish watermarks: maps author
 /// [`PublicKey`] to the highest vanish `created_at` (seconds).
 pub static VANISHED_AUTHORS: GlobalEntityStore<PublicKey, u64> =
@@ -293,6 +300,10 @@ pub fn ingest_event(event: &Event) {
                             coord.public_key,
                             coord.identifier.clone(),
                         );
+                        let coord_del_store = DELETED_COORDINATES.resolve();
+                        let prev_ts = coord_del_store.peek_entry(&coord_key).unwrap_or(0);
+                        let del_ts = event.created_at.as_secs().max(prev_ts);
+                        coord_del_store.insert_entry(coord_key.clone(), del_ts);
                         if let Some(existing_addr) = addr_store.peek_entry(&coord_key)
                             && existing_addr.event.created_at <= event.created_at
                         {
@@ -346,9 +357,13 @@ pub fn ingest_event(event: &Event) {
     }
 
     // Out-of-order tombstone check: do not admit events already deleted by
-    // their own author or covered by a prior NIP-62 global vanish.
+    // their own author (by ID or by addressable coordinate) or covered by a
+    // prior NIP-62 global vanish.
     if is_event_deleted_peek(&event.id, &event.pubkey)
         || is_author_vanished_peek(&event.pubkey, event.created_at.as_secs())
+        || CoordinateKey::from_event(event).is_some_and(|ck| {
+            is_coordinate_deleted_peek(&ck, event.created_at.as_secs())
+        })
     {
         return;
     }
@@ -443,6 +458,18 @@ pub fn is_event_deleted_tracked(id: &EventId, author: &PublicKey) -> bool {
         .is_some_and(|deleters| deleters.contains(author))
 }
 
+/// Untracked O(1) check whether a replaceable/addressable coordinate has a
+/// verified `kind: 5` `"a"`-tag deletion watermark at or after `created_at_secs`.
+pub fn is_coordinate_deleted_peek(key: &CoordinateKey, created_at_secs: u64) -> bool {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return false;
+    }
+    DELETED_COORDINATES
+        .resolve()
+        .peek_entry(key)
+        .is_some_and(|deleted_at| created_at_secs <= deleted_at)
+}
+
 /// Untracked O(1) check whether `author` has vanished at or after
 /// `created_at_secs`. Returns `false` outside a Dioxus runtime.
 pub fn is_author_vanished_peek(author: &PublicKey, created_at_secs: u64) -> bool {
@@ -514,6 +541,7 @@ pub fn clear_event_cache() {
         NOTES.resolve().clear_entries();
         ADDRESSABLES.resolve().clear_entries();
         DELETED_EVENTS.resolve().clear_entries();
+        DELETED_COORDINATES.resolve().clear_entries();
         VANISHED_AUTHORS.resolve().clear_entries();
     }
 }

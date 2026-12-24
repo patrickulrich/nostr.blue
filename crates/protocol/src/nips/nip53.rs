@@ -802,16 +802,7 @@ fn is_safe_http_media_url(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    match url::Url::parse(trimmed) {
-        Ok(u) => {
-            let scheme = u.scheme();
-            (scheme == "https" || scheme == "http")
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.host_str().is_some()
-        }
-        Err(_) => false,
-    }
+    crate::validation::validate_public_media_download_url(trimmed, false).is_ok()
 }
 
 fn streaming_url_priority(url: &str) -> u8 {

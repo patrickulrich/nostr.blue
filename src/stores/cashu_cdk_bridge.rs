@@ -120,26 +120,34 @@ pub async fn init_multi_wallet(
 }
 
 /// Rebuild the active `WalletRepository` so a newly changed native proxy URL
-/// takes effect immediately on all mint connections. No-op if the Cashu wallet
-/// has not been initialized yet.
+/// takes effect immediately on all mint connections (including mints added later,
+/// since `WalletRepository.proxy_config` is immutable after construction in CDK 0.18).
+/// No-op if the Cashu wallet has not been initialized yet.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn reapply_proxy() -> Result<(), String> {
-    if MULTI_WALLET.peek().is_none() {
+    let Some(repo) = MULTI_WALLET.peek().clone() else {
         return Ok(());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut mints: Vec<nostr::types::url::Url> = Vec::new();
+    if let Some(state) = WALLET_STATE.peek().as_ref() {
+        for m in &state.mints {
+            if let Ok(u) = nostr::types::url::Url::parse(m)
+                && seen.insert(u.as_str().trim_end_matches('/').to_ascii_lowercase())
+            {
+                mints.push(u);
+            }
+        }
     }
-    let mints: Vec<nostr::types::url::Url> = WALLET_STATE
-        .peek()
-        .as_ref()
-        .map(|s| {
-            s.mints
-                .iter()
-                .filter_map(|m| nostr::types::url::Url::parse(m).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    if mints.is_empty() {
-        return Ok(());
+    for existing in repo.get_wallets().await {
+        if let Ok(u) = nostr::types::url::Url::parse(&existing.mint_url.to_string())
+            && seen.insert(u.as_str().trim_end_matches('/').to_ascii_lowercase())
+        {
+            mints.push(u);
+        }
     }
+    // Always rebuild even when `mints` is empty so future `add_mint()` calls
+    // inherit the new `proxy_config` instead of an unproxied repository.
     super::cashu::internal::init_multi_mint_wallet(&mints).await?;
     let _ = sync_wallet_state().await;
     Ok(())

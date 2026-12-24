@@ -171,6 +171,8 @@ fn reset_account_signals() {
     crate::hooks::use_viewport_engagement::clear_engaged();
     crate::services::aggregation::clear_interaction_counts_cache();
     crate::stores::event_cache::clear_event_cache();
+    #[cfg(feature = "native")]
+    crate::stores::ndb::clear_bridge_cache();
     crate::stores::social::content_policy::clear_session_spam_window();
     crate::services::admission_policy::clear_dynamic_auth_relays();
     crate::services::admission_policy::clear_relay_purposes();
@@ -619,6 +621,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("routes/photos/loader.rs", "PHOTOS_OPEN_FEED_WOT_ONLY", "routes/photos/loader.rs"),
     ("routes/articles/home/feed_loader.rs", "ARTICLES_OPEN_FEED_WOT_ONLY", "routes/articles/home/feed_loader.rs"),
     ("stores/event_cache.rs", "ADDRESSABLES", "stores/event_cache.rs"),
+    ("stores/event_cache.rs", "DELETED_COORDINATES", "stores/event_cache.rs"),
     ("stores/event_cache.rs", "DELETED_EVENTS", "stores/event_cache.rs"),
     ("stores/event_cache.rs", "NOTES", "stores/event_cache.rs"),
     ("stores/event_cache.rs", "VANISHED_AUTHORS", "stores/event_cache.rs"),
@@ -2677,6 +2680,12 @@ mod tests {
         crate::stores::event_cache::DELETED_EVENTS
             .resolve()
             .insert_entry(eid, std::collections::HashSet::from([pk]));
+        crate::stores::event_cache::DELETED_COORDINATES
+            .resolve()
+            .insert_entry(
+                crate::stores::event_cache::CoordinateKey::new(30023, pk, "seed"),
+                1_700_000_000,
+            );
         crate::stores::event_cache::VANISHED_AUTHORS
             .resolve()
             .insert_entry(pk, 1_700_000_000);
@@ -2717,6 +2726,10 @@ mod tests {
             .snapshot_entries()
             .is_empty()
             && crate::stores::event_cache::DELETED_EVENTS
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && crate::stores::event_cache::DELETED_COORDINATES
                 .resolve()
                 .snapshot_entries()
                 .is_empty()

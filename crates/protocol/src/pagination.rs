@@ -132,6 +132,20 @@ impl BackwardPageCursor {
     /// older than everything previously observed (`false` = empty raw page
     /// or a non-advancing echo page → settle the window).
     pub fn fold_page(&mut self, page_floor: Option<u64>, request_bound: Option<u64>) -> bool {
+        self.fold_page_with_density(page_floor, request_bound, false)
+    }
+
+    /// Fold one union page with dense-second awareness (`E11`): when
+    /// `at_limit` is `true` and `floor == current` (a full page of events
+    /// sharing the exact boundary second `current`), step `reached` back to
+    /// `current - 1` so union pagination walks past a burst second instead of
+    /// prematurely settling as exhausted.
+    pub fn fold_page_with_density(
+        &mut self,
+        page_floor: Option<u64>,
+        request_bound: Option<u64>,
+        at_limit: bool,
+    ) -> bool {
         let Some(floor) = page_floor else {
             return false;
         };
@@ -146,6 +160,10 @@ impl BackwardPageCursor {
             }
             Some(current) if floor < current => {
                 self.reached = Some(floor);
+                true
+            }
+            Some(current) if at_limit && floor == current && current > 0 => {
+                self.reached = Some(current - 1);
                 true
             }
             Some(_) => false,

@@ -16,8 +16,10 @@
 //! All state here is pure `LazyLock<Mutex<...>>` (runtime-free) and is cleared
 //! on logout and `CLIENT_GENERATION` bumps.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
+
+const MAX_ASSEMBLER_ENTRIES: usize = 256;
 
 use nostr::event::{EventId, Kind};
 use nostr::filter::Filter;
@@ -45,6 +47,8 @@ impl CoalesceShape {
 #[derive(Default)]
 struct AssemblerState {
     generation: u64,
+    /// Recency order of `(holder_id, RelayUrl)` keys for bounded LRU eviction (`E11`).
+    lru_order: VecDeque<(String, RelayUrl)>,
     /// Per `(holder_id, RelayUrl)` keys that have already completed an EOSE
     /// backfill pass (authors or event IDs). Keys absent from this set are
     /// split into an un-cursored backfill filter when assembling targeted REQs.
@@ -56,6 +60,23 @@ struct AssemblerState {
     /// or refused relay never starves newly added authors/events on reconnect.
     pending_backfill_authors: HashMap<(String, RelayUrl), HashSet<PublicKey>>,
     pending_backfill_events: HashMap<(String, RelayUrl), HashSet<EventId>>,
+}
+
+impl AssemblerState {
+    fn touch_key(&mut self, key: &(String, RelayUrl)) {
+        if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(key.clone());
+        while self.lru_order.len() > MAX_ASSEMBLER_ENTRIES {
+            if let Some(evicted) = self.lru_order.pop_front() {
+                self.backfilled_authors.remove(&evicted);
+                self.backfilled_events.remove(&evicted);
+                self.pending_backfill_authors.remove(&evicted);
+                self.pending_backfill_events.remove(&evicted);
+            }
+        }
+    }
 }
 
 /// Clock-skew overlap (seconds) subtracted from a relay's recorded EOSE cursor
@@ -70,6 +91,7 @@ fn lock_state() -> std::sync::MutexGuard<'static, AssemblerState> {
     let cur_gen = crate::stores::nostr_client::client_generation();
     if guard.generation != cur_gen {
         guard.generation = cur_gen;
+        guard.lru_order.clear();
         guard.backfilled_authors.clear();
         guard.backfilled_events.clear();
         guard.pending_backfill_authors.clear();
@@ -81,6 +103,7 @@ fn lock_state() -> std::sync::MutexGuard<'static, AssemblerState> {
 /// Reset all coalesced backfill tracking (called on logout / account switch).
 pub fn clear_assembler_state() {
     let mut guard = ASSEMBLER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.lru_order.clear();
     guard.backfilled_authors.clear();
     guard.backfilled_events.clear();
     guard.pending_backfill_authors.clear();
@@ -92,19 +115,25 @@ pub fn clear_assembler_state() {
 pub fn confirm_eose_backfill(holder_id: &str, relay_url: &RelayUrl) {
     let mut guard = lock_state();
     let key = (holder_id.to_string(), relay_url.clone());
+    let mut touched = false;
     if let Some(pending) = guard.pending_backfill_authors.remove(&key) {
         guard
             .backfilled_authors
             .entry(key.clone())
             .or_default()
             .extend(pending);
+        touched = true;
     }
     if let Some(pending) = guard.pending_backfill_events.remove(&key) {
         guard
             .backfilled_events
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .extend(pending);
+        touched = true;
+    }
+    if touched {
+        guard.touch_key(&key);
     }
 }
 
@@ -207,6 +236,7 @@ pub fn build_per_relay_cursored_targets(
                         entry.push(f);
                     }
                     if !new_authors.is_empty() {
+                        state.touch_key(&key);
                         state
                             .pending_backfill_authors
                             .entry(key)
@@ -225,6 +255,7 @@ pub fn build_per_relay_cursored_targets(
             }
             None => {
                 if let Some(ref authors) = base_filter.authors {
+                    state.touch_key(&key);
                     state
                         .pending_backfill_authors
                         .entry(key)

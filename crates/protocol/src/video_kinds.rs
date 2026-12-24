@@ -25,7 +25,6 @@ use nostr::types::url::RelayUrl;
 use crate::duration::format_duration_timecode;
 use crate::event::{imeta_fields, imeta_tags, parse_dimensions, tag_value, tag_values};
 use crate::nips::nip36;
-use crate::validation::is_public_media_url;
 
 /// Regular horizontal video kind (NIP-71).
 pub const VIDEO_HORIZONTAL: u16 = 21;
@@ -374,19 +373,7 @@ fn sanitize_playable_url(raw: &str) -> Option<String> {
     if normalized.is_empty() || is_dead_legacy_url(&normalized) {
         return None;
     }
-    if is_public_media_url(&normalized) {
-        return Some(normalized);
-    }
-    // Allow plain http:// only when well-formed with a public host (some older NIP-71 events).
-    let parsed = url::Url::parse(&normalized).ok()?;
-    if parsed.scheme() == "http"
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.host_str().is_some_and(|h| {
-            let lower = h.to_ascii_lowercase();
-            lower != "localhost" && !lower.ends_with(".local") && !lower.starts_with("127.")
-        })
-    {
+    if crate::validation::validate_public_media_download_url(&normalized, false).is_ok() {
         return Some(normalized);
     }
     None

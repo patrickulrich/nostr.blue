@@ -144,39 +144,77 @@ object CloudAuthBridge {
                     return@withContext jsonError(launchError)
                 }
 
-                // Wait for the browser redirect on loopback.
-                val callbackUri = try {
-                    server.accept().use { client ->
-                        client.soTimeout = 10_000
-                        val reader = BufferedReader(InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII))
-                        val requestLine = reader.readLine().orEmpty()
-                        val targetPath = requestLine.split(" ").getOrNull(1) ?: "/"
-                        val parsedUri = Uri.parse("http://127.0.0.1:$port$targetPath")
-                        val hasError = !parsedUri.getQueryParameter("error").isNullOrBlank()
-                        writeLoopbackHtml(
-                            client.getOutputStream(),
-                            if (hasError) "Sign-in cancelled" else "Sign-in complete",
-                            if (hasError) {
-                                "You can close this tab and return to nostr.blue."
-                            } else {
-                                "Authentication received. Return to nostr.blue to finish."
+                // Wait for the browser redirect on loopback, skipping incidental
+                // browser requests (e.g. /favicon.ico) until deadline expires.
+                val deadlineMs = System.currentTimeMillis() + 180_000L
+                var callbackUri: Uri? = null
+                try {
+                    while (callbackUri == null) {
+                        val remaining = (deadlineMs - System.currentTimeMillis()).toInt()
+                        if (remaining <= 0) {
+                            return@withContext jsonError("Browser sign-in timed out")
+                        }
+                        server.soTimeout = remaining
+                        server.accept().use { client ->
+                            client.soTimeout = 10_000
+                            val rawStream = client.getInputStream()
+                            val lineBuf = StringBuilder(256)
+                            var ch = rawStream.read()
+                            while (ch != -1 && ch != '\n'.code && lineBuf.length < 4096) {
+                                if (ch != '\r'.code) {
+                                    lineBuf.append(ch.toChar())
+                                }
+                                ch = rawStream.read()
                             }
-                        )
-                        parsedUri
+                            val requestLine = lineBuf.toString()
+                            val parts = requestLine.split(" ")
+                            val method = parts.getOrNull(0).orEmpty()
+                            val targetPath = parts.getOrNull(1) ?: "/"
+                            val parsedUri = Uri.parse("http://127.0.0.1:$port$targetPath")
+                            val isOAuthCallback = method == "GET" && (
+                                parsedUri.path == "/callback" ||
+                                    parsedUri.getQueryParameter("code") != null ||
+                                    parsedUri.getQueryParameter("error") != null ||
+                                    parsedUri.getQueryParameter("state") != null
+                                )
+                            if (!isOAuthCallback) {
+                                val resp404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                client.getOutputStream().write(resp404.toByteArray(StandardCharsets.US_ASCII))
+                                client.getOutputStream().flush()
+                            } else {
+                                val hasError = !parsedUri.getQueryParameter("error").isNullOrBlank()
+                                writeLoopbackHtml(
+                                    client.getOutputStream(),
+                                    if (hasError) "Sign-in cancelled" else "Sign-in complete",
+                                    if (hasError) {
+                                        "You can close this tab and return to nostr.blue."
+                                    } else {
+                                        "Authentication received. Return to nostr.blue to finish."
+                                    }
+                                )
+                                callbackUri = parsedUri
+                            }
+                        }
                     }
                 } catch (_: SocketTimeoutException) {
                     return@withContext jsonError("Browser sign-in timed out")
                 }
 
-                val oauthError = callbackUri.getQueryParameter("error")
+                val resolvedCallback = callbackUri
+                    ?: return@withContext jsonError("Browser sign-in timed out")
+                val oauthError = resolvedCallback.getQueryParameter("error")
                 if (!oauthError.isNullOrBlank()) {
                     return@withContext jsonError("Google sign-in denied: $oauthError")
                 }
-                val returnedState = callbackUri.getQueryParameter("state")
-                if (returnedState != state) {
+                val returnedState = resolvedCallback.getQueryParameter("state").orEmpty()
+                val stateMatches = MessageDigest.isEqual(
+                    returnedState.toByteArray(StandardCharsets.UTF_8),
+                    state.toByteArray(StandardCharsets.UTF_8),
+                )
+                if (!stateMatches) {
                     return@withContext jsonError("Google OAuth state mismatch")
                 }
-                val authCode = callbackUri.getQueryParameter("code")
+                val authCode = resolvedCallback.getQueryParameter("code")
                 if (authCode.isNullOrBlank()) {
                     return@withContext jsonError("Google OAuth callback missing authorization code")
                 }

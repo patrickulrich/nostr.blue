@@ -66,15 +66,13 @@ pub(super) fn spawn_home_realtime_session(
             )
             .await;
             if rt_stale.is_stale(rt_token) {
-                for url in &added_relays {
-                    let _ = client.remove_relay(url.as_str()).force().await;
-                }
+                crate::stores::relay::room_relays::cleanup_room_relays(&client, &added_relays)
+                    .await;
                 return;
             }
             if targets.is_empty() {
-                for url in &added_relays {
-                    let _ = client.remove_relay(url.as_str()).force().await;
-                }
+                crate::stores::relay::room_relays::cleanup_room_relays(&client, &added_relays)
+                    .await;
                 return;
             }
             let pending = pending_posts;
@@ -104,21 +102,30 @@ pub(super) fn spawn_home_realtime_session(
                 Ok(sub) => {
                     if rt_stale.is_stale(rt_token) {
                         sub.shutdown().await;
-                        for url in &added_relays {
-                            let _ = client.remove_relay(url.as_str()).force().await;
-                        }
+                        crate::stores::relay::room_relays::cleanup_room_relays(
+                            &client,
+                            &added_relays,
+                        )
+                        .await;
                         return;
                     }
-                    relay_feed_ephemeral_urls
-                        .write()
-                        .extend(added_relays.iter().cloned());
+                    let mut newly_tracked = Vec::new();
+                    {
+                        let mut guard = relay_feed_ephemeral_urls.write();
+                        for url in &added_relays {
+                            if !guard.contains(url) {
+                                newly_tracked.push(url.clone());
+                                guard.push(url.clone());
+                            }
+                        }
+                    }
+                    crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
                     realtime_guards.write().push(sub);
                 }
                 Err(e) => {
                     log::error!("Failed to subscribe custom feed '{}': {}", def.name, e);
-                    for url in &added_relays {
-                        let _ = client.remove_relay(url.as_str()).force().await;
-                    }
+                    crate::stores::relay::room_relays::cleanup_room_relays(&client, &added_relays)
+                        .await;
                 }
             }
             return;
@@ -203,9 +210,11 @@ pub(super) fn spawn_home_realtime_session(
                             sub.sub_id()
                         );
                         sub.shutdown().await;
-                        for url in &newly_added {
-                            let _ = client.remove_relay(url.as_str()).force().await;
-                        }
+                        crate::stores::relay::room_relays::cleanup_room_relays(
+                            &client,
+                            &newly_added,
+                        )
+                        .await;
                         return;
                     }
                     log::info!(
@@ -213,16 +222,23 @@ pub(super) fn spawn_home_realtime_session(
                         sub.sub_id()
                     );
                     relay_feed_sub_id.set(Some(sub.sub_id().clone()));
-                    relay_feed_ephemeral_urls
-                        .write()
-                        .extend(newly_added.iter().cloned());
+                    let mut newly_tracked = Vec::new();
+                    {
+                        let mut guard = relay_feed_ephemeral_urls.write();
+                        for url in &newly_added {
+                            if !guard.contains(url) {
+                                newly_tracked.push(url.clone());
+                                guard.push(url.clone());
+                            }
+                        }
+                    }
+                    crate::stores::relay::room_relays::retain_view_relays(&newly_tracked);
                     realtime_guards.write().push(sub);
                 }
                 Err(e) => {
                     log::error!("Failed to subscribe to relay feed: {}", e);
-                    for url in &newly_added {
-                        let _ = client.remove_relay(url.as_str()).force().await;
-                    }
+                    crate::stores::relay::room_relays::cleanup_room_relays(&client, &newly_added)
+                        .await;
                 }
             }
             return;

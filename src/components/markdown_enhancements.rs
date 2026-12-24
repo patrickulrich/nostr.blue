@@ -91,8 +91,7 @@ pub fn enhance_markdown_dom(root_id: &str) {
             window.__mermaidPendingRoots = new Set([{root_lit}]);
 
             const script = document.createElement('script');
-            script.src = 'https://cdn.jsdelivr.net/npm/mermaid@10.9.8/dist/mermaid.min.js';
-            script.crossOrigin = 'anonymous';
+            script.src = '/vendor/mermaid.min.js';
             script.integrity = 'sha384-N3QqR/7q+xm3BGX+CBbNI8AUmRRqcsDzToy+0z1NLDI0QmTKW8zvwLvqulJgk3dP';
             script.onload = function() {{
                 window.__mermaidLoaderStatus = 'loaded';

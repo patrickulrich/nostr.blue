@@ -29,8 +29,11 @@ const KIND_REQUEST_TO_VANISH: u16 = 62;
 const MAX_TRUSTED_DELETED_IDS: usize = 50_000;
 const MAX_SPECULATIVE_DELETED_IDS: usize = 20_000;
 const MAX_SPECULATIVE_PER_AUTHOR: usize = 500;
-const MAX_DELETED_COORDS: usize = 10_000;
-const MAX_VANISHED_PUBKEYS: usize = 10_000;
+const MAX_TRUSTED_DELETED_COORDS: usize = 10_000;
+const MAX_SPECULATIVE_DELETED_COORDS: usize = 10_000;
+const MAX_SPECULATIVE_COORDS_PER_AUTHOR: usize = 200;
+const MAX_TRUSTED_VANISHED_PUBKEYS: usize = 10_000;
+const MAX_SPECULATIVE_VANISHED_PUBKEYS: usize = 10_000;
 const MAX_WIPED_IDS: usize = 100_000;
 /// NIP-59 randomized gift-wrap timestamp tolerance (±2 days).
 const NIP59_TIMESTAMP_JITTER_SECS: u64 = 2 * 86_400;
@@ -58,6 +61,84 @@ pub fn is_event_suppressed_by_policy(event: &Event) -> bool {
         .is_some_and(|st| st.is_event_suppressed(event, now).is_some())
 }
 
+/// Check whether a raw `NoteData` read directly from `nostrdb` by `NdbWorker`
+/// is suppressed by the active native `PolicyNdbDatabase` sidecar (`E10`).
+pub fn is_note_data_suppressed_by_policy(
+    id_bytes: &[u8; 32],
+    pubkey_bytes: &[u8; 32],
+    kind: u16,
+    created_at: u64,
+    tags: &[Vec<String>],
+) -> bool {
+    let now_secs = Timestamp::now().as_secs();
+    // NIP-40 expiration check on raw tags
+    for tag in tags {
+        if tag.first().map(String::as_str) == Some("expiration")
+            && let Some(exp) = tag.get(1).and_then(|v| v.parse::<u64>().ok())
+            && exp <= now_secs
+        {
+            return true;
+        }
+    }
+    let Some(state_arc) = ACTIVE_POLICY_STATE
+        .get()
+        .and_then(|slot| slot.read().ok().and_then(|g| g.clone()))
+    else {
+        return false;
+    };
+    let id = EventId::from_byte_array(*id_bytes);
+    let Ok(author) = PublicKey::from_slice(pubkey_bytes) else {
+        return false;
+    };
+    let Ok(st) = state_arc.read() else {
+        return false;
+    };
+    if (st.wiped_in_session && !st.readmitted_after_wipe.contains(&id))
+        || st.wiped_ids.contains(&id)
+    {
+        return true;
+    }
+    if kind != KIND_REQUEST_TO_VANISH
+        && let Some(vanished_at) = st.vanished_at(&author)
+        && created_at <= vanished_at
+    {
+        return true;
+    }
+    if kind == Kind::GiftWrap.as_u16() {
+        for tag in tags {
+            if tag.first().map(String::as_str) == Some("p")
+                && let Some(pk) = tag.get(1).and_then(|h| PublicKey::from_hex(h).ok())
+                && let Some(v_at) = st.vanished_at(&pk)
+                && created_at <= v_at.saturating_add(NIP59_TIMESTAMP_JITTER_SECS)
+            {
+                return true;
+            }
+        }
+    }
+    if kind != Kind::EventDeletion.as_u16() && st.is_deleted_by(&id, &author) {
+        return true;
+    }
+    let k = Kind::from(kind);
+    if k.is_addressable() || k.is_replaceable() {
+        let d_tag = if k.is_addressable() {
+            tags.iter()
+                .find(|t| t.first().map(String::as_str) == Some("d"))
+                .and_then(|t| t.get(1))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let coord_key = (kind, author, d_tag);
+        if let Some(deleted_at) = st.deleted_coord_at(&coord_key)
+            && created_at <= deleted_at
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Default, Debug)]
 struct PolicyState {
     /// Trusted deleted event IDs (from local `delete(filter)`, `kind: 5`
@@ -70,10 +151,18 @@ struct PolicyState {
     speculative_deleted_ids: HashMap<EventId, HashSet<PublicKey>>,
     speculative_by_author: HashMap<PublicKey, VecDeque<EventId>>,
     speculative_order: VecDeque<(EventId, PublicKey)>,
-    /// Deleted addressable coordinates `(kind, author_pubkey, d_tag)` -> deletion timestamp.
-    deleted_coords: HashMap<(u16, PublicKey, String), u64>,
-    /// Pubkeys that published a NIP-62 request-to-vanish -> vanish event `created_at`.
-    vanished_pubkeys: HashMap<PublicKey, u64>,
+    /// Trusted deleted addressable coordinates (self-authored or verified against
+    /// a locally stored coordinate). Never evicted by untrusted remote spam (`E10`).
+    trusted_deleted_coords: HashMap<(u16, PublicKey, String), u64>,
+    /// Speculative remote `a`-tag deletions, bounded per-author and globally FIFO (`E10`).
+    speculative_deleted_coords: HashMap<(u16, PublicKey, String), u64>,
+    speculative_coords_by_author: HashMap<PublicKey, VecDeque<(u16, String)>>,
+    speculative_coords_order: VecDeque<(u16, PublicKey, String)>,
+    /// Trusted NIP-62 vanish watermarks (self or locally observed authors).
+    trusted_vanished_pubkeys: HashMap<PublicKey, u64>,
+    /// Speculative remote NIP-62 vanish watermarks (FIFO-bounded).
+    speculative_vanished_pubkeys: HashMap<PublicKey, u64>,
+    speculative_vanished_order: VecDeque<PublicKey>,
     /// True once `wipe()` has run in this session (or a pending wipe was still
     /// recorded on disk when opened). Suppresses all pre-wipe LMDB rows in O(1)
     /// without hitting `nostr-ndb`'s 10,000-row query cap.
@@ -89,8 +178,10 @@ impl PolicyState {
     fn is_clean_for_fast_path(&self) -> bool {
         self.trusted_deleted_ids.is_empty()
             && self.speculative_deleted_ids.is_empty()
-            && self.deleted_coords.is_empty()
-            && self.vanished_pubkeys.is_empty()
+            && self.trusted_deleted_coords.is_empty()
+            && self.speculative_deleted_coords.is_empty()
+            && self.trusted_vanished_pubkeys.is_empty()
+            && self.speculative_vanished_pubkeys.is_empty()
             && !self.wiped_in_session
             && self.wiped_ids.is_empty()
     }
@@ -170,8 +261,32 @@ impl PolicyState {
                 .is_some_and(|s| s.contains(author))
     }
 
+    fn vanished_at(&self, author: &PublicKey) -> Option<u64> {
+        match (
+            self.trusted_vanished_pubkeys.get(author).copied(),
+            self.speculative_vanished_pubkeys.get(author).copied(),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn deleted_coord_at(&self, key: &(u16, PublicKey, String)) -> Option<u64> {
+        match (
+            self.trusted_deleted_coords.get(key).copied(),
+            self.speculative_deleted_coords.get(key).copied(),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     fn is_vanished(&self, event: &Event) -> bool {
-        if let Some(&vanished_at) = self.vanished_pubkeys.get(&event.pubkey)
+        if let Some(vanished_at) = self.vanished_at(&event.pubkey)
             && event.kind.as_u16() != KIND_REQUEST_TO_VANISH
             && event.created_at.as_secs() <= vanished_at
         {
@@ -181,40 +296,99 @@ impl PolicyState {
         // to a vanished pubkey (allowing NIP-59's ±2-day timestamp jitter).
         event.kind == Kind::GiftWrap
             && event.tags.public_keys().any(|pk| {
-                self.vanished_pubkeys.get(&pk).is_some_and(|&v_at| {
+                self.vanished_at(&pk).is_some_and(|v_at| {
                     event.created_at.as_secs() <= v_at.saturating_add(NIP59_TIMESTAMP_JITTER_SECS)
                 })
             })
     }
 
-    fn insert_deleted_coord(&mut self, key: (u16, PublicKey, String), ts: u64) {
-        if !self.deleted_coords.contains_key(&key)
-            && self.deleted_coords.len() >= MAX_DELETED_COORDS
+    fn insert_trusted_deleted_coord(&mut self, key: (u16, PublicKey, String), ts: u64) {
+        self.speculative_deleted_coords.remove(&key);
+        if !self.trusted_deleted_coords.contains_key(&key)
+            && self.trusted_deleted_coords.len() >= MAX_TRUSTED_DELETED_COORDS
             && let Some(victim) = self
-                .deleted_coords
+                .trusted_deleted_coords
                 .iter()
                 .min_by_key(|(_, t)| **t)
                 .map(|(k, _)| k.clone())
         {
-            self.deleted_coords.remove(&victim);
+            self.trusted_deleted_coords.remove(&victim);
         }
-        let entry = self.deleted_coords.entry(key).or_insert(0);
+        let entry = self.trusted_deleted_coords.entry(key).or_insert(0);
         *entry = (*entry).max(ts);
     }
 
-    fn insert_vanished_pubkey(&mut self, author: PublicKey, ts: u64) {
-        if !self.vanished_pubkeys.contains_key(&author)
-            && self.vanished_pubkeys.len() >= MAX_VANISHED_PUBKEYS
+    fn insert_speculative_deleted_coord(&mut self, key: (u16, PublicKey, String), ts: u64) {
+        if let Some(trusted_ts) = self.trusted_deleted_coords.get_mut(&key) {
+            *trusted_ts = (*trusted_ts).max(ts);
+            return;
+        }
+        if let Some(existing) = self.speculative_deleted_coords.get_mut(&key) {
+            *existing = (*existing).max(ts);
+            return;
+        }
+        let author = key.1;
+        let author_q = self.speculative_coords_by_author.entry(author).or_default();
+        while author_q.len() >= MAX_SPECULATIVE_COORDS_PER_AUTHOR {
+            if let Some((old_k, old_d)) = author_q.pop_front() {
+                self.speculative_deleted_coords.remove(&(old_k, author, old_d));
+            }
+        }
+        while self.speculative_deleted_coords.len() >= MAX_SPECULATIVE_DELETED_COORDS {
+            let Some(victim) = self.speculative_coords_order.pop_front() else {
+                break;
+            };
+            self.speculative_deleted_coords.remove(&victim);
+            if let Some(q) = self.speculative_coords_by_author.get_mut(&victim.1) {
+                if let Some(pos) = q.iter().position(|(k, d)| *k == victim.0 && *d == victim.2) {
+                    q.remove(pos);
+                }
+                if q.is_empty() {
+                    self.speculative_coords_by_author.remove(&victim.1);
+                }
+            }
+        }
+        self.speculative_deleted_coords.insert(key.clone(), ts);
+        self.speculative_coords_by_author
+            .entry(author)
+            .or_default()
+            .push_back((key.0, key.2.clone()));
+        self.speculative_coords_order.push_back(key);
+    }
+
+    fn insert_trusted_vanished_pubkey(&mut self, author: PublicKey, ts: u64) {
+        self.speculative_vanished_pubkeys.remove(&author);
+        if !self.trusted_vanished_pubkeys.contains_key(&author)
+            && self.trusted_vanished_pubkeys.len() >= MAX_TRUSTED_VANISHED_PUBKEYS
             && let Some(victim) = self
-                .vanished_pubkeys
+                .trusted_vanished_pubkeys
                 .iter()
                 .min_by_key(|(_, t)| **t)
                 .map(|(k, _)| *k)
         {
-            self.vanished_pubkeys.remove(&victim);
+            self.trusted_vanished_pubkeys.remove(&victim);
         }
-        let entry = self.vanished_pubkeys.entry(author).or_insert(0);
+        let entry = self.trusted_vanished_pubkeys.entry(author).or_insert(0);
         *entry = (*entry).max(ts);
+    }
+
+    fn insert_speculative_vanished_pubkey(&mut self, author: PublicKey, ts: u64) {
+        if let Some(trusted_ts) = self.trusted_vanished_pubkeys.get_mut(&author) {
+            *trusted_ts = (*trusted_ts).max(ts);
+            return;
+        }
+        if let Some(existing) = self.speculative_vanished_pubkeys.get_mut(&author) {
+            *existing = (*existing).max(ts);
+            return;
+        }
+        while self.speculative_vanished_pubkeys.len() >= MAX_SPECULATIVE_VANISHED_PUBKEYS {
+            let Some(victim) = self.speculative_vanished_order.pop_front() else {
+                break;
+            };
+            self.speculative_vanished_pubkeys.remove(&victim);
+        }
+        self.speculative_vanished_pubkeys.insert(author, ts);
+        self.speculative_vanished_order.push_back(author);
     }
 
     fn insert_wiped_id(&mut self, id: EventId) {
@@ -244,7 +418,7 @@ impl PolicyState {
         }
         if let Some(coord) = event.coordinate() {
             let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
-            if let Some(&deleted_at) = self.deleted_coords.get(&key)
+            if let Some(deleted_at) = self.deleted_coord_at(&key)
                 && event.created_at.as_secs() <= deleted_at
             {
                 return Some(RejectedReason::Deleted);
@@ -266,7 +440,7 @@ impl PolicyState {
         }
         if let Some(coord) = event.coordinate() {
             let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
-            if let Some(&deleted_at) = self.deleted_coords.get(&key)
+            if let Some(deleted_at) = self.deleted_coord_at(&key)
                 && event.created_at.as_secs() <= deleted_at
             {
                 return Some(RejectedReason::Deleted);
@@ -280,7 +454,7 @@ impl PolicyState {
 /// on top of any underlying `NostrDatabase` (such as `NdbDatabase`).
 #[derive(Debug)]
 pub struct PolicyNdbDatabase<D: NostrDatabase> {
-    inner: D,
+    inner: Arc<D>,
     state: Arc<RwLock<PolicyState>>,
     /// Optional SQLite sidecar connection for durable tombstone/vanish storage.
     sidecar: Option<Arc<Mutex<rusqlite::Connection>>>,
@@ -345,7 +519,7 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
             *slot = Some(state_arc.clone());
         }
         Self {
-            inner,
+            inner: Arc::new(inner),
             state: state_arc,
             sidecar,
         }
@@ -355,7 +529,7 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
     #[cfg(test)]
     pub fn in_memory(inner: D) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             state: Arc::new(RwLock::new(PolicyState::default())),
             sidecar: None,
         }
@@ -374,6 +548,11 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                 author_pubkey TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS deleted_ids_v2 (
+                event_id TEXT NOT NULL,
+                author_pubkey TEXT NOT NULL,
+                PRIMARY KEY (event_id, author_pubkey)
+            );
+            CREATE TABLE IF NOT EXISTS speculative_deleted_ids (
                 event_id TEXT NOT NULL,
                 author_pubkey TEXT NOT NULL,
                 PRIMARY KEY (event_id, author_pubkey)
@@ -416,8 +595,21 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
             }
         }
         if let Ok(mut stmt) = conn.prepare(
+            "SELECT event_id, author_pubkey FROM speculative_deleted_ids ORDER BY rowid DESC LIMIT ?1",
+        ) && let Ok(rows) = stmt.query_map([MAX_SPECULATIVE_DELETED_IDS as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                if let (Ok(id), Ok(pk)) =
+                    (EventId::from_hex(&row.0), PublicKey::from_hex(&row.1))
+                {
+                    state.insert_speculative_deleted_id(id, pk);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
             "SELECT kind, author_pubkey, d_tag, deleted_at FROM deleted_coords ORDER BY deleted_at DESC LIMIT ?1",
-        ) && let Ok(rows) = stmt.query_map([MAX_DELETED_COORDS as i64], |row| {
+        ) && let Ok(rows) = stmt.query_map([MAX_TRUSTED_DELETED_COORDS as i64], |row| {
             Ok((
                 row.get::<_, u16>(0)?,
                 row.get::<_, String>(1)?,
@@ -427,13 +619,13 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         }) {
             for row in rows.flatten() {
                 if let Ok(pk) = PublicKey::from_hex(&row.1) {
-                    state.insert_deleted_coord((row.0, pk, row.2), row.3);
+                    state.insert_trusted_deleted_coord((row.0, pk, row.2), row.3);
                 }
             }
         }
         if let Ok(mut stmt) = conn.prepare(
             "SELECT author_pubkey, vanished_at FROM vanished_pubkeys ORDER BY vanished_at DESC LIMIT ?1",
-        ) && let Ok(rows) = stmt.query_map([MAX_VANISHED_PUBKEYS as i64], |row| {
+        ) && let Ok(rows) = stmt.query_map([MAX_TRUSTED_VANISHED_PUBKEYS as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?.max(0) as u64,
@@ -441,7 +633,7 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
         }) {
             for row in rows.flatten() {
                 if let Ok(pk) = PublicKey::from_hex(&row.0) {
-                    state.insert_vanished_pubkey(pk, row.1);
+                    state.insert_trusted_vanished_pubkey(pk, row.1);
                 }
             }
         }
@@ -485,6 +677,34 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                         rusqlite::params![id.to_hex(), author.to_hex()],
                     );
                 }
+                let _ = tx.commit();
+            }
+        });
+    }
+
+    fn persist_speculative_deleted_ids_bg(&self, pairs: Vec<(EventId, PublicKey)>) {
+        let Some(db) = self.sidecar.clone() else {
+            return;
+        };
+        if pairs.is_empty() {
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut conn) = db.lock()
+                && let Ok(tx) = conn.transaction()
+            {
+                for (id, author) in pairs {
+                    let _ = tx.execute(
+                        "INSERT OR IGNORE INTO speculative_deleted_ids (event_id, author_pubkey) VALUES (?1, ?2)",
+                        rusqlite::params![id.to_hex(), author.to_hex()],
+                    );
+                }
+                let _ = tx.execute(
+                    "DELETE FROM speculative_deleted_ids WHERE rowid NOT IN (
+                        SELECT rowid FROM speculative_deleted_ids ORDER BY rowid DESC LIMIT ?1
+                    )",
+                    rusqlite::params![MAX_SPECULATIVE_DELETED_IDS as i64],
+                );
                 let _ = tx.commit();
             }
         });
@@ -597,6 +817,26 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                         speculative_ids.push(id);
                     }
                 }
+                let mut trusted_coords = Vec::new();
+                let mut speculative_coords = Vec::new();
+                for (k, pk, d) in new_coords {
+                    let verified_local = is_self_author || {
+                        let mut f = Filter::new().author(pk).kind(Kind::from(k)).limit(1);
+                        if !d.is_empty() {
+                            f = f.identifier(d.as_str());
+                        }
+                        self.inner
+                            .query(f)
+                            .await
+                            .ok()
+                            .is_some_and(|evs| !evs.is_empty())
+                    };
+                    if verified_local {
+                        trusted_coords.push((k, pk, d));
+                    } else {
+                        speculative_coords.push((k, pk, d));
+                    }
+                }
                 if let Ok(mut st) = self.state.write() {
                     for id in &trusted_ids {
                         st.insert_trusted_deleted_id(*id, event.pubkey);
@@ -604,14 +844,22 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                     for id in &speculative_ids {
                         st.insert_speculative_deleted_id(*id, event.pubkey);
                     }
-                    for (k, pk, d) in &new_coords {
-                        st.insert_deleted_coord((*k, *pk, d.clone()), ts);
+                    for (k, pk, d) in &trusted_coords {
+                        st.insert_trusted_deleted_coord((*k, *pk, d.clone()), ts);
+                    }
+                    for (k, pk, d) in &speculative_coords {
+                        st.insert_speculative_deleted_coord((*k, *pk, d.clone()), ts);
                     }
                 }
                 let id_pairs: Vec<(EventId, PublicKey)> =
                     trusted_ids.into_iter().map(|id| (id, event.pubkey)).collect();
+                let spec_id_pairs: Vec<(EventId, PublicKey)> = speculative_ids
+                    .into_iter()
+                    .map(|id| (id, event.pubkey))
+                    .collect();
                 self.persist_deleted_ids_bg(id_pairs);
-                self.persist_deleted_coords_bg(new_coords, ts);
+                self.persist_speculative_deleted_ids_bg(spec_id_pairs);
+                self.persist_deleted_coords_bg(trusted_coords, ts);
             }
         } else if event.kind.as_u16() == KIND_REQUEST_TO_VANISH {
             // NIP-62: only global vanish requests (`["relay", "ALL_RELAYS"]`)
@@ -621,10 +869,25 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                 return;
             }
             let ts = event.created_at.as_secs();
+            let is_self_author = crate::stores::auth_store::mirrored_pubkey()
+                .is_some_and(|pk| pk.eq_ignore_ascii_case(&event.pubkey.to_hex()));
+            let trusted_vanish = is_self_author
+                || self
+                    .inner
+                    .query(Filter::new().author(event.pubkey).limit(1))
+                    .await
+                    .ok()
+                    .is_some_and(|evs| !evs.is_empty());
             if let Ok(mut st) = self.state.write() {
-                st.insert_vanished_pubkey(event.pubkey, ts);
+                if trusted_vanish {
+                    st.insert_trusted_vanished_pubkey(event.pubkey, ts);
+                } else {
+                    st.insert_speculative_vanished_pubkey(event.pubkey, ts);
+                }
             }
-            self.persist_vanish_bg(event.pubkey, ts);
+            if trusted_vanish {
+                self.persist_vanish_bg(event.pubkey, ts);
+            }
         }
     }
 }
@@ -721,7 +984,14 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
                 .ok()
                 .is_some_and(|st| st.is_clean_for_fast_path());
             if clean {
-                return self.inner.negentropy_items(filter).await;
+                let inner = Arc::clone(&self.inner);
+                return if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    tokio::task::spawn_blocking(move || handle.block_on(inner.negentropy_items(filter)))
+                        .await
+                        .map_err(DbError::storage)?
+                } else {
+                    inner.negentropy_items(filter).await
+                };
             }
             let events = self.query(filter).await?;
             Ok(events
@@ -760,9 +1030,21 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
         filter: Filter,
     ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<Event>, DbError>> + Send + '_>> {
         Box::pin(async move {
+            // E10: Offload synchronous LMDB scans (`nostr-ndb 0.45.2`) onto the
+            // Tokio blocking pool so large queries never stall the UI / async
+            // reactor thread.
+            let run_inner_query = |inner: Arc<D>, f: Filter| async move {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    tokio::task::spawn_blocking(move || handle.block_on(inner.query(f)))
+                        .await
+                        .map_err(DbError::storage)?
+                } else {
+                    inner.query(f).await
+                }
+            };
             let now = Timestamp::now();
             let Some(limit) = filter.limit else {
-                let mut events = self.inner.query(filter).await?;
+                let mut events = run_inner_query(Arc::clone(&self.inner), filter).await?;
                 if let Ok(st) = self.state.read() {
                     events.retain(|ev| st.is_event_suppressed(ev, now).is_none());
                 }
@@ -785,7 +1067,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
                 } else {
                     None
                 };
-                let mut events = self.inner.query(inner_filter).await?;
+                let mut events = run_inner_query(Arc::clone(&self.inner), inner_filter).await?;
                 let raw_count = events.len();
                 if let Ok(st) = self.state.read() {
                     events.retain(|ev| st.is_event_suppressed(ev, now).is_none());
@@ -840,6 +1122,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for PolicyNdbDatabase<D> {
                 st.readmitted_after_wipe.clear();
                 st.wiped_ids.clear();
             }
+            super::clear_bridge_cache();
             if let Some(db) = self.sidecar.clone() {
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut conn) = db.lock()

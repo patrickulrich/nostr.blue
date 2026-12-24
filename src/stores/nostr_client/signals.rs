@@ -26,8 +26,21 @@ pub static NOSTR_CLIENT: GlobalSignal<Option<Arc<Client>>> = Signal::global(|| N
 /// `std::thread` closure — the mirror is the only correct escape. It is
 /// written exclusively via [`set_nostr_client`] at the same sites that
 /// write the signal, so the two can never diverge.
-static CLIENT_HANDLE: std::sync::LazyLock<std::sync::RwLock<Option<Arc<Client>>>> =
-    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+static CLIENT_HANDLE: std::sync::LazyLock<std::sync::RwLock<(u64, Option<Arc<Client>>)>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new((0, None)));
+
+/// Atomically read the active `(client_generation, client)` pair under one lock.
+///
+/// Prevents the split-read generation race where `client_generation()` observes
+/// generation `G + 1` while `get_client()` still returns generation `G`'s client
+/// (or vice versa), which would otherwise drain brand-new subscribers or attach
+/// the dispatcher to a mismatched generation.
+pub fn get_client_with_generation() -> (u64, Option<Arc<Client>>) {
+    let guard = CLIENT_HANDLE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (guard.0, guard.1.clone())
+}
 
 /// Runtime-free accessor for the current client (see [`CLIENT_HANDLE`] for
 /// why this exists). Safe from ANY thread — including the raw dispatcher
@@ -36,20 +49,20 @@ pub fn get_client() -> Option<Arc<Client>> {
     CLIENT_HANDLE
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .1
         .clone()
 }
 
-/// Set the global client, keeping the signal (reactive readers) and the
-/// runtime-free mirror (raw-thread readers) in lockstep. The mirror is
-/// written first and unconditionally; the signal write is skipped when no
-/// Dioxus runtime is current (bare threads, tests) — a GlobalSignal write
-/// requires runtime context and would panic there. Today's call sites
-/// (`initialize_client`, `rebuild_client`) always run inside the runtime,
-/// so the signal is updated in production.
-pub fn set_nostr_client(client: Option<Arc<Client>>) {
-    *CLIENT_HANDLE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = client.clone();
+/// Atomically publish `(generation, client)` into both [`CLIENT_HANDLE`] and
+/// [`super::CLIENT_GENERATION`], then update the reactive [`NOSTR_CLIENT`] signal.
+pub(crate) fn set_nostr_client_with_generation(generation: u64, client: Option<Arc<Client>>) {
+    {
+        let mut guard = CLIENT_HANDLE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = (generation, client.clone());
+        super::CLIENT_GENERATION.store(generation, Ordering::SeqCst);
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         *NOSTR_CLIENT.write() = client;
     } else {
@@ -61,6 +74,19 @@ pub fn set_nostr_client(client: Option<Arc<Client>>) {
             "set_nostr_client called outside the Dioxus runtime: mirror updated but NOSTR_CLIENT signal NOT (reactive readers will not see this client)"
         );
     }
+}
+
+/// Set the global client, keeping the signal (reactive readers) and the
+/// runtime-free mirror (raw-thread readers) in lockstep. The mirror is
+/// written first and unconditionally; the signal write is skipped when no
+/// Dioxus runtime is current (bare threads, tests) — a GlobalSignal write
+/// requires runtime context and would panic there. Today's call sites
+/// (`initialize_client`, `rebuild_client`) always run inside the runtime,
+/// so the signal is updated in production.
+#[cfg(test)]
+pub fn set_nostr_client(client: Option<Arc<Client>>) {
+    let generation = super::client_generation();
+    set_nostr_client_with_generation(generation, client);
 }
 /// Whether the client has finished initializing
 pub static CLIENT_INITIALIZED: GlobalSignal<bool> = Signal::global(|| false);

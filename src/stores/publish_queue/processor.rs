@@ -655,30 +655,15 @@ pub async fn process_once() -> Result<(), String> {
             continue;
         }
 
-        // First attempt with the SDK defaults (event saved into the local
-        // DB before broadcasting). Corruption-class failures escalate below.
-        let mut result = send_routed(&client, &event, &event_obj, false, send_timeout).await;
-
-        // Corruption escalation ladder: the SDK runs `database().save_event`
-        // and `gossip.store().process` BEFORE contacting relays and
-        // propagates their errors, so a corrupt local cache write would
-        // otherwise hold every broadcast hostage (reactions enqueue fine
-        // but never reach a relay). Retry once without the local save; if
-        // the corruption failure persists it is the gossip store (not
-        // skippable per-call) — schedule a cache rebuild + reload.
+        // E8: Always send with `save_into_database(false)` so an unaccepted or
+        // terminally rejected replaceable event never overwrites prior local
+        // SQLite/NDB rows before at least one relay returns `OK true`.
+        let result = send_routed(&client, &event, &event_obj, true, send_timeout).await;
         if let Err(msg) = &result
-            && crate::utils::db_corruption::is_corruption_error(msg) {
-                log::warn!(
-                    "[PQ] corruption-class failure for {}: {} — retrying without local DB save",
-                    event.event_id,
-                    msg
-                );
-                result = send_routed(&client, &event, &event_obj, true, send_timeout).await;
-                if let Err(retry_msg) = &result
-                    && crate::utils::db_corruption::is_corruption_error(retry_msg) {
-                        schedule_corruption_recovery(retry_msg).await;
-                    }
-            }
+            && crate::utils::db_corruption::is_corruption_error(msg)
+        {
+            schedule_corruption_recovery(msg).await;
+        }
 
         if !crate::stores::auth_store::session_current(session_gen) {
             log::debug!(
@@ -742,11 +727,11 @@ pub async fn process_once() -> Result<(), String> {
                     .filter(|o| matches!(o, RelayPublishOutcome::Failed(_)))
                     .count();
 
-                // No relay accepted the event — including the case where no
-                // relay was attempted at all (0/0), which must never be
-                // recorded as a successful publish.
-                if accepted_relays.is_empty() || (attempt_accepted == 0 && output.failed.is_empty())
-                {
+                // E11: If no relay accepted on this attempt (0/0 or all attempted
+                // relays failed), delegate to `handle_failure` so transient
+                // failures back off & retry and permanent/exhausted failures
+                // preserve prior `PartialFailure` or mark terminal failure.
+                if accepted_relays.is_empty() || attempt_accepted == 0 {
                     let first_err = output
                         .failed
                         .values()
@@ -760,6 +745,18 @@ pub async fn process_once() -> Result<(), String> {
                     };
                     handle_failure(&event, &first_err, failure_kind, session_gen).await;
                 } else {
+                    // E8: Persist locally ONLY after at least one relay returned OK.
+                    if let Err(db_err) = client.database().save_event(&event_obj).await {
+                        let msg = db_err.to_string();
+                        log::warn!(
+                            "[PQ] Post-OK local DB save failed for {}: {}",
+                            event.event_id,
+                            msg
+                        );
+                        if crate::utils::db_corruption::is_corruption_error(&msg) {
+                            schedule_corruption_recovery(&msg).await;
+                        }
+                    }
                     let is_partial = failed_relays_count > 0;
                     if is_partial {
                         log::warn!(
@@ -952,8 +949,11 @@ async fn propagate_via_gossip(
         return;
     }
     let ephemeral =
-        crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &planned_urls)
-            .await;
+        crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &planned_urls,
+        )
+        .await;
     if !crate::stores::auth_store::session_current(session_gen) {
         ephemeral.cleanup().await;
         return;
@@ -1163,6 +1163,7 @@ async fn handle_failure(
             event.event_id,
             error
         );
+        crate::stores::replaceable_publish::forget_failed_publish(&event.event_id);
         set_status(
             &event.id,
             QueueEventStatus::Failed {
@@ -1196,6 +1197,7 @@ async fn handle_failure(
             event.event_id,
             event.max_retries
         );
+        crate::stores::replaceable_publish::forget_failed_publish(&event.event_id);
         set_status(
             &event.id,
             QueueEventStatus::MaxRetriesExceeded {

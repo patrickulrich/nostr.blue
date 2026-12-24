@@ -380,11 +380,17 @@ pub async fn fetch_and_verify_blob(
     let mut seen = HashSet::new();
 
     // 1. Local Blossom Cache daemon when available
+    let safe_manifest_servers: Vec<String> = manifest
+        .servers
+        .iter()
+        .filter(|srv| crate::platform::http::validate_outbound_url(srv.trim(), true).is_ok())
+        .cloned()
+        .collect();
     if blossom_store::is_local_cache_available()
         && let Some(local_url) = blossom_store::build_local_cache_url(
             &sha,
             ext.as_deref(),
-            &manifest.servers,
+            &safe_manifest_servers,
             std::slice::from_ref(&manifest.pubkey),
         )
         && seen.insert(local_url.clone())
@@ -393,33 +399,35 @@ pub async fn fetch_and_verify_blob(
     }
 
     // 2. Manifest `server` hints, then user's configured Blossom servers
-    let mut push_server = |srv: &str| {
-        let base = srv.trim().trim_end_matches('/');
-        if !base.starts_with("https://") && !base.starts_with("http://") {
-            return;
-        }
-        if let Some(ref e) = ext {
-            let with_ext = format!("{base}/{sha}.{e}");
-            if seen.insert(with_ext.clone()) {
-                candidates.push(with_ext);
+    {
+        let mut push_server = |srv: &str| {
+            let base = srv.trim().trim_end_matches('/');
+            if crate::platform::http::validate_outbound_url(base, true).is_err() {
+                return;
             }
-        }
-        let bare = format!("{base}/{sha}");
-        if seen.insert(bare.clone()) {
-            candidates.push(bare);
-        }
-    };
+            if let Some(ref e) = ext {
+                let with_ext = format!("{base}/{sha}.{e}");
+                if seen.insert(with_ext.clone()) {
+                    candidates.push(with_ext);
+                }
+            }
+            let bare = format!("{base}/{sha}");
+            if seen.insert(bare.clone()) {
+                candidates.push(bare);
+            }
+        };
 
-    for srv in &manifest.servers {
-        push_server(srv);
-    }
-    for srv in fallback_servers {
-        push_server(srv);
+        for srv in &safe_manifest_servers {
+            push_server(srv);
+        }
+        for srv in fallback_servers {
+            push_server(srv);
+        }
     }
 
     let http = crate::platform::http::http_client_cloned()?;
-    for url in &candidates {
-        if let Ok(bytes) = fetch_single_verified(&http, url, &sha).await {
+    for url in candidates {
+        if let Ok(bytes) = fetch_single_verified(&http, &url, &sha).await {
             let _ = put_verified_blob(
                 account_partition,
                 &manifest.site_key(),
@@ -436,6 +444,9 @@ pub async fn fetch_and_verify_blob(
         let author_servers = crate::stores::media::blossom_uri::fetch_author_servers(&pk).await;
         for srv in author_servers {
             let base = srv.as_str().trim_end_matches('/');
+            if crate::platform::http::validate_outbound_url(base, true).is_err() {
+                continue;
+            }
             let urls: Vec<String> = match ext {
                 Some(ref e) => vec![format!("{base}/{sha}.{e}"), format!("{base}/{sha}")],
                 None => vec![format!("{base}/{sha}")],
@@ -469,6 +480,11 @@ async fn fetch_single_verified(
     url: &str,
     expected_sha256: &str,
 ) -> Result<Vec<u8>, String> {
+    let allowed = crate::stores::media::blossom_uri::is_allowed_local_cache_url(url)
+        || crate::platform::http::validate_outbound_url(url, true).is_ok();
+    if !allowed {
+        return Err("Blocked private or non-HTTPS Blossom URL".to_string());
+    }
     let resp = crate::platform::http::send_with_timeout(http.get(url), "fetch nsite blob").await?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));

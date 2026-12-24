@@ -34,7 +34,10 @@ import android.util.Rational
 
 import java.util.Locale
 import java.util.UUID
+import java.net.URLDecoder
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -43,6 +46,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import org.json.JSONArray
 import com.nostr.blue.R
+import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -313,11 +317,21 @@ class MainActivity : WryActivity() {
     }
 
     private fun handleNotificationIntent(intent: Intent?) {
-        val route = intent?.getStringExtra("nostr_blue_route")?.trim()
-        if (route.isNullOrEmpty() || !route.startsWith("/")) {
+        val route = intent?.getStringExtra(EXTRA_INTERNAL_ROUTE)?.trim()
+        val token = intent?.getStringExtra(EXTRA_INTERNAL_ROUTE_TOKEN)
+        intent?.removeExtra(EXTRA_INTERNAL_ROUTE)
+        intent?.removeExtra(EXTRA_INTERNAL_ROUTE_TOKEN)
+        if (route.isNullOrEmpty() || token.isNullOrEmpty()) {
             return
         }
-        intent.removeExtra("nostr_blue_route")
+        val tokenValid = MessageDigest.isEqual(
+            token.toByteArray(Charsets.UTF_8),
+            internalRouteToken.toByteArray(Charsets.UTF_8)
+        )
+        if (!tokenValid || !isSafeInternalRoute(route)) {
+            Log.w(TAG, "Rejected unauthenticated or invalid internal route intent")
+            return
+        }
         synchronized(lock) {
             pendingNotificationRoute = route
         }
@@ -695,8 +709,36 @@ class MainActivity : WryActivity() {
             return activity.isInPipMode.toString()
         }
 
+        private const val EXTRA_INTERNAL_ROUTE = "nostr_blue_route"
+        private const val EXTRA_INTERNAL_ROUTE_TOKEN = "nostr_blue_route_token"
+
+        private val internalRouteToken: String by lazy {
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun isSafeInternalRoute(route: String): Boolean {
+            if (!route.startsWith("/") || route.length > 512) return false
+            if (route.contains("..") || route.contains("://") || route.contains("\\")) return false
+            return route.none { it.isISOControl() || it.isWhitespace() }
+        }
+
+        fun createInternalRouteIntent(context: Context, route: String): Intent {
+            val safeRoute = if (isSafeInternalRoute(route)) route else "/"
+            return Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_INTERNAL_ROUTE, safeRoute)
+                putExtra(EXTRA_INTERNAL_ROUTE_TOKEN, internalRouteToken)
+            }
+        }
+
+        private fun isFossFlavor(): Boolean =
+            BuildConfig.APPLICATION_ID == "com.nostr.blue.foss"
+
         @JvmStatic
         fun openUri(@Suppress("UNUSED_PARAMETER") context: Context, uri: String): String {
+            val scheme = Uri.parse(uri).scheme?.lowercase(Locale.ROOT).orEmpty()
             return try {
                 val activity = synchronized(lock) { instance }
                 if (activity == null) {
@@ -704,8 +746,18 @@ class MainActivity : WryActivity() {
                     return "error:no_instance"
                 }
 
-                val paymentUri = Uri.parse(uri)
-                val intent = Intent(Intent.ACTION_VIEW, paymentUri).apply {
+                val allowedSchemes = if (isFossFlavor()) {
+                    setOf("https", "http", "mailto", "nostr", "bitcoin", "lightning", "cashu", "payto", "scruple", "scash")
+                } else {
+                    setOf("https", "http", "mailto", "nostr")
+                }
+                if (scheme !in allowedSchemes) {
+                    Log.w(TAG, "openUri: blocked disallowed scheme '$scheme'")
+                    return "error:disallowed_scheme"
+                }
+
+                val parsedUri = Uri.parse(uri)
+                val intent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                 }
 
@@ -720,28 +772,37 @@ class MainActivity : WryActivity() {
                 }.isNotEmpty()
 
                 if (!hasHandler) {
-                    Log.w(TAG, "openUri: no handler for $uri")
+                    Log.w(TAG, "openUri: no handler for scheme '$scheme'")
                     return "error:no_handler"
                 }
 
                 activity.runOnUiThread {
                     try {
-                        val chooser = Intent.createChooser(intent, "Open payment")
+                        val chooser = Intent.createChooser(intent, "Open link")
                         activity.startActivity(chooser)
                     } catch (e: Exception) {
-                        Log.e(TAG, "openUri UI launch failed for $uri", e)
+                        Log.e(TAG, "openUri UI launch failed for scheme '$scheme'", e)
                     }
                 }
                 "launched"
             } catch (e: Exception) {
-                Log.e(TAG, "openUri failed for $uri", e)
+                Log.e(TAG, "openUri failed for scheme '$scheme'", e)
                 "error:${e.message}"
             }
         }
 
         @JvmStatic
         fun openLightningUri(@Suppress("UNUSED_PARAMETER") context: Context, uri: String): String {
+            val scheme = Uri.parse(uri).scheme?.lowercase(Locale.ROOT).orEmpty()
             return try {
+                if (!isFossFlavor()) {
+                    Log.w(TAG, "openLightningUri: disabled in Play Store flavor")
+                    return "error:disabled"
+                }
+                if (scheme != "lightning") {
+                    Log.w(TAG, "openLightningUri: blocked non-lightning scheme '$scheme'")
+                    return "error:disallowed_scheme"
+                }
                 val activity = synchronized(lock) { instance }
                 if (activity == null) {
                     Log.e(TAG, "openLightningUri: no Activity instance")
@@ -764,7 +825,7 @@ class MainActivity : WryActivity() {
                 }.isNotEmpty()
 
                 if (!hasHandler) {
-                    Log.w(TAG, "openLightningUri: no handler for $uri")
+                    Log.w(TAG, "openLightningUri: no handler for scheme '$scheme'")
                     return "error:no_handler"
                 }
 
@@ -773,12 +834,12 @@ class MainActivity : WryActivity() {
                         val chooser = Intent.createChooser(intent, "Open Lightning payment")
                         activity.startActivity(chooser)
                     } catch (e: Exception) {
-                        Log.e(TAG, "openLightningUri UI launch failed for $uri", e)
+                        Log.e(TAG, "openLightningUri UI launch failed for scheme '$scheme'", e)
                     }
                 }
                 "launched"
             } catch (e: Exception) {
-                Log.e(TAG, "openLightningUri failed for $uri", e)
+                Log.e(TAG, "openLightningUri failed for scheme '$scheme'", e)
                 "error:${e.message}"
             }
         }
@@ -884,13 +945,16 @@ class MainActivity : WryActivity() {
 
         private fun cleanupTempShareFiles(cacheDir: File, preserveDurationMillis: Long) {
             val cutoff = System.currentTimeMillis() - preserveDurationMillis
-            cacheDir.listFiles()?.forEach { file ->
-                if (file.name.startsWith(SHARE_TEMP_PREFIX)) {
-                    if (file.lastModified() >= cutoff) {
-                        return@forEach
-                    }
-                    if (!file.delete()) {
-                        Log.d(TAG, "Could not delete stale shared temp file: ${file.name}")
+            val dirs = listOf(File(cacheDir, "shared"), cacheDir)
+            for (dir in dirs) {
+                dir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name.startsWith(SHARE_TEMP_PREFIX)) {
+                        if (file.lastModified() >= cutoff) {
+                            return@forEach
+                        }
+                        if (!file.delete()) {
+                            Log.d(TAG, "Could not delete stale shared temp file: ${file.name}")
+                        }
                     }
                 }
             }
@@ -1767,12 +1831,17 @@ class MainActivity : WryActivity() {
                     .trim()
                     .ifEmpty { "download" }
 
-                // Write to cache directory
-                val cacheDir = context.cacheDir
-                val file = File(cacheDir, "${SHARE_TEMP_PREFIX}${UUID.randomUUID()}_$safeName")
+                // Write exclusively to the scoped cache/shared directory exposed by FileProvider
+                val sharedDir = File(context.cacheDir, "shared")
+                if (!sharedDir.exists() && !sharedDir.mkdirs()) {
+                    Log.e(TAG, "downloadFile: could not create shared cache directory")
+                    return "error:Could not prepare share directory"
+                }
+                val file = File(sharedDir, "${SHARE_TEMP_PREFIX}${UUID.randomUUID()}_$safeName")
 
-                // Verify the canonical path is within cacheDir (defense in depth)
-                if (!file.canonicalPath.startsWith(cacheDir.canonicalPath)) {
+                // Verify the canonical path is strictly within sharedDir/ (defense in depth)
+                val canonicalRoot = sharedDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+                if (!file.canonicalPath.startsWith(canonicalRoot)) {
                     Log.e(TAG, "downloadFile: path traversal attempt blocked: $filename")
                     return "error:Invalid file path"
                 }
@@ -2134,7 +2203,9 @@ class MainActivity : WryActivity() {
         private class Socks5hSocket(
             private val proxyHost: String,
             private val proxyPort: Int,
-            private val onionOnly: Boolean
+            private val onionOnly: Boolean,
+            private val username: String? = null,
+            private val password: String? = null
         ) : java.net.Socket() {
             override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
                 val target = endpoint as? java.net.InetSocketAddress
@@ -2155,13 +2226,44 @@ class MainActivity : WryActivity() {
                 try {
                     val out = getOutputStream()
                     val inp = java.io.DataInputStream(getInputStream())
-                    // RFC 1928 method negotiation: VER=5, NMETHODS=1, NO AUTH(0x00)
-                    out.write(byteArrayOf(0x05, 0x01, 0x00))
-                    out.flush()
-                    val ver = inp.readUnsignedByte()
-                    val method = inp.readUnsignedByte()
-                    if (ver != 0x05 || method != 0x00) {
-                        throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
+                    val hasAuth = username != null || password != null
+                    if (hasAuth) {
+                        val uBytes = (username ?: "").toByteArray(Charsets.UTF_8)
+                        val pBytes = (password ?: "").toByteArray(Charsets.UTF_8)
+                        if (uBytes.size > 255 || pBytes.size > 255) {
+                            throw IOException("SOCKS5h credentials exceed RFC 1929 255-byte limit")
+                        }
+                        // RFC 1928 method negotiation: VER=5, NMETHODS=1, USERNAME/PASSWORD(0x02)
+                        out.write(byteArrayOf(0x05, 0x01, 0x02))
+                        out.flush()
+                        val ver = inp.readUnsignedByte()
+                        val method = inp.readUnsignedByte()
+                        if (ver != 0x05 || method != 0x02) {
+                            throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
+                        }
+                        // RFC 1929 username/password subnegotiation
+                        val authReq = ByteArray(3 + uBytes.size + pBytes.size)
+                        authReq[0] = 0x01
+                        authReq[1] = uBytes.size.toByte()
+                        System.arraycopy(uBytes, 0, authReq, 2, uBytes.size)
+                        authReq[2 + uBytes.size] = pBytes.size.toByte()
+                        System.arraycopy(pBytes, 0, authReq, 3 + uBytes.size, pBytes.size)
+                        out.write(authReq)
+                        out.flush()
+                        val authVer = inp.readUnsignedByte()
+                        val authStatus = inp.readUnsignedByte()
+                        if (authVer != 0x01 || authStatus != 0x00) {
+                            throw IOException("SOCKS5h authentication rejected: ver=$authVer status=$authStatus")
+                        }
+                    } else {
+                        // RFC 1928 method negotiation: VER=5, NMETHODS=1, NO AUTH(0x00)
+                        out.write(byteArrayOf(0x05, 0x01, 0x00))
+                        out.flush()
+                        val ver = inp.readUnsignedByte()
+                        val method = inp.readUnsignedByte()
+                        if (ver != 0x05 || method != 0x00) {
+                            throw IOException("SOCKS5h auth negotiation failed: ver=$ver method=$method")
+                        }
                     }
                     // RFC 1928 CONNECT request with ATYP=0x03 (DOMAINNAME) so DNS resolves at proxy
                     val req = ByteArray(7 + hostBytes.size)
@@ -2198,13 +2300,15 @@ class MainActivity : WryActivity() {
         private class Socks5hSocketFactory(
             private val proxyHost: String,
             private val proxyPort: Int,
-            private val onionOnly: Boolean
+            private val onionOnly: Boolean,
+            private val username: String? = null,
+            private val password: String? = null
         ) : javax.net.SocketFactory() {
             override fun createSocket(): java.net.Socket =
-                Socks5hSocket(proxyHost, proxyPort, onionOnly)
+                Socks5hSocket(proxyHost, proxyPort, onionOnly, username, password)
 
             override fun createSocket(host: String, port: Int): java.net.Socket =
-                Socks5hSocket(proxyHost, proxyPort, onionOnly).apply {
+                Socks5hSocket(proxyHost, proxyPort, onionOnly, username, password).apply {
                     connect(java.net.InetSocketAddress.createUnresolved(host, port), 15_000)
                 }
 
@@ -2216,7 +2320,7 @@ class MainActivity : WryActivity() {
             ): java.net.Socket = createSocket(host, port)
 
             override fun createSocket(host: java.net.InetAddress, port: Int): java.net.Socket =
-                Socks5hSocket(proxyHost, proxyPort, onionOnly).apply {
+                Socks5hSocket(proxyHost, proxyPort, onionOnly, username, password).apply {
                     connect(java.net.InetSocketAddress(host, port), 15_000)
                 }
 
@@ -2237,14 +2341,44 @@ class MainActivity : WryActivity() {
             }
         }
 
-        private fun parseHostPort(hostPort: String): Pair<String, Int>? {
-            val clean = hostPort.trimEnd('/')
-            val colon = clean.lastIndexOf(':')
+        private data class ProxyEndpoint(
+            val host: String,
+            val port: Int,
+            val username: String?,
+            val password: String?
+        )
+
+        private fun parseProxyEndpoint(authority: String): ProxyEndpoint? {
+            val clean = authority.trim().trimEnd('/')
+            if (clean.isEmpty() || clean.contains('/') || clean.any { it.isWhitespace() || it.isISOControl() }) {
+                return null
+            }
+            var username: String? = null
+            var password: String? = null
+            val hostPort = if (clean.contains('@')) {
+                val atIdx = clean.lastIndexOf('@')
+                val userInfo = clean.substring(0, atIdx)
+                val hostPart = clean.substring(atIdx + 1)
+                val sep = userInfo.indexOf(':')
+                val rawUser = if (sep >= 0) userInfo.substring(0, sep) else userInfo
+                val rawPass = if (sep >= 0) userInfo.substring(sep + 1) else ""
+                try {
+                    username = URLDecoder.decode(rawUser, "UTF-8")
+                    password = URLDecoder.decode(rawPass, "UTF-8")
+                } catch (_: Exception) {
+                    return null
+                }
+                if (username.isEmpty() && password.isEmpty()) return null
+                hostPart
+            } else {
+                clean
+            }
+            val colon = hostPort.lastIndexOf(':')
             if (colon <= 0) return null
-            val host = clean.substring(0, colon).trim('[', ']')
-            val port = clean.substring(colon + 1).toIntOrNull() ?: return null
-            if (port !in 1..65535 || host.isEmpty()) return null
-            return host to port
+            val host = hostPort.substring(0, colon).trim('[', ']')
+            val port = hostPort.substring(colon + 1).toIntOrNull() ?: return null
+            if (port !in 1..65535 || host.isEmpty() || host.contains('@')) return null
+            return ProxyEndpoint(host, port, username, password)
         }
 
         private fun buildDriveHttpClientForSpec(spec: String?): okhttp3.OkHttpClient {
@@ -2258,26 +2392,47 @@ class MainActivity : WryActivity() {
             }
             return when {
                 trimmed.startsWith("http://") -> {
-                    val parsed = parseHostPort(trimmed.removePrefix("http://"))
+                    val parsed = parseProxyEndpoint(trimmed.removePrefix("http://"))
                     if (parsed == null) {
                         buildFailClosedClient("Invalid HTTP proxy configuration")
                     } else {
                         builder.proxy(
                             java.net.Proxy(
                                 java.net.Proxy.Type.HTTP,
-                                java.net.InetSocketAddress.createUnresolved(parsed.first, parsed.second)
+                                java.net.InetSocketAddress.createUnresolved(parsed.host, parsed.port)
                             )
-                        ).build()
+                        )
+                        if (parsed.username != null || parsed.password != null) {
+                            val creds = Credentials.basic(parsed.username.orEmpty(), parsed.password.orEmpty())
+                            builder.proxyAuthenticator { _, response ->
+                                if (response.request.header("Proxy-Authorization") != null) {
+                                    null
+                                } else {
+                                    response.request.newBuilder()
+                                        .header("Proxy-Authorization", creds)
+                                        .build()
+                                }
+                            }
+                        }
+                        builder.build()
                     }
                 }
                 trimmed.startsWith("onion://") -> {
-                    val parsed = parseHostPort(trimmed.removePrefix("onion://"))
+                    val parsed = parseProxyEndpoint(trimmed.removePrefix("onion://"))
                     if (parsed == null) {
                         buildFailClosedClient("Invalid onion proxy configuration")
                     } else {
                         builder
                             .proxy(java.net.Proxy.NO_PROXY)
-                            .socketFactory(Socks5hSocketFactory(parsed.first, parsed.second, onionOnly = true))
+                            .socketFactory(
+                                Socks5hSocketFactory(
+                                    parsed.host,
+                                    parsed.port,
+                                    onionOnly = true,
+                                    username = parsed.username,
+                                    password = parsed.password
+                                )
+                            )
                             .dns(RemoteOnlyDns(onionOnly = true))
                             .build()
                     }
@@ -2286,13 +2441,21 @@ class MainActivity : WryActivity() {
                     val raw = trimmed
                         .removePrefix("socks5h://")
                         .removePrefix("socks5://")
-                    val parsed = parseHostPort(raw)
+                    val parsed = parseProxyEndpoint(raw)
                     if (parsed == null) {
                         buildFailClosedClient("Invalid SOCKS5h proxy configuration")
                     } else {
                         builder
                             .proxy(java.net.Proxy.NO_PROXY)
-                            .socketFactory(Socks5hSocketFactory(parsed.first, parsed.second, onionOnly = false))
+                            .socketFactory(
+                                Socks5hSocketFactory(
+                                    parsed.host,
+                                    parsed.port,
+                                    onionOnly = false,
+                                    username = parsed.username,
+                                    password = parsed.password
+                                )
+                            )
                             .dns(RemoteOnlyDns(onionOnly = false))
                             .build()
                     }
@@ -2603,10 +2766,7 @@ class MainActivity : WryActivity() {
             try {
                 NotificationRelayService.ensureChannels(context)
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-                val launchIntent = Intent(context, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    putExtra("nostr_blue_route", path)
-                }
+                val launchIntent = createInternalRouteIntent(context, path)
                 val pi = PendingIntent.getActivity(
                     context,
                     tag.hashCode(),

@@ -51,14 +51,23 @@ fn get_cache() -> &'static Mutex<EditCacheInner> {
 }
 
 /// Insert `info` for `key`, evicting the oldest entries once the map holds
-/// [`MAX_CACHED_EDITS`] originals.
+/// [`MAX_CACHED_EDITS`] originals (also keeping `EDIT_HISTORY` bounded in lockstep).
 fn insert_edit(cache: &mut EditCacheInner, key: String, info: EditInfo) {
+    let mut evicted_keys: Vec<String> = Vec::new();
     if cache.edits.insert(key.clone(), info).is_none() {
         cache.order.push_back(key);
         while cache.order.len() > MAX_CACHED_EDITS {
             if let Some(evicted) = cache.order.pop_front() {
                 cache.edits.remove(&evicted);
+                evicted_keys.push(evicted);
             }
+        }
+    }
+    if !evicted_keys.is_empty()
+        && let Ok(mut history) = EDIT_HISTORY.lock()
+    {
+        for evicted in evicted_keys {
+            history.remove(&evicted);
         }
     }
 }
@@ -129,7 +138,7 @@ pub fn edit_cache_size() -> usize {
         .len()
 }
 
-fn append_to_history(key: &str, event: &NostrEvent) {
+fn append_to_history(key: &str, event: &NostrEvent) -> usize {
     let entry = EditHistoryEntry {
         content: event.content.clone(),
         timestamp: event.created_at.as_secs(),
@@ -149,7 +158,7 @@ fn append_to_history(key: &str, event: &NostrEvent) {
     }
     let entries = history.entry(key.to_string()).or_default();
     if entries.iter().any(|e| e.event_id == entry.event_id) {
-        return;
+        return entries.len();
     }
     entries.push(entry);
     entries.sort_by_key(|e| e.timestamp);
@@ -158,6 +167,7 @@ fn append_to_history(key: &str, event: &NostrEvent) {
         let excess = entries.len() - MAX_HISTORY_PER_NOTE;
         entries.drain(..excess);
     }
+    entries.len()
 }
 
 /// Apply a kind-1010 edit to the cache.
@@ -181,21 +191,32 @@ pub fn process_edit_event(
     if edit_event.pubkey != original_author {
         return;
     }
-    append_to_history(&original_note_id.to_hex(), edit_event);
-    let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     let key = original_note_id.to_hex();
+    let history_len = append_to_history(&key, edit_event);
+    let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     let new_created_at = edit_event.created_at.as_secs();
     let should_update = match cache.edits.get(&key) {
-        Some(existing) => new_created_at > existing.edited_at,
+        Some(existing) => new_created_at > existing.edited_at || history_len > existing.edit_count,
         None => true,
     };
     if should_update {
-        let edit_count = cache.edits.get(&key).map(|e| e.edit_count + 1).unwrap_or(1);
+        let (edited_content, edited_at, edit_event_id) = match cache.edits.get(&key) {
+            Some(existing) if existing.edited_at >= new_created_at => (
+                existing.edited_content.clone(),
+                existing.edited_at,
+                existing.edit_event_id.clone(),
+            ),
+            _ => (
+                edit_event.content.clone(),
+                new_created_at,
+                edit_event.id.to_hex(),
+            ),
+        };
         let info = EditInfo {
-            edited_content: edit_event.content.clone(),
-            edited_at: new_created_at,
-            edit_event_id: edit_event.id.to_hex(),
-            edit_count,
+            edited_content,
+            edited_at,
+            edit_event_id,
+            edit_count: history_len.max(1),
         };
         insert_edit(&mut cache, key.clone(), info.clone());
         drop(cache);
@@ -228,13 +249,16 @@ pub fn apply_edits_to_event_map(
             let original_author = original_event.pubkey;
             let same_author_edits: Vec<&&NostrEvent> = edits
                 .iter()
-                .filter(|e| e.pubkey == original_author)
+                .filter(|e| {
+                    e.pubkey == original_author && e.created_at >= original_event.created_at
+                })
                 .collect();
             if same_author_edits.is_empty() {
                 continue;
             }
+            let mut history_len = 0usize;
             for edit in &same_author_edits {
-                append_to_history(&original_id_hex, edit);
+                history_len = append_to_history(&original_id_hex, edit);
             }
             let latest = same_author_edits
                 .iter()
@@ -242,15 +266,29 @@ pub fn apply_edits_to_event_map(
                 .unwrap();
             let new_created_at = latest.created_at.as_secs();
             let should_update = match cache.edits.get(&original_id_hex) {
-                Some(existing) => new_created_at > existing.edited_at,
+                Some(existing) => {
+                    new_created_at > existing.edited_at || history_len > existing.edit_count
+                }
                 None => true,
             };
             if should_update {
+                let (edited_content, edited_at, edit_event_id) = match cache.edits.get(&original_id_hex) {
+                    Some(existing) if existing.edited_at >= new_created_at => (
+                        existing.edited_content.clone(),
+                        existing.edited_at,
+                        existing.edit_event_id.clone(),
+                    ),
+                    _ => (
+                        latest.content.clone(),
+                        new_created_at,
+                        latest.id.to_hex(),
+                    ),
+                };
                 let info = EditInfo {
-                    edited_content: latest.content.clone(),
-                    edited_at: new_created_at,
-                    edit_event_id: latest.id.to_hex(),
-                    edit_count: same_author_edits.len(),
+                    edited_content,
+                    edited_at,
+                    edit_event_id,
+                    edit_count: history_len.max(same_author_edits.len()),
                 };
                 insert_edit(&mut cache, original_id_hex.clone(), info.clone());
                 registry_updates.push((original_id_hex, info));

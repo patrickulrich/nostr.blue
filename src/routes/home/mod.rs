@@ -168,6 +168,8 @@ pub fn Home(list: String) -> Element {
         pubkey: auth_store::get_pubkey().unwrap_or_default(),
         content_types: HomeContentTypes::default(),
         open_wot_only: *open_feed_wot_only.peek(),
+        client_gen: 0,
+        session_gen: 0,
     });
     let feed_reset_generation = use_stale_guard();
     let relay_feed_sub_id: Signal<Option<nostr::message::SubscriptionId>> = use_signal(|| None);
@@ -353,6 +355,9 @@ pub fn Home(list: String) -> Element {
         let login_method = auth_state.login_method.clone();
         drop(auth_state);
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let _client_watch = nostr_client::NOSTR_CLIENT.read().is_some();
+        let client_gen = nostr_client::client_generation();
+        let session_gen = auth_store::session_generation();
         let has_signer = *nostr_client::HAS_SIGNER.read();
 
         if !client_initialized || auth_store::get_pubkey().is_none() {
@@ -383,6 +388,8 @@ pub fn Home(list: String) -> Element {
         let signer_changed = signer_available != last_key.signer_available;
         let readiness_changed = user_relays_applied != last_key.relays_applied;
         let wake_changed = wake != last_key.wake;
+        let client_gen_changed = client_gen != last_key.client_gen;
+        let session_gen_changed = session_gen != last_key.session_gen;
         let any_change = feed_type_changed
             || content_types_changed
             || open_wot_changed
@@ -390,7 +397,9 @@ pub fn Home(list: String) -> Element {
             || signer_changed
             || readiness_changed
             || wake_changed
-            || pubkey_changed;
+            || pubkey_changed
+            || client_gen_changed
+            || session_gen_changed;
         if (is_loading || has_data) && !any_change {
             log::debug!("Skipping feed re-load: no intentional change");
             return;
@@ -404,6 +413,8 @@ pub fn Home(list: String) -> Element {
             pubkey: current_pubkey,
             content_types: current_content_types,
             open_wot_only: current_open_wot,
+            client_gen,
+            session_gen,
         });
         let token = stale.bump();
         let _ = page_guard.bump();

@@ -90,8 +90,9 @@ pub async fn is_web_sw_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Write one verified file into the Web Service Worker's `nostr-blue-nsite-v1`
-/// CacheStorage bucket (injecting the guest shim into `text/html` files).
+/// Write one verified file into the Web Service Worker's `nostr-blue-nsite-v2`
+/// CacheStorage bucket (injecting the guest shim & active ephemeral bridge nonce
+/// into `text/html` files).
 #[cfg(feature = "web")]
 pub async fn cache_site_file_in_sw(
     site_key: &str,
@@ -101,7 +102,8 @@ pub async fn cache_site_file_in_sw(
 ) -> bool {
     let shim_src = format!("/__nsite__/{site_key}/__nb_shim__.js");
     let final_bytes = if content_type.starts_with("text/html") {
-        super::inject_shim_into_html(bytes, &shim_src, None)
+        let active_nonce = crate::stores::nsite::manifests::get_active_site_bridge_nonce(site_key);
+        super::inject_shim_into_html(bytes, &shim_src, active_nonce.as_deref(), false)
     } else {
         bytes.to_vec()
     };

@@ -1,9 +1,17 @@
 use dioxus::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
 
 pub static ONLINE_STATUS: GlobalSignal<bool> = Signal::global(|| true);
+
+/// Debounce generation for sustained-offline pool disconnects (`E5`).
+/// Waiting >10s before calling `client.disconnect().await` avoids transient
+/// network blips and `nostr-sdk`'s `atomic.running` connect/disconnect race,
+/// while placing long-offline relays into `Terminated` (`can_connect() == true`)
+/// so `client.connect().await` wakes them immediately upon returning online.
+const OFFLINE_DISCONNECT_DEBOUNCE_MS: u32 = 12_000;
+static OFFLINE_DEBOUNCE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether background feed activity is paused (Android: set after 30s in
 /// background, cleared immediately when returning to foreground).
@@ -23,12 +31,53 @@ fn status_change(current: bool, observed: bool) -> Option<bool> {
 }
 
 /// Publish a connectivity observation (write only on change).
+///
+/// Drives both Web and Android offline/online relay recovery (`E5`):
+/// - Sustained offline (>12s): disconnects pool into `Terminated` so returning
+///   online isn't stuck behind `Disconnected`'s 60s backoff (`can_connect() == false`).
+/// - Online recovery: cancels pending offline disconnect, restores min READ/WRITE
+///   floor if empty, wakes/revives relays (`client.connect()` + zombie reconnect),
+///   and wakes the publish queue.
 pub fn publish_online_status(observed: bool) {
     let current = *ONLINE_STATUS.peek();
     if let Some(next) = status_change(current, observed) {
         *ONLINE_STATUS.write() = next;
+        let debounce_gen = OFFLINE_DEBOUNCE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         if next {
             crate::stores::publish_queue::processor::notify_queue();
+            if dioxus::core::Runtime::try_current().is_some() {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "online_status_recovery",
+                    async move {
+                        if let Some(client) = crate::stores::nostr_client::get_client() {
+                            crate::stores::relay::health::ensure_min_relays_on_recovery(&client)
+                                .await;
+                            crate::stores::relay::connection::revive_stale_pool(&client).await;
+                        }
+                        crate::stores::publish_queue::processor::notify_queue();
+                    },
+                );
+            }
+        } else if dioxus::core::Runtime::try_current().is_some() {
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "offline_status_disconnect_debounce",
+                async move {
+                    crate::platform::timer::sleep_ms(OFFLINE_DISCONNECT_DEBOUNCE_MS).await;
+                    if OFFLINE_DEBOUNCE_GEN.load(Ordering::SeqCst) != debounce_gen {
+                        return;
+                    }
+                    if *ONLINE_STATUS.peek() {
+                        return;
+                    }
+                    if let Some(client) = crate::stores::nostr_client::get_client() {
+                        log::info!(
+                            "Sustained offline ({}s): disconnecting relay pool for clean reconnect on recovery",
+                            OFFLINE_DISCONNECT_DEBOUNCE_MS / 1000
+                        );
+                        client.disconnect().await;
+                    }
+                },
+            );
         }
     }
 }
@@ -93,18 +142,27 @@ pub async fn setup_online_status() {
         let mut was_online = initial.online;
         while net_rx.changed().await.is_ok() {
             let state = *net_rx.borrow_and_update();
+            let came_online = state.online && !was_online;
             publish_online_status(state.online);
-            let network_switched = state.online
-                && (!was_online || (last_handle != 0 && state.network_handle != 0 && state.network_handle != last_handle));
+            // `publish_online_status(true)` already schedules full online
+            // recovery on offline -> online transitions; only run an explicit
+            // switch-revival here when moving directly between live networks
+            // (e.g. Wi-Fi <-> cellular handle change).
+            let handle_switched = state.online
+                && !came_online
+                && last_handle != 0
+                && state.network_handle != 0
+                && state.network_handle != last_handle;
             last_handle = state.network_handle;
             was_online = state.online;
-            if network_switched {
+            if handle_switched {
                 log::info!(
                     "Android network change (handle={}, metered={}): reviving relay pool",
                     state.network_handle,
                     state.metered
                 );
                 if let Some(client) = crate::stores::nostr_client::get_client() {
+                    crate::stores::relay::health::ensure_min_relays_on_recovery(&client).await;
                     crate::stores::relay::connection::revive_stale_pool(&client).await;
                 }
                 crate::stores::publish_queue::processor::notify_queue();

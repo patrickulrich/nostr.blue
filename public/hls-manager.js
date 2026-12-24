@@ -14,7 +14,7 @@ window.hlsManager = window.hlsManager || {
     activeAttachMap: new Map(), // Track active attach operations per elementId
 
     /**
-     * Lazy load hls.js from CDN
+     * Lazy load vendored hls.js locally (zero clearnet CDN requests).
      */
     async loadHls() {
         if (window.Hls) {
@@ -29,8 +29,7 @@ window.hlsManager = window.hlsManager || {
 
         this.hlsLoading = new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js';
-            script.crossOrigin = 'anonymous';
+            script.src = '/vendor/hls.min.js';
             script.integrity = 'sha384-OYXwUsBNRex9vwWB4Qxhv5BJQXmysScivKT6Q/AC3xiCOcczxtUcVMrTZ4DbM7M2';
 
             let timeoutId = null;

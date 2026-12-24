@@ -734,16 +734,52 @@ pub async fn start_relay_list_subscription() {
                     }
                 }
 
+                let dm_urls: HashSet<RelayUrl> = USER_RELAY_METADATA
+                    .peek()
+                    .as_ref()
+                    .map(|m| {
+                        m.dm_relays
+                            .iter()
+                            .filter_map(|u| RelayUrl::parse(u).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let indexer_urls: HashSet<RelayUrl> = super::get_indexer_relay_urls()
+                    .into_iter()
+                    .filter_map(|u| RelayUrl::parse(&u).ok())
+                    .collect();
+
                 let to_remove: Vec<RelayUrl> = old_urls.difference(&new_urls).cloned().collect();
                 for url in to_remove {
                     if is_persistent_relay(&url) {
                         continue;
                     }
-                    log::info!(
-                        "Removing relay no longer in NIP-65 list: {}",
-                        url.as_str()
-                    );
-                    let _ = client.remove_relay(url).force().await;
+                    // E11: Demote (strip READ|WRITE only) rather than force-removing
+                    // relays that also serve DM inbox (`GOSSIP`) or indexer
+                    // (`DISCOVERY`) roles so NIP-65 updates never sever DMs or discovery.
+                    let keep_non_rw = dm_urls.contains(&url)
+                        || indexer_urls.contains(&url)
+                        || client.relay(&url).await.ok().flatten().is_some_and(|r| {
+                            r.capabilities().load().has_any(
+                                RelayCapabilities::GOSSIP | RelayCapabilities::DISCOVERY,
+                            )
+                        });
+                    if keep_non_rw {
+                        if let Ok(Some(relay)) = client.relay(&url).await {
+                            let rc = relay.capabilities();
+                            rc.remove(RelayCapabilities::READ | RelayCapabilities::WRITE);
+                            log::info!(
+                                "Demoted relay {} (stripped READ|WRITE, preserved DM/indexer role)",
+                                url.as_str()
+                            );
+                        }
+                    } else {
+                        log::info!(
+                            "Removing relay no longer in NIP-65 list: {}",
+                            url.as_str()
+                        );
+                        let _ = client.remove_relay(url).force().await;
+                    }
                 }
 
                 if !crate::stores::auth_store::session_current(session_gen) {

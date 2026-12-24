@@ -93,9 +93,8 @@ async fn enrich_with_temp_client(
     let indexer_urls = crate::stores::relay::nip65::get_indexer_relay_urls();
     let relay_urls: Vec<String> = indexer_urls;
 
-    let ephemeral_keys = nostr::key::Keys::generate();
     let Ok(client) = nostr_client::ephemeral::ephemeral_client(
-        ephemeral_keys,
+        None,
         &relay_urls,
         nostr_sdk::relay::RelayCapabilities::READ,
     )

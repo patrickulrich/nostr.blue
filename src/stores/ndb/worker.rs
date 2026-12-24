@@ -166,10 +166,17 @@ fn wait_one_turn(
         Err(RecvTimeoutError::Timeout) => false,
         Err(RecvTimeoutError::Disconnected) => return (Flow::Shutdown, false),
     };
-    while let Ok(wake) = wake_rx.try_recv() {
-        poll_subscriptions |= wake == WorkerWake::Ingest;
+    // E10: Bound drain loops per turn so a burst of ingests or queued commands
+    // cannot starve subscription polls or spin indefinitely on one turn.
+    const MAX_WAKES_PER_TURN: usize = 256;
+    const MAX_CMDS_PER_TURN: usize = 128;
+    for _ in 0..MAX_WAKES_PER_TURN {
+        match wake_rx.try_recv() {
+            Ok(wake) => poll_subscriptions |= wake == WorkerWake::Ingest,
+            Err(_) => break,
+        }
     }
-    loop {
+    for _ in 0..MAX_CMDS_PER_TURN {
         match cmd_rx.try_recv() {
             Ok(req) => {
                 if handle(req) == Flow::Shutdown {
@@ -180,6 +187,7 @@ fn wait_one_turn(
             Err(TryRecvError::Disconnected) => return (Flow::Shutdown, false),
         }
     }
+    (Flow::Continue, poll_subscriptions)
 }
 
 fn worker_loop(cmd_rx: Receiver<NdbRequest>, wake_rx: Receiver<WorkerWake>) {
@@ -248,7 +256,20 @@ fn get_note_data_by_id_sync(id: &[u8; 32]) -> Result<Option<NoteData>, String> {
     let ndb = get_ndb().ok_or("NDB not initialized")?;
     let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
     let result = match ndb.get_note_by_id(&txn, id) {
-        Ok(note) => Ok(Some(note_to_note_data(&note))),
+        Ok(note) => {
+            let data = note_to_note_data(&note);
+            if super::policy_db::is_note_data_suppressed_by_policy(
+                &data.id,
+                &data.pubkey,
+                data.kind,
+                data.created_at,
+                &data.tags,
+            ) {
+                Ok(None)
+            } else {
+                Ok(Some(data))
+            }
+        }
         Err(_) => Ok(None),
     };
     drop(txn);
@@ -297,6 +318,15 @@ fn poll_all_subscriptions(subscriptions: &HashMap<String, nostrdb::Subscription>
                     .iter()
                     .filter_map(|k| ndb.get_note_by_key(&txn, *k).ok())
                     .map(|note| note_to_note_data(&note))
+                    .filter(|data| {
+                        !super::policy_db::is_note_data_suppressed_by_policy(
+                            &data.id,
+                            &data.pubkey,
+                            data.kind,
+                            data.created_at,
+                            &data.tags,
+                        )
+                    })
                     .collect(),
                 Err(_) => Vec::new(),
             };

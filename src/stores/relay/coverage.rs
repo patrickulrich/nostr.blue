@@ -876,6 +876,20 @@ pub fn get_known_user_relays(pubkey: &str) -> Option<Vec<String>> {
     })
 }
 
+/// Return known NIP-65 inbox (read) relays for `pubkey` (falling back to any
+/// recorded relays for `pubkey`), without pulling in current-user defaults.
+pub fn get_known_inbox_relays_for_pubkey(pubkey: &str) -> Vec<String> {
+    let coverage = RELAY_COVERAGE.peek();
+    if let Some(entry) = coverage.user_relays.get(pubkey) {
+        let inbox = entry.for_purpose(RelayPurpose::Read);
+        if !inbox.is_empty() {
+            return inbox;
+        }
+        return entry.all_urls();
+    }
+    Vec::new()
+}
+
 /// Get the best relay URLs for fetching a given user's events (write/outbox relays),
 /// merging any supplementary hints (`nprofile` / `p`-tag hints) behind NIP-65 relays.
 /// Falls back to the current user's own read relays, then defaults.
@@ -1341,7 +1355,14 @@ impl Drop for InFlightConnectGuard {
     }
 }
 
-pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> EphemeralResult {
+pub fn connect_ephemeral_relays(
+    client: &Client,
+    urls: &[String],
+) -> impl std::future::Future<Output = EphemeralResult> + 'static {
+    connect_ephemeral_relays_owned(client.clone(), urls.to_vec())
+}
+
+async fn connect_ephemeral_relays_owned(client: Client, urls: Vec<String>) -> EphemeralResult {
     use futures::stream::{self, StreamExt};
 
     // Every pool member, whatever its capabilities: membership is what
@@ -1374,7 +1395,7 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     //   members are woken before being returned in `connected` and never evicted.
     {
         let mut state = lock_ephemeral_state();
-        for raw_url in urls {
+        for raw_url in &urls {
             let url = crate::utils::relay::upgrade_to_secure_relay_url(raw_url);
             let Ok(parsed) = nostr::types::url::Url::parse(&url) else {
                 continue;
@@ -1427,6 +1448,23 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         }
     } // lock released — before any .await
 
+    // Arm cancellation guard IMMEDIATELY after releasing `EPHEMERAL_STATE` and
+    // BEFORE ANY `.await` (including waking pre-existing relays) so mid-connect
+    // cancellation never leaks refcounts, pool slots, or hung concurrent waiters.
+    let mut guard = InFlightConnectGuard {
+        client: client.clone(),
+        leading: to_add
+            .iter()
+            .map(|(u, norm)| (u.to_string(), norm.clone(), false))
+            .collect(),
+        settled_claims: settled_claims.clone(),
+        waiting: awaiting_in_flight
+            .iter()
+            .map(|(u, norm, aid, rx)| (u.clone(), norm.clone(), *aid, rx.clone()))
+            .collect(),
+        armed: true,
+    };
+
     // Wake sleeping/disconnected pre-existing pool members before claiming them
     // as connected. Note SDK 0.45.4 `try_connect_relay` returns Ok(()) immediately
     // for Pending/Connecting/Disconnected (`can_connect() == false`), so those
@@ -1459,22 +1497,6 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         }
     }
 
-    // Arm cancellation guard BEFORE any `.await` so mid-connect cancellation
-    // never leaks refcounts, pool slots, or hung concurrent waiters.
-    let mut guard = InFlightConnectGuard {
-        client: client.clone(),
-        leading: to_add
-            .iter()
-            .map(|(u, norm)| (u.to_string(), norm.clone(), false))
-            .collect(),
-        settled_claims: settled_claims.clone(),
-        waiting: awaiting_in_flight
-            .iter()
-            .map(|(u, norm, aid, rx)| (u.clone(), norm.clone(), *aid, rx.clone()))
-            .collect(),
-        armed: true,
-    };
-
     let mut newly_added_owned: Vec<String> =
         settled_claims.into_iter().map(|(u, _)| u).collect();
     let mut connected_leading: Vec<String> = Vec::new();
@@ -1485,7 +1507,9 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         // again — a pre-existing member's connection failure is its own business.
         // Use granular AddRelay builder methods (never `.opts(...)`) so the client's
         // configured native SOCKS5/Tor proxy is preserved.
-        for (idx, (url, _)) in to_add.iter().enumerate() {
+        let urls_to_connect: Vec<nostr::types::url::Url> =
+            to_add.into_iter().map(|(u, _)| u).collect();
+        for (idx, url) in urls_to_connect.iter().cloned().enumerate() {
             let added = matches!(
                 client
                     .add_relay(url.as_str())
@@ -1501,7 +1525,7 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         }
 
         const MAX_CONCURRENT: usize = 5;
-        let newly_connected: Vec<String> = stream::iter(to_add.iter().map(|(u, _)| u.clone()))
+        let newly_connected: Vec<String> = stream::iter(urls_to_connect)
             .map(|url| {
                 let client = client.clone();
                 async move {
@@ -1521,7 +1545,7 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
             .collect()
             .await;
 
-        let newly_set: std::collections::HashSet<&String> = newly_connected.iter().collect();
+        let newly_set: std::collections::HashSet<String> = newly_connected.into_iter().collect();
         let mut force_remove_failed: Vec<String> = Vec::new();
         {
             let mut state = lock_ephemeral_state();
@@ -1560,10 +1584,21 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     }
 
     if !awaiting_in_flight.is_empty() {
+        // Bound waiter coalescing with a safety timeout so a stalled or aborted
+        // leader can never hang concurrent callers indefinitely.
+        const IN_FLIGHT_WAITER_TIMEOUT_MS: u32 = 15_000;
         let waiter_futures = awaiting_in_flight
             .into_iter()
             .map(|(url, normalized, attempt_id, mut rx)| async move {
-                let outcome = rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| *v);
+                let outcome = match crate::platform::future::with_timeout_ms(
+                    rx.wait_for(|v| v.is_some()),
+                    IN_FLIGHT_WAITER_TIMEOUT_MS,
+                )
+                .await
+                {
+                    Ok(Ok(val)) => *val,
+                    Ok(Err(_)) | Err(_) => None,
+                };
                 (url, normalized, attempt_id, outcome)
             });
         let waiter_results = futures::future::join_all(waiter_futures).await;
@@ -1715,19 +1750,26 @@ impl Drop for EphemeralGuard {
 
 /// Connect ephemeral relays and return an RAII [`EphemeralGuard`] ensuring
 /// refcounts and pool slots are always released on completion, error, or cancel.
-pub async fn connect_ephemeral_relays_guarded(client: &Client, urls: &[String]) -> EphemeralGuard {
+pub fn connect_ephemeral_relays_guarded(
+    client: &Client,
+    urls: &[String],
+) -> impl std::future::Future<Output = EphemeralGuard> + 'static {
     for u in urls {
         crate::services::admission_policy::record_relay_purpose(
             u,
             crate::services::admission_policy::AuthRelayPurpose::Ephemeral,
         );
     }
-    let eph = connect_ephemeral_relays(client, urls).await;
-    EphemeralGuard {
-        client: client.clone(),
-        connected: eph.connected,
-        newly_added: eph.newly_added,
-        _write_grants: TemporaryWriteGrant::default(),
+    let client = client.clone();
+    let urls = urls.to_vec();
+    async move {
+        let eph = connect_ephemeral_relays_owned(client.clone(), urls).await;
+        EphemeralGuard {
+            client,
+            connected: eph.connected,
+            newly_added: eph.newly_added,
+            _write_grants: TemporaryWriteGrant::default(),
+        }
     }
 }
 

@@ -45,71 +45,31 @@ impl SiteManifest {
 }
 
 pub fn parse_manifest(event: &Event) -> SiteManifest {
-    let mut d_tag = None;
-    let mut paths = Vec::new();
-    let mut servers = Vec::new();
-    let mut title = None;
-    let mut description = None;
-    let mut source = None;
-    let mut relays = Vec::new();
-
-    for tag in event.tags.iter() {
-        // 0.44 TagStandard::Identifier/Title/Description/Relays — the 0.45
-        // SDK dropped these; match the raw tag kinds instead.
-        if let Ok(Nip01Tag::Identifier(d)) = Nip01Tag::try_from(tag) {
-            d_tag = Some(d.clone());
-        }
-        match tag.kind() {
-            "title" => title = tag.content().map(|s| s.to_string()),
-            "description" => description = tag.content().map(|s| s.to_string()),
-            // Parse both plural "relays" (canonical) and singular "relay" (legacy).
-            "relays" => {
-                for r in tag.as_slice().iter().skip(1) {
-                    if let Ok(url) = nostr::types::url::RelayUrl::parse(r.as_str()) {
-                        let s = url.to_string();
-                        if !relays.contains(&s) {
-                            relays.push(s);
-                        }
-                    }
-                }
-            }
-            "relay" => {
-                if let Some(r) = tag.content()
-                    && let Ok(url) = nostr::types::url::RelayUrl::parse(r)
-                {
-                    let s = url.to_string();
-                    if !relays.contains(&s) {
-                        relays.push(s);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        let kind = tag.kind();
-        if kind == "path" {
-            let slice = tag.as_slice();
-            if slice.len() >= 3 {
-                paths.push((slice[1].clone(), slice[2].clone()));
-            }
-        } else if kind == "server" {
-            if let Some(s) = tag.content() {
-                servers.push(s.to_string());
-            }
-        } else if kind == "source"
-            && let Some(s) = tag.content() {
-                source = Some(s.to_string());
-            }
+    // Delegate to the canonical NIP-5A codec in `nostrblue_protocol::nsite` so
+    // path normalization, hash validation, and aggregate `x`-tag handling stay
+    // unified across the entire codebase.
+    if let Some(canonical) = nostrblue_protocol::nsite::parse_manifest_event(event) {
+        return SiteManifest {
+            d_tag: canonical.d_tag,
+            paths: canonical.paths,
+            servers: canonical.servers,
+            title: canonical.title,
+            description: canonical.description,
+            source: canonical.source,
+            relays: canonical.relays,
+            created_at: canonical.created_at,
+            pubkey: canonical.pubkey,
+            event_id: Some(event.id),
+        };
     }
-
     SiteManifest {
-        d_tag,
-        paths,
-        servers,
-        title,
-        description,
-        source,
-        relays,
+        d_tag: None,
+        paths: Vec::new(),
+        servers: Vec::new(),
+        title: None,
+        description: None,
+        source: None,
+        relays: Vec::new(),
         created_at: event.created_at.as_secs(),
         pubkey: event.pubkey.to_hex(),
         event_id: Some(event.id),
@@ -125,47 +85,24 @@ pub fn build_manifest_tags(
     source: Option<&str>,
     relays: &[String],
 ) -> Vec<Tag> {
-    let mut tags = Vec::new();
-
-    if let Some(d) = d_tag {
-        tags.push(Tag::identifier(d.to_string()));
-    }
-
-    for (path, hash) in paths {
-        tags.push(Tag::custom("path",
-            vec![path.clone(), hash.clone()],
-        ));
-    }
-
-    for server in servers {
-        tags.push(Tag::custom("server",
-            vec![server.clone()],
-        ));
-    }
-
-    if let Some(t) = title {
-        tags.push(Tag::custom("title", vec![t.to_string()]));
-    }
-
-    if let Some(d) = description {
-        tags.push(Tag::custom("description",
-            vec![d.to_string()],
-        ));
-    }
-
-    if let Some(s) = source {
-        tags.push(Tag::custom("source",
-            vec![s.to_string()],
-        ));
-    }
-
-    if !relays.is_empty() {
-        tags.push(Tag::custom("relays", relays.to_vec()));
-    }
-
-    tags.push(Tag::custom("alt", vec!["Static website manifest (NIP-5A)".to_string()]));
-
-    tags
+    let kind = if d_tag.is_some_and(|d| !d.trim().is_empty()) {
+        KIND_NSITE_NAMED
+    } else {
+        KIND_NSITE_ROOT
+    };
+    nostrblue_protocol::nsite::build_nsite_manifest_tags(
+        kind,
+        d_tag,
+        paths,
+        servers,
+        title,
+        description,
+        source,
+        relays,
+        &[],
+        &[],
+        &[],
+    )
 }
 
 pub fn pubkey_hex_to_base36(hex: &str) -> String {

@@ -183,6 +183,32 @@ pub fn initial_candidates(uri: &BlossomUri) -> Vec<String> {
     initial_candidates_with(uri, &get_servers())
 }
 
+/// Whether `url` is a safe remote Blossom URL (public host, no embedded
+/// credentials, `https://` or public `http://` when allowed, `.onion` HTTP
+/// gated on an active native proxy).
+pub fn is_safe_remote_blossom_url(url: &Url) -> bool {
+    if is_https_page() && url.scheme() != "https" {
+        return false;
+    }
+    crate::platform::http::validate_media_download_url(url.as_str(), true).is_ok()
+}
+
+/// Whether `raw` points exclusively to the explicitly enabled local Blossom
+/// cache daemon (`http://127.0.0.1:24242/...`).
+pub fn is_allowed_local_cache_url(raw: &str) -> bool {
+    if !crate::stores::media::blossom_store::is_local_cache_available() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str() == Some("127.0.0.1")
+        && parsed.port() == Some(24242)
+}
+
 /// Pure core of [`initial_candidates`] (no signal reads — unit-testable).
 pub fn initial_candidates_with(uri: &BlossomUri, fallback_servers: &[String]) -> Vec<String> {
     let mut healthy = Vec::with_capacity(fallback_servers.len());
@@ -201,11 +227,18 @@ pub fn initial_candidates_with(uri: &BlossomUri, fallback_servers: &[String]) ->
     let mut urls: Vec<String> = uri
         .candidate_urls([], fallback)
         .into_iter()
-        .filter(|u| !is_https_page() || u.scheme() == "https")
+        .filter(is_safe_remote_blossom_url)
         .map(|u| u.to_string())
         .collect();
     if crate::stores::media::blossom_store::is_local_cache_available() {
-        let xs: Vec<String> = uri.servers.iter().map(|s| s.to_string()).collect();
+        // Filter untrusted xs= hints before forwarding them to the local cache
+        // daemon so a remote note cannot coax 127.0.0.1:24242 into SSRFing LAN hosts.
+        let xs: Vec<String> = uri
+            .servers
+            .iter()
+            .filter(|s| parse_server_url(s).is_some_and(|u| is_safe_remote_blossom_url(&u)))
+            .cloned()
+            .collect();
         let authors: Vec<String> = uri.authors.iter().map(|a| a.to_hex()).collect();
         let ext = (!uri.extension.is_empty()).then_some(uri.extension.as_str());
         if let Some(local_url) = crate::stores::media::blossom_store::build_local_cache_url(
@@ -238,7 +271,7 @@ pub fn candidates_with_authors_with(
         .filter_map(|s| parse_server_url(s));
     let mut all = existing;
     for url in uri.candidate_urls(author_servers.iter().cloned(), fallback) {
-        if !is_https_page() || url.scheme() == "https" {
+        if is_safe_remote_blossom_url(&url) {
             let s = url.to_string();
             if !all.contains(&s) {
                 all.push(s);
@@ -268,7 +301,10 @@ pub async fn fetch_author_servers(pubkey: &PublicKey) -> Vec<Url> {
     if let Some(client) = nostr_client::get_client()
         && let Ok(events) = client.database().query(filter.clone()).await {
             for event in events {
-                let urls = bud03::server_urls(&event);
+                let urls: Vec<Url> = bud03::server_urls(&event)
+                    .into_iter()
+                    .filter(is_safe_remote_blossom_url)
+                    .collect();
                 if !urls.is_empty() {
                     return urls;
                 }
@@ -278,7 +314,10 @@ pub async fn fetch_author_servers(pubkey: &PublicKey) -> Vec<Url> {
         Ok(events) => events
             .iter()
             .find_map(|e| {
-                let urls = bud03::server_urls(e);
+                let urls: Vec<Url> = bud03::server_urls(e)
+                    .into_iter()
+                    .filter(is_safe_remote_blossom_url)
+                    .collect();
                 (!urls.is_empty()).then_some(urls)
             })
             .unwrap_or_default(),
@@ -313,13 +352,22 @@ pub enum ProbeOutcome {
 /// payment headers additionally need `Access-Control-Expose-Headers`), so
 /// treat `Unknown` as "try anyway / try next", never as proof of absence.
 pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
+    let allowed = is_allowed_local_cache_url(url)
+        || Url::parse(url)
+            .ok()
+            .is_some_and(|u| is_safe_remote_blossom_url(&u));
+    if !allowed {
+        return ProbeOutcome::Unknown("Blocked private or invalid Blossom URL".to_string());
+    }
     let client = match http_client() {
         Ok(c) => c,
         Err(e) => return ProbeOutcome::Unknown(format!("http client: {e}")),
     };
-    let resp = match client.head(url).send().await {
+    let resp = match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
+        .await
+    {
         Ok(r) => r,
-        Err(e) => return ProbeOutcome::Unknown(format!("{e}")),
+        Err(e) => return ProbeOutcome::Unknown(e),
     };
     let status = resp.status();
     if status.is_success() {
@@ -463,6 +511,21 @@ mod tests {
         assert_eq!(sanitize_server_text("ok\u{202e}evil"), "ok evil");
         assert_eq!(sanitize_server_text("a\n\u{7}b   c"), "a b c");
         assert_eq!(sanitize_server_text(&"x".repeat(300)).len(), 200);
+    }
+
+    #[test]
+    fn initial_candidates_reject_private_and_loopback_xs_hints() {
+        let uri: BlossomUri = format!(
+            "blossom:{HASH}.png?xs=127.0.0.1&xs=169.254.169.254&xs=http%3A%2F%2Flocalhost%3A8080&xs=10.0.0.1&xs=%5B64%3Aff9b%3A%3A127.0.0.1%5D&xs=a.example"
+        )
+        .parse()
+        .unwrap();
+        let candidates = initial_candidates_with(&uri, &[]);
+        assert!(
+            candidates.iter().all(|u| u.contains("a.example")),
+            "private/loopback xs hints must be filtered out: {candidates:?}"
+        );
+        assert!(!candidates.is_empty());
     }
 
     #[test]

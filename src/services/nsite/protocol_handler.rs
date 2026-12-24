@@ -174,7 +174,7 @@ pub fn handle_nsite_protocol_request(
 
         let content_type = content_type_for_site_path(&file_path);
         let final_body = if content_type.starts_with("text/html") {
-            inject_shim_into_html(&bytes, &shim_src, None)
+            inject_shim_into_html(&bytes, &shim_src, entry.bridge_nonce.as_deref(), false)
         } else {
             bytes
         };
