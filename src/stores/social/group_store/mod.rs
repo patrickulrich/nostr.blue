@@ -193,16 +193,7 @@ pub enum SystemMessageType {
     UserLeft {
         pubkey: String,
     },
-    #[expect(dead_code)]
-    StatusChanged {
-        by: String,
-        details: String,
-    },
     MessageDeleted {
-        by: String,
-    },
-    #[expect(dead_code)]
-    GroupDeleted {
         by: String,
     },
     ZapReceived {

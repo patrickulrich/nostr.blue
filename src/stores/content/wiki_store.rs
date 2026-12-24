@@ -9,10 +9,9 @@ use crate::stores::relay;
 use crate::stores::social::wot_store;
 use crate::utils::nip54::{
     extract_wikilinks, normalize_wiki_dtag, parse_merge_request, parse_wiki_article,
-    parse_wiki_redirect, rank_wiki_versions, wiki_articles_filter as build_wiki_filter,
-    wiki_backlinks_filter as build_backlinks_filter, wikilinks_to_tags, WikiArticle,
-    WikiMergeRequest, WikiRedirect, WikiVersionRank, KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE,
-    KIND_WIKI_REDIRECT,
+    parse_wiki_redirect, rank_wiki_versions, wiki_backlinks_filter as build_backlinks_filter,
+    wikilinks_to_tags, WikiArticle, WikiMergeRequest, WikiRedirect, WikiVersionRank,
+    KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE, KIND_WIKI_REDIRECT,
 };
 use crate::utils::nkbip06::{
     build_mime_filter_tag, extract_mime_from_event, NostrMimeType, CATEGORY_ARTICLE, USE_WIKI,
@@ -97,10 +96,8 @@ pub struct RankedWikiVersion {
 /// navigate to the exact normalized slug without a cold-load race.
 #[derive(Clone, Debug)]
 pub struct PublishedWikiPage {
-    pub page: CachedWikiPage,
     pub npub: String,
     pub identifier: String,
-    pub naddr: String,
 }
 
 /// Parameters for publishing or updating a NIP-54 wiki page (`kind 30818`).
@@ -152,16 +149,6 @@ pub static WIKI_USER_RELAYS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::
 /// Reactive counter bumped when cached wiki pages change.
 pub static WIKI_CACHE_REVISION: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
-pub fn get_cached_wiki_page(identifier: &str) -> Option<CachedWikiPage> {
-    let norm = normalize_wiki_dtag(identifier);
-    let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter(|(_, p)| p.article.identifier == identifier || p.article.identifier == norm)
-        .max_by_key(|(_, p)| p.event.created_at)
-        .map(|(_, p)| p.clone())
-}
-
 pub fn get_cached_wiki_page_by_a_tag(a_tag: &str) -> Option<CachedWikiPage> {
     WIKI_CACHE
         .lock()
@@ -204,16 +191,6 @@ pub fn get_cached_wiki_page_by_naddr(naddr: &str) -> Option<CachedWikiPage> {
         .iter()
         .find(|(_, p)| p.naddr == naddr)
         .map(|(_, p)| p.clone())
-}
-
-pub fn get_cached_wiki_pages_by_identifier(identifier: &str) -> Vec<CachedWikiPage> {
-    let norm = normalize_wiki_dtag(identifier);
-    let cache = WIKI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter(|(_, p)| p.article.identifier == identifier || p.article.identifier == norm)
-        .map(|(_, p)| p.clone())
-        .collect()
 }
 
 /// Insert a wiki page into `WIKI_CACHE` and `event_cache::ADDRESSABLES`, never
@@ -273,16 +250,6 @@ pub fn cache_wiki_pages(pages: &[CachedWikiPage]) {
         let next = WIKI_CACHE_REVISION.peek().wrapping_add(1);
         *WIKI_CACHE_REVISION.write() = next;
     }
-}
-
-pub fn get_cached_backlinks(identifier: &str) -> Vec<String> {
-    let normalized = normalize_wiki_dtag(identifier);
-    BACKLINKS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .peek(&normalized)
-        .cloned()
-        .unwrap_or_default()
 }
 
 pub fn cache_backlinks(identifier: &str, backlinks: Vec<String>) {
@@ -476,17 +443,6 @@ pub async fn hydrate_seen_on(page: &mut CachedWikiPage) {
     }
 }
 
-pub fn extract_wiki_metadata(page: &CachedWikiPage) -> WikiMetadata {
-    WikiMetadata {
-        identifier: page.article.identifier.clone(),
-        title: page.article.title.clone(),
-        summary: page.article.summary.clone(),
-        author_pubkey: page.event.pubkey.to_hex(),
-        created_at: page.event.created_at.as_secs(),
-        naddr: page.naddr.clone(),
-    }
-}
-
 /// Query both local DB + connected READ relays AND user's `10102` + `WIKI_DISCOVERY`
 /// GOSSIP relays (`FetchProfile::Discovery` with `min_collect = 3s`) in parallel.
 async fn fetch_wiki_events_with_discovery(filter: Filter) -> StdResult<Vec<NostrEvent>, String> {
@@ -594,10 +550,6 @@ pub async fn load_current_user_wiki_prefs() {
     *WIKI_USER_RELAYS.write() = relays;
 }
 
-pub fn wiki_pages_filter(limit: usize) -> Filter {
-    build_wiki_filter(limit)
-}
-
 pub fn wiki_pages_filter_paginated(limit: usize, until: Option<u64>) -> Filter {
     let mut filter = Filter::new()
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
@@ -615,12 +567,6 @@ pub fn wiki_pages_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
         .limit(limit)
 }
 
-pub fn wiki_page_by_identifier_filter(identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
-        .identifier(identifier)
-}
-
 pub fn wiki_page_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_WIKI_ARTICLE))
@@ -630,12 +576,6 @@ pub fn wiki_page_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter 
 
 pub fn wiki_backlinks_filter(identifier: &str, limit: usize) -> Filter {
     build_backlinks_filter(identifier, limit)
-}
-
-pub fn wiki_redirects_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_WIKI_REDIRECT))
-        .limit(limit)
 }
 
 pub fn wiki_redirect_filter(identifier: &str) -> Filter {
@@ -649,21 +589,6 @@ pub fn wiki_merge_requests_filter(a_tag: &str, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_MERGE_REQUEST))
         .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
-        .limit(limit)
-}
-
-pub fn wiki_reactions_filter(a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Reaction)
-        .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
-        .limit(limit)
-}
-
-pub fn wiki_pages_by_mime_filter(limit: usize) -> Filter {
-    let m_tag_value = build_mime_filter_tag(CATEGORY_ARTICLE, USE_WIKI, true);
-    Filter::new()
-        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
-        .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
         .limit(limit)
 }
 
@@ -722,19 +647,6 @@ pub async fn fetch_wiki_pages_by_hashtag(
     let pages = dedup_wiki_events(events);
     cache_wiki_pages(&pages);
     Ok(pages)
-}
-
-/// Fetch a wiki page by identifier (most recent across all authors).
-pub fn fetch_wiki_page_by_identifier(
-    identifier: &str,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = StdResult<Option<CachedWikiPage>, String>> + '_>,
-> {
-    Box::pin(async move {
-        let current = resolve_redirect_chain(identifier);
-        let pages = fetch_wiki_pages_by_topic(&current).await?;
-        Ok(pages.into_iter().next())
-    })
 }
 
 /// Fetch a specific author's wiki page by `npub` (or hex) and identifier.
@@ -1025,19 +937,6 @@ pub async fn fetch_wiki_backlink_items(
     Ok(items)
 }
 
-/// Legacy helper returning only `kind 30818` backlinks.
-pub async fn fetch_wiki_backlinks(
-    identifier: &str,
-    limit: usize,
-) -> StdResult<Vec<CachedWikiPage>, String> {
-    let items = fetch_wiki_backlink_items(identifier, limit).await?;
-    Ok(items
-        .into_iter()
-        .filter(|i| i.kind == KIND_WIKI_ARTICLE)
-        .filter_map(|i| parse_wiki_page_event(&i.event))
-        .collect())
-}
-
 /// Fetch wiki pages by author (deduplicated per `d`-tag).
 pub async fn fetch_wiki_pages_by_author(
     pubkey_hex: &str,
@@ -1062,19 +961,6 @@ pub async fn fetch_wiki_redirects_for_slug(slug: &str) -> StdResult<Vec<WikiRedi
     redirects.sort_by_key(|r| std::cmp::Reverse(r.created_at));
     for r in &redirects {
         cache_redirect(&r.from, &r.to);
-    }
-    Ok(redirects)
-}
-
-pub async fn fetch_wiki_redirects(limit: usize) -> StdResult<Vec<WikiRedirect>, String> {
-    let filter = wiki_redirects_filter(limit);
-    let events = fetch_wiki_events_with_discovery(filter).await?;
-    let redirects: Vec<WikiRedirect> = events
-        .iter()
-        .filter_map(|e| parse_wiki_redirect(e).ok())
-        .collect();
-    for redirect in &redirects {
-        cache_redirect(&redirect.from, &redirect.to);
     }
     Ok(redirects)
 }
@@ -1381,48 +1267,17 @@ pub async fn publish_wiki_page_full(
 
     let page = parse_wiki_page_event(&signed)
         .ok_or_else(|| "Published wiki event failed to parse".to_string())?;
-    cache_wiki_page(page.clone());
+    cache_wiki_page(page);
 
     let npub = signed
         .pubkey
         .to_bech32()
         .unwrap_or_else(|_| signed.pubkey.to_hex());
-    let write_relays: Vec<RelayUrl> = relay::nip65::get_write_relays()
-        .into_iter()
-        .take(3)
-        .filter_map(|r| RelayUrl::parse(&r).ok())
-        .collect();
-    let naddr = Nip19Coordinate::new(
-        Coordinate::new(Kind::Custom(KIND_WIKI_ARTICLE), signed.pubkey).identifier(&d_tag),
-        write_relays,
-    )
-    .to_bech32()
-    .unwrap_or_else(|_| page.naddr.clone());
 
     Ok(PublishedWikiPage {
-        page,
         npub,
         identifier: d_tag,
-        naddr,
     })
-}
-
-/// Legacy compatibility wrapper around [`publish_wiki_page_full`].
-pub async fn publish_wiki_page(
-    title: &str,
-    content: &str,
-    identifier: Option<&str>,
-    summary: Option<&str>,
-) -> StdResult<String, String> {
-    publish_wiki_page_full(WikiPublishParams {
-        title: title.to_string(),
-        content: content.to_string(),
-        identifier: identifier.map(str::to_string),
-        summary: summary.map(str::to_string),
-        ..Default::default()
-    })
-    .await
-    .map(|published| published.page.event.id.to_hex())
 }
 
 /// Publish a NIP-54 deference (`defer`) pointing to another author's version of a topic.

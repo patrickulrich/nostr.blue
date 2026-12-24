@@ -48,7 +48,6 @@ fn is_topic_url(url: &str) -> bool {
 
 const TOPIC_POSTS_CACHE_SIZE: usize = 500;
 const TOPIC_VOTES_CACHE_SIZE: usize = 1000;
-const SUBSCRIBED_TOPICS_CACHE_SIZE: usize = 100;
 const DISCOVERED_TOPICS_CACHE_SIZE: usize = 200;
 
 // --- Models ---
@@ -115,15 +114,6 @@ pub fn resolve_anon_keys(mode: AnonMode, scope_key: &str) -> Keys {
                 .clone()
         }
     }
-}
-
-pub fn rotate_anon_session_key(scope_key: &str) -> Keys {
-    let fresh = Keys::generate();
-    ANON_SESSION_KEYS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(scope_key.to_string(), fresh.clone());
-    fresh
 }
 
 pub fn clear_anon_session_keys() {
@@ -770,19 +760,6 @@ pub fn build_topic_thread_tree(posts: Vec<TopicPost>) -> Vec<Rc<TopicThread>> {
     let mut tree = build_tree(None, &children_map, 0, 10);
     tree.sort_by_key(|b| std::cmp::Reverse(b.post.created_at));
     tree
-}
-
-/// Flatten a thread tree to a list with depth info
-pub fn flatten_topic_thread_tree(tree: Vec<Rc<TopicThread>>) -> Vec<(TopicPost, usize)> {
-    let mut result = Vec::new();
-    fn flatten_recursive(threads: &[Rc<TopicThread>], result: &mut Vec<(TopicPost, usize)>) {
-        for thread in threads {
-            result.push((thread.post.clone(), thread.depth));
-            flatten_recursive(&thread.replies, result);
-        }
-    }
-    flatten_recursive(&tree, &mut result);
-    result
 }
 
 // --- Hot Score ---

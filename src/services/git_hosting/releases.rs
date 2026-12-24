@@ -8,12 +8,11 @@ use crate::services::git_hosting::relay_routing::{
     repo_relays_for_coordinate,
 };
 use crate::stores::code_store::{
-    cache_release, cache_release_events, get_cached_release, get_cached_repo,
-    remove_cached_release,
+    cache_release, get_cached_release, get_cached_repo, remove_cached_release,
 };
 use crate::stores::nostr_client::FetchProfile;
 use crate::stores::publish_queue::types::QueueEventType;
-use crate::utils::nip34::{decode_event_id, Release, ReleaseAsset};
+use crate::utils::nip34::{Release, ReleaseAsset};
 use nostr_sdk::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -256,23 +255,4 @@ pub async fn delete_release(release_event_id: EventId) -> Result<(), String> {
     publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     remove_cached_release(&hex_id);
     Ok(())
-}
-
-/// Fetch a release by its event ID (hex, note1, or nevent1)
-pub async fn fetch_release(event_ref: &str) -> Result<Release, String> {
-    let event_id =
-        decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
-    let hex_id = event_id.to_hex();
-    if let Some(release) = get_cached_release(&hex_id) {
-        return Ok(release);
-    }
-    let filter = Filter::new().id(event_id).kinds(vec![
-        Kind::ReleaseArtifactSet,
-        Kind::Custom(Release::LEGACY_KIND),
-    ]);
-    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
-        .await
-        .map_err(|e| format!("Failed to fetch release: {e}"))?;
-    cache_release_events(&events);
-    get_cached_release(&hex_id).ok_or_else(|| "Release not found".to_string())
 }

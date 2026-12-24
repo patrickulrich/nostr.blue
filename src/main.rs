@@ -371,7 +371,6 @@ fn App() -> Element {
         #[cfg(feature = "code_hosting")]
         {
             stores::code_store::load_watched_repos();
-            stores::code_store::load_forked_repos();
         }
         #[cfg(feature = "mostro")]
         {

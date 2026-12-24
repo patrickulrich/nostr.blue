@@ -140,21 +140,6 @@ pub(super) async fn recipient_inbox_relays(
     fetch_recipient_inbox_relays_network(client, recipient_pk).await
 }
 
-#[allow(dead_code)]
-pub(super) async fn recipient_inbox_relays_from_indexers(
-    client: &nostr_sdk::client::Client,
-    recipient_pk: PublicKey,
-) -> Vec<nostr::types::url::RelayUrl> {
-    let filter = Filter::new()
-        .author(recipient_pk)
-        .kind(Kind::InboxRelays)
-        .limit(1);
-    match relay::nip65::fetch_events_from_indexers(client, filter, Duration::from_secs(5)).await {
-        Ok(events) if !events.is_empty() => inbox_relays_from(events),
-        _ => Vec::new(),
-    }
-}
-
 /// The NIP-17 inbox relays of `pk`, for callers outside this module that
 /// need to target a gift wrap (marketplace orders).
 pub async fn inbox_relay_urls_for(

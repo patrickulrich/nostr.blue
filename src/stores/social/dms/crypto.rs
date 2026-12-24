@@ -79,19 +79,6 @@ pub(super) fn active_cache_owner() -> String {
         .to_ascii_lowercase()
 }
 
-/// Clear a transient retry backoff entry so an explicit user "Retry decrypt"
-/// action can immediately re-attempt unwrapping `wrap_id`.
-#[allow(dead_code)]
-pub fn clear_gift_wrap_retry_cooldown(wrap_id: &EventId) {
-    let cache_key = (active_cache_owner(), *wrap_id);
-    let mut cache = get_gift_wrap_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if matches!(cache.peek(&cache_key), Some(GiftWrapCacheEntry::RetryableFailure { .. })) {
-        cache.pop(&cache_key);
-    }
-}
-
 /// Unwrap a NIP-59 kind-1059 gift wrap using the shared per-account bounded LRU cache.
 ///
 /// Prevents NIP-07, NIP-46, and NIP-55 signers from being prompted repeatedly

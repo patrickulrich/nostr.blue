@@ -532,12 +532,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/cashu_cdk_bridge.rs", "WALLET_BALANCES", "stores/cashu/signals.rs"),
     ("stores/content/citation_store.rs", "CITATION_STORE_INITIALIZED", "stores/content/citation_store.rs"),
     ("stores/content/citation_store.rs", "USER_CITATIONS", "stores/content/citation_store.rs"),
-    ("stores/content/code_store.rs", "CODE_INITIALIZED", "stores/content/code_store.rs"),
     ("stores/content/code_store.rs", "CODE_PREFS", "stores/content/code_store.rs"),
-    ("stores/content/code_store.rs", "FORKED_REPOS", "stores/content/code_store.rs"),
     ("stores/content/code_store.rs", "STARRED_REPOS", "stores/content/code_store.rs"),
-    ("stores/content/code_store.rs", "USER_REPOS", "stores/content/code_store.rs"),
-    ("stores/content/code_store.rs", "USER_SNIPPETS", "stores/content/code_store.rs"),
     ("stores/content/code_store.rs", "WATCHED_REPOS", "stores/content/code_store.rs"),
     ("stores/grasp_servers.rs", "GRASP_SERVERS", "stores/grasp_servers.rs"),
     ("stores/grasp_servers.rs", "USER_GRASP_RELAYS", "stores/grasp_servers.rs"),
@@ -2274,7 +2270,9 @@ mod tests {
     fn seed_content_caches() {
         #[cfg(feature = "code_hosting")]
         {
-            *crate::stores::code_store::CODE_INITIALIZED.write() = true;
+            crate::stores::code_store::STARRED_REPOS
+                .write()
+                .insert("30617:seed:repo".to_string());
         }
         crate::stores::recipe_store::KITCHEN_KEEPERS
             .write()
@@ -2297,7 +2295,7 @@ mod tests {
     }
     fn content_caches_cleared() -> bool {
         #[cfg(feature = "code_hosting")]
-        let code_ok = !*crate::stores::code_store::CODE_INITIALIZED.peek();
+        let code_ok = crate::stores::code_store::STARRED_REPOS.peek().is_empty();
         #[cfg(not(feature = "code_hosting"))]
         let code_ok = true;
         #[cfg(feature = "scripture")]

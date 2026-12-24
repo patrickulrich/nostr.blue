@@ -165,44 +165,6 @@ pub async fn add_person_to_list(
     .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
-/// Remove a person from a list (checks both public and private members)
-#[allow(dead_code)]
-pub async fn remove_person_from_list(
-    list_event: &Event,
-    person_pubkey: &str,
-) -> Result<(), String> {
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let target_pubkey =
-        PublicKey::parse(person_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let public_tags: Vec<Tag> =
-        crate::utils::nips::nip89::strip_client_tags(list_event.tags.clone().into_iter().collect())
-            .into_iter()
-            .filter(|tag| !tag_names_pubkey(tag, &target_pubkey))
-            .collect();
-    // Only the tags naming this person go; every other private item is
-    // re-encrypted exactly as it was stored.
-    let private_tags: Vec<Tag> = decrypt_private_tags(list_event)
-        .await
-        .map_err(|e| {
-            log::error!("Failed to decrypt private tags: {}", e);
-            format!(
-                "Cannot modify list: failed to decrypt private members ({})",
-                e
-            )
-        })?
-        .into_iter()
-        .filter(|tag| !tag_names_pubkey(tag, &target_pubkey))
-        .collect();
-    let encrypted_content = encrypt_private_tags(&private_tags).await?;
-    let builder = EventBuilder::new(list_event.kind, encrypted_content).tags(public_tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    Ok(())
-}
 /// Result of getting list members with decryption status
 pub struct ListMembersResult {
     pub members: Vec<PublicKey>,

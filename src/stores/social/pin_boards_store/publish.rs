@@ -409,32 +409,6 @@ pub async fn delete_pinboard(board: &Pinboard) -> std::result::Result<String, St
     Ok(event_id)
 }
 
-pub async fn update_pinboard_metadata(
-    naddr: &str,
-    title: Option<String>,
-    description: Option<String>,
-    image: Option<String>,
-    tags: Option<Vec<String>>,
-) -> std::result::Result<String, String> {
-    let board = fetch_pinboard_by_naddr(naddr)
-        .await?
-        .ok_or("Pinboard not found")?;
-    let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if board.pubkey != current_pubkey {
-        return Err("You can only edit your own pinboards".to_string());
-    }
-    let input = PinboardInput {
-        title: title.unwrap_or(board.title.clone()),
-        description: description.or(board.description.clone()),
-        image: image.or(board.image.clone()),
-        tags: tags.unwrap_or(board.tags.clone()),
-        kind_hints: board.kind_hints.clone(),
-        attachments: board.attachments.clone(),
-        collaborative: board.collaborative,
-    };
-    publish_pinboard(input, Some(&board.d_tag)).await
-}
-
 pub async fn toggle_pinboard_reaction(
     board: &Pinboard,
     content: &str,
@@ -474,12 +448,6 @@ pub async fn toggle_pinboard_reaction(
         .map_err(|e| format!("Failed to sign reaction: {}", e))?;
         Ok(true)
     }
-}
-
-pub async fn get_shareable_naddr(board: &Pinboard) -> std::result::Result<String, String> {
-    let pubkey =
-        nostr::key::PublicKey::from_hex(&board.pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    nostr_client::make_naddr_with_hints(KIND_PINBOARD, &pubkey, &board.d_tag).await
 }
 
 #[cfg(test)]

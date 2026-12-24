@@ -229,15 +229,6 @@ pub async fn create_topic_post(topic: &str, content: &str) -> std::result::Resul
     create_topic_post_with_media(topic, content, Vec::new()).await
 }
 
-pub async fn reply_to_topic_post_with_media(
-    parent: &TopicPost,
-    content: &str,
-    media_urls: Vec<String>,
-) -> std::result::Result<String, String> {
-    reply_to_topic_post_with_options(parent, content, media_urls, TopicPublishOptions::default())
-        .await
-}
-
 /// Reply to either a NIP-22 `kind 1111` topic post OR a NIP-7D `kind 11` thread root,
 /// with optional Anonymous Mode (`SessionPerThread` / `FreshBurner`) and NIP-13 PoW.
 pub async fn reply_to_topic_post_with_options(
@@ -347,13 +338,6 @@ pub async fn reply_to_topic_post_with_options(
     }
     log::info!("Topic reply published: {}", event_id);
     Ok(event_id)
-}
-
-pub async fn reply_to_topic_post(
-    parent: &TopicPost,
-    content: &str,
-) -> std::result::Result<String, String> {
-    reply_to_topic_post_with_media(parent, content, Vec::new()).await
 }
 
 pub async fn vote_on_post(

@@ -177,8 +177,6 @@ pub async fn publish_pages_manifest(
     let builder = EventBuilder::new(Kind::from(KIND_NSITE_NAMED), "").tags(tags);
     let repo_relays = repo_relays_for_naddr(repo_naddr);
     let event = publish_code_event(builder, &repo_relays, QueueEventType::Nsite).await?;
-    let manifest = parse_manifest(&event);
-    crate::stores::code_store::cache_pages_manifest(manifest);
     let _ = blossom_store::publish_user_servers().await;
 
     Ok(PublishResult {
@@ -207,11 +205,7 @@ pub async fn fetch_pages_manifest(
     let manifest = dedup_addressable_events(events)
         .into_iter()
         .max_by_key(|e| e.created_at)
-        .map(|e| {
-            let m = parse_manifest(&e);
-            crate::stores::code_store::cache_pages_manifest(m.clone());
-            m
-        });
+        .map(|e| parse_manifest(&e));
 
     Ok(manifest)
 }
@@ -247,7 +241,6 @@ pub async fn fetch_all_user_pages(pubkey: &str) -> Result<Vec<SiteManifest>, Str
         .iter()
         .map(parse_manifest)
         .collect();
-    crate::stores::code_store::cache_pages_manifests(&manifests);
     Ok(manifests)
 }
 
@@ -264,7 +257,6 @@ pub async fn fetch_recent_pages(limit: usize) -> Result<Vec<SiteManifest>, Strin
         .iter()
         .map(parse_manifest)
         .collect();
-    crate::stores::code_store::cache_pages_manifests(&manifests);
     Ok(manifests)
 }
 

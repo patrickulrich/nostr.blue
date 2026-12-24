@@ -121,12 +121,6 @@ pub enum DraftStatus {
 #[derive(Clone, Debug)]
 pub struct LoadedDraft {
     pub draft: ArticleDraft,
-    /// Event ID of the draft wrap - kept for future draft deletion by event ID
-    #[expect(dead_code)]
-    pub event_id: String,
-    /// Identifier for direct access - kept for future deep linking to drafts
-    #[expect(dead_code)]
-    pub identifier: String,
 }
 /// Cached private relay URLs (Kind 10013)
 pub static PRIVATE_RELAYS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
@@ -373,13 +367,9 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
             Ok(decrypted) => match ArticleDraft::from_unsigned_event_json(&decrypted) {
                 Ok(mut draft) => {
                     if draft.identifier.is_empty() {
-                        draft.identifier = identifier.clone();
+                        draft.identifier = identifier;
                     }
-                    drafts.push(LoadedDraft {
-                        draft,
-                        event_id: event.id.to_hex(),
-                        identifier,
-                    });
+                    drafts.push(LoadedDraft { draft });
                 }
                 Err(e) => {
                     log::warn!("Failed to parse draft {}: {}", event.id.to_hex(), e);

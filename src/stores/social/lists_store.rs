@@ -16,7 +16,6 @@
 //!    with 3-UTF-16-unit floor, 1,000 words/set, and 5,000-word subscribed budget.
 #![allow(dead_code)]
 
-use crate::platform::storage;
 use crate::platform::timer::sleep_ms;
 use crate::platform::timestamp::now_secs;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
@@ -254,21 +253,6 @@ async fn await_created_at_to_supersede(key: &str, remote_ts: u64) -> Timestamp {
         .unwrap_or_else(|e| e.into_inner())
         .insert(key.to_string(), now);
     Timestamp::from(now)
-}
-
-/// Persist the last signed raw event JSON to local storage as a fail-closed backup guard.
-fn save_local_list_backup(pubkey: &str, key: &str, event: &Event) {
-    if let Ok(json) = serde_json::to_string(event) {
-        let storage_key = format!("nostrblue_list_backup_v1:{pubkey}:{key}");
-        let _ = storage::set(&storage_key, &json);
-    }
-}
-
-/// Load a locally backed-up signed event when relays are temporarily unreachable.
-pub fn load_local_list_backup(pubkey: &str, key: &str) -> Option<Event> {
-    let storage_key = format!("nostrblue_list_backup_v1:{pubkey}:{key}");
-    let json: String = storage::get(&storage_key).ok()?;
-    serde_json::from_str::<Event>(&json).ok()
 }
 
 /// Build the canonical `USER_LISTS_STORE` key.
@@ -591,7 +575,6 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
     let mut parsed = Vec::with_capacity(newest.len());
     for ev in newest.into_values() {
         if let Some(list) = parse_list_event(&ev, can_decrypt).await {
-            save_local_list_backup(&pubkey_hex, &list.key, &ev);
             if dioxus_core::Runtime::try_current().is_some() {
                 USER_LISTS_STORE
                     .resolve()
@@ -734,7 +717,6 @@ pub async fn create_list_hybrid(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(ev.id.to_hex(), payload);
-        save_local_list_backup(&pubkey_hex, &key, &ev);
         let parsed = parse_list_event(&ev, true)
             .await
             .ok_or("Failed to parse published stealth list")?;
@@ -803,7 +785,6 @@ pub async fn create_list_hybrid(
             .unwrap_or_else(|e| e.into_inner())
             .put(ev.id.to_hex(), initial_tags);
     }
-    save_local_list_backup(&pubkey_hex, &key, &ev);
     let parsed = parse_list_event(&ev, true)
         .await
         .ok_or("Failed to parse published list")?;
@@ -884,7 +865,6 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(ev.id.to_hex(), payload);
-        save_local_list_backup(&pubkey_hex, &current.key, &ev);
         let updated = parse_list_event(&ev, true)
             .await
             .ok_or("Failed to parse updated stealth list")?;
@@ -936,7 +916,6 @@ where
             .unwrap_or_else(|e| e.into_inner())
             .put(ev.id.to_hex(), private_tags);
     }
-    save_local_list_backup(&pubkey_hex, &current.key, &ev);
     let updated = parse_list_event(&ev, true)
         .await
         .ok_or("Failed to parse updated list")?;
@@ -1065,7 +1044,6 @@ pub async fn set_mute_set_subscription(coord_or_naddr: &str, subscribe: bool) ->
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .put(ev.id.to_hex(), raw_arrays);
-    save_local_list_backup(&pubkey_hex, &key, &ev);
 
     hydrate_subscribed_mute_sets_by_coords(coords.clone()).await?;
     Ok(coords)

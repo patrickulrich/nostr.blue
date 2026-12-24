@@ -328,14 +328,6 @@ pub fn remove_private_story_local(story_id: &str) {
     }
 }
 
-/// Remove a locally ingested private photo post.
-#[allow(dead_code)]
-pub fn remove_private_photo_local(post_id: &str) {
-    if CLOSE_FRIENDS_POSTS.resolve().remove_entry(post_id).is_some() {
-        bump_revision();
-    }
-}
-
 /// Pure-memory reset called during logout / account switch (`account_reset.rs`).
 /// Performs zero I/O; revokes all in-memory decrypted media `ObjectUrl`s.
 pub fn reset_memory() {

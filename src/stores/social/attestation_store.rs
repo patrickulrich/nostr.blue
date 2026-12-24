@@ -412,65 +412,6 @@ pub async fn fetch_attestations_for_ref(
     Ok(merge_and_store_target(&target.canonical_key(), &events))
 }
 
-/// Fetch kind-31871 attestations for a batch of targets in at most two filters (`#e` and `#a`).
-#[allow(dead_code)]
-pub async fn fetch_attestations_batch(
-    targets: &[AssertionRef],
-) -> Result<HashMap<String, Vec<AttestationRecord>>, String> {
-    if targets.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut eids = Vec::new();
-    let mut coords = Vec::new();
-    for t in targets {
-        match t {
-            AssertionRef::EventId(hex) => {
-                if let Ok(eid) = nostr::event::EventId::from_hex(hex) {
-                    eids.push(eid);
-                }
-            }
-            AssertionRef::Address(coord) => coords.push(coord.clone()),
-        }
-    }
-    let mut filters = Vec::new();
-    if !eids.is_empty() {
-        filters.push(
-            Filter::new()
-                .kind(Kind::Custom(KIND_ATTESTATION))
-                .events(eids)
-                .limit(500),
-        );
-    }
-    if !coords.is_empty() {
-        filters.push(
-            Filter::new()
-                .kind(Kind::Custom(KIND_ATTESTATION))
-                .custom_tags(SingleLetterTag::from_char('a').expect("valid tag"), coords)
-                .limit(500),
-        );
-    }
-    let events = fetch_from_attestation_and_read_relays(filters, &[], FetchProfile::Ui).await?;
-    let mut by_target: HashMap<String, Vec<Event>> = HashMap::new();
-    for ev in &events {
-        if let Some(parsed) = attestations::parse_attestation(ev)
-            && let Some(ref aref) = parsed.assertion_ref
-        {
-            by_target
-                .entry(aref.canonical_key())
-                .or_default()
-                .push(ev.clone());
-        }
-    }
-    let mut out = HashMap::new();
-    for t in targets {
-        let key = t.canonical_key();
-        let incoming = by_target.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-        let resolved = merge_and_store_target(&key, incoming);
-        out.insert(key, resolved);
-    }
-    Ok(out)
-}
-
 /// Fetch recent kind-31871 attestations globally (for `/attestations` Feed tab).
 pub async fn fetch_recent_attestations(limit: usize) -> Result<Vec<AttestationRecord>, String> {
     let filter = Filter::new()

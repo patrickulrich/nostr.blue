@@ -699,16 +699,6 @@ pub fn clear_wot_state() {
     }
 }
 
-/// Return local hop distance (`0` = self, `1` = follow, `2` = 2nd-hop, `None` = out-of-network).
-#[allow(dead_code)]
-pub fn wot_distance(pubkey_hex: &str) -> Option<u8> {
-    let key = pubkey_hex.to_ascii_lowercase();
-    index()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .distance(&key)
-}
-
 /// Return blended local WoT + NIP-85 trust score in `0..=100`.
 pub fn wot_score(pubkey_hex: &str) -> u8 {
     let key = pubkey_hex.to_ascii_lowercase();

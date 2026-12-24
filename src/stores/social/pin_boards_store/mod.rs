@@ -81,14 +81,6 @@ impl Pinboard {
             _ => None,
         })
     }
-
-    /// Optional attached calendar event coordinate (`31922:...` / `31923:...`).
-    pub fn linked_event_coordinate(&self) -> Option<&str> {
-        self.attachments.iter().find_map(|a| match a {
-            BoardAttachment::Event { coordinate, .. } => Some(coordinate.as_str()),
-            _ => None,
-        })
-    }
 }
 /// Pin reference - what content is being pinned
 #[derive(Clone, Debug, PartialEq)]
@@ -218,22 +210,6 @@ impl Pin {
             .unwrap_or_else(|| self.content_type().display_name().to_string())
     }
 }
-/// Combined view for rendering a board with its pins
-#[derive(Clone, Debug, PartialEq)]
-pub struct PinboardWithPins {
-    pub board: Pinboard,
-    pub pins: Vec<Pin>,
-}
-impl PinboardWithPins {
-    /// Get pin count
-    pub fn pin_count(&self) -> usize {
-        self.pins.len()
-    }
-    /// Check if board is empty
-    pub fn is_empty(&self) -> bool {
-        self.pins.is_empty()
-    }
-}
 /// Input data for creating/updating a pinboard
 #[derive(Clone, Debug, Default)]
 pub struct PinboardInput {
@@ -290,16 +266,8 @@ pub struct BoardReaction {
 /// Represents a zap receipt
 #[derive(Clone, Debug)]
 pub struct BoardZap {
-    pub event_id: String,
-    pub sender_pubkey: Option<String>,
     pub amount_msats: u64,
-    pub comment: Option<String>,
-    pub created_at: u64,
 }
-/// Alias for backwards compatibility during migration
-pub type PinBoard = Pinboard;
-pub type PinBoardInput = PinboardInput;
-pub type PinBoardContentType = PinContentType;
 /// Pinboards cache (keyed by a_tag)
 pub static PINBOARDS_CACHE: LazyLock<Mutex<LruCache<String, Pinboard>>> =
     LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap())));
@@ -379,24 +347,6 @@ pub fn cache_pinboards(boards: &[Pinboard]) {
         cache.put(board.a_tag.clone(), board.clone());
     }
 }
-/// Get all cached pinboards
-pub fn get_all_cached_pinboards() -> Vec<Pinboard> {
-    let cache = PINBOARDS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache.iter().map(|(_, board)| board.clone()).collect()
-}
-/// Get cached boards by author
-pub fn get_cached_pinboards_by_author(pubkey: &str) -> Vec<Pinboard> {
-    let cache = PINBOARDS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter(|(_, board)| board.pubkey == pubkey)
-        .map(|(_, board)| board.clone())
-        .collect()
-}
 /// Cache a pin
 pub fn cache_pin(pin: Pin) {
     PINS_CACHE
@@ -410,15 +360,6 @@ pub fn cache_pins(pins: &[Pin]) {
     for pin in pins {
         cache.put(pin.event_id.clone(), pin.clone());
     }
-}
-/// Get cached pins for a board
-pub fn get_cached_pins_for_board(board_a_tag: &str) -> Vec<Pin> {
-    let cache = PINS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter(|(_, pin)| pin.board_addresses.contains(&board_a_tag.to_string()))
-        .map(|(_, pin)| pin.clone())
-        .collect()
 }
 /// Clear all caches
 pub fn clear_cache() {
@@ -449,10 +390,6 @@ pub fn remove_pin_from_cache(event_id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pop(event_id);
-}
-/// Alias for old cache function
-pub fn get_cached_board(a_tag: &str) -> Option<Pinboard> {
-    get_cached_pinboard(a_tag)
 }
 /// Check if URL is an image (delegates to shared protocol extension check).
 fn is_image_url(url: &str) -> bool {
@@ -677,13 +614,6 @@ pub(crate) fn extract_event_metadata(event: &NostrEvent, kind: u16) -> PinMetada
 pub fn pinboards_filter(limit: usize) -> Filter {
     Filter::new().kind(Kind::Custom(KIND_PINBOARD)).limit(limit)
 }
-/// Build a filter for a specific pinboard by coordinate
-pub fn pinboard_by_coord_filter(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PINBOARD))
-        .author(pubkey)
-        .identifier(identifier)
-}
 /// Build a filter for pinboards by author
 pub fn pinboards_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
     Filter::new()
@@ -706,30 +636,11 @@ pub fn pinboards_by_hashtag_filter(hashtag: &str, limit: usize) -> Filter {
         .hashtag(hashtag)
         .limit(limit)
 }
-/// Build a filter for pins referencing a board (uppercase A per NIP spec)
-pub fn pins_for_board_filter(board_a_tag: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PIN))
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), board_a_tag)
-        .limit(limit)
-}
 /// Build a filter for pins by author
 pub fn pins_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_PIN))
         .author(pubkey)
-        .limit(limit)
-}
-/// Build a filter for pins by author referencing a specific board (uppercase A per NIP spec)
-pub fn pins_by_author_for_board_filter(
-    pubkey: PublicKey,
-    board_a_tag: &str,
-    limit: usize,
-) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_PIN))
-        .author(pubkey)
-        .custom_tag(SingleLetterTag::from_char('A').unwrap(), board_a_tag)
         .limit(limit)
 }
 /// Build a filter for reactions on a pinboard
@@ -744,13 +655,6 @@ pub fn pinboard_zaps_filter(a_tag: &str, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::ZapReceipt)
         .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag)
-        .limit(limit)
-}
-/// Build a filter for reactions on a pin
-pub fn pin_reactions_filter(event_id: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Reaction)
-        .custom_tag(SingleLetterTag::from_char('e').unwrap(), event_id)
         .limit(limit)
 }
 

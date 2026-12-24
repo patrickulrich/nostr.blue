@@ -19,9 +19,8 @@ use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
 use crate::utils::nip54::normalize_wiki_dtag;
 use crate::utils::nkbip06::{
-    build_mime_filter_tag, build_mime_filter_tag_for_kind, extract_mime_from_event, generate_m_tag,
-    generate_mime_tags, generate_nostr_m_tag, NostrMimeType, CATEGORY_ARTICLE, CATEGORY_MEDIA,
-    CATEGORY_METADATA, USE_INDEX, USE_PUBLICATION_CONTENT,
+    build_mime_filter_tag, extract_mime_from_event, generate_mime_tags, NostrMimeType,
+    CATEGORY_ARTICLE, USE_PUBLICATION_CONTENT,
 };
 use crate::utils::nkbip08::{extract_book_wikilinks, BookReference};
 use dioxus::prelude::ReadableExt;
@@ -39,12 +38,6 @@ type StdResult<T, E> = std::result::Result<T, E>;
 pub const KIND_INDEX: u16 = 30040;
 /// Kind 30041 — NKBIP-01 Publication Content Section
 pub const KIND_CONTENT: u16 = 30041;
-/// Kind 30023 — NIP-23 Long-form Article (accepted as publication leaf)
-pub const KIND_ARTICLE: u16 = 30023;
-/// Kind 30818 — NIP-54 Wiki Article (accepted as publication leaf)
-pub const KIND_WIKI_LEAF: u16 = 30818;
-/// Kind 30817 — Custom Community NIP (accepted as publication leaf)
-pub const KIND_CUSTOM_NIP_LEAF: u16 = 30817;
 
 /// Maximum nested `30040` tree traversal depth.
 pub const MAX_TREE_DEPTH: usize = 8;
@@ -84,17 +77,6 @@ impl PublicationType {
             Self::Documentation => "documentation",
             Self::Academic => "academic",
             Self::Blog => "blog",
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Book => "Books",
-            Self::Illustrated => "Illustrated",
-            Self::Magazine => "Magazines",
-            Self::Documentation => "Documentation",
-            Self::Academic => "Academic",
-            Self::Blog => "Blogs",
         }
     }
 }
@@ -287,15 +269,6 @@ impl PublicationTree {
         }
     }
 
-    /// Top-level ordered addresses.
-    pub fn get_toc(&self) -> Vec<String> {
-        self.root
-            .section_addresses
-            .iter()
-            .map(|s| s.address.clone())
-            .collect()
-    }
-
     /// Resolve a fetched section into the tree and register any nested `30040` children
     /// (enforcing `MAX_TREE_DEPTH` and cycle guards).
     pub fn resolve_section(&mut self, section: PublicationSection) {
@@ -400,26 +373,6 @@ impl PublicationTree {
             return None;
         }
         self.sections.get(parent_addr).cloned()
-    }
-
-    /// Breadcrumb trail from root down to `address` (excluding root itself).
-    pub fn breadcrumb_chain(&self, address: &str) -> Vec<(String, String)> {
-        let mut chain = Vec::new();
-        let mut visited = HashSet::new();
-        let mut cursor = Some(address.to_string());
-        while let Some(addr) = cursor {
-            if addr == self.root.a_tag || !visited.insert(addr.clone()) {
-                break;
-            }
-            if let Some(node) = self.nodes.get(&addr) {
-                chain.push((addr.clone(), node.title.clone()));
-                cursor = node.parent.clone();
-            } else {
-                break;
-            }
-        }
-        chain.reverse();
-        chain
     }
 
     /// Depth-first pre-order traversal of all navigable sections/leaves (cycle-safe, deduplicated).
@@ -1150,11 +1103,6 @@ pub fn parse_coordinate_address(address: &str) -> Option<(u16, PublicKey, String
     Some((kind, pubkey, d_tag))
 }
 
-/// Check if a string looks like a 64-char hex event ID.
-pub fn is_event_id_hex(address: &str) -> bool {
-    address.len() == 64 && address.chars().all(|c| c.is_ascii_hexdigit())
-}
-
 /// Build batched Nostr filters for a slice of [`SectionReference`]s:
 /// - Groups coordinate refs by `(kind, author)` into a single `.identifiers(d_tags)` filter per group.
 /// - Groups pinned 4th-element `event_id`s and legacy `e`-tag hex IDs into a single `.ids(...)` filter.
@@ -1198,11 +1146,6 @@ pub fn sections_by_addresses_batched_filters(addresses: &[SectionReference]) -> 
         filters.push(Filter::new().ids(chunk.to_vec()));
     }
     filters
-}
-
-/// Legacy single-filter builder kept for backward compatibility in unit tests.
-pub fn sections_by_addresses_filter(addresses: &[SectionReference]) -> Vec<Filter> {
-    sections_by_addresses_batched_filters(addresses)
 }
 
 /// Deduplicate raw kind `30040` events by `(pubkey, d-tag)` keeping newest `created_at`.
@@ -1608,15 +1551,6 @@ pub async fn fetch_containing_publications(
     Ok(pubs)
 }
 
-/// Fetch publications by a single author hex.
-pub async fn fetch_publications_by_author(
-    pubkey_hex: &str,
-    limit: usize,
-) -> StdResult<Vec<PublicationIndex>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    fetch_publications_by_authors(vec![pubkey], limit, None).await
-}
-
 /// Search publications AND sections using an NKBIP-08 `BookReference` filter and/or text query.
 ///
 /// Fixes the 0-results bug where `parse_publication_index` dropped all `kind 30041` matches,
@@ -1988,61 +1922,6 @@ pub async fn publish_publication_index_full(
     .await?;
 
     Ok(naddr)
-}
-
-/// Convenience wrapper returning canonical `naddr`.
-pub async fn publish_publication_index(
-    title: &str,
-    summary: Option<&str>,
-    cover_image: Option<&str>,
-    pub_type: PublicationType,
-    topics: &[String],
-    section_addresses: &[SectionReference],
-) -> StdResult<String, String> {
-    publish_publication_index_full(PublicationIndexParams {
-        title: title.to_string(),
-        identifier: None,
-        summary: summary.map(str::to_string),
-        cover_image: cover_image.map(str::to_string),
-        pub_type,
-        authors: Vec::new(),
-        topics: topics.to_vec(),
-        auto_update: AutoUpdate::No,
-        version: None,
-        external_ids: Vec::new(),
-        source_url: None,
-        published_on: None,
-        published_by: None,
-        collection: None,
-        derivative_author_pubkey: None,
-        derivative_source_coord: None,
-        section_addresses: section_addresses.to_vec(),
-        publish_options: None,
-    })
-    .await
-}
-
-pub fn get_publication_mime_filter_value(kind: u16) -> String {
-    build_mime_filter_tag_for_kind(kind)
-}
-
-pub fn get_publication_mime_tags(kind: u16) -> (Tag, Tag) {
-    (generate_m_tag(kind), generate_nostr_m_tag(kind))
-}
-
-pub fn is_media_publication(mime_type: &Option<NostrMimeType>) -> bool {
-    mime_type
-        .as_ref()
-        .map(|m| m.category == CATEGORY_MEDIA)
-        .unwrap_or(false)
-}
-
-pub fn publications_by_mime_filter(limit: usize) -> Filter {
-    let m_tag_value = build_mime_filter_tag(CATEGORY_METADATA, USE_INDEX, true);
-    Filter::new()
-        .kind(Kind::Custom(KIND_INDEX))
-        .custom_tag(SingleLetterTag::from_char('M').unwrap(), &m_tag_value)
-        .limit(limit)
 }
 
 #[cfg(test)]

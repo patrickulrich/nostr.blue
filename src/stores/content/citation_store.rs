@@ -13,8 +13,7 @@
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
 use crate::utils::nkbip03::{
-    parse_citation, Citation, CitationType, KIND_EXTERNAL_WEB, KIND_HARDCOPY, KIND_INTERNAL_REF,
-    KIND_PROMPT,
+    parse_citation, Citation, KIND_EXTERNAL_WEB, KIND_HARDCOPY, KIND_INTERNAL_REF, KIND_PROMPT,
 };
 use crate::utils::nkbip06::generate_mime_tags;
 use dioxus::prelude::*;
@@ -198,11 +197,6 @@ pub fn cache_citations(citations: &[CachedCitation]) {
     }
 }
 
-pub fn get_all_cached_citations() -> Vec<CachedCitation> {
-    let cache = CITATIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.iter().map(|(_, c)| c.clone()).collect()
-}
-
 pub fn clear_cache() {
     CITATIONS_CACHE
         .lock()
@@ -320,29 +314,6 @@ pub async fn fetch_citations_by_author(
     *USER_CITATIONS.write() = group.clone();
     *CITATION_STORE_INITIALIZED.write() = true;
     Ok(group)
-}
-
-pub async fn fetch_citations_by_type(
-    pubkey_hex: &str,
-    citation_type: CitationType,
-    limit: usize,
-) -> StdResult<Vec<CachedCitation>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let kind = match citation_type {
-        CitationType::Internal => KIND_INTERNAL_REF,
-        CitationType::ExternalWeb => KIND_EXTERNAL_WEB,
-        CitationType::Hardcopy => KIND_HARDCOPY,
-        CitationType::Prompt => KIND_PROMPT,
-    };
-
-    let filter = Filter::new()
-        .kind(Kind::Custom(kind))
-        .author(pubkey)
-        .limit(limit);
-    let events = fetch_citation_events_with_kb(filter).await?;
-    let citations: Vec<CachedCitation> = events.iter().filter_map(parse_citation_event).collect();
-    cache_citations(&citations);
-    Ok(citations)
 }
 
 /// Batch-fetch multiple citations by NIP-19 identifiers (`nevent1…`, `note1…`, hex, or legacy `naddr1…`).

@@ -11,9 +11,7 @@ pub fn GroupSystemMessage(message: GroupMessage) -> Element {
     let target_pk = match message.system_type.as_ref() {
         Some(SystemMessageType::UserJoined { pubkey })
         | Some(SystemMessageType::UserLeft { pubkey }) => pubkey.clone(),
-        Some(SystemMessageType::StatusChanged { by, .. })
-        | Some(SystemMessageType::MessageDeleted { by })
-        | Some(SystemMessageType::GroupDeleted { by }) => by.clone(),
+        Some(SystemMessageType::MessageDeleted { by }) => by.clone(),
         Some(SystemMessageType::ZapReceived { sender, .. }) => sender.clone(),
         None => message.author.clone(),
     };
@@ -71,14 +69,8 @@ pub fn GroupSystemMessage(message: GroupMessage) -> Element {
         Some(SystemMessageType::UserLeft { pubkey }) => {
             format!("{} left the group", resolve_name(pubkey))
         }
-        Some(SystemMessageType::StatusChanged { by, details }) => {
-            format!("{} updated group: {}", resolve_name(by), details)
-        }
         Some(SystemMessageType::MessageDeleted { by }) => {
             format!("{} removed a message", resolve_name(by))
-        }
-        Some(SystemMessageType::GroupDeleted { by }) => {
-            format!("{} deleted the group", resolve_name(by))
         }
         _ => return rsx! {},
     };

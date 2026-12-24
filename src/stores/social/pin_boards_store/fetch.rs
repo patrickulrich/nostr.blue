@@ -4,71 +4,6 @@ use crate::services::aggregation::{
     verified_zap_for_coordinate_recipients,
 };
 
-/// Determine the accurate content type for a pin by fetching the referenced event.
-/// This is needed because Kind 30023 can be either an article or a recipe (identified by `nostrcooking` tag).
-/// Returns the inferred type if fetch fails or referenced event doesn't change the inference.
-pub async fn fetch_pin_content_type(pin: &Pin) -> PinContentType {
-    if let PinReference::Coordinate { address, .. } = &pin.reference {
-        let coord_opt = if address.starts_with("naddr1") {
-            Coordinate::from_bech32(address).ok()
-        } else {
-            Coordinate::parse(address).ok()
-        };
-        if let Some(coord) = coord_opt
-            && coord.kind.as_u16() == 30023 {
-                let filter = Filter::new()
-                    .kind(coord.kind)
-                    .author(coord.public_key)
-                    .identifier(&coord.identifier)
-                    .limit(1);
-                if let Ok(events) =
-                    nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await
-                    && let Some(event) = events.first() {
-                    if event.tags.hashtags().any(|tag| {
-                        let lower = tag.to_ascii_lowercase();
-                        lower == crate::utils::recipe::RECIPE_TAG_PREFIX
-                            || lower == crate::utils::recipe::RECIPE_TAG_PREFIX_ALT
-                    }) {
-                        return PinContentType::Recipe;
-                    }
-                        return PinContentType::Article;
-                    }
-            }
-    }
-    pin.content_type()
-}
-
-/// Enrich a list of pins with accurate content types by fetching referenced events.
-/// For Kind 30023 references, this checks if they are recipes or articles.
-pub async fn enrich_pins_content_types(pins: &[Pin]) -> Vec<(String, PinContentType)> {
-    use futures::future::join_all;
-    let futures: Vec<_> = pins
-        .iter()
-        .filter(|pin| {
-            if let PinReference::Coordinate { address, .. } = &pin.reference {
-                if address.starts_with("30023:") {
-                    return true;
-                }
-                if address.starts_with("naddr1")
-                    && let Ok(coord) = Coordinate::from_bech32(address) {
-                        return coord.kind.as_u16() == 30023;
-                    }
-                false
-            } else {
-                false
-            }
-        })
-        .map(|pin| {
-            let event_id = pin.event_id.clone();
-            async move {
-                let content_type = fetch_pin_content_type(pin).await;
-                (event_id, content_type)
-            }
-        })
-        .collect();
-    join_all(futures).await
-}
-
 /// Fetch metadata for a pin by retrieving the referenced event.
 /// Extracts title, image, and summary from the referenced event's tags.
 pub async fn fetch_pin_metadata(pin: &Pin) -> PinMetadata {
@@ -202,26 +137,6 @@ pub async fn fetch_cookbooks(limit: usize) -> std::result::Result<Vec<Pinboard>,
     Ok(cookbooks)
 }
 
-/// Fetch the current user's cookbooks (pinboards tagged with "cookbook")
-pub async fn fetch_user_cookbooks() -> std::result::Result<Vec<Pinboard>, String> {
-    let current_user = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let pubkey = nostr::key::PublicKey::from_hex(&current_user)
-        .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_PINBOARD))
-        .author(pubkey)
-        .hashtag("cookbook");
-    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await?;
-    let mut cookbooks: Vec<Pinboard> = events
-        .iter()
-        .filter_map(|e| parse_pinboard_event(e, Some(&current_user)))
-        .collect();
-    cookbooks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    cache_pinboards(&cookbooks);
-    log::info!("Fetched {} user cookbooks", cookbooks.len());
-    Ok(cookbooks)
-}
-
 /// Fetch a pinboard by naddr
 pub async fn fetch_pinboard_by_naddr(naddr: &str) -> std::result::Result<Option<Pinboard>, String> {
     if let Some(cached) = get_cached_pinboard_by_naddr(naddr) {
@@ -242,36 +157,6 @@ pub async fn fetch_pinboard_by_naddr(naddr: &str) -> std::result::Result<Option<
             return Ok(Some(board));
         }
     Ok(None)
-}
-
-/// Fetch pins for a board
-pub async fn fetch_pins_for_board(board_a_tag: &str) -> std::result::Result<Vec<Pin>, String> {
-    let filter = pins_for_board_filter(board_a_tag, 500);
-    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
-    pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    cache_pins(&pins);
-    log::info!("Fetched {} pins for board {}", pins.len(), board_a_tag);
-    Ok(pins)
-}
-
-/// Fetch only the board owner's pins for a board
-pub async fn fetch_owner_pins_for_board(
-    board_a_tag: &str,
-    owner_pubkey: &str,
-) -> std::result::Result<Vec<Pin>, String> {
-    let pk = PublicKey::parse(owner_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = pins_by_author_for_board_filter(pk, board_a_tag, 500);
-    let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
-    pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    cache_pins(&pins);
-    log::info!(
-        "Fetched {} owner pins for board {}",
-        pins.len(),
-        board_a_tag
-    );
-    Ok(pins)
 }
 
 /// Fetch pins for a board with flexible author filtering
@@ -322,18 +207,6 @@ pub async fn fetch_pins_for_board_filtered(
         mode
     );
     Ok(pins)
-}
-
-/// Fetch a pinboard with its pins (two-stage loading)
-pub async fn fetch_pinboard_with_pins(
-    naddr: &str,
-) -> std::result::Result<Option<PinboardWithPins>, String> {
-    let board = match fetch_pinboard_by_naddr(naddr).await? {
-        Some(b) => b,
-        None => return Ok(None),
-    };
-    let pins = fetch_pins_for_board(&board.a_tag).await?;
-    Ok(Some(PinboardWithPins { board, pins }))
 }
 
 /// Fetch pinboards by author
@@ -640,15 +513,7 @@ pub async fn fetch_pinboard_zaps(a_tag: &str) -> std::result::Result<Vec<BoardZa
             if amount_msats == 0 {
                 return None;
             }
-            let sender_pubkey = verified.sender.map(|sender| sender.to_hex());
-            let comment = extract_zap_comment(event);
-            Some(BoardZap {
-                event_id: event.id.to_hex(),
-                sender_pubkey,
-                amount_msats,
-                comment,
-                created_at: event.created_at.as_secs(),
-            })
+            Some(BoardZap { amount_msats })
         })
         .collect();
     Ok(zaps)
@@ -685,35 +550,6 @@ pub async fn has_user_reacted_to_pinboard(a_tag: &str) -> std::result::Result<bo
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     let reactions = fetch_pinboard_reactions(a_tag).await?;
     Ok(reactions.iter().any(|r| r.pubkey == current_pubkey))
-}
-
-/// Extract comment from zap receipt
-fn extract_zap_comment(event: &NostrEvent) -> Option<String> {
-    for tag in event.tags.iter() {
-        if tag.kind() == "description"
-            && let Some(desc) = tag.content()
-                && let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(desc)
-                    && let Some(content) = zap_request.get("content").and_then(|c| c.as_str())
-                        && !content.is_empty() {
-                            return Some(content.to_string());
-                        }
-    }
-    None
-}
-
-/// Alias for old fetch function name
-pub async fn fetch_pin_boards(limit: usize) -> std::result::Result<Vec<Pinboard>, String> {
-    fetch_pinboards(limit).await
-}
-
-/// Alias for old fetch function name
-pub async fn fetch_board_by_naddr(naddr: &str) -> std::result::Result<Option<Pinboard>, String> {
-    fetch_pinboard_by_naddr(naddr).await
-}
-
-/// Alias for old fetch function name
-pub async fn fetch_my_boards() -> std::result::Result<Vec<Pinboard>, String> {
-    fetch_my_pinboards().await
 }
 
 #[cfg(test)]

@@ -27,15 +27,6 @@ pub fn get_cached_order(naddr: &str) -> Option<P2POrder> {
     dioxus_core::Runtime::try_current()?;
     P2P_ORDERS_CACHE.resolve().get_tracked(naddr)
 }
-/// Get an order from cache by coordinate string
-pub fn get_cached_order_by_coordinate(coordinate: &str) -> Option<P2POrder> {
-    dioxus_core::Runtime::try_current()?;
-    P2P_ORDERS_CACHE
-        .resolve()
-        .snapshot_entries()
-        .into_values()
-        .find(|order| order.coordinate == coordinate)
-}
 /// Monotonic cache insert: never let an older kind-38383 revision resurrect a
 /// newer terminal/in-progress order, and avoid inserting already-terminal
 /// orders that aren't currently cached (preventing terminal spam from evicting
@@ -158,19 +149,6 @@ pub fn get_all_cached_orders() -> Vec<P2POrder> {
         .resolve()
         .snapshot_entries()
         .into_values()
-        .collect()
-}
-/// Get active orders (pending, not expired)
-pub fn get_active_orders() -> Vec<P2POrder> {
-    if dioxus_core::Runtime::try_current().is_none() {
-        return Vec::new();
-    }
-    let _ = *P2P_ORDERS_VERSION.read();
-    P2P_ORDERS_CACHE
-        .resolve()
-        .snapshot_entries()
-        .into_values()
-        .filter(|order| order.is_active())
         .collect()
 }
 /// Filter state for client-side filtering
@@ -314,20 +292,6 @@ pub enum OrderSortBy {
     RatingHigh,
     RatingLow,
 }
-impl OrderSortBy {
-    pub fn label(&self) -> &'static str {
-        match self {
-            OrderSortBy::Newest => "Newest First",
-            OrderSortBy::Oldest => "Oldest First",
-            OrderSortBy::PremiumLow => "Premium: Low to High",
-            OrderSortBy::PremiumHigh => "Premium: High to Low",
-            OrderSortBy::AmountLow => "Amount: Low to High",
-            OrderSortBy::AmountHigh => "Amount: High to Low",
-            OrderSortBy::RatingHigh => "Rating: High to Low",
-            OrderSortBy::RatingLow => "Rating: Low to High",
-        }
-    }
-}
 /// Sort orders
 pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
     match sort_by {
@@ -379,13 +343,6 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
         }),
     }
 }
-/// Build filter for fetching all P2P orders (with optional limit)
-pub fn orders_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::PeerToPeerOrder)
-        .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
-        .limit(limit)
-}
 /// Build filter for fetching open Pending P2P orders (mirroring `mostro-cli`
 /// spec 022: filter `#s = "pending"` + explicit limit so 30 days of canceled /
 /// completed order history never hits relay caps and truncates active orders).
@@ -399,47 +356,12 @@ pub fn orders_filter_all() -> Filter {
         .since(Timestamp::from(thirty_days_ago))
         .limit(500)
 }
-/// Build filter for fetching orders by author
-pub fn orders_filter_by_author(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::PeerToPeerOrder)
-        .author(pubkey)
-        .limit(limit)
-}
 /// Build filter for fetching a specific order by coordinate
 pub fn order_filter_by_coordinate(pubkey: PublicKey, identifier: &str) -> Filter {
     Filter::new()
         .kind(Kind::PeerToPeerOrder)
         .author(pubkey)
         .identifier(identifier)
-}
-/// Build filter for orders by order type (buy/sell)
-pub fn orders_filter_by_type(order_type: OrderType, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::PeerToPeerOrder)
-        .custom_tag(SingleLetterTag::from_char('k').unwrap(), order_type.as_str())
-        .limit(limit)
-}
-/// Build filter for orders by currency
-pub fn orders_filter_by_currency(currency: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::PeerToPeerOrder)
-        .custom_tag(SingleLetterTag::from_char('f').unwrap(), currency)
-        .limit(limit)
-}
-/// Build filter for orders by status
-pub fn orders_filter_by_status(status: OrderStatus, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::PeerToPeerOrder)
-        .custom_tag(SingleLetterTag::from_char('s').unwrap(), status.as_str())
-        .limit(limit)
-}
-/// Build filter for orders by platform
-pub fn orders_filter_by_platform(platform: &str, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::PeerToPeerOrder)
-        .custom_tag(SingleLetterTag::from_char('y').unwrap(), platform)
-        .limit(limit)
 }
 fn deduplicate_order_events(events: &[NostrEvent]) -> Vec<P2POrder> {
     let mut dedup = std::collections::HashMap::<String, P2POrder>::new();
@@ -479,20 +401,6 @@ async fn fetch_p2p_events(
         .map_err(|e| e.to_string())
 }
 
-/// Fetch P2P orders with filters (limited), targeting P2P specialty relays.
-pub async fn fetch_orders(limit: usize) -> std::result::Result<Vec<P2POrder>, String> {
-    let filter = orders_filter(limit);
-    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    let events = fetch_p2p_events(
-        &client,
-        filter,
-        crate::stores::nostr_client::FetchProfile::Discovery,
-    )
-    .await?;
-    cache_order_events(&events);
-    Ok(deduplicate_order_events(&events))
-}
-
 /// Fetch ALL P2P orders (full order book) using `FetchProfile::Discovery`
 /// (`min_collect = 3s`) so fast empty relays never short-circuit Mostro relays.
 pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
@@ -508,26 +416,6 @@ pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
     let orders = deduplicate_order_events(&events);
     log::info!("Fetched {} P2P orders for full order book", orders.len());
     Ok(orders)
-}
-
-/// Fetch orders by author, targeting P2P specialty relays.
-pub async fn fetch_orders_by_author(
-    pubkey: &str,
-    limit: usize,
-) -> std::result::Result<Vec<P2POrder>, String> {
-    let pk = PublicKey::from_hex(pubkey)
-        .or_else(|_| PublicKey::from_bech32(pubkey))
-        .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = orders_filter_by_author(pk, limit);
-    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    let events = fetch_p2p_events(
-        &client,
-        filter,
-        crate::stores::nostr_client::FetchProfile::Std,
-    )
-    .await?;
-    cache_order_events(&events);
-    Ok(deduplicate_order_events(&events))
 }
 
 /// Fetch a specific order by naddr, targeting P2P specialty relays (plus any relay
@@ -562,92 +450,6 @@ pub fn clear_caches() {
     if dioxus_core::Runtime::try_current().is_some() {
         P2P_ORDERS_CACHE.resolve().clear_entries();
         bump_orders_version();
-    }
-}
-/// Get order statistics
-pub struct OrderStats {
-    pub total_orders: usize,
-    pub buy_orders: usize,
-    pub sell_orders: usize,
-    pub pending_orders: usize,
-    pub currencies: Vec<String>,
-    pub platforms: Vec<String>,
-}
-/// Calculate statistics from cached orders
-pub fn get_order_stats() -> OrderStats {
-    let cache = if dioxus_core::Runtime::try_current().is_some() {
-        P2P_ORDERS_CACHE.resolve().snapshot_entries()
-    } else {
-        std::collections::HashMap::new()
-    };
-    let mut buy_count = 0;
-    let mut sell_count = 0;
-    let mut pending_count = 0;
-    let mut currencies = std::collections::HashSet::new();
-    let mut platforms = std::collections::HashSet::new();
-    for order in cache.values() {
-        match order.order_type {
-            OrderType::Buy => buy_count += 1,
-            OrderType::Sell => sell_count += 1,
-        }
-        if order.status == OrderStatus::Pending {
-            pending_count += 1;
-        }
-        currencies.insert(order.currency.clone());
-        if let Some(p) = &order.platform {
-            platforms.insert(p.clone());
-        }
-    }
-    OrderStats {
-        total_orders: cache.len(),
-        buy_orders: buy_count,
-        sell_orders: sell_count,
-        pending_orders: pending_count,
-        currencies: currencies.into_iter().collect(),
-        platforms: platforms.into_iter().collect(),
-    }
-}
-/// Derive implied market price from P2P orders (USD only)
-///
-/// Algorithm:
-/// 1. Filter USD orders with explicit amount_sats > 0
-/// 2. Calculate implied price: fiat / (sats / 100_000_000)
-/// 3. Adjust for premium: market_price = order_price / (1 + premium/100)
-/// 4. Return median of all implied prices (robust against outliers)
-/// 5. Returns None if insufficient data
-pub fn derive_market_price(orders: &[P2POrder]) -> Option<f64> {
-    use crate::utils::nip69::FiatAmount;
-    let mut implied_prices: Vec<f64> = orders
-        .iter()
-        .filter(|o| o.currency.eq_ignore_ascii_case("USD"))
-        .filter(|o| o.amount_sats > 0)
-        .filter(|o| o.is_active())
-        .filter_map(|o| {
-            let fiat = match &o.fiat_amount {
-                FiatAmount::Fixed(amt) => *amt,
-                FiatAmount::Range { min, max } => (*min + *max) / 2.0,
-            };
-            let market_price = nostrblue_mostro::implied_spot_price_from_order(
-                fiat,
-                o.amount_sats,
-                o.premium.unwrap_or(0.0),
-            )?;
-            if (1_000.0..=1_000_000.0).contains(&market_price) {
-                Some(market_price)
-            } else {
-                None
-            }
-        })
-        .collect();
-    if implied_prices.is_empty() {
-        return None;
-    }
-    implied_prices.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = implied_prices.len() / 2;
-    if implied_prices.len().is_multiple_of(2) && implied_prices.len() > 1 {
-        Some((implied_prices[mid - 1] + implied_prices[mid]) / 2.0)
-    } else {
-        Some(implied_prices[mid])
     }
 }
 

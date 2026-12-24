@@ -29,13 +29,6 @@ pub enum FriendReachability {
     Unreachable,
 }
 
-impl FriendReachability {
-    #[allow(dead_code)]
-    pub fn is_reachable(&self) -> bool {
-        !matches!(self, Self::Unreachable)
-    }
-}
-
 pub(crate) fn storage_key_for(pubkey_hex: &str) -> String {
     format!(
         "nostrblue_close_friends_list_{}",
@@ -212,16 +205,6 @@ pub fn remove_member(pubkey_raw: &str) {
     if members.len() != before {
         commit_local_and_schedule_publish(&our_hex, members);
     }
-}
-
-/// Whether `pubkey_raw` is currently in the signed-in user's Close Friends list.
-#[allow(dead_code)]
-pub fn is_close_friend(pubkey_raw: &str) -> bool {
-    let norm = pubkey_raw.trim().to_ascii_lowercase();
-    CLOSE_FRIENDS_MEMBERS
-        .peek()
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(&norm))
 }
 
 fn commit_local_and_schedule_publish(our_hex: &str, members: Vec<String>) {

@@ -9,14 +9,12 @@ use crate::utils::nip34::{
     Bounty, BountyStatus, Discussion, DisplaySnippet, Issue, IssueStatus, LabelOverlay,
     PersistedReview, PullRequest, PullRequestUpdate, Release, RepoState, Repository,
 };
-use crate::utils::nips::nip5a::SiteManifest;
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::time::Duration;
 
 const REPO_CACHE_SIZE: usize = 100;
 const REPO_STATE_CACHE_SIZE: usize = 100;
@@ -27,7 +25,6 @@ const DISCUSSION_CACHE_SIZE: usize = 200;
 const RELEASE_CACHE_SIZE: usize = 100;
 const BOUNTY_CACHE_SIZE: usize = 200;
 const REVIEW_CACHE_SIZE: usize = 200;
-const PAGES_CACHE_SIZE: usize = 100;
 
 /// Repository cache (keyed by coordinate string "30617:pubkey:d-tag")
 pub static CODE_REPOS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Repository>>> =
@@ -91,21 +88,8 @@ pub static CODE_REVIEWS_CACHE: std::sync::LazyLock<
         NonZeroUsize::new(REVIEW_CACHE_SIZE).unwrap(),
     ))
 });
-/// Pages manifest cache (keyed by "pubkey:d_tag")
-pub static PAGES_MANIFESTS_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<LruCache<String, SiteManifest>>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(PAGES_CACHE_SIZE).unwrap()))
-});
-
-/// User's own repositories (coordinate strings)
-pub static USER_REPOS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
-/// User's own code snippets (event IDs)
-pub static USER_SNIPPETS: GlobalSignal<Vec<String>> = GlobalSignal::new(Vec::new);
 /// Starred repository coordinates
 pub static STARRED_REPOS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
-/// Whether the code store has been initialized
-pub static CODE_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 
 /// Persisted code-section preferences (synced via unified NIP-78 `UserPrefsBlob`
 /// and cached locally per pubkey).
@@ -238,27 +222,6 @@ pub fn get_cached_repo(coordinate: &str) -> Option<Repository> {
         .cloned()
 }
 
-/// Cache a repository (only overwriting if equal or newer)
-pub fn cache_repo(repo: Repository) {
-    let coord_str = format!(
-        "{}:{}:{}",
-        Kind::GitRepoAnnouncement.as_u16(),
-        repo.pubkey,
-        repo.id,
-    );
-    let mut cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let should_put = match cache.peek(&coord_str) {
-        None => true,
-        Some(existing) => {
-            repo.created_at > existing.created_at
-                || (repo.created_at == existing.created_at && repo.event_id <= existing.event_id)
-        }
-    };
-    if should_put {
-        cache.put(coord_str, repo);
-    }
-}
-
 /// Remove a repository from the cache (e.g. after deletion)
 pub fn remove_cached_repo(coordinate: &str) {
     let key = normalize_repo_coord(coordinate);
@@ -344,51 +307,6 @@ pub fn cache_repo_state_events(events: &[NostrEvent]) {
     }
 }
 
-pub fn get_cached_pages_manifest(key: &str) -> Option<SiteManifest> {
-    PAGES_MANIFESTS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .peek(key)
-        .cloned()
-}
-
-pub fn cache_pages_manifest(manifest: SiteManifest) {
-    let key = if let Some(ref d) = manifest.d_tag {
-        format!("{}:{}", manifest.pubkey, d)
-    } else {
-        manifest.pubkey.clone()
-    };
-    PAGES_MANIFESTS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(key, manifest);
-}
-
-pub fn cache_pages_manifests(manifests: &[SiteManifest]) {
-    let mut cache = PAGES_MANIFESTS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for m in manifests {
-        let key = if let Some(ref d) = m.d_tag {
-            format!("{}:{}", m.pubkey, d)
-        } else {
-            m.pubkey.clone()
-        };
-        cache.put(key, m.clone());
-    }
-}
-
-/// Get user's repositories
-pub fn get_user_repos() -> Vec<Repository> {
-    let coords = USER_REPOS.read();
-    let cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    coords
-        .iter()
-        .filter_map(|c| cache.peek(c).cloned())
-        .filter(|r| !r.deleted)
-        .collect()
-}
-
 /// Get an issue from cache by event ID
 pub fn get_cached_issue(event_id: &str) -> Option<Issue> {
     CODE_ISSUES_CACHE
@@ -396,14 +314,6 @@ pub fn get_cached_issue(event_id: &str) -> Option<Issue> {
         .unwrap_or_else(|e| e.into_inner())
         .peek(event_id)
         .cloned()
-}
-
-/// Cache an issue
-pub fn cache_issue(issue: Issue) {
-    CODE_ISSUES_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(issue.event_id.clone(), issue);
 }
 
 /// Tracks `(created_at, event_id)` of the newest authorized NIP-34 status
@@ -574,21 +484,6 @@ pub fn apply_label_overlays(label_events: &[NostrEvent]) {
     }
 }
 
-/// Get issues for a repository by naddr
-pub fn get_repo_issues(repo_naddr: &str) -> Vec<Issue> {
-    let cache = CODE_ISSUES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter_map(|(_, issue)| {
-            if issue.repository_naddr == repo_naddr {
-                Some(issue.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 /// Get a PR from cache by event ID
 pub fn get_cached_pr(event_id: &str) -> Option<PullRequest> {
     CODE_PRS_CACHE
@@ -596,14 +491,6 @@ pub fn get_cached_pr(event_id: &str) -> Option<PullRequest> {
         .unwrap_or_else(|e| e.into_inner())
         .peek(event_id)
         .cloned()
-}
-
-/// Cache a PR
-pub fn cache_pr(pr: PullRequest) {
-    CODE_PRS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(pr.event_id.clone(), pr);
 }
 
 /// Parse and cache PRs from events (preserving any newer cached status, 1619 updates, and labels).
@@ -689,21 +576,6 @@ pub fn update_pr_statuses(status_events: &[NostrEvent]) {
     }
 }
 
-/// Get PRs for a repository by naddr
-pub fn get_repo_prs(repo_naddr: &str) -> Vec<PullRequest> {
-    let cache = CODE_PRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter_map(|(_, pr)| {
-            if pr.repository_naddr == repo_naddr {
-                Some(pr.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 /// Get a snippet from cache by event ID
 pub fn get_cached_snippet(event_id: &str) -> Option<DisplaySnippet> {
     CODE_SNIPPETS_CACHE
@@ -711,14 +583,6 @@ pub fn get_cached_snippet(event_id: &str) -> Option<DisplaySnippet> {
         .unwrap_or_else(|e| e.into_inner())
         .peek(event_id)
         .cloned()
-}
-
-/// Cache a snippet
-pub fn cache_snippet(snippet: DisplaySnippet) {
-    CODE_SNIPPETS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(snippet.event_id.clone(), snippet);
 }
 
 /// Parse and cache snippets from events
@@ -729,15 +593,6 @@ pub fn cache_snippet_events(events: &[NostrEvent]) {
             cache.put(snippet.event_id.clone(), snippet);
         }
     }
-}
-
-/// Get user's snippets
-pub fn get_user_snippets() -> Vec<DisplaySnippet> {
-    let ids = USER_SNIPPETS.read();
-    let cache = CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    ids.iter()
-        .filter_map(|id| cache.peek(id).cloned())
-        .collect()
 }
 
 /// Get a discussion from cache by event ID
@@ -792,16 +647,6 @@ pub fn remove_cached_release(event_id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pop(event_id);
-}
-
-/// Parse and cache releases from events
-pub fn cache_release_events(events: &[NostrEvent]) {
-    let mut cache = CODE_RELEASES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for event in events {
-        if let Some(release) = Release::from_event(event) {
-            cache.put(release.event_id.clone(), release);
-        }
-    }
 }
 
 /// Get cached bounties for an issue by issue event ID
@@ -949,21 +794,6 @@ pub fn cache_persisted_review_events(events: &[NostrEvent]) {
     }
 }
 
-/// Get snippets by language
-pub fn get_snippets_by_language(language: &str) -> Vec<DisplaySnippet> {
-    let cache = CODE_SNIPPETS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .filter_map(|(_, snippet)| {
-            if snippet.display_language() == Some(language) {
-                Some(snippet.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 /// Check if a repo is starred
 pub fn is_repo_starred(coordinate: &str) -> bool {
     let key = normalize_repo_coord(coordinate);
@@ -1022,16 +852,6 @@ pub fn set_watched_repos(coords: HashSet<String>) {
     persist_watched_repos();
 }
 
-/// Get watched repos
-pub fn get_watched_repos() -> Vec<Repository> {
-    let watched = WATCHED_REPOS.read();
-    let cache = CODE_REPOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    watched
-        .iter()
-        .filter_map(|c| cache.peek(c).cloned())
-        .collect()
-}
-
 /// Local storage key of the watched-repository list.
 const WATCHED_REPOS_STORAGE_KEY: &str = "nostr_blue_watched_repos";
 
@@ -1050,189 +870,6 @@ pub fn load_watched_repos() {
 fn persist_watched_repos() {
     let watched: Vec<String> = WATCHED_REPOS.read().iter().cloned().collect();
     let _ = crate::platform::storage::set(WATCHED_REPOS_STORAGE_KEY, &watched);
-}
-
-/// Forked repository coordinates (localStorage-persisted)
-pub static FORKED_REPOS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
-
-/// Check if user has forked a repo
-pub fn is_repo_forked(coordinate: &str) -> bool {
-    let key = normalize_repo_coord(coordinate);
-    FORKED_REPOS.read().contains(&key)
-}
-
-/// Track a fork (when user forks a repo)
-pub fn track_fork(coordinate: &str) {
-    let key = normalize_repo_coord(coordinate);
-    FORKED_REPOS.write().insert(key);
-    persist_forked_repos();
-}
-
-/// Local storage key of the forked-repository list.
-const FORKED_REPOS_STORAGE_KEY: &str = "nostr_blue_forked_repos";
-
-/// Load forked repos from local storage.
-pub fn load_forked_repos() {
-    if let Ok(forked) = crate::platform::storage::get::<Vec<String>>(FORKED_REPOS_STORAGE_KEY) {
-        *FORKED_REPOS.write() = forked
-            .into_iter()
-            .map(|c| normalize_repo_coord(&c))
-            .collect();
-    }
-}
-
-/// Persist forked repos to local storage.
-fn persist_forked_repos() {
-    let forked: Vec<String> = FORKED_REPOS.read().iter().cloned().collect();
-    let _ = crate::platform::storage::set(FORKED_REPOS_STORAGE_KEY, &forked);
-}
-
-const README_CACHE_SIZE: usize = 50;
-/// README content cache (keyed by coordinate string)
-pub static README_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, String>>> =
-    std::sync::LazyLock::new(|| {
-        std::sync::Mutex::new(LruCache::new(NonZeroUsize::new(README_CACHE_SIZE).unwrap()))
-    });
-
-/// Get cached README content
-pub fn get_cached_readme(coordinate: &str) -> Option<String> {
-    README_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .peek(coordinate)
-        .cloned()
-}
-
-/// Cache README content
-pub fn cache_readme(coordinate: &str, content: String) {
-    README_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(coordinate.to_string(), content);
-}
-
-/// Build filter for fetching repositories by author
-pub fn repo_filter_by_author(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::GitRepoAnnouncement)
-        .author(pubkey)
-        .limit(limit)
-}
-
-/// Build filter for fetching a specific repository
-pub fn repo_filter_by_coordinate(pubkey: PublicKey, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::GitRepoAnnouncement)
-        .author(pubkey)
-        .identifier(identifier)
-}
-
-/// Build filter for fetching issues for a repository
-pub fn issues_filter_by_repo(coordinate: &Coordinate) -> Filter {
-    Filter::new().kind(Kind::GitIssue).custom_tag(
-        SingleLetterTag::from_char('a').unwrap(),
-        coordinate.to_string(),
-    )
-}
-
-/// Build filter for fetching PRs (both Kind 1617 Patches and Kind 1618 Pull Requests) for a repository
-pub fn prs_filter_by_repo(coordinate: &Coordinate) -> Filter {
-    Filter::new()
-        .kinds(vec![Kind::GitPatch, Kind::GitPullRequest])
-        .custom_tag(
-            SingleLetterTag::from_char('a').unwrap(),
-            coordinate.to_string(),
-        )
-}
-
-/// Build filter for fetching status events for an issue/PR
-pub fn status_filter_for_event(event_id: EventId) -> Filter {
-    Filter::new()
-        .kinds(vec![
-            Kind::GitStatusOpen,
-            Kind::GitStatusApplied,
-            Kind::GitStatusClosed,
-            Kind::GitStatusDraft,
-        ])
-        .event(event_id)
-}
-
-/// Build filter for fetching code snippets by author
-pub fn snippets_filter_by_author(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::CodeSnippet)
-        .author(pubkey)
-        .limit(limit)
-}
-
-/// Build filter for recent code snippets
-pub fn recent_snippets_filter(limit: usize) -> Filter {
-    Filter::new().kind(Kind::CodeSnippet).limit(limit)
-}
-
-/// Build filter for stars (reactions) on a repository
-pub fn stars_filter_for_repo(coordinate: &Coordinate) -> Filter {
-    Filter::new().kind(Kind::Reaction).custom_tag(
-        SingleLetterTag::from_char('a').unwrap(),
-        coordinate.to_string(),
-    )
-}
-
-/// Initialize the code store for a user
-pub async fn initialize_for_user(pubkey: &PublicKey) {
-    if *CODE_INITIALIZED.read() {
-        return;
-    }
-
-    let repo_filter = repo_filter_by_author(*pubkey, 50);
-    if let Ok(events) =
-        crate::stores::nostr_client::fetch_events_db_merge(repo_filter, Duration::from_secs(10))
-            .await
-    {
-        let deduped = crate::services::git_hosting::relay_routing::dedup_addressable_events(
-            crate::services::git_hosting::relay_routing::filter_live_events(events),
-        );
-        cache_repo_events(&deduped);
-        let mut user_repos = USER_REPOS.write();
-        user_repos.clear();
-        for event in &deduped {
-            if let Some(repo) = Repository::from_event(event)
-                && !repo.deleted
-            {
-                let coord = format!(
-                    "{}:{}:{}",
-                    Kind::GitRepoAnnouncement.as_u16(),
-                    repo.pubkey,
-                    repo.id,
-                );
-                user_repos.push(coord);
-            }
-        }
-    }
-
-    let snippet_filter = snippets_filter_by_author(*pubkey, 50);
-    if let Ok(events) = crate::stores::nostr_client::fetch_events_db_merge(
-        snippet_filter,
-        Duration::from_secs(10),
-    )
-    .await
-    {
-        let live = crate::services::git_hosting::relay_routing::filter_live_events(events);
-        cache_snippet_events(&live);
-        let mut user_snippets = USER_SNIPPETS.write();
-        user_snippets.clear();
-        for event in &live {
-            if event.kind == Kind::CodeSnippet {
-                user_snippets.push(event.id.to_hex());
-            }
-        }
-    }
-
-    // Best-effort sync of user's GRASP server list (Kind 10317) and watched repos (Kind 10018).
-    let _ = crate::stores::grasp_servers::load_user_grasp_list(pubkey).await;
-    let _ = crate::services::git_hosting::stars::load_watched_repos_from_relays().await;
-
-    *CODE_INITIALIZED.write() = true;
 }
 
 /// Clear all caches (e.g., on logout)
@@ -1277,21 +914,9 @@ pub fn clear_caches() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    USER_REPOS.write().clear();
-    USER_SNIPPETS.write().clear();
     STARRED_REPOS.write().clear();
     WATCHED_REPOS.write().clear();
-    FORKED_REPOS.write().clear();
-    PAGES_MANIFESTS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    README_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
     *CODE_PREFS.write() = CodePrefsData::default();
-    *CODE_INITIALIZED.write() = false;
 }
 
 #[cfg(test)]
