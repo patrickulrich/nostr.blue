@@ -68,6 +68,26 @@ impl FileSpec {
         }
         false
     }
+
+    /// True when every non-empty token in `accept` targets an image MIME type
+    /// (`image/*`, `image/png`, …) or common image extension (`.png`, `.jpg`, …).
+    #[cfg_attr(not(any(feature = "mobile_platform", test)), allow(dead_code))]
+    pub fn is_image_only(&self) -> bool {
+        const IMAGE_EXTS: &[&str] = &[
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".heic", ".heif",
+        ];
+        let mut saw_any = false;
+        for token in self.accept.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+            if token.is_empty() {
+                continue;
+            }
+            saw_any = true;
+            if !(token.starts_with("image/") || IMAGE_EXTS.contains(&token.as_str())) {
+                return false;
+            }
+        }
+        saw_any
+    }
 }
 
 thread_local! {
@@ -140,7 +160,12 @@ impl FilePicker {
         #[cfg(feature = "mobile_platform")]
         {
             spawn(async move {
-                let answer = match crate::platform::mobile::pick_file().await {
+                let picked = if spec.is_image_only() {
+                    crate::platform::mobile::pick_image().await
+                } else {
+                    crate::platform::mobile::pick_file().await
+                };
+                let answer = match picked {
                     Ok((bytes, mime_type)) => {
                         let extension = mime_type
                             .split('/')
@@ -406,6 +431,10 @@ mod tests {
         assert!(IMAGES.accepts("application/octet-stream", "A.GIF"));
         assert!(!IMAGES.accepts("video/mp4", "a.mp4"));
         assert!(!IMAGES.accepts("text/plain", "a.gif.txt"));
+        assert!(IMAGES.is_image_only());
+        assert!(!(FileSpec { accept: "image/*,video/*", max_bytes: 10 }).is_image_only());
+        assert!(!(FileSpec { accept: "*/*", max_bytes: 10 }).is_image_only());
+        assert!(!(FileSpec { accept: "", max_bytes: 10 }).is_image_only());
         let any = FileSpec {
             accept: "*/*",
             max_bytes: 10,

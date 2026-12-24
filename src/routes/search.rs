@@ -580,7 +580,7 @@ pub fn Search(q: String) -> Element {
                                         div { class: "flex flex-wrap items-center gap-2",
                                             span { "Using global Web of Trust —" }
                                             a {
-                                                href: "https://brainstorm.world/setup/activate",
+                                                href: crate::services::brainstorm::SETUP_ACTIVATE_URL,
                                                 target: "_blank",
                                                 rel: "noopener noreferrer",
                                                 class: "text-blue-600 dark:text-blue-400 hover:underline font-medium",

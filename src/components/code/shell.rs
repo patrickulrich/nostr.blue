@@ -271,6 +271,7 @@ pub fn CodeHubShell(
             div { class: "{max_width} mx-auto px-3 sm:px-4 py-4",
                 {children}
             }
+            super::CodeKeyboardShortcuts {}
         }
     }
 }
@@ -367,6 +368,7 @@ pub fn CodeRepoShell(
             div { class: "{max_width} mx-auto px-3 sm:px-4 py-4",
                 {children}
             }
+            super::CodeKeyboardShortcuts {}
         }
     }
 }

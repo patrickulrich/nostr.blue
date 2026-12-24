@@ -5,7 +5,8 @@
 use super::ViewerHeader;
 use crate::components::code::status_badge::StatusDisplayContext;
 use crate::components::code::{
-    CodeCommentThread, CodeMarkdownBody, CodeModerationMenu, DiffViewer, PRReviewSection,
+    CodeCommentThread, CodeMarkdownBody, CodeModerationMenu, DiffViewer, LabelPicker,
+    PRReviewSection,
 };
 use crate::components::modal::DialogTitle;
 use crate::components::{CodeStatusBadge, Modal, NoteFollowReportBanner, UserAvatar, WotAuthorCue};
@@ -19,8 +20,8 @@ use crate::services::git_hosting::pull_requests::{
 };
 use crate::services::git_hosting::reviews::fetch_pr_reviews;
 use crate::services::git_hosting::{
-    fetch_pr_comments_by_id, fetch_pull_request, fetch_repository, publish_pr_comment_by_id,
-    publish_pr_update_by_id, update_pr_status_by_id,
+    fetch_pr_comments_by_id, fetch_pull_request, fetch_repository, publish_label_overlay,
+    publish_pr_comment_by_id, publish_pr_update_by_id, update_pr_status_by_id,
 };
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::truncate_commit;
@@ -137,6 +138,44 @@ fn PRContent(
     use_effect(use_reactive(&pr.status, move |status| {
         display_status.set(status);
     }));
+    let mut display_labels = use_signal(|| pr.labels.clone());
+    use_effect(use_reactive(&pr.labels, move |labels| {
+        display_labels.set(labels);
+    }));
+    let mut editing_labels = use_signal(|| false);
+    let mut draft_labels = use_signal(|| pr.labels.clone());
+    let mut label_error = use_signal(|| None::<String>);
+
+    let pr_id_for_labels = pr_id.clone();
+    let repo_naddr_for_labels = pr.repository_naddr.clone();
+    let mut save_labels_action = use_action(move |next_labels: Vec<String>| {
+        let id = pr_id_for_labels.clone();
+        let naddr = repo_naddr_for_labels.clone();
+        async move {
+            let target_eid = nostr::event::EventId::from_hex(&id)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid PR ID: {e}")))?;
+            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+            let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
+            publish_label_overlay(target_eid, repo_coord.as_ref(), &refs)
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            Ok::<Vec<String>, dioxus::CapturedError>(next_labels)
+        }
+    });
+    use_effect(move || {
+        if let Some(res) = save_labels_action.value() {
+            match res {
+                Ok(saved_sig) => {
+                    display_labels.set(saved_sig.read().clone());
+                    editing_labels.set(false);
+                    label_error.set(None);
+                }
+                Err(e) => {
+                    label_error.set(Some(format!("Failed to save labels: {e}")));
+                }
+            }
+        }
+    });
 
     // Queue author profile fetch & read reactively
     let pr_pubkey_for_profile = pr.pubkey.clone();
@@ -626,13 +665,61 @@ fn PRContent(
                         }
                     }
                 }
-                if !pr.labels.is_empty() {
-                    div { class: "flex flex-wrap gap-2",
-                        for label in pr.labels.iter() {
-                            span {
-                                key: "{label}",
-                                class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
-                                "{label}"
+                if !display_labels.read().is_empty() || can_update_status {
+                    div { class: "space-y-2",
+                        div { class: "flex flex-wrap items-center gap-2",
+                            for label in display_labels.read().iter() {
+                                span {
+                                    key: "{label}",
+                                    class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
+                                    "{label}"
+                                }
+                            }
+                            if can_update_status {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs font-medium text-primary hover:underline cursor-pointer",
+                                    onclick: move |_| {
+                                        let next = !*editing_labels.peek();
+                                        if next {
+                                            draft_labels.set(display_labels.peek().clone());
+                                            label_error.set(None);
+                                        }
+                                        editing_labels.set(next);
+                                    },
+                                    if *editing_labels.read() { "Done" } else { "Edit Labels" }
+                                }
+                            }
+                        }
+                        if *editing_labels.read() {
+                            div { class: "p-3 rounded-xl border border-border bg-card space-y-2 max-w-md",
+                                LabelPicker {
+                                    selected_labels: draft_labels.read().clone(),
+                                    existing_labels: display_labels.read().clone(),
+                                    on_change: move |next| draft_labels.set(next),
+                                }
+                                if let Some(ref err) = *label_error.read() {
+                                    p { class: "text-xs text-destructive", "{err}" }
+                                }
+                                div { class: "flex justify-end gap-2",
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
+                                        disabled: save_labels_action.pending(),
+                                        onclick: move |_| editing_labels.set(false),
+                                        "Cancel"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                        disabled: save_labels_action.pending() || draft_labels.read().is_empty(),
+                                        onclick: move |_| {
+                                            label_error.set(None);
+                                            save_labels_action.call(draft_labels.peek().clone());
+                                        },
+                                        if save_labels_action.pending() { "Saving..." } else { "Save Labels" }
+                                    }
+                                }
                             }
                         }
                     }

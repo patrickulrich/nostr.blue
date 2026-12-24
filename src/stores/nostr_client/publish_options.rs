@@ -42,10 +42,7 @@ impl PublishOptions {
         if let Some(target_sats) = self.zapraiser_sats
             && target_sats > 0
         {
-            raw.push(vec![
-                "zapraiser".to_string(),
-                target_sats.saturating_mul(1000).to_string(),
-            ]);
+            raw.push(nostrblue_protocol::zap_splits::build_zapraiser_tag(target_sats).to_vec());
         }
 
         let configured_splits: Vec<ZapSplit> = self
@@ -93,10 +90,7 @@ impl PublishOptions {
         if let Some(target_sats) = self.zapraiser_sats
             && target_sats > 0
         {
-            tags.push(Tag::custom(
-                "zapraiser",
-                vec![target_sats.saturating_mul(1000).to_string()],
-            ));
+            tags.push(nostrblue_protocol::zap_splits::build_zapraiser_tag(target_sats));
         }
 
         let configured_splits: Vec<ZapSplit> = self

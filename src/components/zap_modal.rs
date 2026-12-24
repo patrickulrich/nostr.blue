@@ -1089,8 +1089,21 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                     .cloned()
                                     .collect();
                             #[cfg(feature = "scruple")]
+                            let kind0_scruple_l1_for_chip =
+                                crate::stores::profiles::get_cached_profile(
+                                    &recipient_pubkey_for_scruple,
+                                )
+                                .and_then(|p| p.raw_metadata_json)
+                                .and_then(|raw| {
+                                    nostrblue_protocol::scruple_tips::parse_kind0_scruple_fields(
+                                        &raw,
+                                    )
+                                    .l1_address
+                                });
+                            #[cfg(feature = "scruple")]
                             let show_scruple_chip = scruple_tip_config.read().is_some()
-                                || generic_targets.iter().any(|t| t.payto_type == "scruple");
+                                || generic_targets.iter().any(|t| t.payto_type == "scruple")
+                                || kind0_scruple_l1_for_chip.is_some();
                             #[cfg(not(feature = "scruple"))]
                             let show_scruple_chip = false;
                             if generic_targets.is_empty() && !show_scruple_chip {
@@ -1176,6 +1189,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             {
                                 use nostrblue_protocol::scruple_tips::{
                                     format_grains_exact, format_scruple_auto,
+                                    parse_kind0_scruple_fields, SCRUPLE_L1_DUST_GRAINS,
                                 };
                                 const SCRUPLE_PRESETS: [(u64, &str); 6] = [
                                     (10_000, "10k gr"),
@@ -1186,6 +1200,12 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                     (500_000_000, "5 XSL"),
                                 ];
                                 let cfg_snap = scruple_tip_config.read().clone();
+                                let kind0_scruple =
+                                    crate::stores::profiles::get_cached_profile(
+                                        &recipient_pubkey_for_scruple,
+                                    )
+                                    .and_then(|p| p.raw_metadata_json)
+                                    .map(|raw| parse_kind0_scruple_fields(&raw));
                                 let l1_target_opt = payto_targets
                                     .read()
                                     .iter()
@@ -1194,7 +1214,13 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                 let recip_pk_scruple = recipient_pubkey_for_scruple.clone();
                                 let event_id_scruple = event_id_for_scruple.clone();
                                 let toast_scruple = toast;
-                                let l1_addr_for_send = l1_target_opt.as_ref().map(|t| t.address.clone());
+                                let l1_addr_for_send = l1_target_opt
+                                    .as_ref()
+                                    .map(|t| t.address.clone())
+                                    .or_else(|| {
+                                        kind0_scruple.as_ref().and_then(|k| k.l1_address.clone())
+                                    });
+                                let min_l1_label = format_grains_exact(SCRUPLE_L1_DUST_GRAINS);
 
                                 rsx! {
                                     div { class: "space-y-4",
@@ -1202,9 +1228,9 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                             div { class: "rounded-lg border border-teal-500/30 bg-teal-500/10 p-3 text-xs text-teal-800 dark:text-teal-200",
                                                 "✓ Recipient accepts instant private Scruple Tips (kind:9322) across {cfg.mints.len()} federation(s)."
                                             }
-                                        } else if l1_target_opt.is_some() {
+                                        } else if l1_addr_for_send.is_some() {
                                             div { class: "rounded-lg border border-border bg-muted/40 p-3 text-xs text-muted-foreground",
-                                                "Recipient has a Scruple On-Chain L1 address (min 5,000 grains)."
+                                                "Recipient has a Scruple On-Chain L1 address (min {min_l1_label})."
                                             }
                                         }
 

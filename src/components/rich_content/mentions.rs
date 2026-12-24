@@ -1,5 +1,7 @@
 #[cfg(feature = "code_hosting")]
 use crate::components::code::repo_card::CodeRepoCardCompact;
+#[cfg(feature = "code_hosting")]
+use crate::components::code::CodeSnippetEmbed;
 use crate::components::live::stream_card::LiveStreamCard;
 #[cfg(feature = "mostro")]
 use crate::components::P2POrderCard;
@@ -17,7 +19,7 @@ use crate::stores::pin_boards_store::parse_pinboard_event;
 use crate::stores::profiles;
 use crate::stores::publication_store::parse_publication_index;
 #[cfg(feature = "code_hosting")]
-use crate::utils::nip34::{Issue, PullRequest, Repository};
+use crate::utils::nip34::{DisplaySnippet, Issue, PullRequest, Repository};
 use crate::utils::nip52::{
     parse_availability_template, parse_calendar, parse_calendar_event, parse_calendar_rsvp,
 };
@@ -508,6 +510,23 @@ fn EventMentionLoader(
                     rsx! {
                         div { onclick: move |e: MouseEvent| e.stop_propagation(),
                             PollCard { event }
+                        }
+                    }
+                }
+                #[cfg(feature = "code_hosting")]
+                1337 => {
+                    if let Some(snippet) = DisplaySnippet::from_event(&event) {
+                        rsx! {
+                            CodeSnippetEmbed { snippet }
+                        }
+                    } else {
+                        rsx! {
+                            EmbeddedNoteCard {
+                                event: event.clone(),
+                                metadata: metadata_clone.clone(),
+                                quote_depth,
+                                ancestor_event_ids: ancestor_event_ids.clone(),
+                            }
                         }
                     }
                 }

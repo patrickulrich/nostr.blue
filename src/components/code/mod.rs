@@ -75,7 +75,7 @@ pub use review_section::PRReviewSection;
 pub use shell::{
     CodeAuthorRow, CodeCommentThread, CodeHubShell, CodeHubTab, CodeModerationMenu, CodeRepoShell,
 };
-pub use snippet_card::CodeSnippetCard;
+pub use snippet_card::{CodeSnippetCard, CodeSnippetEmbed};
 pub use ssh_key_manager::SshKeyManager;
 pub use status_badge::CodeStatusBadge;
 pub use user_picker::NostrUserPicker;

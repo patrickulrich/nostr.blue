@@ -116,7 +116,7 @@ fn play_quran_surah_from_ayah(
 }
 
 const POPULAR_RECITERS: &[&str] = &[
-    "ar.alafasy",
+    crate::services::quran_api::DEFAULT_AUDIO_RECITER,
     "ar.husary",
     "ar.minshawi",
     "ar.abdurrahmaansudais",
@@ -892,7 +892,9 @@ pub fn FaithQuranSurah(surah: u32, #[props(default)] ayah: Option<u32>) -> Eleme
                                 .reader
                                 .preferred_quran_reciter
                                 .clone()
-                                .unwrap_or_else(|| "ar.alafasy".to_string());
+                                .unwrap_or_else(|| {
+                                    crate::services::quran_api::DEFAULT_AUDIO_RECITER.to_string()
+                                });
                             play_quran_surah_from_ayah(
                                 surah,
                                 &surah_name_for_listen,

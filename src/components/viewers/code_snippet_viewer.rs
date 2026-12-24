@@ -4,11 +4,11 @@
 //! line numbers, raw download, `CODE_PREFS` wrap/tab-size, and author profile row.
 use crate::components::code::{CodeAuthorRow, CodeFileViewer};
 use crate::components::viewers::ViewerHeader;
-use crate::components::CopyButton;
+use crate::components::{ConfirmModal, CopyButton};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
-use crate::services::git_hosting::fetch_snippet_by_id;
-use crate::stores::nostr_client;
+use crate::services::git_hosting::{delete_snippet, fetch_snippet_by_id};
+use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::DisplaySnippet;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
@@ -84,6 +84,41 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
 
 #[component]
 fn SnippetContent(snippet: DisplaySnippet) -> Element {
+    let nav = navigator();
+    let mut show_delete_confirm = use_signal(|| false);
+    let mut delete_error = use_signal(|| None::<String>);
+    let is_author = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .as_deref()
+        .is_some_and(|pk| pk.eq_ignore_ascii_case(&snippet.pubkey))
+        && *nostr_client::HAS_SIGNER.read();
+
+    let snippet_id_for_delete = snippet.event_id.clone();
+    let mut delete_action = use_action(move |_: ()| {
+        let id_hex = snippet_id_for_delete.clone();
+        async move {
+            let eid = nostr::event::EventId::from_hex(&id_hex)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid snippet ID: {e}")))?;
+            delete_snippet(eid)
+                .await
+                .map_err(dioxus::CapturedError::from_display)
+        }
+    });
+    use_effect(move || {
+        if let Some(res) = delete_action.value() {
+            show_delete_confirm.set(false);
+            match res {
+                Ok(_) => {
+                    nav.push(Route::CodeSnippets {});
+                }
+                Err(e) => {
+                    delete_error.set(Some(format!("Failed to delete snippet: {e}")));
+                }
+            }
+        }
+    });
+
     let filename = snippet
         .name
         .clone()
@@ -157,8 +192,37 @@ fn SnippetContent(snippet: DisplaySnippet) -> Element {
                         show_wot_cue: true,
                         avatar_class: "w-9 h-9".to_string(),
                     }
-                    span { class: "px-2.5 py-1 text-xs font-medium rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20",
-                        "NIP-C0 · Kind 1337"
+                    div { class: "flex items-center gap-2",
+                        span { class: "px-2.5 py-1 text-xs font-medium rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20",
+                            "NIP-C0 · Kind 1337"
+                        }
+                        if is_author {
+                            button {
+                                r#type: "button",
+                                class: "px-2.5 py-1 text-xs font-medium rounded-full bg-destructive/10 text-destructive border border-destructive/20 hover:bg-destructive/20 transition disabled:opacity-50 cursor-pointer",
+                                disabled: delete_action.pending(),
+                                onclick: move |_| {
+                                    delete_error.set(None);
+                                    show_delete_confirm.set(true);
+                                },
+                                if delete_action.pending() { "Deleting..." } else { "Delete" }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref err) = *delete_error.read() {
+                    p { class: "text-xs text-destructive", "{err}" }
+                }
+                if *show_delete_confirm.read() {
+                    ConfirmModal {
+                        title: "Delete Code Snippet".to_string(),
+                        message: "Publish a NIP-09 deletion request for this snippet?".to_string(),
+                        confirm_text: Some("Delete Snippet".to_string()),
+                        cancel_text: Some("Cancel".to_string()),
+                        destructive: true,
+                        busy: delete_action.pending(),
+                        on_confirm: move |_| delete_action.call(()),
+                        on_cancel: move |_| show_delete_confirm.set(false),
                     }
                 }
                 if let Some(name) = &snippet.name {

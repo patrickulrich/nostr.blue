@@ -104,7 +104,6 @@ pub async fn schedule_post(
 }
 
 /// Cancel a scheduled post locally and delete its NIP-37 encrypted draft.
-#[allow(dead_code)]
 pub async fn cancel_scheduled_post(id: &str) {
     let Some(pk) = auth_store::get_pubkey() else {
         return;

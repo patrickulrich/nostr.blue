@@ -93,7 +93,7 @@ pub fn QrScanner(props: QrScannerProps) -> Element {
                     let on_error = props.on_error;
                     scanning.set(true);
                     spawn(async move {
-                        match crate::platform::mobile::pick_file().await {
+                        match crate::platform::mobile::pick_image().await {
                             Ok((bytes, _mime)) => match decode_qr_from_bytes(&bytes) {
                                 Ok(decoded) => on_scan.call(decoded),
                                 Err(err) => {

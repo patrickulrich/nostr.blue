@@ -1,5 +1,5 @@
 use crate::components::icons::{
-    AlertTriangleIcon, CheckIcon, CodeBracketIcon, GlobeIcon, XIcon,
+    AlertTriangleIcon, CheckIcon, ClockIcon, CodeBracketIcon, GlobeIcon, XIcon,
 };
 use crate::components::toast::show_queued_toast;
 use crate::components::{
@@ -44,6 +44,28 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let mut preview_mode = use_signal(|| false);
     let mut show_relay_drawer = use_signal(|| false);
     let mut show_tags_drawer = use_signal(|| false);
+    let mut show_scheduled_drawer = use_signal(|| false);
+    let mut scheduled_posts = use_signal(crate::stores::content::scheduled_posts::list_scheduled_posts);
+    use_effect(move || {
+        let _pk = auth_store::AUTH_STATE.read().pubkey.clone();
+        scheduled_posts.set(crate::stores::content::scheduled_posts::list_scheduled_posts());
+    });
+    let mut cancel_scheduled_action = use_action(move |post_id: String| async move {
+        crate::stores::content::scheduled_posts::cancel_scheduled_post(&post_id).await;
+        Ok::<Vec<crate::stores::content::scheduled_posts::ScheduledPost>, dioxus::CapturedError>(
+            crate::stores::content::scheduled_posts::list_scheduled_posts(),
+        )
+    });
+    use_effect(move || {
+        if let Some(Ok(updated_sig)) = cancel_scheduled_action.value() {
+            let updated = updated_sig.read().clone();
+            let empty = updated.is_empty();
+            scheduled_posts.set(updated);
+            if empty {
+                show_scheduled_drawer.set(false);
+            }
+        }
+    });
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let has_signer = *HAS_SIGNER.read();
 
@@ -99,10 +121,9 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         if let Ok(target_sats) = zapraiser_sats_input.read().trim().parse::<u64>()
             && target_sats > 0
         {
-            extra_tags.push(vec![
-                "zapraiser".to_string(),
-                target_sats.saturating_mul(1000).to_string(),
-            ]);
+            extra_tags.push(
+                nostrblue_protocol::zap_splits::build_zapraiser_tag(target_sats).to_vec(),
+            );
         }
         let configured_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit> = zap_splits_state
             .read()
@@ -150,6 +171,9 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         show_post_options.set(false);
                         editor.clear_draft();
                         unsaved.reset();
+                        scheduled_posts.set(
+                            crate::stores::content::scheduled_posts::list_scheduled_posts(),
+                        );
                         show_media_uploader.set(false);
                         is_publishing.set(false);
                         if is_fullpage {
@@ -349,6 +373,53 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                     }
                 }
             }
+            if !scheduled_posts.read().is_empty() {
+                {
+                    let count = scheduled_posts.read().len();
+                    rsx! {
+                        div { class: "mt-2 px-1 space-y-2",
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/60 hover:bg-accent text-muted-foreground hover:text-foreground border border-border/60 transition cursor-pointer",
+                                onclick: move |_| {
+                                    let cur = *show_scheduled_drawer.peek();
+                                    show_scheduled_drawer.set(!cur);
+                                },
+                                ClockIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Scheduled ({count})"
+                            }
+                            if *show_scheduled_drawer.read() {
+                                div { class: "p-3 rounded-2xl border border-border bg-card space-y-2",
+                                    for item in scheduled_posts.read().iter() {
+                                        {
+                                            let post_id = item.id.clone();
+                                            let preview: String = item.content.chars().take(96).collect();
+                                            let when = crate::utils::format_relative_time_or(item.publish_at_secs, "scheduled");
+                                            rsx! {
+                                                div {
+                                                    key: "sched-inline-{item.id}",
+                                                    class: "flex items-center justify-between gap-2 text-xs py-1.5 border-b border-border/50 last:border-b-0",
+                                                    div { class: "min-w-0",
+                                                        p { class: "truncate text-foreground font-medium", "{preview}" }
+                                                        p { class: "text-[11px] text-muted-foreground", "Publishes {when}" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2 py-1 rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 transition disabled:opacity-50 shrink-0 cursor-pointer",
+                                                        disabled: cancel_scheduled_action.pending(),
+                                                        onclick: move |_| cancel_scheduled_action.call(post_id.clone()),
+                                                        "Cancel"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if *show_discard.read() {
                 DraftDiscardModal {
                     on_save: move |_| {
@@ -514,9 +585,58 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                     CodeBracketIcon { class: "w-3.5 h-3.5".to_string() }
                                     "Inspect tags ({option_tags.len()})"
                                 }
+                                if !scheduled_posts.read().is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        class: if *show_scheduled_drawer.read() {
+                                            "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-accent text-foreground border border-border transition cursor-pointer"
+                                        } else {
+                                            "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/60 hover:bg-accent text-muted-foreground hover:text-foreground border border-border/60 transition cursor-pointer"
+                                        },
+                                        onclick: move |_| {
+                                            let cur = *show_scheduled_drawer.peek();
+                                            show_scheduled_drawer.set(!cur);
+                                        },
+                                        ClockIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Scheduled ({scheduled_posts.read().len()})"
+                                    }
+                                }
                             }
                             span { class: "text-[11px] text-muted-foreground hidden sm:inline",
                                 "Ctrl/Cmd + Enter to publish"
+                            }
+                        }
+
+                        if *show_scheduled_drawer.read() && !scheduled_posts.read().is_empty() {
+                            div { class: "p-3.5 rounded-2xl border border-border bg-card space-y-2",
+                                div { class: "flex items-center justify-between text-xs",
+                                    span { class: "font-semibold text-foreground", "Scheduled Posts" }
+                                    span { class: "text-[11px] text-muted-foreground", "Backed up as encrypted NIP-37 drafts" }
+                                }
+                                for item in scheduled_posts.read().iter() {
+                                    {
+                                        let post_id = item.id.clone();
+                                        let preview: String = item.content.chars().take(120).collect();
+                                        let when = crate::utils::format_relative_time_or(item.publish_at_secs, "scheduled");
+                                        rsx! {
+                                            div {
+                                                key: "sched-full-{item.id}",
+                                                class: "flex items-center justify-between gap-3 py-2 border-t border-border/50 text-xs",
+                                                div { class: "min-w-0",
+                                                    p { class: "truncate text-foreground font-medium", "{preview}" }
+                                                    p { class: "text-[11px] text-muted-foreground", "Publishes {when}" }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-2.5 py-1 rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 transition disabled:opacity-50 shrink-0 cursor-pointer",
+                                                    disabled: cancel_scheduled_action.pending(),
+                                                    onclick: move |_| cancel_scheduled_action.call(post_id.clone()),
+                                                    "Cancel"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 

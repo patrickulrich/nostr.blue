@@ -23,7 +23,7 @@ use std::time::Duration;
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_LIMIT: usize = 10;
 const MAX_LIMIT: usize = 50;
-const BRAINSTORM_SEARCH_MCP_BASE: &str = "https://search.brainstorm.world/mcp";
+const BRAINSTORM_SEARCH_MCP_BASE: &str = brainstorm::SEARCH_MCP_BASE;
 const MCP_DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]

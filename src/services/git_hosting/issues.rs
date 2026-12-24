@@ -325,11 +325,15 @@ pub async fn publish_label_overlay(
     if clean.is_empty() {
         return Err("At least one label is required".to_string());
     }
+    use nostr::nips::nip32::Nip32Tag;
     let mut builder = EventBuilder::new(Kind::Label, "")
         .tag(Tag::event(target_event_id))
-        .tag(Tag::custom("L", ["#t"]));
+        .tag(Tag::from(Nip32Tag::LabelNamespace("#t".to_string())));
     for lbl in &clean {
-        builder = builder.tag(Tag::custom("l", [lbl.as_str(), "#t"]));
+        builder = builder.tag(Tag::from(Nip32Tag::Label {
+            value: lbl.clone(),
+            namespace: "#t".to_string(),
+        }));
     }
     let relays = if let Some(coord) = repository {
         builder = builder.tag(Tag::coordinate(coord.clone(), None));

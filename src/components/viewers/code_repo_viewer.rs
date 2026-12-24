@@ -73,6 +73,7 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
                     }
                 }
             }
+            crate::components::code::CodeKeyboardShortcuts {}
         }
     }
 }

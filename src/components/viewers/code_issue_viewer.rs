@@ -5,17 +5,21 @@
 use crate::components::code::bounty_badge::BountyStatusBadge;
 use crate::components::code::bounty_form::BountyForm;
 use crate::components::code::status_badge::StatusDisplayContext;
-use crate::components::code::{CodeCommentThread, CodeMarkdownBody, CodeModerationMenu};
+use crate::components::code::{
+    CodeCommentThread, CodeMarkdownBody, CodeModerationMenu, LabelPicker,
+};
 use crate::components::viewers::ViewerHeader;
-use crate::components::{CodeStatusBadge, NoteFollowReportBanner, UserAvatar, WotAuthorCue};
+use crate::components::{
+    CodeStatusBadge, ConfirmModal, NoteFollowReportBanner, UserAvatar, WotAuthorCue,
+};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::git_hosting::bounties::{
-    claim_bounty, fetch_bounties_for_issue, release_bounty,
+    cancel_bounty, claim_bounty, fetch_bounties_for_issue, release_bounty,
 };
 use crate::services::git_hosting::{
     fetch_comments_by_id, fetch_issue, fetch_repository, publish_comment_by_id,
-    update_issue_status_by_id,
+    publish_label_overlay, update_issue_status_by_id,
 };
 use crate::stores::{auth_store, nostr_client, nwc_store};
 use crate::utils::format::format_npub_short;
@@ -102,6 +106,45 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     use_effect(use_reactive(&issue.status, move |status| {
         display_status.set(status);
     }));
+    let mut display_labels = use_signal(|| issue.labels.clone());
+    use_effect(use_reactive(&issue.labels, move |labels| {
+        display_labels.set(labels);
+    }));
+    let mut editing_labels = use_signal(|| false);
+    let mut draft_labels = use_signal(|| issue.labels.clone());
+    let mut label_error = use_signal(|| None::<String>);
+    let mut pending_cancel_bounty = use_signal(|| None::<(String, u64)>);
+
+    let issue_id_for_labels = issue_id.clone();
+    let repo_naddr_for_labels = issue.repository_naddr.clone();
+    let mut save_labels_action = use_action(move |next_labels: Vec<String>| {
+        let i_id = issue_id_for_labels.clone();
+        let naddr = repo_naddr_for_labels.clone();
+        async move {
+            let target_eid = nostr::event::EventId::from_hex(&i_id)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid issue ID: {e}")))?;
+            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+            let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
+            publish_label_overlay(target_eid, repo_coord.as_ref(), &refs)
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            Ok::<Vec<String>, dioxus::CapturedError>(next_labels)
+        }
+    });
+    use_effect(move || {
+        if let Some(res) = save_labels_action.value() {
+            match res {
+                Ok(saved_sig) => {
+                    display_labels.set(saved_sig.read().clone());
+                    editing_labels.set(false);
+                    label_error.set(None);
+                }
+                Err(e) => {
+                    label_error.set(Some(format!("Failed to save labels: {e}")));
+                }
+            }
+        }
+    });
 
     let pk_for_req = issue.pubkey.clone();
     use_effect(use_reactive(&pk_for_req, move |pk| {
@@ -183,6 +226,41 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let mut status_error = use_signal(|| None::<String>);
     let mut claiming_bounty = use_signal(|| Option::<String>::None);
     let mut bounty_error = use_signal(|| Option::<String>::None);
+
+    let issue_id_for_cancel = issue_id.clone();
+    let repo_naddr_for_cancel = issue.repository_naddr.clone();
+    let mut cancel_bounty_action = use_action(move |(bounty_hex, amount): (String, u64)| {
+        let i_hex = issue_id_for_cancel.clone();
+        let naddr = repo_naddr_for_cancel.clone();
+        async move {
+            let b_id = nostr::event::EventId::from_hex(&bounty_hex)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid bounty ID: {e}")))?;
+            let i_id = nostr::event::EventId::from_hex(&i_hex)
+                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid issue ID: {e}")))?;
+            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+            cancel_bounty(b_id, i_id, amount, repo_coord.as_ref())
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            let refreshed = fetch_bounties_for_issue(&i_hex)
+                .await
+                .map_err(dioxus::CapturedError::from_display)?;
+            Ok::<Vec<Bounty>, dioxus::CapturedError>(refreshed)
+        }
+    });
+    use_effect(move || {
+        if let Some(res) = cancel_bounty_action.value() {
+            pending_cancel_bounty.set(None);
+            match res {
+                Ok(refreshed_sig) => {
+                    bounties.set(refreshed_sig.read().clone());
+                    bounty_error.set(None);
+                }
+                Err(e) => {
+                    bounty_error.set(Some(format!("Failed to cancel bounty: {e}")));
+                }
+            }
+        }
+    });
 
     let comments_gen = use_stale_guard();
     let comments = use_resource(use_reactive(&issue_id, move |id| {
@@ -652,6 +730,27 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                         if !nwc_connected { "Connect NWC Wallet to Release" } else { "Release Payment" }
                                                     }
                                                 }
+                                                if is_bounty_owner
+                                                    && matches!(
+                                                        bounty_status,
+                                                        BountyStatus::Pending | BountyStatus::Claimed
+                                                    )
+                                                {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "w-full px-3 py-1.5 text-xs bg-destructive/10 text-destructive border border-destructive/20 rounded-lg hover:bg-destructive/20 transition disabled:opacity-50 cursor-pointer",
+                                                        disabled: cancel_bounty_action.pending() || claiming_bounty.read().is_some(),
+                                                        onclick: {
+                                                            let b_eid = bounty_eid.clone();
+                                                            let amount = bounty_amount;
+                                                            move |_| {
+                                                                bounty_error.set(None);
+                                                                pending_cancel_bounty.set(Some((b_eid.clone(), amount)));
+                                                            }
+                                                        },
+                                                        if cancel_bounty_action.pending() { "Cancelling..." } else { "Cancel Bounty" }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -660,19 +759,83 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                         }
                     }
 
+                    if let Some((b_eid, b_amount)) = pending_cancel_bounty.read().clone() {
+                        ConfirmModal {
+                            title: "Cancel Bounty".to_string(),
+                            message: format!(
+                                "Cancel this {b_amount} sat bounty? This publishes a cancelled status update to relays."
+                            ),
+                            confirm_text: Some("Cancel Bounty".to_string()),
+                            cancel_text: Some("Keep Bounty".to_string()),
+                            destructive: true,
+                            busy: cancel_bounty_action.pending(),
+                            on_confirm: move |_| {
+                                cancel_bounty_action.call((b_eid.clone(), b_amount));
+                            },
+                            on_cancel: move |_| pending_cancel_bounty.set(None),
+                        }
+                    }
+
                     // Labels section
-                    if !issue.labels.is_empty() {
+                    if !display_labels.read().is_empty() || can_update_status {
                         div { class: "bg-card border border-border rounded-xl",
-                            div { class: "px-4 py-3 border-b border-border bg-muted/30",
+                            div { class: "px-4 py-3 border-b border-border bg-muted/30 flex items-center justify-between gap-2",
                                 h3 { class: "font-semibold text-sm", "Labels" }
+                                if can_update_status {
+                                    button {
+                                        r#type: "button",
+                                        class: "text-xs font-medium text-primary hover:underline cursor-pointer",
+                                        onclick: move |_| {
+                                            let next = !*editing_labels.peek();
+                                            if next {
+                                                draft_labels.set(display_labels.peek().clone());
+                                                label_error.set(None);
+                                            }
+                                            editing_labels.set(next);
+                                        },
+                                        if *editing_labels.read() { "Done" } else { "Edit Labels" }
+                                    }
+                                }
                             }
-                            div { class: "p-4",
-                                div { class: "flex flex-wrap gap-2",
-                                    for label in issue.labels.iter() {
-                                        span {
-                                            key: "{label}",
-                                            class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
-                                            "{label}"
+                            div { class: "p-4 space-y-3",
+                                if *editing_labels.read() {
+                                    LabelPicker {
+                                        selected_labels: draft_labels.read().clone(),
+                                        existing_labels: display_labels.read().clone(),
+                                        on_change: move |next| draft_labels.set(next),
+                                    }
+                                    if let Some(ref err) = *label_error.read() {
+                                        p { class: "text-xs text-destructive", "{err}" }
+                                    }
+                                    div { class: "flex justify-end gap-2",
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
+                                            disabled: save_labels_action.pending(),
+                                            onclick: move |_| editing_labels.set(false),
+                                            "Cancel"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                            disabled: save_labels_action.pending() || draft_labels.read().is_empty(),
+                                            onclick: move |_| {
+                                                label_error.set(None);
+                                                save_labels_action.call(draft_labels.peek().clone());
+                                            },
+                                            if save_labels_action.pending() { "Saving..." } else { "Save Labels" }
+                                        }
+                                    }
+                                } else if display_labels.read().is_empty() {
+                                    p { class: "text-xs text-muted-foreground", "No labels yet." }
+                                } else {
+                                    div { class: "flex flex-wrap gap-2",
+                                        for label in display_labels.read().iter() {
+                                            span {
+                                                key: "{label}",
+                                                class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20",
+                                                "{label}"
+                                            }
                                         }
                                     }
                                 }

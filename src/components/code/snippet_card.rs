@@ -91,7 +91,9 @@ pub fn CodeSnippetEmbed(snippet: DisplaySnippet) -> Element {
         .or_else(|| snippet.extension.as_ref().map(|ext| format!("snippet.{ext}")))
         .unwrap_or_else(|| format!("snippet.{language}"));
     rsx! {
-        div { class: "my-2 rounded-2xl bg-card border border-border/60 shadow-xs overflow-hidden",
+        div {
+            class: "my-2 rounded-2xl bg-card border border-border/60 shadow-xs overflow-hidden",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
             div { class: "flex items-center justify-between px-3 py-2 bg-muted/40 border-b border-border/60",
                 div { class: "flex items-center gap-2 min-w-0",
                     crate::components::icons::CodeBracketIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }

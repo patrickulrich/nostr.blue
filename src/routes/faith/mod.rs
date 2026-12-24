@@ -27,6 +27,7 @@ use crate::components::scripture::{
     ChipStanding, ScriptureHighlightDraft, ScriptureHighlightModal, TranslationChip,
     TranslationChipGroup, VerseCardModal,
 };
+use crate::components::quran_edition_picker_modal::QuranEditionPickerModal;
 use crate::components::translation_picker_modal::TranslationPickerModal;
 use crate::components::HighlightCard;
 use crate::hooks::use_stale_guard;
@@ -1405,8 +1406,14 @@ fn BookCard(book: Book, translation: String) -> Element {
 #[component]
 fn QuranBrowsePanel() -> Element {
     let mut active_tab = use_signal(|| "all");
+    let mut show_picker = use_signal(|| false);
     let surah_list = SURAH_LIST.read().clone();
     let selected_translation = quran_store::CURRENT_TRANSLATION.read().clone();
+    let total_editions = quran_store::ALL_EDITIONS
+        .read()
+        .iter()
+        .filter(|e| e.format == "text" && e.edition_type == "translation")
+        .count();
     let chips = quran_translation_chips();
     let loading_editions = *LOADING_EDITIONS.read();
     let (meccan, medinan) = split_surahs_by_revelation(&surah_list);
@@ -1424,7 +1431,24 @@ fn QuranBrowsePanel() -> Element {
                         chips,
                         selected: selected_translation,
                         on_select: move |id: String| *quran_store::CURRENT_TRANSLATION.write() = id,
+                        trailing: rsx! {
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-2 rounded-lg text-xs sm:text-sm font-medium transition bg-muted/30 hover:bg-muted text-muted-foreground border border-dashed border-border cursor-pointer",
+                                onclick: move |_| show_picker.set(true),
+                                "Browse all {total_editions} editions & offline..."
+                            }
+                        },
                     }
+                }
+            }
+            if *show_picker.read() {
+                QuranEditionPickerModal {
+                    show: show_picker,
+                    on_select: move |id: String| {
+                        *quran_store::CURRENT_TRANSLATION.write() = id;
+                        show_picker.set(false);
+                    },
                 }
             }
 

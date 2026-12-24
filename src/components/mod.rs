@@ -202,6 +202,8 @@ pub mod token_list;
 pub mod transaction_history;
 pub mod trending_notes;
 #[cfg(feature = "scripture")]
+pub mod quran_edition_picker_modal;
+#[cfg(feature = "scripture")]
 pub mod translation_picker_modal;
 pub mod video;
 pub mod video_card;

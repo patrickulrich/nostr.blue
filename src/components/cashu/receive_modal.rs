@@ -206,6 +206,14 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                                 span { class: "text-muted-foreground", "Proofs" }
                                 span { "{p.proof_count}" }
                             }
+                            if let Some(fee) = p.redeem_fee.filter(|&f| f > 0) {
+                                div { class: "flex items-center justify-between",
+                                    span { class: "text-muted-foreground", "Estimated fee" }
+                                    span { class: "font-mono text-xs text-amber-600 dark:text-amber-400",
+                                        "{fee} {p.unit}"
+                                    }
+                                }
+                            }
                             if let Some(memo) = &p.memo {
                                 {
                                     let sanitized_memo = ammonia::clean_text(memo);
