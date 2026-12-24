@@ -117,9 +117,9 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
                     "User relays not applied, retry needed",
                     slot.load_state,
                 );
-            } else {
-                *slot.load_state.write() = Nip78LoadState::LoadedDefaults;
+                return SlotLoad::Unavailable;
             }
+            *slot.load_state.write() = Nip78LoadState::LoadedDefaults;
             return SlotLoad::NotFound;
         }
         Err(e) => {

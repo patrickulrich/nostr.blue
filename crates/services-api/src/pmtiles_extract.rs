@@ -21,6 +21,12 @@ const MAX_ROOT_DIR_BYTES: usize = 16_384 - PMTILES_HEADER_SIZE;
 pub const MAX_EXTRACT_TILES: usize = 25_000;
 const COALESCE_GAP_BYTES: u64 = 64 * 1024;
 const MAX_COALESCE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard ceiling for decompressed internal PMTiles directories / JSON metadata (16 MiB).
+const MAX_INTERNAL_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling for a single HTTP Range response (16 MiB).
+const MAX_RANGE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling for directory entries in a single PMTiles directory.
+const MAX_DIRECTORY_ENTRIES: usize = 500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -263,12 +269,22 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
 
 pub fn decompress_internal(bytes: &[u8], comp: PmtilesCompression) -> Result<Vec<u8>, String> {
     match comp {
-        PmtilesCompression::None | PmtilesCompression::Unknown => Ok(bytes.to_vec()),
+        PmtilesCompression::None | PmtilesCompression::Unknown => {
+            if bytes.len() > MAX_INTERNAL_DECOMPRESSED_BYTES {
+                return Err("PMTiles internal section exceeds maximum allowed size".into());
+            }
+            Ok(bytes.to_vec())
+        }
         PmtilesCompression::Gzip => {
-            let mut dec = GzDecoder::new(bytes);
+            let dec = GzDecoder::new(bytes);
+            let mut limited = dec.take((MAX_INTERNAL_DECOMPRESSED_BYTES as u64) + 1);
             let mut out = Vec::new();
-            dec.read_to_end(&mut out)
+            limited
+                .read_to_end(&mut out)
                 .map_err(|e| format!("Failed to gunzip PMTiles section: {e}"))?;
+            if out.len() > MAX_INTERNAL_DECOMPRESSED_BYTES {
+                return Err("PMTiles internal gzip section exceeded maximum decompressed size".into());
+            }
             Ok(out)
         }
         other => Err(format!(
@@ -288,11 +304,17 @@ pub fn compress_gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Deserialize an uncompressed PMTiles v3 directory buffer.
 pub fn deserialize_directory(bytes: &[u8]) -> Result<Vec<DirEntry>, String> {
     let mut pos = 0usize;
-    let count = read_varint(bytes, &mut pos)? as usize;
-    if count > 5_000_000 {
+    let count_u64 = read_varint(bytes, &mut pos)?;
+    let count = usize::try_from(count_u64)
+        .map_err(|_| "PMTiles directory entry count overflow".to_string())?;
+    if count > MAX_DIRECTORY_ENTRIES {
         return Err("PMTiles directory entry count is unexpectedly large".into());
     }
-    let mut entries = Vec::with_capacity(count);
+    // Each entry requires at least 4 single-byte varints (tile_id delta, run_length, length, offset).
+    if count.saturating_mul(4) > bytes.len().saturating_sub(pos) {
+        return Err("Truncated PMTiles directory buffer".into());
+    }
+    let mut entries = Vec::with_capacity(count.min(4096));
     let mut last_id = 0u64;
     for _ in 0..count {
         let delta = read_varint(bytes, &mut pos)?;
@@ -601,24 +623,41 @@ async fn fetch_range(url: &str, start: u64, len: u64) -> Result<Vec<u8>, String>
     if len == 0 {
         return Ok(Vec::new());
     }
+    let max_expected = usize::try_from(len)
+        .ok()
+        .filter(|&n| n <= MAX_RANGE_RESPONSE_BYTES)
+        .ok_or_else(|| format!("PMTiles range length ({len} bytes) exceeds safety limit"))?;
     nostrblue_platform::http::validate_outbound_url(url, false)?;
-    let end = start.saturating_add(len - 1);
+    let end = start
+        .checked_add(len - 1)
+        .ok_or_else(|| "PMTiles range offset overflow".to_string())?;
     let client = nostrblue_platform::http::http_client()?;
-    let resp = client
+    let req = client
         .get(url)
-        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-        .send()
-        .await
-        .map_err(|e| format!("Range request failed: {e}"))?;
+        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"));
+    let resp = nostrblue_platform::http::send_with_timeout(req, "PMTiles range request").await?;
     let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("Remote PMTiles server returned HTTP {status}"));
+    // Strictly require HTTP 206 Partial Content so servers that ignore Range
+    // headers cannot stream an entire multi-gigabyte archive on a 200 OK.
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "Remote PMTiles server returned HTTP {status} (expected 206 Partial Content)"
+        ));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading PMTiles bytes: {e}"))?;
-    Ok(bytes.to_vec())
+    nostrblue_platform::http::read_response_bytes_bounded(resp, max_expected).await
+}
+
+fn checked_slice_range(base_len: usize, start: u64, len: u64) -> Result<Option<(usize, usize)>, String> {
+    let s = usize::try_from(start).map_err(|_| "PMTiles offset overflow".to_string())?;
+    let l = usize::try_from(len).map_err(|_| "PMTiles length overflow".to_string())?;
+    let e = s
+        .checked_add(l)
+        .ok_or_else(|| "PMTiles range end overflow".to_string())?;
+    if e <= base_len {
+        Ok(Some((s, e)))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Inspect a remote `.pmtiles` archive (fetches only the initial 16 KB + metadata)
@@ -640,13 +679,12 @@ pub async fn plan_bbox_extract(
             header.min_zoom, header.max_zoom, min_zoom, max_zoom
         ));
     }
-    let root_start = header.root_dir_offset as usize;
-    let root_end = root_start + header.root_dir_length as usize;
-    let root_compressed = if root_end <= head_buf.len() {
-        head_buf[root_start..root_end].to_vec()
-    } else {
-        fetch_range(url, header.root_dir_offset, header.root_dir_length).await?
-    };
+    let root_compressed =
+        if let Some((rs, re)) = checked_slice_range(head_buf.len(), header.root_dir_offset, header.root_dir_length)? {
+            head_buf[rs..re].to_vec()
+        } else {
+            fetch_range(url, header.root_dir_offset, header.root_dir_length).await?
+        };
     let root_entries = deserialize_directory(&decompress_internal(
         &root_compressed,
         header.internal_compression,
@@ -655,9 +693,9 @@ pub async fn plan_bbox_extract(
     let metadata_json = if header.json_metadata_length == 0 {
         b"{}".to_vec()
     } else {
-        let ms = header.json_metadata_offset as usize;
-        let me = ms + header.json_metadata_length as usize;
-        let raw_meta = if me <= head_buf.len() {
+        let raw_meta = if let Some((ms, me)) =
+            checked_slice_range(head_buf.len(), header.json_metadata_offset, header.json_metadata_length)?
+        {
             head_buf[ms..me].to_vec()
         } else {
             fetch_range(
@@ -697,15 +735,19 @@ pub async fn plan_bbox_extract(
         depth += 1;
         let current = std::mem::take(&mut pending_leaves);
         let spans: Vec<(u64, u32)> = current.keys().copied().collect();
-        let batches = coalesce_ranges(&spans);
+        let batches = coalesce_ranges(&spans)?;
         for batch in batches {
-            let buf = fetch_range(url, header.leaf_dirs_offset + batch.start, batch.len).await?;
+            let remote_start = header
+                .leaf_dirs_offset
+                .checked_add(batch.start)
+                .ok_or_else(|| "PMTiles leaf directory offset overflow".to_string())?;
+            let buf = fetch_range(url, remote_start, batch.len).await?;
             for &(leaf_off, leaf_len) in &batch.items {
-                let rel = (leaf_off - batch.start) as usize;
-                let end = rel + leaf_len as usize;
-                if end > buf.len() {
-                    return Err("Truncated PMTiles leaf directory range response".into());
-                }
+                let rel_u64 = leaf_off
+                    .checked_sub(batch.start)
+                    .ok_or_else(|| "Invalid PMTiles leaf directory slice offset".to_string())?;
+                let (rel, end) = checked_slice_range(buf.len(), rel_u64, u64::from(leaf_len))?
+                    .ok_or_else(|| "Truncated PMTiles leaf directory range response".to_string())?;
                 let leaf_entries = deserialize_directory(&decompress_internal(
                     &buf[rel..end],
                     header.internal_compression,
@@ -760,17 +802,27 @@ struct CoalescedBatch {
     items: Vec<(u64, u32)>,
 }
 
-fn coalesce_ranges(sorted_unique: &[(u64, u32)]) -> Vec<CoalescedBatch> {
+fn coalesce_ranges(sorted_unique: &[(u64, u32)]) -> Result<Vec<CoalescedBatch>, String> {
     let mut batches: Vec<CoalescedBatch> = Vec::new();
     for &(off, len) in sorted_unique {
         if len == 0 {
             continue;
         }
-        let item_end = off + u64::from(len);
+        let item_end = off
+            .checked_add(u64::from(len))
+            .ok_or_else(|| "PMTiles range end overflow".to_string())?;
         if let Some(last) = batches.last_mut() {
-            let last_end = last.start + last.len;
-            let new_len = item_end.max(last_end) - last.start;
-            if off <= last_end + COALESCE_GAP_BYTES && new_len <= MAX_COALESCE_CHUNK_BYTES {
+            let last_end = last
+                .start
+                .checked_add(last.len)
+                .ok_or_else(|| "PMTiles coalesced range overflow".to_string())?;
+            let new_len = item_end
+                .max(last_end)
+                .checked_sub(last.start)
+                .ok_or_else(|| "PMTiles coalesced range underflow".to_string())?;
+            if off <= last_end.saturating_add(COALESCE_GAP_BYTES)
+                && new_len <= MAX_COALESCE_CHUNK_BYTES
+            {
                 last.len = new_len;
                 last.items.push((off, len));
                 continue;
@@ -782,7 +834,7 @@ fn coalesce_ranges(sorted_unique: &[(u64, u32)]) -> Vec<CoalescedBatch> {
             items: vec![(off, len)],
         });
     }
-    batches
+    Ok(batches)
 }
 
 /// Execute an `ExtractPlan`, fetching coalesced tile byte ranges and assembling
@@ -814,26 +866,29 @@ where
     unique.sort_unstable();
     unique.dedup();
 
-    let batches = coalesce_ranges(&unique);
+    let batches = coalesce_ranges(&unique)?;
     let total_batches = batches.len();
     let total_bytes: u64 = batches.iter().map(|b| b.len).sum();
     let mut bytes_fetched = 0u64;
     let mut blob_cache: HashMap<(u64, u32), Vec<u8>> = HashMap::with_capacity(unique.len());
 
     for (idx, batch) in batches.iter().enumerate() {
-        let buf = fetch_range(
-            &plan.source_url,
-            plan.header.tile_data_offset + batch.start,
-            batch.len,
-        )
-        .await?;
-        bytes_fetched += buf.len() as u64;
+        let remote_start = plan
+            .header
+            .tile_data_offset
+            .checked_add(batch.start)
+            .ok_or_else(|| "PMTiles tile range offset overflow".to_string())?;
+        let buf = fetch_range(&plan.source_url, remote_start, batch.len).await?;
+        bytes_fetched = bytes_fetched.saturating_add(buf.len() as u64);
+        if bytes_fetched > max_bytes {
+            return Err("Fetched PMTiles bytes exceeded safety limit".into());
+        }
         for &(off, len) in &batch.items {
-            let rel = (off - batch.start) as usize;
-            let end = rel + len as usize;
-            if end > buf.len() {
-                return Err("Truncated PMTiles tile range response".into());
-            }
+            let rel_u64 = off
+                .checked_sub(batch.start)
+                .ok_or_else(|| "Invalid PMTiles tile slice offset".to_string())?;
+            let (rel, end) = checked_slice_range(buf.len(), rel_u64, u64::from(len))?
+                .ok_or_else(|| "Truncated PMTiles tile range response".to_string())?;
             blob_cache.insert((off, len), buf[rel..end].to_vec());
         }
         on_progress(ExtractProgress {
@@ -1003,6 +1058,28 @@ mod tests {
         let ids = bounds_to_tile_ids(b, 0, 2).unwrap();
         assert!(ids.contains(&0));
         assert!(ids.len() > 2);
+    }
+
+    #[test]
+    fn decompress_and_directory_reject_bombs_and_oversized_counts() {
+        // Gzip bomb exceeding MAX_INTERNAL_DECOMPRESSED_BYTES must fail cleanly.
+        let zeros = vec![0u8; MAX_INTERNAL_DECOMPRESSED_BYTES + 4096];
+        let bomb = compress_gzip(&zeros).unwrap();
+        let err = decompress_internal(&bomb, PmtilesCompression::Gzip).unwrap_err();
+        assert!(err.contains("maximum decompressed size"), "unexpected err: {err}");
+
+        // 4-byte varint claiming 4_000_000 entries must be rejected without allocating.
+        let mut fake = Vec::new();
+        write_varint(4_000_000, &mut fake);
+        assert!(deserialize_directory(&fake).is_err());
+
+        // Truncated small-count buffer must also fail upfront before allocation.
+        let mut trunc = Vec::new();
+        write_varint(1000, &mut trunc);
+        assert!(deserialize_directory(&trunc).is_err());
+
+        // Overflowing slice range must return Err, never panic.
+        assert!(checked_slice_range(100, u64::MAX, 10).is_err());
     }
 
     #[test]

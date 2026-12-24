@@ -585,7 +585,18 @@ impl RepoState {
                     "d" => id = Some(slice[1].clone()),
                     "HEAD" if head_branch.is_none() => {
                         if let Some(b) = slice[1].strip_prefix("ref: refs/heads/") {
-                            head_branch = Some(b.to_string());
+                            let b = b.trim();
+                            let valid_ref = !b.is_empty()
+                                && !b.starts_with('-')
+                                && !b.contains("..")
+                                && !b.bytes().any(|c| {
+                                    c.is_ascii_control()
+                                        || c.is_ascii_whitespace()
+                                        || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'\\')
+                                });
+                            if valid_ref {
+                                head_branch = Some(b.to_string());
+                            }
                         }
                     }
                     k if k.starts_with("refs/heads/") => {

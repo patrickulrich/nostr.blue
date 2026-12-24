@@ -126,6 +126,8 @@ pub fn reset_in_memory_account_state() {
 /// IndexedDB delete is async) and the search-relay cache, a tokio lock.
 /// Logout calls it after `signer::clear_signer`.
 pub async fn reset_all_account_state_async() {
+    #[cfg(feature = "web")]
+    crate::services::nsite::web_bridge::clear_web_nsite_cache().await;
     #[cfg(feature = "places")]
     if crate::services::btcmap_account::clear().await.is_err() {
         log::warn!("Could not clear the local BTCMap session");
@@ -540,6 +542,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/content/kitchen_store.rs", "MEAL_PLAN", "stores/content/kitchen_store.rs"),
     ("stores/content/kitchen_store.rs", "PANTRY_INVENTORY", "stores/content/kitchen_store.rs"),
     ("stores/content/recipe_store.rs", "KITCHEN_KEEPERS", "stores/content/recipe_store.rs"),
+    ("stores/content/recipe_store.rs", "KITCHEN_KEEPERS_HYDRATED", "stores/content/recipe_store.rs"),
     ("stores/content/wiki_store.rs", "WIKI_CACHE_REVISION", "stores/content/wiki_store.rs"),
     ("stores/content/wiki_store.rs", "WIKI_PREFERRED_AUTHORS", "stores/content/wiki_store.rs"),
     ("stores/content/wiki_store.rs", "WIKI_USER_RELAYS", "stores/content/wiki_store.rs"),
@@ -709,6 +712,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/lists_store.rs", "USER_LISTS_STORE", "stores/social/lists_store.rs"),
     ("stores/social/ratings_store.rs", "RATINGS_BY_TARGET", "stores/social/ratings_store.rs"),
     ("stores/trip_companion_store.rs", "TRAVEL_PASSPORT", "stores/trip_companion_store.rs"),
+    ("stores/trip_companion_store.rs", "TRAVEL_PASSPORT_HYDRATED", "stores/trip_companion_store.rs"),
+    ("stores/trip_companion_store.rs", "TRIP_SCRATCHPAD_HYDRATED", "stores/trip_companion_store.rs"),
     ("stores/trip_companion_store.rs", "TRIP_SCRATCHPADS", "stores/trip_companion_store.rs"),
     ("stores/social/pin_boards_store/mod.rs", "USER_PINS_BY_TARGET", "stores/social/pin_boards_store/mod.rs"),
     ("stores/social/pin_boards_store/mod.rs", "USER_PINS_HYDRATED", "stores/social/pin_boards_store/mod.rs"),

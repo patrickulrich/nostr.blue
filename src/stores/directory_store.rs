@@ -8,11 +8,12 @@
 //! - Standard `my-book-collection` bookshelf directory powering `/publications` Bookshelf lens
 //!   and "Add to Bookshelf" actions.
 
-use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
+use crate::stores::auth_store;
+use crate::stores::nostr_client::{self, RelayPageOutcome};
 use crate::stores::publication_store::PublicationIndex;
 use crate::stores::relay;
 use crate::utils::nkbip04::{
-    build_directory_tags, build_directory_tree, parse_directory, parse_private_entries_json,
+    build_directory_tree, parse_directory, parse_private_entries_json,
     serialize_private_entries_json, Directory, DirectoryEntry, DirectoryTreeNode,
     DIR_BOOK_COLLECTION, KIND_DIRECTORY, MAX_DIRECTORY_DEPTH,
 };
@@ -20,9 +21,14 @@ use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
+use nostrblue_protocol::nkbips::nkbip04::build_directory_tags_exact;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static BOOKSHELF_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 type StdResult<T, E> = std::result::Result<T, E>;
 
@@ -82,22 +88,29 @@ pub fn is_publication_in_bookshelf(publication_a_tag: &str) -> bool {
 
 /// Attempt NIP-44 self-decryption of private entries when `dir.pubkey == current_user`.
 ///
-/// If decryption fails (or the directory belongs to another user), `dir.raw_encrypted_content`
-/// stays intact so subsequent saves never destroy undecryptable private members.
+/// Updates `dir.decryption_failed` explicitly:
+/// - `false` when `content` is empty or decryption + JSON parsing succeed (even if `"[]"`)
+/// - `true` when `content` is non-empty and decryption or parsing fails (preserving
+///   `dir.raw_encrypted_content` verbatim so subsequent saves never destroy private members).
 pub async fn try_decrypt_directory_entries(dir: &mut Directory) -> bool {
     let Some(ref ciphertext) = dir.raw_encrypted_content else {
+        dir.decryption_failed = false;
         return false;
     };
     if !*nostr_client::HAS_SIGNER.peek() {
+        dir.decryption_failed = true;
         return false;
     }
     let Ok(my_pk) = nostr_client::get_cached_pubkey() else {
+        dir.decryption_failed = true;
         return false;
     };
     if my_pk.to_hex() != dir.pubkey {
+        dir.decryption_failed = true;
         return false;
     }
     let Some(signer) = crate::stores::signer::get_signer() else {
+        dir.decryption_failed = true;
         return false;
     };
     let nostr_signer = signer.as_nostr_signer();
@@ -108,16 +121,19 @@ pub async fn try_decrypt_directory_entries(dir: &mut Directory) -> bool {
                     // Replace any previously merged private entries to avoid duplicates.
                     dir.entries.retain(|e| !e.is_private());
                     dir.entries.extend(private_entries);
+                    dir.decryption_failed = false;
                     true
                 }
                 Err(e) => {
                     log::warn!("NKBIP-04 private JSON parse failed for {}: {}", dir.coordinate, e);
+                    dir.decryption_failed = true;
                     false
                 }
             }
         }
         Err(e) => {
             log::debug!("NKBIP-04 NIP-44 decrypt skipped for {}: {}", dir.coordinate, e);
+            dir.decryption_failed = true;
             false
         }
     }
@@ -127,38 +143,79 @@ async fn fetch_directory_events_with_kb(
     filter: Filter,
     relay_hints: &[String],
 ) -> StdResult<Vec<NostrEvent>, String> {
-    let mut combined = nostr_client::fetch_events_db_merge(filter.clone(), Duration::from_secs(8))
-        .await
-        .unwrap_or_default();
+    relay::wait_for_user_relays(
+        Duration::from_secs(4),
+        "directory_store::fetch_directory_events_with_kb",
+    )
+    .await;
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
 
-    if let Some(client) = nostr_client::get_client() {
-        let mut urls = relay::specialty::ensure_knowledge_relays_connected(
-            &client,
-            relay_hints,
-            Duration::from_secs(4),
-        )
+    let read_relays = client
+        .relays()
+        .with_capabilities(nostr_sdk::relay::RelayCapabilities::READ)
         .await;
-        for h in relay_hints {
-            if let Ok(u) = RelayUrl::parse(h)
-                && !urls.contains(&u)
-            {
-                urls.push(u);
-            }
-        }
-        let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
-            .into_iter()
-            .map(|url| (url, vec![filter.clone()]))
-            .collect();
-        if !targets.is_empty()
-            && let Ok(extra) =
-                nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Discovery).await
-        {
-            combined.extend(extra);
-        }
+    let mut urls: Vec<RelayUrl> = read_relays
+        .iter()
+        .filter(|(_, r)| r.status().is_connected())
+        .map(|(u, _)| u.clone())
+        .collect();
+    if urls.is_empty() {
+        urls = read_relays.into_keys().collect();
     }
 
+    let kb_urls = relay::specialty::ensure_knowledge_relays_connected(
+        &client,
+        relay_hints,
+        Duration::from_secs(4),
+    )
+    .await;
+    for u in kb_urls {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    for h in relay_hints {
+        if let Ok(u) = RelayUrl::parse(h)
+            && !urls.contains(&u)
+        {
+            urls.push(u);
+        }
+    }
+    if urls.is_empty() {
+        return Err("No relays available to fetch directories".to_string());
+    }
+
+    let targets: Vec<(RelayUrl, Vec<Filter>)> = urls
+        .into_iter()
+        .map(|url| (url, vec![filter.clone()]))
+        .collect();
+    let report =
+        nostr_client::fetch_events_per_relay_report(&client, targets, Duration::from_secs(8)).await;
+
+    let any_eose = report
+        .relays
+        .iter()
+        .any(|r| matches!(r.outcome, RelayPageOutcome::Eose));
     let mut seen = HashSet::new();
-    combined.retain(|e| seen.insert(e.id));
+    let mut combined = Vec::new();
+    for relay_res in report.relays {
+        for ev in relay_res.events {
+            if seen.insert(ev.id) {
+                combined.push(ev);
+            }
+        }
+    }
+    if !any_eose && combined.is_empty() {
+        return Err("Directory relay fetch failed (no relay returned EOSE)".to_string());
+    }
+
+    if let Ok(db_events) = nostr_client::query_db_with_client(&client, filter).await {
+        for ev in db_events {
+            if seen.insert(ev.id) {
+                combined.push(ev);
+            }
+        }
+    }
     Ok(combined)
 }
 
@@ -321,11 +378,26 @@ pub async fn publish_directory(
         return Err("No signer attached".to_string());
     }
     let my_pk = nostr_client::get_cached_pubkey()?;
-    let norm_d = crate::utils::nip54::normalize_wiki_dtag(d_tag);
-    let effective_d = if norm_d.is_empty() {
-        d_tag.trim().to_string()
+    // Preserve pre-existing directory `d` tags verbatim (only normalizing brand-new identifiers
+    // when no existing directory is cached under the exact `d_tag`) so updates never orphan/fork
+    // an existing non-normalized directory coordinate.
+    let raw_trimmed = d_tag.trim();
+    let exact_coord = format!("{}:{}:{}", KIND_DIRECTORY, my_pk.to_hex(), raw_trimmed);
+    let effective_d = if !raw_trimmed.is_empty()
+        && (get_cached_directory(&exact_coord).is_some()
+            || BOOKSHELF_DIRECTORY
+                .peek()
+                .as_ref()
+                .is_some_and(|d| d.d_tag == raw_trimmed))
+    {
+        raw_trimmed.to_string()
     } else {
-        norm_d
+        let norm_d = crate::utils::nip54::normalize_wiki_dtag(d_tag);
+        if norm_d.is_empty() {
+            raw_trimmed.to_string()
+        } else {
+            norm_d
+        }
     };
     let self_coord = format!("{}:{}:{}", KIND_DIRECTORY, my_pk.to_hex(), effective_d);
 
@@ -344,7 +416,7 @@ pub async fn publish_directory(
         String::new()
     };
 
-    let mut tags = build_directory_tags(&effective_d, title, public_entries, Some(&self_coord));
+    let mut tags = build_directory_tags_exact(&effective_d, title, public_entries, Some(&self_coord));
     tags.push(Tag::custom(
         "alt",
         vec![format!(
@@ -365,6 +437,9 @@ pub async fn publish_directory(
     let mut parsed = parse_directory(&event)?;
     if !private_entries.is_empty() {
         parsed.entries.extend(private_entries.iter().cloned());
+        parsed.decryption_failed = false;
+    } else {
+        parsed.decryption_failed = preserved_ciphertext.is_some();
     }
     cache_directory(parsed.clone());
     if parsed.d_tag == DIR_BOOK_COLLECTION {
@@ -379,21 +454,29 @@ pub async fn toggle_publication_in_bookshelf(
     publication: &PublicationIndex,
     private: bool,
 ) -> StdResult<bool, String> {
-    if !*nostr_client::HAS_SIGNER.read() {
+    if !*nostr_client::HAS_SIGNER.peek() {
         return Err("Sign in to manage your bookshelf".to_string());
     }
+    let generation = auth_store::session_generation();
+    let _guard = BOOKSHELF_LOCK.lock().await;
 
-    let current = match BOOKSHELF_DIRECTORY.peek().clone() {
-        Some(dir) => Some(dir),
-        None => fetch_user_bookshelf().await?,
+    let current = if *DIRECTORY_STORE_INITIALIZED.peek() {
+        BOOKSHELF_DIRECTORY.peek().clone()
+    } else {
+        fetch_user_bookshelf().await?
     };
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed while updating bookshelf".to_string());
+    }
 
     let mut public_entries: Vec<DirectoryEntry> = Vec::new();
     let mut private_entries: Vec<DirectoryEntry> = Vec::new();
     let mut preserved_ciphertext: Option<String> = None;
     let mut title = Some("My Bookshelf".to_string());
+    let mut target_d_tag = DIR_BOOK_COLLECTION.to_string();
 
     if let Some(dir) = current {
+        target_d_tag = dir.d_tag.clone();
         title = dir.title.clone().or(title);
         for e in &dir.entries {
             if e.is_private() {
@@ -402,8 +485,10 @@ pub async fn toggle_publication_in_bookshelf(
                 public_entries.push(e.clone());
             }
         }
-        if private_entries.is_empty() && dir.has_encrypted_content {
-            // Ciphertext could not be decrypted; preserve it verbatim if we only touch public entries.
+        // Only preserve ciphertext when decryption explicitly failed — never guess from
+        // `private_entries.is_empty()`, which would permanently lock out removing the last
+        // decrypted private book.
+        if dir.decryption_failed && dir.has_encrypted_content {
             preserved_ciphertext = dir.raw_encrypted_content.clone();
         }
     }
@@ -441,7 +526,7 @@ pub async fn toggle_publication_in_bookshelf(
     };
 
     publish_directory(
-        DIR_BOOK_COLLECTION,
+        &target_d_tag,
         title.as_deref(),
         &public_entries,
         &private_entries,

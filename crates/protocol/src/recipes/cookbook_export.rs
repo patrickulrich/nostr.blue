@@ -90,8 +90,11 @@ pub fn extract_rsvp_potluck_claim(event: &Event) -> Option<(String, String)> {
     })
 }
 
+/// Current schema version for [`KitchenKeepers`].
+pub const KITCHEN_KEEPERS_SCHEMA_VERSION: u32 = 1;
+
 /// Personal Recipe Keepers payload stored in `kind 30078` (`d = "nostr.blue/kitchen-keepers"`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KitchenKeepers {
     #[serde(default = "default_keepers_version")]
@@ -104,8 +107,25 @@ pub struct KitchenKeepers {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+impl Default for KitchenKeepers {
+    fn default() -> Self {
+        Self {
+            schema_version: KITCHEN_KEEPERS_SCHEMA_VERSION,
+            recipe_coords: Vec::new(),
+            updated_at: 0,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl KitchenKeepers {
+    pub fn is_read_only_future_schema(&self) -> bool {
+        self.schema_version > KITCHEN_KEEPERS_SCHEMA_VERSION
+    }
+}
+
 fn default_keepers_version() -> u32 {
-    1
+    KITCHEN_KEEPERS_SCHEMA_VERSION
 }
 
 /// Render a standalone Markdown export for a recipe (for offline backup / cookbook download).

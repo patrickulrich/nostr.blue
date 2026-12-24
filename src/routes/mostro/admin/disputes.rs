@@ -346,11 +346,8 @@ pub fn MostroAdminDisputes() -> Element {
                                     dispute_store::DisputeStatus::CooperativelyCanceled =>
                                         "bg-muted text-muted-foreground border-border",
                                 };
-                                let short_id = if d.dispute_id.len() > 12 {
-                                    format!("{}…{}", &d.dispute_id[..8], &d.dispute_id[d.dispute_id.len()-4..])
-                                } else {
-                                    d.dispute_id.clone()
-                                };
+                                let short_id =
+                                    nostrblue_protocol::format::truncate_mid(&d.dispute_id, 8, 4, "…");
                                 let has_serbero_handoff = d.status == dispute_store::DisputeStatus::InProgress
                                     && solver_dms::dms_for_dispute(&d.dispute_id)
                                         .iter()

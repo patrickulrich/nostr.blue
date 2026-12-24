@@ -921,12 +921,16 @@ async fn cache_offline_artwork(track: &MusicTrack) -> Option<String> {
         return Some(rel);
     }
     let client = download_client().ok()?;
-    let resp = client.get(art_url).send().await.ok()?;
+    let resp = crate::platform::http::send_with_timeout(client.get(art_url), "fetch artwork")
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_ARTWORK_BYTES {
+    let bytes = crate::platform::http::read_response_bytes_bounded(resp, MAX_ARTWORK_BYTES)
+        .await
+        .ok()?;
+    if bytes.is_empty() {
         return None;
     }
     if let Some(parent) = dest.parent() {
@@ -947,15 +951,19 @@ async fn fetch_bounded_text(url: &str, max_bytes: usize) -> Option<String> {
         return None;
     }
     let client = download_client().ok()?;
-    let resp = client.get(url).send().await.ok()?;
+    let resp = crate::platform::http::send_with_timeout(client.get(url), "fetch offline extras")
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.is_empty() || bytes.len() > max_bytes {
+    let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes)
+        .await
+        .ok()?;
+    if bytes.is_empty() {
         return None;
     }
-    String::from_utf8(bytes.to_vec()).ok()
+    String::from_utf8(bytes).ok()
 }
 
 async fn cache_offline_extras(track_id: &str, track: &MusicTrack) {

@@ -1953,13 +1953,7 @@ fn LightningInvoiceDisplay(
             }
             div { class: "bg-muted/50 rounded-lg p-3",
                 p { class: "text-xs font-mono break-all text-muted-foreground",
-                    {
-                        if invoice.len() > 60 {
-                            format!("{}...{}", &invoice[..30], &invoice[invoice.len() - 20..])
-                        } else {
-                            invoice.clone()
-                        }
-                    }
+                    "{nostrblue_protocol::format::truncate_mid(&invoice, 30, 20, \"...\")}"
                 }
             }
             {
@@ -2120,13 +2114,7 @@ fn MultiMerchantPaymentDisplay(
                         }
                         div { class: "bg-muted/50 rounded-lg p-3",
                             p { class: "text-xs font-mono break-all text-muted-foreground",
-                                {
-                                    if invoice.len() > 60 {
-                                        format!("{}...{}", &invoice[..30], &invoice[invoice.len() - 20..])
-                                    } else {
-                                        invoice.clone()
-                                    }
-                                }
+                                "{nostrblue_protocol::format::truncate_mid(&invoice, 30, 20, \"...\")}"
                             }
                         }
                         {

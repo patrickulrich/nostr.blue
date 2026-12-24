@@ -89,6 +89,7 @@ pub fn RadarControls(handle: MapHandle, point: Point, server: String) -> Element
     let mut error = use_signal(String::new);
     use_effect(move || {
         if let Some(Ok(list)) = &*frames.read()
+            && !list.is_empty()
             && let Some(frame) = list.get(index().min(list.len() - 1))
         {
             let spec = RasterOverlaySpec {
@@ -116,7 +117,9 @@ pub fn RadarControls(handle: MapHandle, point: Point, server: String) -> Element
             task.set(Some(spawn(async move {
                 loop {
                     nostrblue_platform::timer::sleep_ms(900).await;
-                    if let Some(Ok(list)) = &*frames.peek() {
+                    if let Some(Ok(list)) = &*frames.peek()
+                        && !list.is_empty()
+                    {
                         let next = (*index.peek()).min(list.len() - 1) + 1;
                         index.set(next % list.len());
                     }
@@ -146,7 +149,7 @@ pub fn RadarControls(handle: MapHandle, point: Point, server: String) -> Element
                 }
             }
             match &*frames.read() {
-                Some(Ok(list)) => {
+                Some(Ok(list)) if !list.is_empty() => {
                     let i = index().min(list.len() - 1);
                     let t = list[i].time;
                     let label = format!("{:02}:{:02} UTC", t / 3600 % 24, t / 60 % 60);
@@ -173,6 +176,9 @@ pub fn RadarControls(handle: MapHandle, point: Point, server: String) -> Element
                         span { "{label}" }
                     }
                 }
+                Some(Ok(_)) => rsx! {
+                    p { "No radar frames available" }
+                },
                 Some(Err(e)) => rsx! {
                     p { "{e}" }
                 },

@@ -68,7 +68,12 @@ pub async fn load_preferences() {
         return;
     }
 
-    if !matches!(main, SlotLoad::Applied(_)) {
+    let main_confirmed_absent = matches!(main, SlotLoad::NotFound)
+        && matches!(
+            *MAIN_SLOT.load_state.peek(),
+            Nip78LoadState::LoadedDefaults
+        );
+    if main_confirmed_absent {
         futures::join!(
             crate::stores::notifications::fetch_and_merge_from_nip78(),
             crate::stores::sidebar_store::load_sidebar_preferences(),
@@ -82,10 +87,17 @@ pub async fn load_preferences() {
     }
     // Skips itself when the blob already supplied the credentials.
     #[cfg(feature = "ai_chat")]
-    crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
+    if matches!(main, SlotLoad::Applied(_)) || main_confirmed_absent {
+        crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
+    }
     #[cfg(feature = "mostro")]
     {
-        if !matches!(mostro, SlotLoad::Applied(_))
+        let mostro_confirmed_absent = matches!(mostro, SlotLoad::NotFound)
+            && matches!(
+                *MOSTRO_SLOT.load_state.peek(),
+                Nip78LoadState::LoadedDefaults
+            );
+        if mostro_confirmed_absent
             && let Err(e) = crate::stores::ui::p2p_settings::load_legacy_settings().await
         {
             log::warn!("Failed to load P2P settings: {e}");

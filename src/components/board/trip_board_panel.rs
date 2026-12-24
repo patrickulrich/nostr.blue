@@ -63,6 +63,8 @@ pub fn TripBoardPanel(
     }));
 
     let scratchpad = trip_companion_store::get_trip_scratchpad_tracked(&board_a_tag);
+    let scratchpad_hydrated = trip_companion_store::is_trip_scratchpad_hydrated_tracked(&board_a_tag);
+    let can_edit_scratchpad = scratchpad_hydrated && !scratchpad.is_read_only_future_schema();
 
     // Build ordered geographic stops
     let mut stops: Vec<ResolvedStop> = Vec::new();
@@ -320,9 +322,10 @@ pub fn TripBoardPanel(
                                 }
                                 button {
                                     r#type: "submit",
-                                    class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground cursor-pointer",
+                                    disabled: !can_edit_scratchpad,
+                                    class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
                                     PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                    "Add"
+                                    if scratchpad_hydrated { "Add" } else { "Syncing…" }
                                 }
                             }
                             if scratchpad.packing.is_empty() {
@@ -335,8 +338,8 @@ pub fn TripBoardPanel(
                                         {
                                             let item_id = item.id.clone();
                                             let item_id_del = item.id.clone();
-                                            let pad_toggle = scratchpad.clone();
-                                            let pad_del = scratchpad.clone();
+                                            let board_toggle = board_a_tag.clone();
+                                            let board_del = board_a_tag.clone();
                                             let packed = item.packed;
                                             rsx! {
                                                 div {
@@ -346,13 +349,16 @@ pub fn TripBoardPanel(
                                                         input {
                                                             r#type: "checkbox",
                                                             checked: packed,
+                                                            disabled: !can_edit_scratchpad,
                                                             onchange: move |_| {
-                                                                let mut next = pad_toggle.clone();
-                                                                if let Some(found) = next.packing.iter_mut().find(|p| p.id == item_id) {
-                                                                    found.packed = !found.packed;
-                                                                }
+                                                                let board_inner = board_toggle.clone();
+                                                                let id_inner = item_id.clone();
                                                                 spawn(async move {
-                                                                    let _ = trip_companion_store::save_trip_scratchpad(next).await;
+                                                                    let _ = trip_companion_store::toggle_packing_item(
+                                                                        &board_inner,
+                                                                        &id_inner,
+                                                                    )
+                                                                    .await;
                                                                 });
                                                             },
                                                         }
@@ -363,13 +369,18 @@ pub fn TripBoardPanel(
                                                     }
                                                     button {
                                                         r#type: "button",
-                                                        class: "p-1 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive cursor-pointer",
+                                                        disabled: !can_edit_scratchpad,
+                                                        class: "p-1 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
                                                         title: "Remove item",
                                                         onclick: move |_| {
-                                                            let mut next = pad_del.clone();
-                                                            next.packing.retain(|p| p.id != item_id_del);
+                                                            let board_inner = board_del.clone();
+                                                            let id_inner = item_id_del.clone();
                                                             spawn(async move {
-                                                                let _ = trip_companion_store::save_trip_scratchpad(next).await;
+                                                                let _ = trip_companion_store::remove_packing_item(
+                                                                    &board_inner,
+                                                                    &id_inner,
+                                                                )
+                                                                .await;
                                                             });
                                                         },
                                                         TrashBinIcon { class: "w-3.5 h-3.5".to_string() }
@@ -397,16 +408,20 @@ pub fn TripBoardPanel(
                             div { class: "flex justify-end",
                                 button {
                                     r#type: "button",
-                                    disabled: *saving_pad.read() || scratchpad.is_read_only_future_schema(),
+                                    disabled: *saving_pad.read() || !can_edit_scratchpad,
                                     class: "px-3.5 py-1.5 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                     onclick: {
-                                        let current_pad = scratchpad.clone();
+                                        let board_for_save = board_a_tag.clone();
                                         move |_| {
-                                            let mut next = current_pad.clone();
-                                            next.notes = notes_draft.read().clone();
+                                            let board_inner = board_for_save.clone();
+                                            let draft_text = notes_draft.read().clone();
                                             saving_pad.set(true);
                                             spawn(async move {
-                                                let res = trip_companion_store::save_trip_scratchpad(next).await;
+                                                let res = trip_companion_store::update_trip_notes(
+                                                    &board_inner,
+                                                    draft_text,
+                                                )
+                                                .await;
                                                 saving_pad.set(false);
                                                 match res {
                                                     Ok(_) => toast.success(
@@ -426,7 +441,13 @@ pub fn TripBoardPanel(
                                             });
                                         }
                                     },
-                                    if *saving_pad.read() { "Saving…" } else { "Save Notes" }
+                                    if *saving_pad.read() {
+                                        "Saving…"
+                                    } else if !scratchpad_hydrated {
+                                        "Syncing…"
+                                    } else {
+                                        "Save Notes"
+                                    }
                                 }
                             }
                         }

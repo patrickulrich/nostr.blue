@@ -22,18 +22,14 @@ impl ScrupleClock for PlatformScrupleClock {
 pub struct PlatformScrupleTransport;
 
 impl PlatformScrupleTransport {
-    fn map_reqwest_error(url: &str, err: reqwest::Error) -> TransportError {
-        let msg = err.to_string();
+    fn map_transport_error(url: &str, msg: String) -> TransportError {
         #[cfg(target_arch = "wasm32")]
         {
-            // Browser `fetch()` surfaces missing CORS headers as an opaque network
-            // TypeError (`error sending request` / `Failed to fetch`) with no HTTP status.
             let lower = msg.to_ascii_lowercase();
-            if err.status().is_none()
-                && (lower.contains("failed to fetch")
-                    || lower.contains("error sending request")
-                    || lower.contains("networkerror")
-                    || lower.contains("cors"))
+            if lower.contains("failed to fetch")
+                || lower.contains("error sending request")
+                || lower.contains("networkerror")
+                || lower.contains("cors")
             {
                 return TransportError::CorsBlocked {
                     url: url.to_string(),
@@ -43,14 +39,14 @@ impl PlatformScrupleTransport {
                 };
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if err.is_timeout() {
+        if msg == "Request timeout" || msg.to_ascii_lowercase().contains("timeout") {
             return TransportError::Timeout(format!("{url}: {msg}"));
         }
         TransportError::Network(format!("{url}: {msg}"))
     }
 
     async fn send_get(&self, url: &str, privacy_unpooled: bool) -> Result<HttpResponse, TransportError> {
+        const MAX_SCRUPLE_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
         let client = crate::platform::http::http_client()
             .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")))?;
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
@@ -62,16 +58,13 @@ impl PlatformScrupleTransport {
         #[cfg(target_arch = "wasm32")]
         let _ = privacy_unpooled;
 
-        let resp = req
-            .send()
+        let resp = crate::platform::http::send_with_timeout(req, "Scruple HTTP GET")
             .await
-            .map_err(|e| Self::map_reqwest_error(url, e))?;
+            .map_err(|e| Self::map_transport_error(url, e))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .bytes()
+        let body = crate::platform::http::read_response_bytes_bounded(resp, MAX_SCRUPLE_HTTP_BODY_BYTES)
             .await
-            .map_err(|e| Self::map_reqwest_error(url, e))?
-            .to_vec();
+            .map_err(|e| Self::map_transport_error(url, e))?;
         Ok(HttpResponse { status, body })
     }
 
@@ -81,6 +74,7 @@ impl PlatformScrupleTransport {
         body_json: &str,
         privacy_unpooled: bool,
     ) -> Result<HttpResponse, TransportError> {
+        const MAX_SCRUPLE_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
         let client = crate::platform::http::http_client()
             .map_err(|e| TransportError::Network(format!("HTTP client error: {e}")))?;
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
@@ -95,16 +89,13 @@ impl PlatformScrupleTransport {
         #[cfg(target_arch = "wasm32")]
         let _ = privacy_unpooled;
 
-        let resp = req
-            .send()
+        let resp = crate::platform::http::send_with_timeout(req, "Scruple HTTP POST")
             .await
-            .map_err(|e| Self::map_reqwest_error(url, e))?;
+            .map_err(|e| Self::map_transport_error(url, e))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .bytes()
+        let body = crate::platform::http::read_response_bytes_bounded(resp, MAX_SCRUPLE_HTTP_BODY_BYTES)
             .await
-            .map_err(|e| Self::map_reqwest_error(url, e))?
-            .to_vec();
+            .map_err(|e| Self::map_transport_error(url, e))?;
         Ok(HttpResponse { status, body })
     }
 }

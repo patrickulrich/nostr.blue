@@ -49,10 +49,29 @@ fn main() {
     log::info!("Starting nostr.blue Rust client");
     #[cfg(feature = "desktop")]
     {
-        let cfg = dioxus::desktop::Config::default().with_asynchronous_custom_protocol(
-            "nsite",
-            services::nsite::protocol_handler::handle_nsite_protocol_request,
-        );
+        let cfg = dioxus::desktop::Config::default()
+            .with_navigation_handler(|url| {
+                // Dioxus's built-in handler already intercepts `dioxus://`, `http://`,
+                // `https://`, and `mailto:` before invoking this fallback. Restrict
+                // remaining custom-scheme navigations (iframes) strictly to active
+                // nsite hosts and benign internal iframe schemes (`about:blank`, `blob:`).
+                if url == "about:blank" || url.starts_with("blob:") {
+                    return true;
+                }
+                if let Some(rest) = url.strip_prefix("nsite://") {
+                    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    return host.starts_with("s-")
+                        && host.len() == 34
+                        && host[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                        && stores::nsite::manifests::get_active_manifest_for_site_key(host)
+                            .is_some();
+                }
+                false
+            })
+            .with_asynchronous_custom_protocol(
+                "nsite",
+                services::nsite::protocol_handler::handle_nsite_protocol_request,
+            );
         dioxus::LaunchBuilder::new().with_cfg(cfg).launch(App);
     }
     #[cfg(feature = "mobile_platform")]

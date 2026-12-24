@@ -76,10 +76,41 @@ pub fn version_watcher_allowed(
 
 // ─── Sidecar enqueue (call from per-store save sites) ───────────────────
 
-/// Enqueue a save of one blob, snapshotted from the current GlobalSignals.
+/// Wait briefly for a slot's initial NIP-78 load to leave `Pending`/`Loading`
+/// so edits made right after login merge onto the remote blob instead of
+/// clobbering it. Returns `true` when settled to `Loaded` or `LoadedDefaults`.
+async fn wait_for_slot_settled<B: PrefsBlob>(session_gen: u64, max_wait: Duration) -> bool {
+    let deadline = crate::platform::timestamp::now_millis()
+        .saturating_add(max_wait.as_millis().min(u64::MAX as u128) as u64);
+    loop {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return false;
+        }
+        let state = B::SLOT.load_state.peek().clone();
+        match state {
+            Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults => return true,
+            Nip78LoadState::Failed(_) => return false,
+            Nip78LoadState::Pending | Nip78LoadState::Loading => {
+                if crate::platform::timestamp::now_millis() >= deadline {
+                    return false;
+                }
+                crate::platform::timer::sleep_ms(150).await;
+            }
+        }
+    }
+}
+
+/// Enqueue a save of one blob, snapshotted fail-closed from the current GlobalSignals.
 /// Call this after any change to a preference that the blob persists.
 pub async fn enqueue_from_signals<B: PrefsBlob>() {
-    let should_start = save::enqueue::<B>(B::snapshot());
+    let blob = match B::try_snapshot() {
+        Ok(b) => b,
+        Err(e) => {
+            log::warn!("user_prefs sidecar: {} snapshot aborted: {e}", B::SLOT.name);
+            return;
+        }
+    };
+    let should_start = save::enqueue::<B>(blob);
     if should_start {
         // `spawn_forever_catch_unwind`, never a scope-bound spawn: the
         // debounce timer has to survive route changes (the caller's scope
@@ -103,17 +134,33 @@ pub async fn enqueue_mostro_from_signals() {
     enqueue_from_signals::<MostroPrefsBlob>().await
 }
 
-/// Publish the main blob (`nostr.blue/prefs`) now, snapshotted from the
-/// current GlobalSignals — for a change that must not wait out the debounce.
-/// See [`save::publish_now`] for the failure behavior.
+/// Publish the main blob (`nostr.blue/prefs`) now, snapshotted fail-closed from
+/// the current GlobalSignals — waiting briefly if initial NIP-78 load is still
+/// settling. See [`save::publish_now`] for failure behavior.
 pub async fn publish_main_now() -> Result<(), String> {
-    save::publish_now(UserPrefsBlob::snapshot()).await
+    let session_gen = crate::stores::auth_store::session_generation();
+    if !wait_for_slot_settled::<UserPrefsBlob>(session_gen, Duration::from_secs(10)).await {
+        return Err(format!(
+            "Refusing to publish main prefs before initial NIP-78 load settles (state: {:?})",
+            super::USER_PREFS_STATE.peek()
+        ));
+    }
+    let blob = UserPrefsBlob::try_snapshot()?;
+    save::publish_now(blob).await
 }
 
 /// [`publish_main_now`] for the Mostro blob (`nostr.blue/p2p`).
 #[cfg(feature = "mostro")]
 pub async fn publish_mostro_now() -> Result<(), String> {
-    save::publish_now(MostroPrefsBlob::snapshot()).await
+    let session_gen = crate::stores::auth_store::session_generation();
+    if !wait_for_slot_settled::<MostroPrefsBlob>(session_gen, Duration::from_secs(10)).await {
+        return Err(format!(
+            "Refusing to publish mostro prefs before initial NIP-78 load settles (state: {:?})",
+            super::MOSTRO_PREFS_LOAD_STATE.peek()
+        ));
+    }
+    let blob = MostroPrefsBlob::try_snapshot()?;
+    save::publish_now(blob).await
 }
 
 /// Debounce + publish drain loop for one blob.
@@ -141,6 +188,15 @@ async fn debounce_and_publish<B: PrefsBlob>() {
         if !wait_for_signer_before_publish(name, session_gen).await {
             return; // Logged out or switched account: stop draining previous session.
         }
+        if !wait_for_slot_settled::<B>(session_gen, Duration::from_secs(30)).await {
+            log::warn!(
+                "user_prefs sidecar: deferring {name} publish because initial NIP-78 load has not settled (state: {:?})",
+                B::SLOT.load_state.peek()
+            );
+            // Drain/clear in_flight cleanly so a later retry/edit can restart once loaded.
+            let _ = save::take::<B>();
+            return;
+        }
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
@@ -150,8 +206,17 @@ async fn debounce_and_publish<B: PrefsBlob>() {
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
-        if let Some((blob, _in_flight)) = save::take::<B>() {
-            if let Err(e) = save::publish(&blob).await {
+        if let Some((_queued_blob, _in_flight)) = save::take::<B>() {
+            // Re-snapshot fail-closed after settling so any remote NIP-78 data
+            // loaded during the debounce window is preserved rather than clobbered.
+            let fresh_blob = match B::try_snapshot() {
+                Ok(b) => b,
+                Err(e) => {
+                    log::warn!("user_prefs sidecar: {name} fail-closed snapshot aborted: {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = save::publish(&fresh_blob).await {
                 log::warn!("user_prefs sidecar: {name} publish failed: {e}");
             }
         } else {

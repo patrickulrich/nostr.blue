@@ -808,7 +808,7 @@ async fn dispatch_raw_coordinate(
         }
         Err(_) => Err(format!(
             "Failed to decode '{}': {}",
-            &address[..address.len().min(20)],
+            nostrblue_protocol::format::safe_slice(address, 20),
             bech32_err
         )),
     }

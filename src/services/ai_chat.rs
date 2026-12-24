@@ -933,6 +933,7 @@ where
     let mut parser = SseStreamAccumulator::new(is_anthropic);
     let mut byte_stream = response.bytes_stream();
     let mut pending_bytes: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
     let mut cancelled = false;
 
     loop {
@@ -944,6 +945,10 @@ where
             next_chunk = byte_stream.next() => {
                 match next_chunk {
                     Some(Ok(bytes)) => {
+                        total_bytes = total_bytes.saturating_add(bytes.len());
+                        if total_bytes > MAX_CHAT_RESPONSE_BYTES {
+                            return Err("Streaming response exceeded maximum allowed size".to_string());
+                        }
                         pending_bytes.extend_from_slice(&bytes);
                         if pending_bytes.len() > MAX_CHAT_RESPONSE_BYTES {
                             return Err("Streaming response exceeded maximum allowed size".to_string());
@@ -1250,6 +1255,11 @@ impl SseStreamAccumulator {
     where
         F: FnMut(StreamDelta),
     {
+        if self.line_buf.len().saturating_add(chunk.len()) > MAX_CHAT_RESPONSE_BYTES {
+            self.line_buf.clear();
+            self.data_lines.clear();
+            return;
+        }
         self.line_buf.push_str(chunk);
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..pos].trim_end_matches('\r').to_string();
@@ -1284,7 +1294,10 @@ impl SseStreamAccumulator {
         if let Some(ev) = line.strip_prefix("event:") {
             self.current_event = Some(ev.trim().to_string());
         } else if let Some(data) = line.strip_prefix("data:") {
-            self.data_lines.push(data.trim_start().to_string());
+            let pending_data_bytes: usize = self.data_lines.iter().map(String::len).sum();
+            if pending_data_bytes.saturating_add(data.len()) <= MAX_CHAT_RESPONSE_BYTES {
+                self.data_lines.push(data.trim_start().to_string());
+            }
         }
     }
 

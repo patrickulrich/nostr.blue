@@ -15,6 +15,29 @@ pub fn nexrad(now: u64) -> Vec<Frame> {
         Frame{time:(now-now%300).saturating_sub(age*60),url:format!("https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913{suffix}/{{z}}/{{x}}/{{y}}.png"),max_zoom:10}
     }).collect()
 }
+fn build_radar_frame_url(host: &str, frame_path: &str) -> Result<String, String> {
+    let base_url = http::validate_outbound_url(host, false)?;
+    if !frame_path.starts_with('/')
+        || frame_path.starts_with("//")
+        || frame_path.contains("..")
+        || !frame_path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return Err("Invalid radar frame path".into());
+    }
+    let clean_host = host.trim().trim_end_matches('/');
+    let probe = format!("{clean_host}{frame_path}/256/0/0/0/2/1_1.png");
+    let resolved = http::validate_outbound_url(&probe, false)?;
+    if resolved.scheme() != base_url.scheme()
+        || resolved.host_str() != base_url.host_str()
+        || resolved.port_or_known_default() != base_url.port_or_known_default()
+    {
+        return Err("Radar frame path redirected off configured host".into());
+    }
+    Ok(format!("{clean_host}{frame_path}/256/{{z}}/{{x}}/{{y}}/2/1_1.png"))
+}
+
 pub async fn global(base: &str) -> Result<Vec<Frame>, String> {
     let base = if base.trim().is_empty() {
         "https://api.rainviewer.com"
@@ -38,20 +61,23 @@ pub async fn global(base: &str) -> Result<Vec<Frame>, String> {
         return Err("No recent radar images".into());
     }
     http::validate_outbound_url(&data.host, false)?;
-    Ok(data
+    let frames: Vec<Frame> = data
         .radar
         .past
         .into_iter()
-        .map(|frame| Frame {
-            time: frame.time,
-            max_zoom: 7,
-            url: format!(
-                "{}{}/256/{{z}}/{{x}}/{{y}}/2/1_1.png",
-                data.host.trim_end_matches('/'),
-                frame.path
-            ),
+        .filter_map(|frame| {
+            let url = build_radar_frame_url(&data.host, &frame.path).ok()?;
+            Some(Frame {
+                time: frame.time,
+                max_zoom: 7,
+                url,
+            })
         })
-        .collect())
+        .collect();
+    if frames.is_empty() {
+        return Err("No valid radar images".into());
+    }
+    Ok(frames)
 }
 #[cfg(test)]
 mod tests {
@@ -63,5 +89,16 @@ mod tests {
         assert!(t[9].url.contains("-m05m/"));
         assert!(t[10].url.ends_with("900913/{z}/{x}/{y}.png"));
         assert_eq!(t[10].time - t[0].time, 3000);
+    }
+
+    #[test]
+    fn rejects_domain_suffix_and_traversal_frame_paths() {
+        let host = "https://tilecache.rainviewer.com";
+        assert!(super::build_radar_frame_url(host, "/v2/radar/1700000000").is_ok());
+        assert!(super::build_radar_frame_url(host, ".attacker.example/x").is_err());
+        assert!(super::build_radar_frame_url(host, "@attacker.example/x").is_err());
+        assert!(super::build_radar_frame_url(host, "//attacker.example/x").is_err());
+        assert!(super::build_radar_frame_url(host, "/v2/../etc/passwd").is_err());
+        assert!(super::build_radar_frame_url(host, "/v2/radar?foo=bar").is_err());
     }
 }

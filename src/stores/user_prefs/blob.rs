@@ -313,11 +313,12 @@ impl Default for UserPrefsBlob {
 /// This blob's save queue (see [`super::save`]).
 static QUEUE: SaveQueue<UserPrefsBlob> = SaveQueue::new();
 
-impl PrefsBlob for UserPrefsBlob {
-    const SLOT: BlobSlot = MAIN_SLOT;
-
-    /// Snapshot current GlobalSignals into a [`UserPrefsBlob`].
-    fn snapshot() -> Self {
+impl UserPrefsBlob {
+    fn snapshot_with_secrets(
+        funds_mnemonic: Option<String>,
+        legacy_cashu_p2pk_privkeys: Vec<String>,
+        legacy_cashu_seeds: Vec<String>,
+    ) -> Self {
         let mut settings = crate::stores::settings_store::SETTINGS.read().clone();
         // Device-local Tor/SOCKS5 proxy never syncs onto Nostr relays.
         settings.proxy_url = None;
@@ -346,7 +347,7 @@ impl PrefsBlob for UserPrefsBlob {
             .clone();
         let reactions = crate::stores::reactions_store::PREFERRED_REACTIONS.read().clone();
         let notifications_checked_at =
-            *crate::stores::ui::notifications::NOTIFICATIONS_CHECKED_AT.read() as u64;
+            (*crate::stores::ui::notifications::NOTIFICATIONS_CHECKED_AT.read()).max(0) as u64;
         // Back up the Mostro mnemonic (if keys are ready) and unified BIP-39
         // funds recovery phrase + archived legacy Cashu keys so everything
         // survives a storage wipe and syncs across devices (encrypted via NIP-44).
@@ -358,15 +359,6 @@ impl PrefsBlob for UserPrefsBlob {
             .unwrap_or_else(|e| e.into_inner())
             .mostro_mnemonic
             .clone();
-        let funds_mnemonic = crate::stores::onboarding::load_funds_mnemonic().map(|m| m.0.clone());
-        let legacy_cashu_p2pk_privkeys = crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
-            .into_iter()
-            .map(|k| k.0.clone())
-            .collect();
-        let legacy_cashu_seeds = crate::stores::onboarding::load_legacy_cashu_seeds_hex()
-            .into_iter()
-            .map(|s| s.0.clone())
-            .collect();
         let funds_schema_version = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.read();
         let app_terms_accepted = *crate::stores::onboarding::APP_TERMS_ACCEPTED.read();
 
@@ -397,6 +389,53 @@ impl PrefsBlob for UserPrefsBlob {
             dm_prefs: crate::stores::dms::snapshot_dm_prefs(),
             scruple_prefs: snapshot_scruple_prefs(),
         }
+    }
+}
+
+impl PrefsBlob for UserPrefsBlob {
+    const SLOT: BlobSlot = MAIN_SLOT;
+
+    /// Snapshot current GlobalSignals into a [`UserPrefsBlob`].
+    fn snapshot() -> Self {
+        Self::snapshot_with_secrets(
+            crate::stores::onboarding::load_funds_mnemonic().map(|m| m.0.clone()),
+            crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
+                .into_iter()
+                .map(|k| k.0.clone())
+                .collect(),
+            crate::stores::onboarding::load_legacy_cashu_seeds_hex()
+                .into_iter()
+                .map(|s| s.0.clone())
+                .collect(),
+        )
+    }
+
+    /// Fail-closed snapshot: aborts if the Web vault is locked or any
+    /// `secure_storage` lookup errors so remote NIP-78 secrets are never wiped.
+    fn try_snapshot() -> Result<Self, String> {
+        let vault = crate::platform::secure_storage::web_vault_info();
+        if vault.supported && (!vault.initialized || vault.locked) {
+            return Err(
+                "Refusing to snapshot UserPrefsBlob while encrypted Web vault is unavailable or locked"
+                    .to_string(),
+            );
+        }
+        let funds_mnemonic =
+            crate::stores::onboarding::try_load_funds_mnemonic()?.map(|m| m.0.clone());
+        let legacy_cashu_p2pk_privkeys =
+            crate::stores::onboarding::try_load_legacy_cashu_p2pk_privkeys()?
+                .into_iter()
+                .map(|k| k.0.clone())
+                .collect();
+        let legacy_cashu_seeds = crate::stores::onboarding::try_load_legacy_cashu_seeds_hex()?
+            .into_iter()
+            .map(|s| s.0.clone())
+            .collect();
+        Ok(Self::snapshot_with_secrets(
+            funds_mnemonic,
+            legacy_cashu_p2pk_privkeys,
+            legacy_cashu_seeds,
+        ))
     }
 
     /// Apply the unified blob to existing per-store GlobalSignals.

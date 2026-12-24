@@ -658,3 +658,186 @@ fn last_resort_concurrent_welcomes_work_replay_rejected_and_retired_kp_pruned() 
     assert!(restored.is_welcome_handled("wrap_abc"));
     assert_eq!(restored.kp_slot_id(), bob.kp_slot_id());
 }
+
+#[test]
+fn mdk_interop_components_atomic_disband_and_0x8004_rotation() {
+    let now = 1_770_005_000u64;
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let mut alice = init_signed_engine(&alice_keys, now);
+    let mut bob = init_signed_engine(&bob_keys, now);
+
+    let (bob_kp_builder, _) = bob.create_key_package_event("slot-bob", now).unwrap();
+    let bob_kp_event = sign_builder(bob_kp_builder, &bob_keys);
+
+    // 1. Current-profile group MUST NOT list 0x800b in GroupContext 0x0001 and MUST include
+    //    0x0001 + 0x0002 in leaf AppDataDictionary.
+    let group = alice
+        .create_group(
+            "MDK Interop".to_string(),
+            "Spec test".to_string(),
+            vec!["wss://relay.example".to_string()],
+            vec![],
+        )
+        .unwrap();
+    assert!(group.encrypted_media_v2);
+    assert!(!REQUIRED_GROUP_APP_COMPONENTS.contains(&COMP_ENCRYPTED_MEDIA_V2));
+    assert!(SUPPORTED_PRIVATE_APP_COMPONENTS.contains(&COMP_ENCRYPTED_MEDIA_V2));
+
+    let mls_group = alice
+        .load_group(&group.mls_group_id_hex)
+        .expect("load group");
+    let group_dict = mls_group
+        .extensions()
+        .app_data_dictionary()
+        .expect("group 0x0006 extension");
+    let group_components = decode_components_list(
+        group_dict
+            .dictionary()
+            .get(&COMP_APP_COMPONENTS)
+            .expect("group 0x0001"),
+    )
+    .unwrap();
+    assert!(!group_components.contains(&COMP_ENCRYPTED_MEDIA_V2));
+
+    let own_leaf = mls_group.own_leaf().expect("own leaf");
+    let leaf_dict = own_leaf
+        .extensions()
+        .app_data_dictionary()
+        .expect("leaf 0x0006 extension");
+    let leaf_components = decode_components_list(
+        leaf_dict
+            .dictionary()
+            .get(&COMP_APP_COMPONENTS)
+            .expect("leaf 0x0001"),
+    )
+    .unwrap();
+    assert!(leaf_components.contains(&COMP_APP_COMPONENTS));
+    assert!(!leaf_components.contains(&COMP_SAFE_AAD));
+    assert!(leaf_components.contains(&COMP_ACCOUNT_IDENTITY_PROOF_V2));
+    assert!(decode_components_list(
+        leaf_dict
+            .dictionary()
+            .get(&COMP_SAFE_AAD)
+            .expect("leaf 0x0002 empty SafeAAD entry"),
+    )
+    .unwrap()
+    .is_empty());
+
+    // 2. Add Bob and verify 0x8004 nostr_group_id rotation keeps previous epoch route deliverable.
+    let bundle = alice
+        .add_member(&group.mls_group_id_hex, &bob_kp_event, now + 1)
+        .unwrap();
+    let bob_group = bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap();
+    let old_h = bob_group.nostr_group_id_hex.clone();
+
+    // Alice encrypts a delayed message under epoch 1 (old_h) before rotating 0x8004.
+    let (delayed_old_route_msg, local_msg) = alice
+        .encrypt_group_message(&group.mls_group_id_hex, "Before route rotation", now + 2)
+        .unwrap();
+
+    // Admin rotates 0x8004 nostr_group_id manually via an AppDataUpdate commit.
+    let new_nostr_gid = [0x99u8; 32];
+    let new_h = hex::encode(new_nostr_gid);
+    let mut g_for_rot = alice.load_group(&group.mls_group_id_hex).unwrap();
+    let old_exporter = alice.export_group_event_key(&g_for_rot).unwrap();
+    let rot_payload = encode_nostr_routing_v1(
+        new_nostr_gid,
+        &["wss://relay.example".to_string()],
+    )
+    .unwrap();
+    let rot_proposal = openmls::prelude::Proposal::AppDataUpdate(Box::new(
+        openmls::prelude::AppDataUpdateProposal::update(COMP_NOSTR_ROUTING, rot_payload.clone()),
+    ));
+    let mut rot_builder = g_for_rot
+        .commit_builder()
+        .add_proposals(vec![rot_proposal])
+        .load_psks(alice.provider.storage())
+        .unwrap();
+    let mut rot_updater = rot_builder.app_data_dictionary_updater();
+    rot_updater.set(openmls::component::ComponentData::from_parts(
+        COMP_NOSTR_ROUTING,
+        rot_payload.into(),
+    ));
+    let rot_changes = rot_updater.changes();
+    rot_builder.with_app_data_dictionary_updates(rot_changes);
+    let commit_bundle = rot_builder
+        .build(
+            alice.provider.rand(),
+            alice.provider.crypto(),
+            &alice.signer,
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&alice.provider)
+        .unwrap();
+    let commit_bytes = commit_bundle
+        .into_commit()
+        .tls_serialize_detached()
+        .unwrap();
+    alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    let rot_event = alice
+        .seal_kind_445(&old_h, &old_exporter, &commit_bytes, now + 3)
+        .unwrap();
+
+    // Bob processes admin's 0x8004 rotation commit and transitions to new_h.
+    match bob.process_group_event(&rot_event).unwrap() {
+        MarmotProcessedEvent::EpochAdvanced { new_epoch, .. } => assert_eq!(new_epoch, 2),
+        other => panic!("expected EpochAdvanced on 0x8004 rotation, got {other:?}"),
+    }
+    assert_eq!(
+        bob.group_summary(&group.mls_group_id_hex)
+            .unwrap()
+            .nostr_group_id_hex,
+        new_h
+    );
+
+    // Delayed epoch-1 message addressed to old_h STILL decrypts via retained past_nostr_routes!
+    match bob.process_group_event(&delayed_old_route_msg).unwrap() {
+        MarmotProcessedEvent::ApplicationMessage(dec) => {
+            assert_eq!(dec.event_id, local_msg.event_id);
+            assert_eq!(dec.content, "Before route rotation");
+        }
+        other => panic!("expected delayed ApplicationMessage via past route, got {other:?}"),
+    }
+
+    // 3. Disband rejects bundling metadata edits, and atomically removes Bob & narrows 0x8003 to [alice].
+    let bundled_err = alice
+        .stage_update_group_metadata(
+            &group.mls_group_id_hex,
+            Some("Should Fail".to_string()),
+            None,
+            None,
+            None,
+            true,
+            now + 4,
+        )
+        .unwrap_err();
+    assert!(bundled_err.contains("must not bundle"));
+
+    let (disband_commit, _) = alice
+        .stage_update_group_metadata(
+            &group.mls_group_id_hex,
+            None,
+            None,
+            None,
+            None,
+            true,
+            now + 5,
+        )
+        .unwrap();
+    let disbanded_alice = alice.commit_pending(&group.mls_group_id_hex).unwrap();
+    assert_eq!(disbanded_alice.lifecycle, GroupLifecycle::Disbanded);
+    assert_eq!(disbanded_alice.members, vec![alice_keys.public_key().to_hex()]);
+    assert_eq!(
+        disbanded_alice.admin_pubkeys,
+        vec![alice_keys.public_key().to_hex()]
+    );
+
+    // Bob processes the atomic Disband commit without error.
+    let bob_disband = bob.process_group_event(&disband_commit).unwrap();
+    assert!(matches!(
+        bob_disband,
+        MarmotProcessedEvent::EpochAdvanced { .. }
+    ));
+}

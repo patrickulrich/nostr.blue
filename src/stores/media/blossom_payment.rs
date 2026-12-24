@@ -362,6 +362,11 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
     if amount == 0 {
         return Err("Cashu request amount must be positive".to_string());
     }
+    if amount > MAX_PAYMENT_SATS {
+        return Err(format!(
+            "Payment of {amount} sats exceeds the {MAX_PAYMENT_SATS} sat safety cap"
+        ));
+    }
     let mints: Vec<String> = parsed.mints.iter().map(|m| m.to_string()).collect();
     if mints.is_empty() {
         return Err("Cashu request lists no mints".to_string());
@@ -436,6 +441,22 @@ mod tests {
         assert_eq!(details.amount, 1000);
         assert_eq!(details.unit, "sat");
         assert_eq!(details.mints, ["https://mint.example.com"]);
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn rejects_excessive_cashu_amount_upfront() {
+        use base64::Engine as _;
+        let mut data = Vec::new();
+        let map = serde_json::json!({
+            "a": MAX_PAYMENT_SATS + 1,
+            "u": "sat",
+            "m": ["https://mint.example"]
+        });
+        ciborium::into_writer(&map, &mut data).unwrap();
+        let req = format!("creqA{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data));
+        let err = decode_cashu_request(&req).unwrap_err();
+        assert!(err.contains("safety cap"), "unexpected error: {err}");
     }
 
     #[cfg(feature = "cashu")]

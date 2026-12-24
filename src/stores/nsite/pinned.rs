@@ -193,14 +193,14 @@ pub fn get_site_permission(site_key: &str) -> Option<NsitePermissionGrant> {
         .cloned()
 }
 
-/// Persist an "Allow for this site" permission grant (never persists `pay`!).
+/// Persist an "Allow for this site" permission grant (never persists `pay` or `nip44.decrypt`!).
 pub async fn grant_site_permission(
     site_key: &str,
     site_title: &str,
     method: &str,
     event_kind: Option<u16>,
 ) {
-    if method == "pay" || method == "value" {
+    if method == "pay" || method == "value" || method == "nip44.decrypt" {
         return;
     }
     let mut prefs = NSITE_PREFS.peek().clone();

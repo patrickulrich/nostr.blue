@@ -33,6 +33,12 @@ pub static RECIPES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, 
 /// Active user's encrypted Recipe Keepers (`kind 30078`, `d = "nostr.blue/kitchen-keepers"`).
 pub static KITCHEN_KEEPERS: GlobalSignal<nostrblue_protocol::recipes::cookbook_export::KitchenKeepers> =
     GlobalSignal::new(nostrblue_protocol::recipes::cookbook_export::KitchenKeepers::default);
+/// Whether Recipe Keepers have completed verified remote hydration for the active session.
+pub static KITCHEN_KEEPERS_HYDRATED: GlobalSignal<bool> = GlobalSignal::new(|| false);
+static KITCHEN_KEEPERS_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static KITCHEN_KEEPERS_HYDRATED_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Get a recipe from cache by a_tag
 pub fn get_cached_recipe(a_tag: &str) -> Option<CachedRecipe> {
     RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
@@ -64,9 +70,11 @@ pub fn get_all_cached_recipes() -> Vec<CachedRecipe> {
 /// Clear recipe cache
 pub fn clear_cache() {
     RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    KITCHEN_KEEPERS_HYDRATED_GEN.store(0, std::sync::atomic::Ordering::Release);
     if dioxus::core::Runtime::try_current().is_some() {
         *KITCHEN_KEEPERS.write() =
             nostrblue_protocol::recipes::cookbook_export::KitchenKeepers::default();
+        *KITCHEN_KEEPERS_HYDRATED.write() = false;
     }
 }
 /// Parse a Kind 30023 event into a CachedRecipe
@@ -569,50 +577,89 @@ pub fn is_kitchen_keeper_reactive(a_tag: &str) -> bool {
         .any(|c| c == a_tag)
 }
 
-/// Load the user's encrypted Recipe Keepers (`kind 30078`, `d = "nostr.blue/kitchen-keepers"`).
-pub async fn load_kitchen_keepers() -> nostrblue_protocol::recipes::cookbook_export::KitchenKeepers {
+async fn ensure_kitchen_keepers_hydrated_locked(
+    generation: u64,
+) -> StdResult<nostrblue_protocol::recipes::cookbook_export::KitchenKeepers, String> {
     use nostrblue_protocol::recipes::cookbook_export::{KitchenKeepers, KITCHEN_KEEPERS_D_TAG};
-    let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
-        return KitchenKeepers::default();
-    };
+    if KITCHEN_KEEPERS_HYDRATED_GEN.load(std::sync::atomic::Ordering::Acquire) == generation {
+        return Ok(KITCHEN_KEEPERS.peek().clone());
+    }
+    let pubkey_hex = crate::stores::auth_store::get_pubkey()
+        .ok_or_else(|| "Sign in to save Keepers.".to_string())?;
     let local_key = format!("nostrblue_kitchen_keepers_v1:{pubkey_hex}");
     let mut best = crate::platform::storage::get::<KitchenKeepers>(&local_key).unwrap_or_default();
 
-    if *crate::stores::nostr_client::HAS_SIGNER.peek()
-        && let Ok(pk) = PublicKey::parse(&pubkey_hex)
+    if !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Err("Signer is not attached yet.".to_string());
+    }
+    let pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let filter = Filter::new()
+        .author(pk)
+        .kind(Kind::Custom(30078))
+        .identifier(KITCHEN_KEEPERS_D_TAG)
+        .limit(3);
+    let events = crate::stores::nostr_client::fetch_private_outbox_events_verified(
+        filter,
+        "recipe_store::load_kitchen_keepers",
+    )
+    .await?;
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Account session changed during Keepers sync.".to_string());
+    }
+    if let Some(newest) = events
+        .iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
     {
-        let filter = Filter::new()
-            .author(pk)
-            .kind(Kind::Custom(30078))
-            .identifier(KITCHEN_KEEPERS_D_TAG)
-            .limit(3);
-        if let Ok(events) =
-            crate::stores::nostr_client::fetch_events_db_merge(filter, Duration::from_secs(5)).await
-            && let Some(newest) = events
-                .iter()
-                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
-            && let Some(signer) = crate::stores::signer::get_signer()
-            && let Ok(json) = signer.as_nostr_signer().nip44_decrypt(&pk, &newest.content).await
-            && let Ok(remote) = serde_json::from_str::<KitchenKeepers>(&json)
-            && remote.updated_at >= best.updated_at
-        {
+        let signer = crate::stores::signer::get_signer()
+            .ok_or("Signer not initialized")?
+            .as_nostr_signer();
+        let json = signer
+            .nip44_decrypt(&pk, &newest.content)
+            .await
+            .map_err(|e| format!("Failed to decrypt Recipe Keepers: {e}"))?;
+        let remote = serde_json::from_str::<KitchenKeepers>(&json)
+            .map_err(|e| format!("Failed to parse Recipe Keepers: {e}"))?;
+        if !crate::stores::auth_store::session_current(generation) {
+            return Err("Account session changed during Keepers sync.".to_string());
+        }
+        if remote.updated_at >= best.updated_at {
             best = remote;
             let _ = crate::platform::storage::set(&local_key, &best);
         }
     }
     if dioxus::core::Runtime::try_current().is_some() {
         *KITCHEN_KEEPERS.write() = best.clone();
+        *KITCHEN_KEEPERS_HYDRATED.write() = true;
     }
-    best
+    KITCHEN_KEEPERS_HYDRATED_GEN.store(generation, std::sync::atomic::Ordering::Release);
+    Ok(best)
+}
+
+/// Load the user's encrypted Recipe Keepers (`kind 30078`, `d = "nostr.blue/kitchen-keepers"`).
+pub async fn load_kitchen_keepers() -> nostrblue_protocol::recipes::cookbook_export::KitchenKeepers {
+    let generation = crate::stores::auth_store::session_generation();
+    let _guard = KITCHEN_KEEPERS_LOCK.lock().await;
+    match ensure_kitchen_keepers_hydrated_locked(generation).await {
+        Ok(keepers) => keepers,
+        Err(e) => {
+            log::warn!("Recipe Keepers hydration failed (fail-closed): {e}");
+            KITCHEN_KEEPERS.peek().clone()
+        }
+    }
 }
 
 /// Toggle a recipe `a_tag` in the user's encrypted Recipe Keepers list.
 pub async fn toggle_kitchen_keeper(a_tag: &str) -> StdResult<bool, String> {
     use nostrblue_protocol::recipes::cookbook_export::KITCHEN_KEEPERS_D_TAG;
+    let generation = crate::stores::auth_store::session_generation();
+    let _guard = KITCHEN_KEEPERS_LOCK.lock().await;
+    let mut keepers = ensure_kitchen_keepers_hydrated_locked(generation).await?;
+    if keepers.is_read_only_future_schema() {
+        return Err("Recipe Keepers use a newer schema version (read-only).".to_string());
+    }
     let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
         return Err("Sign in to save Keepers.".to_string());
     };
-    let mut keepers = KITCHEN_KEEPERS.peek().clone();
     let now_saved = if let Some(pos) = keepers.recipe_coords.iter().position(|c| c == a_tag) {
         keepers.recipe_coords.remove(pos);
         false
@@ -621,6 +668,9 @@ pub async fn toggle_kitchen_keeper(a_tag: &str) -> StdResult<bool, String> {
         true
     };
     keepers.updated_at = crate::platform::timestamp::now_secs();
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Account session changed before saving Keepers.".to_string());
+    }
     if dioxus::core::Runtime::try_current().is_some() {
         *KITCHEN_KEEPERS.write() = keepers.clone();
     }
@@ -639,6 +689,9 @@ pub async fn toggle_kitchen_keeper(a_tag: &str) -> StdResult<bool, String> {
         .nip44_encrypt(&pk, &json)
         .await
         .map_err(|e| format!("Encrypt error: {e}"))?;
+    if !crate::stores::auth_store::session_current(generation) {
+        return Err("Account session changed before publishing Keepers.".to_string());
+    }
     let builder = EventBuilder::new(Kind::Custom(30078), ciphertext).tags([
         Tag::identifier(KITCHEN_KEEPERS_D_TAG),
         Tag::custom("alt", vec!["Encrypted recipe keepers".to_string()]),

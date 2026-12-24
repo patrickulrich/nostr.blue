@@ -273,8 +273,11 @@ fn GoogleSignInCard(
                                 .map(|e| {
                                     let name = e.display_name.clone().unwrap_or_else(|| {
                                         let n = &e.npub;
-                                        if n.len() > 16 {
-                                            format!("{}...", &n[..16])
+                                        if n.chars().count() > 16 {
+                                            format!(
+                                                "{}...",
+                                                n.chars().take(16).collect::<String>()
+                                            )
                                         } else {
                                             n.clone()
                                         }

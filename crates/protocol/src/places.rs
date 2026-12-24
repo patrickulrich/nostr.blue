@@ -758,6 +758,12 @@ impl Default for TravelPassport {
     }
 }
 
+impl TravelPassport {
+    pub fn is_read_only_future_schema(&self) -> bool {
+        self.schema_version > TRIP_COMPANION_SCHEMA_VERSION
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

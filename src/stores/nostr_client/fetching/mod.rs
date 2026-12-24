@@ -10,6 +10,7 @@
 //!   ([`fetch_newest_with_quorum`]) — two exit policies, one cancellation guard
 pub use super::signals::get_client;
 use crate::stores::relay;
+use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 
@@ -814,4 +815,102 @@ pub async fn fetch_events_from_relays(
             log::error!("fetch_events_from_relays error: {}", e);
             e
         })
+}
+
+/// Fail-closed read for encrypted private NIP-78 / user-owned blobs (`kind 30078`).
+///
+/// Mirrors the write path symmetrically:
+/// - Waits for user relays (`USER_RELAYS_APPLIED`) to settle first.
+/// - When `kind 10013` Private Outbox relays (`OUTBOX_RELAYS`) are configured, connects and
+///   queries STRICTLY those relays.
+/// - Otherwise queries the user's `READ` relays.
+/// - Requires at least one relay to return `EOSE` (or matching events) before succeeding, so a
+///   transient offline/disconnected state never looks like an empty remote blob and never allows
+///   mutators to overwrite remote data.
+/// - Merges local DB events only after remote sync succeeds.
+pub async fn fetch_private_outbox_events_verified(
+    filter: Filter,
+    context: &str,
+) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    relay::wait_for_user_relays(Duration::from_secs(4), context).await;
+    if !*crate::stores::relay::USER_RELAYS_APPLIED.peek() {
+        return Err("User relays are not ready yet".to_string());
+    }
+    let client = get_client().ok_or("Client not initialized")?;
+    ensure_relays_ready(&client).await;
+
+    let outbox = crate::stores::relay::nip65::OUTBOX_RELAYS.peek().clone();
+    let report = if !outbox.is_empty() {
+        let eph =
+            crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &outbox)
+                .await;
+        let urls: Vec<RelayUrl> = eph
+            .connected
+            .iter()
+            .filter_map(|u| RelayUrl::parse(u).ok())
+            .collect();
+        if urls.is_empty() {
+            eph.cleanup().await;
+            return Err("Could not connect to any Private Outbox relay".to_string());
+        }
+        let targets = urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        let report = fetch_events_per_relay_report(&client, targets, Duration::from_secs(6)).await;
+        eph.cleanup().await;
+        report
+    } else {
+        let read_relays = client
+            .relays()
+            .with_capabilities(RelayCapabilities::READ)
+            .await;
+        let mut urls: Vec<RelayUrl> = read_relays
+            .iter()
+            .filter(|(_, r)| r.status().is_connected())
+            .map(|(u, _)| u.clone())
+            .collect();
+        if urls.is_empty() {
+            urls = read_relays.into_keys().collect();
+        }
+        if urls.is_empty() {
+            return Err("No read relays available".to_string());
+        }
+        let targets = urls
+            .into_iter()
+            .map(|u| (u, vec![filter.clone()]))
+            .collect();
+        fetch_events_per_relay_report(&client, targets, Duration::from_secs(6)).await
+    };
+
+    let any_eose = report
+        .relays
+        .iter()
+        .any(|r| matches!(r.outcome, RelayPageOutcome::Eose));
+    let mut seen_ids: std::collections::HashSet<EventId> = std::collections::HashSet::new();
+    let mut raw_network: Vec<nostr::event::Event> = Vec::new();
+    for relay_res in report.relays {
+        for ev in relay_res.events {
+            if seen_ids.insert(ev.id) {
+                raw_network.push(ev);
+            }
+        }
+    }
+    let mut validated =
+        super::facade::validate_against_filters(std::slice::from_ref(&filter), raw_network);
+    if !any_eose && validated.is_empty() {
+        return Err("Private relay sync did not complete (no EOSE)".to_string());
+    }
+
+    let mut validated_ids: std::collections::HashSet<EventId> =
+        validated.iter().map(|e| e.id).collect();
+    if let Ok(db_events) = client.database().query(filter.clone()).await {
+        for ev in db_events {
+            if validated_ids.insert(ev.id) {
+                validated.push(ev);
+            }
+        }
+    }
+    crate::stores::event_cache::warm_events_from_db(&validated);
+    Ok(validated)
 }

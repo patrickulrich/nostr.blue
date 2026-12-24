@@ -469,30 +469,17 @@ async fn fetch_single_verified(
     url: &str,
     expected_sha256: &str,
 ) -> Result<Vec<u8>, String> {
-    let resp = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP error: {e}"))?;
+    let resp = crate::platform::http::send_with_timeout(http.get(url), "fetch nsite blob").await?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    if let Some(len) = resp.content_length()
-        && len as usize > MAX_SINGLE_NSITE_BLOB_BYTES
-    {
-        return Err("Blob exceeds maximum nsite file size".to_string());
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Body read error: {e}"))?;
-    if bytes.len() > MAX_SINGLE_NSITE_BLOB_BYTES {
-        return Err("Blob exceeds maximum nsite file size".to_string());
-    }
+    let bytes =
+        crate::platform::http::read_response_bytes_bounded(resp, MAX_SINGLE_NSITE_BLOB_BYTES)
+            .await?;
     if !verify_bytes_sha256(&bytes, expected_sha256) {
         return Err("SHA-256 mismatch".to_string());
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 /// Current partitioned cache statistics for `/settings` and `/sites`.

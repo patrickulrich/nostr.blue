@@ -17,14 +17,13 @@ use crate::hooks::{use_pinned_since, use_relay_subscription_to};
 use crate::routes::Route;
 use crate::stores::chess::chess_config::chess_relay_urls;
 use crate::stores::chess::game_state::GameState;
-use crate::stores::chess::jester::{
-    JesterContent, JESTER_CONTENT_KIND_MOVE, JESTER_CONTENT_KIND_START,
-};
+use crate::stores::chess::jester::JesterContent;
 use crate::stores::chess::types::ViewerRole;
 
 const POLL_INTERVAL_SECS: u64 = 15;
+const MAX_ACCUMULATED_GAME_EVENTS: usize = 2_000;
 /// 3 days of opponent inactivity enables claiming abandonment victory.
-const ABANDONMENT_CLAIM_SECS: u64 = 3 * 24 * 60 * 60;
+const ABANDONMENT_CLAIM_SECS: u64 = crate::stores::chess::state_reconstructor::ABANDONMENT_CLAIM_SECS;
 
 fn resolve_display_name(pubkey: &PublicKey) -> String {
     let pk_hex = pubkey.to_hex();
@@ -34,59 +33,108 @@ fn resolve_display_name(pubkey: &PublicKey) -> String {
     crate::utils::format::truncate_pubkey(&pk_hex)
 }
 
-fn apply_game_delta(
-    events: &[nostr::event::Event],
+#[allow(clippy::too_many_arguments)]
+fn merge_and_reconstruct(
+    incoming: &[nostr::event::Event],
+    expected_game_id: Option<EventId>,
+    my_pubkey: Option<PublicKey>,
+    mut game_events: Signal<Vec<nostr::event::Event>>,
     mut game_state: Signal<GameState>,
+    mut viewer_role: Signal<ViewerRole>,
+    mut start_event_id: Signal<Option<EventId>>,
     mut head_event_id: Signal<Option<EventId>>,
     mut last_move_at: Signal<u64>,
+    mut opponent_pubkey: Signal<Option<PublicKey>>,
+    mut draw_offered_by_opponent: Signal<bool>,
     mut desync_warning: Signal<Option<String>>,
     mut game_title: Signal<String>,
-) {
-    let best = crate::stores::chess::state_reconstructor::find_best_move_event(events);
-    let best = match best {
-        Some(b) => b,
-        None => return,
-    };
-
-    let content = match JesterContent::parse(&best.content) {
-        Some(c) if c.kind == JESTER_CONTENT_KIND_MOVE => c,
-        _ => return,
-    };
-
-    let current_len = game_state.read().san_list().len();
-    if content.history.len() <= current_len {
-        return;
-    }
-
+) -> bool {
     {
-        let mut gs = game_state.write();
-        gs.go_to_end();
-        for san in &content.history[current_len..] {
-            if gs.make_move_san(san).is_err() {
-                break;
+        let mut stored = game_events.write();
+        for ev in incoming {
+            if !stored.iter().any(|existing| existing.id == ev.id) {
+                stored.push(ev.clone());
+            }
+        }
+        if stored.len() > MAX_ACCUMULATED_GAME_EVENTS {
+            let start_ev = expected_game_id
+                .and_then(|eid| stored.iter().find(|e| e.id == eid).cloned());
+            stored.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            let excess = stored.len() - MAX_ACCUMULATED_GAME_EVENTS;
+            stored.drain(..excess);
+            if let Some(se) = start_ev
+                && !stored.iter().any(|e| e.id == se.id)
+            {
+                stored.insert(0, se);
             }
         }
     }
 
-    head_event_id.set(Some(best.id));
-    last_move_at.set(best.created_at.as_secs());
+    let snapshot_events = game_events.peek().clone();
+    let Ok(reconstructed) = crate::stores::chess::state_reconstructor::reconstruct_for_game(
+        &snapshot_events,
+        expected_game_id.as_ref(),
+        my_pubkey.as_ref(),
+    ) else {
+        return false;
+    };
 
-    if let Some(ref reported_fen) = content.fen {
-        let actual_fen = game_state.read().fen();
-        if !GameState::fen_matches_lenient(&actual_fen, reported_fen) {
-            desync_warning.set(Some("Board state mismatch with relay data".to_string()));
+    // Preserve any newer optimistic local move not yet echoed back from relays,
+    // unless the game is now over or remote chain caught up/overtook us.
+    let current_len = game_state.peek().san_list().len();
+    let remote_len = reconstructed.move_history.len();
+    if remote_len >= current_len || reconstructed.is_game_over {
+        let actual_fen = reconstructed.game_state.fen();
+        if let Some(ref reported_fen) = reconstructed.reported_head_fen {
+            if !GameState::fen_matches_lenient(&actual_fen, reported_fen) {
+                desync_warning.set(Some("Board state mismatch with relay data".to_string()));
+            } else {
+                desync_warning.set(None);
+            }
         } else {
             desync_warning.set(None);
         }
+        game_state.set(reconstructed.game_state);
+        head_event_id.set(Some(reconstructed.head_event_id));
+        last_move_at.set(reconstructed.last_move_at);
     }
 
-    if content.result.is_some() || game_state.read().is_game_over() {
-        let result = content.result.clone().unwrap_or_default();
-        let title = game_title.read().clone();
-        if !title.contains("Game Over") {
-            game_title.set(format!("{} — Game Over: {}", title, result));
-        }
+    viewer_role.set(reconstructed.viewer_role);
+    start_event_id.set(Some(reconstructed.start_event_id));
+
+    if let Some(my_pk) = my_pubkey {
+        let opponent = if reconstructed.white_pubkey == my_pk {
+            reconstructed.black_pubkey
+        } else if reconstructed.black_pubkey == Some(my_pk) {
+            Some(reconstructed.white_pubkey)
+        } else {
+            None
+        };
+        opponent_pubkey.set(opponent);
+        draw_offered_by_opponent.set(
+            reconstructed
+                .draw_offered_by
+                .is_some_and(|offerer| offerer != my_pk),
+        );
+    } else {
+        opponent_pubkey.set(None);
+        draw_offered_by_opponent.set(false);
     }
+
+    let w = resolve_display_name(&reconstructed.white_pubkey);
+    let b = reconstructed
+        .black_pubkey
+        .as_ref()
+        .map(resolve_display_name)
+        .unwrap_or_else(|| "Waiting...".to_string());
+    let status = if reconstructed.is_game_over {
+        let r = reconstructed.result.unwrap_or_default();
+        format!("{} vs {} — Game Over: {}", w, b, r)
+    } else {
+        format!("{} vs {}", w, b)
+    };
+    game_title.set(status);
+    true
 }
 
 #[component]
@@ -104,7 +152,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
     let desync_warning: Signal<Option<String>> = use_signal(|| None);
     let mut show_resign_confirm = use_signal(|| false);
     let mut draw_offered_by_opponent: Signal<bool> = use_signal(|| false);
-    let seen_event_ids: Signal<Vec<EventId>> = use_signal(Vec::new);
+    let mut game_events: Signal<Vec<nostr::event::Event>> = use_signal(Vec::new);
 
     let mut poll_task: Signal<Option<Task>> = use_signal(|| None);
     let guard = use_stale_guard();
@@ -143,72 +191,30 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         )
     });
 
-    let gs_for_sub = game_state;
-    let head_for_sub = head_event_id;
-    let last_for_sub = last_move_at;
-    let mut seen_for_sub = seen_event_ids;
-    let mut start_for_sub = start_event_id;
-    let desync_for_sub = desync_warning;
-    let viewer_for_sub = viewer_role;
-    let title_for_sub = game_title;
-
     use_relay_subscription_to(sub_filter, None, chess_relay_urls(), move |event| {
-        let eid = event.id;
-        if seen_for_sub.read().contains(&eid) {
+        if JesterContent::parse(&event.content).is_none() {
             return;
         }
-        {
-            let mut seen = seen_for_sub.write();
-            seen.push(eid);
-            if seen.len() > 500 {
-                let excess = seen.len() - 500;
-                *seen = seen.split_off(excess);
-            }
-        }
-
-        let content = match JesterContent::parse(&event.content) {
-            Some(c) => c,
-            None => return,
-        };
-
-        if content.kind == JESTER_CONTENT_KIND_START {
-            if start_for_sub.read().is_none() {
-                start_for_sub.set(Some(eid));
-            }
-            return;
-        }
-
-        if content.kind != JESTER_CONTENT_KIND_MOVE {
-            return;
-        }
-
-        if content.draw_offered == Some(true) {
-            let role = *viewer_for_sub.read();
-            if role != ViewerRole::Spectator {
-                draw_offered_by_opponent.set(true);
-            }
-        }
-
-        apply_game_delta(
+        merge_and_reconstruct(
             std::slice::from_ref(event),
-            gs_for_sub,
-            head_for_sub,
-            last_for_sub,
-            desync_for_sub,
-            title_for_sub,
+            event_id,
+            my_pubkey,
+            game_events,
+            game_state,
+            viewer_role,
+            start_event_id,
+            head_event_id,
+            last_move_at,
+            opponent_pubkey,
+            draw_offered_by_opponent,
+            desync_warning,
+            game_title,
         );
     });
 
     use_effect(move || {
-        let mut game_state = game_state;
-        let mut viewer_role = viewer_role;
         let mut is_loading = is_loading;
         let mut game_title = game_title;
-        let mut start_event_id = start_event_id;
-        let mut head_event_id = head_event_id;
-        let mut last_move_at = last_move_at;
-        let mut opponent_pubkey = opponent_pubkey;
-        let desync_warning = desync_warning;
         let event_id = event_id;
         let my_pubkey = my_pubkey;
 
@@ -257,80 +263,25 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 return;
             }
 
-            let events_vec: Vec<_> = all_events;
-            let best_ts = crate::stores::chess::state_reconstructor::find_best_move_event(&events_vec)
-                .map(|e| e.created_at.as_secs())
-                .or_else(|| {
-                    crate::stores::chess::state_reconstructor::find_start_event(&events_vec)
-                        .map(|e| e.created_at.as_secs())
-                })
-                .unwrap_or(0);
-            last_move_at.set(best_ts);
-
-            if let Some(my_pk) = my_pubkey {
-                if let Ok(reconstructed) =
-                    crate::stores::chess::state_reconstructor::reconstruct(&events_vec, &my_pk)
-                {
-                    game_state.set(reconstructed.game_state);
-                    viewer_role.set(reconstructed.viewer_role);
-                    start_event_id.set(Some(reconstructed.start_event_id));
-
-                    let best =
-                        crate::stores::chess::state_reconstructor::find_best_move_event(&events_vec);
-                    let head_id = best.map(|e| e.id).or(Some(reconstructed.start_event_id));
-                    head_event_id.set(head_id);
-
-                    let opponent = if reconstructed.white_pubkey == my_pk {
-                        reconstructed.black_pubkey
-                    } else {
-                        Some(reconstructed.white_pubkey)
-                    };
-                    opponent_pubkey.set(opponent);
-
-                    let w = resolve_display_name(&reconstructed.white_pubkey);
-                    let b = reconstructed
-                        .black_pubkey
-                        .as_ref()
-                        .map(resolve_display_name)
-                        .unwrap_or_else(|| "Waiting...".to_string());
-                    let status = if reconstructed.is_game_over {
-                        let r = reconstructed.result.unwrap_or_default();
-                        format!("{} vs {} — Game Over: {}", w, b, r)
-                    } else {
-                        format!("{} vs {}", w, b)
-                    };
-                    game_title.set(status);
-                } else {
-                    game_title.set("Failed to reconstruct game".to_string());
-                }
-            } else {
-                let mut gs = GameState::new_game();
-                let found_start =
-                    crate::stores::chess::state_reconstructor::find_start_event(&events_vec)
-                        .map(|e| e.id);
-
-                let best =
-                    crate::stores::chess::state_reconstructor::find_best_move_event(&events_vec);
-                let best_history = best
-                    .and_then(|e| JesterContent::parse(&e.content))
-                    .map(|c| c.history)
-                    .unwrap_or_default();
-                let best_head = best.map(|e| e.id);
-
-                for san in &best_history {
-                    let _ = gs.make_move_san(san);
-                }
-                game_state.set(gs);
-                start_event_id.set(found_start);
-                head_event_id.set(best_head.or(found_start));
-                game_title.set("Spectating".to_string());
+            let reconstructed_ok = merge_and_reconstruct(
+                &all_events,
+                Some(eid),
+                my_pubkey,
+                game_events,
+                game_state,
+                viewer_role,
+                start_event_id,
+                head_event_id,
+                last_move_at,
+                opponent_pubkey,
+                draw_offered_by_opponent,
+                desync_warning,
+                game_title,
+            );
+            if !reconstructed_ok {
+                game_title.set("Failed to reconstruct game".to_string());
             }
             is_loading.set(false);
-
-            if my_pubkey.is_none() || event_id.is_none() {
-                return;
-            }
-            let eid = event_id.unwrap();
 
             loop {
                 crate::platform::timer::sleep(std::time::Duration::from_secs(POLL_INTERVAL_SECS))
@@ -351,11 +302,18 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     }
                 }
                 if !poll_events.is_empty() && !guard.is_stale(stamp) {
-                    apply_game_delta(
+                    merge_and_reconstruct(
                         &poll_events,
+                        Some(eid),
+                        my_pubkey,
+                        game_events,
                         game_state,
+                        viewer_role,
+                        start_event_id,
                         head_event_id,
                         last_move_at,
+                        opponent_pubkey,
+                        draw_offered_by_opponent,
                         desync_warning,
                         game_title,
                     );
@@ -398,139 +356,168 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         .map(resolve_display_name)
         .unwrap_or_else(|| "Black".to_string());
 
-    let on_move_handler: Option<EventHandler<String>> = if is_interactive {
+    let on_move_cb = use_callback(move |san: String| {
         let mut game_state = game_state;
         let mut head_event_id = head_event_id;
         let mut last_move_at = last_move_at;
         let mut publish_error = publish_error;
         let mut game_title = game_title;
         let mut draw_offered_by_opponent = draw_offered_by_opponent;
-        Some(EventHandler::new(move |san: String| {
-            let snapshot = game_state.read().snapshot();
-            let start = *start_event_id.read();
-            let head = *head_event_id.read();
-            let opponent = *opponent_pubkey.read();
-            let role = *viewer_role.read();
 
-            let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
-                log::warn!("Cannot publish move: missing game context");
+        let role = *viewer_role.peek();
+        let current_moves = game_state.peek().san_list().len();
+        let turn_matches = match role {
+            ViewerRole::WhitePlayer => current_moves.is_multiple_of(2),
+            ViewerRole::BlackPlayer => !current_moves.is_multiple_of(2),
+            ViewerRole::Spectator => false,
+        };
+        if !turn_matches
+            || game_state.peek().is_game_over()
+            || game_title.peek().contains("Game Over")
+        {
+            return;
+        }
+
+        let start = *start_event_id.peek();
+        let head = *head_event_id.peek();
+        let opponent = *opponent_pubkey.peek();
+        let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+            publish_error.set(Some("Cannot publish move: missing game context".to_string()));
+            return;
+        };
+
+        // Capture clean pre-move snapshot and pre-move history BEFORE applying `san`,
+        // because `JesterContent::new_move` appends `san` onto the provided history.
+        let (snapshot, pre_move_history) = {
+            let gs = game_state.peek();
+            (gs.snapshot(), gs.san_list().to_vec())
+        };
+
+        let (fen, is_over, is_checkmate, is_stalemate, game_result) = {
+            let mut gs = game_state.write();
+            if let Err(e) = gs.make_move_san(&san) {
+                log::warn!("Rejected invalid local move '{}': {}", san, e);
                 return;
+            }
+            (
+                gs.fen(),
+                gs.is_game_over(),
+                gs.is_checkmate(),
+                gs.is_stalemate(),
+                gs.game_result(),
+            )
+        };
+
+        // Making a move declines any pending opponent draw offer (accepting a draw
+        // requires clicking the explicit "Accept" button).
+        draw_offered_by_opponent.set(false);
+
+        let mut content = JesterContent::new_move(&fen, &san, &pre_move_history);
+        if is_over {
+            let result_str = match game_result {
+                Some(r) => format!("{}", r),
+                None => "*".to_string(),
             };
+            let termination = if is_checkmate {
+                "checkmate"
+            } else if is_stalemate {
+                "stalemate"
+            } else {
+                "normal"
+            };
+            content.result = Some(result_str);
+            content.termination = Some(termination.to_string());
+        }
 
-            let gs = game_state.read();
-            let fen = gs.fen();
-            let history = gs.san_list().to_vec();
-            let is_over = gs.is_game_over();
-            let game_result = gs.game_result();
-            drop(gs);
+        spawn(async move {
+            match crate::stores::chess::publish::publish_move(
+                &start_eid,
+                &head_eid,
+                &opp_pk,
+                content,
+            )
+            .await
+            {
+                Ok(new_event_id) => {
+                    head_event_id.set(Some(new_event_id));
+                    last_move_at.set(crate::platform::timestamp::now_secs());
+                    publish_error.set(None);
+                }
+                Err(e) => {
+                    log::warn!("Failed to publish move: {}", e);
+                    game_state.write().restore_snapshot(snapshot);
+                    publish_error.set(Some(format!("Failed to publish move: {}", e)));
+                    return;
+                }
+            }
 
-            let mut content = JesterContent::new_move(&fen, &san, &history);
-            if *draw_offered_by_opponent.read() {
-                content.result = Some("1/2-1/2".to_string());
-                content.termination = Some("draw_agreement".to_string());
-            } else if is_over {
+            if is_over {
                 let result_str = match game_result {
                     Some(r) => format!("{}", r),
                     None => "*".to_string(),
                 };
-                let termination = if game_state.read().is_checkmate() {
-                    "checkmate"
-                } else if game_state.read().is_stalemate() {
-                    "stalemate"
-                } else {
-                    "normal"
+
+                let mut title = game_title.read().clone();
+                if !title.contains("Game Over") {
+                    title = format!("{} — Game Over: {}", title, result_str);
+                    game_title.set(title);
+                }
+
+                let white_pk = match role {
+                    ViewerRole::WhitePlayer => crate::stores::auth_store::AUTH_STATE
+                        .read()
+                        .pubkey
+                        .clone()
+                        .and_then(|pk| PublicKey::from_hex(&pk).ok())
+                        .unwrap_or_else(|| {
+                            PublicKey::from_hex(
+                                "0000000000000000000000000000000000000000000000000000000000000001",
+                            )
+                            .unwrap()
+                        }),
+                    ViewerRole::BlackPlayer => opp_pk,
+                    ViewerRole::Spectator => return,
                 };
-                content.result = Some(result_str);
-                content.termination = Some(termination.to_string());
+                let black_pk = match role {
+                    ViewerRole::BlackPlayer => crate::stores::auth_store::AUTH_STATE
+                        .read()
+                        .pubkey
+                        .clone()
+                        .and_then(|pk| PublicKey::from_hex(&pk).ok())
+                        .unwrap_or_else(|| {
+                            PublicKey::from_hex(
+                                "0000000000000000000000000000000000000000000000000000000000000001",
+                            )
+                            .unwrap()
+                        }),
+                    ViewerRole::WhitePlayer => opp_pk,
+                    ViewerRole::Spectator => return,
+                };
+
+                let white_name = resolve_display_name(&white_pk);
+                let black_name = resolve_display_name(&black_pk);
+                let alt = format!("Chess: {} vs {} — {}", white_name, black_name, result_str);
+
+                let tags = vec![
+                    ("White".to_string(), white_name),
+                    ("Black".to_string(), black_name),
+                ];
+
+                if let Ok(pgn_text) = game_state.read().to_pgn(tags) {
+                    let _ = crate::stores::chess::publish::publish_pgn_game(
+                        pgn_text,
+                        Some(opp_pk),
+                        alt,
+                        Some(start_eid),
+                    )
+                    .await;
+                }
             }
+        });
+    });
 
-            spawn(async move {
-                match crate::stores::chess::publish::publish_move(
-                    &start_eid,
-                    &head_eid,
-                    &opp_pk,
-                    content,
-                )
-                .await
-                {
-                    Ok(new_event_id) => {
-                        head_event_id.set(Some(new_event_id));
-                        last_move_at.set(crate::platform::timestamp::now_secs());
-                        publish_error.set(None);
-                        draw_offered_by_opponent.set(false);
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to publish move: {}", e);
-                        game_state.write().restore_snapshot(snapshot);
-                        publish_error.set(Some(format!("Failed to publish move: {}", e)));
-                        return;
-                    }
-                }
-
-                if is_over {
-                    let result_str = match game_result {
-                        Some(r) => format!("{}", r),
-                        None => "*".to_string(),
-                    };
-
-                    let mut title = game_title.read().clone();
-                    if !title.contains("Game Over") {
-                        title = format!("{} — Game Over: {}", title, result_str);
-                        game_title.set(title);
-                    }
-
-                    let white_pk = match role {
-                        ViewerRole::WhitePlayer => crate::stores::auth_store::AUTH_STATE
-                            .read()
-                            .pubkey
-                            .clone()
-                            .and_then(|pk| PublicKey::from_hex(&pk).ok())
-                            .unwrap_or_else(|| {
-                                PublicKey::from_hex(
-                                    "0000000000000000000000000000000000000000000000000000000000000001",
-                                )
-                                .unwrap()
-                            }),
-                        ViewerRole::BlackPlayer => opp_pk,
-                        ViewerRole::Spectator => return,
-                    };
-                    let black_pk = match role {
-                        ViewerRole::BlackPlayer => crate::stores::auth_store::AUTH_STATE
-                            .read()
-                            .pubkey
-                            .clone()
-                            .and_then(|pk| PublicKey::from_hex(&pk).ok())
-                            .unwrap_or_else(|| {
-                                PublicKey::from_hex(
-                                    "0000000000000000000000000000000000000000000000000000000000000001",
-                                )
-                                .unwrap()
-                            }),
-                        ViewerRole::WhitePlayer => opp_pk,
-                        ViewerRole::Spectator => return,
-                    };
-
-                    let white_name = resolve_display_name(&white_pk);
-                    let black_name = resolve_display_name(&black_pk);
-                    let alt = format!("Chess: {} vs {} — {}", white_name, black_name, result_str);
-
-                    let tags = vec![
-                        ("White".to_string(), white_name),
-                        ("Black".to_string(), black_name),
-                    ];
-
-                    if let Ok(pgn_text) = game_state.read().to_pgn(tags) {
-                        let _ = crate::stores::chess::publish::publish_pgn_game(
-                            pgn_text,
-                            Some(opp_pk),
-                            alt,
-                            Some(start_eid),
-                        )
-                        .await;
-                    }
-                }
-            });
-        }))
+    let on_move_handler: Option<EventHandler<String>> = if is_interactive && is_my_turn {
+        Some(on_move_cb)
     } else {
         None
     };
@@ -548,10 +535,12 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             let gs = game_state.read();
             let fen = gs.fen();
             let history = gs.san_list().to_vec();
-            let last_san = history.last().cloned().unwrap_or_default();
             drop(gs);
 
-            let mut content = JesterContent::new_move(&fen, &last_san, &history);
+            // Standalone draw offer at the current ply (do NOT duplicate the last SAN onto history).
+            let mut content = JesterContent::new_terminal(&fen, &history, "", "");
+            content.result = None;
+            content.termination = None;
             content.draw_offered = Some(true);
 
             spawn(async move {
@@ -651,7 +640,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     // Board
                     ChessBoard {
                         game_state: game_state,
-                        interactive: is_interactive,
+                        interactive: is_interactive && is_my_turn,
                         viewer_role: *viewer_role.read(),
                         perspective: perspective,
                         on_move: on_move_handler,
@@ -689,10 +678,9 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                     button {
                                         class: "px-3 py-1.5 rounded-lg border border-amber-500/30 text-amber-600 dark:text-amber-400 text-xs hover:bg-amber-500/10 transition cursor-pointer",
                                         onclick: move |_| {
-                                            let eid = EventId::from_hex(&game_id_for_resync).ok();
+                                            let eid = crate::utils::nips::chess::parse_game_id(&game_id_for_resync)
+                                                .and_then(|hex| EventId::from_hex(&hex).ok());
                                             let my_pk = my_pubkey_for_resync;
-                                            let mut game_state = game_state;
-                                            let mut desync_warning = desync_warning;
                                             spawn(async move {
                                                 let Some(event_id) = eid else { return };
                                                 let resync_filters = crate::stores::chess::filter_builder::game_events_filter(&event_id);
@@ -705,10 +693,22 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                         resync_events.extend(events);
                                                     }
                                                 }
-                                                let Some(my_pk) = my_pk else { return };
-                                                let Ok(reconstructed) = crate::stores::chess::state_reconstructor::reconstruct(&resync_events, &my_pk) else { return };
-                                                game_state.set(reconstructed.game_state);
-                                                desync_warning.set(None);
+                                                game_events.write().clear();
+                                                merge_and_reconstruct(
+                                                    &resync_events,
+                                                    Some(event_id),
+                                                    my_pk,
+                                                    game_events,
+                                                    game_state,
+                                                    viewer_role,
+                                                    start_event_id,
+                                                    head_event_id,
+                                                    last_move_at,
+                                                    opponent_pubkey,
+                                                    draw_offered_by_opponent,
+                                                    desync_warning,
+                                                    game_title,
+                                                );
                                             });
                                         },
                                         "Re-sync from relay"

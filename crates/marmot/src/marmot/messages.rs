@@ -155,6 +155,54 @@ impl MarmotEngine {
         )
     }
 
+    /// Resolve a kind-445 `h`-tag (`nostr_group_id_hex`) to a joined
+    /// `mls_group_id_hex`, checking active routes first and then retained past
+    /// rotated `0x8004` routes (up to [`MAX_RETAINED_PAST_ROUTE_EPOCHS`] epochs).
+    pub fn resolve_group_by_nostr_id(&self, nostr_group_id_hex: &str) -> Option<String> {
+        if let Some((id, _)) = self
+            .group_index
+            .iter()
+            .find(|(_, data)| data.nostr_group_id_hex() == nostr_group_id_hex)
+        {
+            return Some(id.clone());
+        }
+        for (gid, routes) in &self.past_nostr_routes {
+            if self.group_index.contains_key(gid)
+                && routes.iter().any(|(_, old_h)| old_h == nostr_group_id_hex)
+            {
+                return Some(gid.clone());
+            }
+        }
+        None
+    }
+
+    pub(super) fn record_rotated_nostr_route(
+        &mut self,
+        mls_group_id_hex: &str,
+        new_epoch: u64,
+        old_nostr_group_id_hex: String,
+    ) {
+        let entry = self
+            .past_nostr_routes
+            .entry(mls_group_id_hex.to_string())
+            .or_default();
+        if !entry.iter().any(|(_, h)| h == &old_nostr_group_id_hex) {
+            entry.push((new_epoch, old_nostr_group_id_hex));
+        }
+        let min_epoch = new_epoch.saturating_sub(MAX_RETAINED_PAST_ROUTE_EPOCHS);
+        entry.retain(|(rot_ep, _)| *rot_ep >= min_epoch);
+    }
+
+    pub(super) fn prune_past_nostr_routes(&mut self, mls_group_id_hex: &str, current_epoch: u64) {
+        let min_epoch = current_epoch.saturating_sub(MAX_RETAINED_PAST_ROUTE_EPOCHS);
+        if let Some(entry) = self.past_nostr_routes.get_mut(mls_group_id_hex) {
+            entry.retain(|(rot_ep, _)| *rot_ep >= min_epoch);
+            if entry.is_empty() {
+                self.past_nostr_routes.remove(mls_group_id_hex);
+            }
+        }
+    }
+
     /// Verify, peel (checking current + retained past epochs), and process an
     /// incoming **kind `445`** Marmot group event.
     pub fn process_group_event(&mut self, event: &Event) -> Result<MarmotProcessedEvent, String> {
@@ -164,10 +212,7 @@ impl MarmotEngine {
         let nostr_group_id_hex = validate_kind_445_tags(event)?;
 
         let mls_group_id_hex = self
-            .group_index
-            .iter()
-            .find(|(_, data)| data.nostr_group_id_hex() == nostr_group_id_hex)
-            .map(|(id, _)| id.clone())
+            .resolve_group_by_nostr_id(&nostr_group_id_hex)
             .ok_or_else(|| format!("no joined MLS group for h={nostr_group_id_hex}"))?;
 
         let mut group = self.load_group(&mls_group_id_hex)?;
@@ -238,6 +283,17 @@ impl MarmotEngine {
                     &sender_identity,
                     &staged_commit,
                 )?;
+                // Reject 0x8004 routing rotation that collides with another joined group's route.
+                if validated_group_data.nostr_group_id != current_group_data.nostr_group_id {
+                    let new_h = validated_group_data.nostr_group_id_hex();
+                    if let Some(other_gid) = self.resolve_group_by_nostr_id(&new_h)
+                        && other_gid != mls_group_id_hex
+                    {
+                        return Err(format!(
+                            "rejecting MLS commit rotating nostr_group_id to colliding group route {new_h}"
+                        ));
+                    }
+                }
                 let self_removed = staged_commit.self_removed();
                 self.record_epoch_exporters(&mls_group_id_hex, &group);
                 group
@@ -249,6 +305,15 @@ impl MarmotEngine {
                     self.forget_local_group(&mls_group_id_hex);
                 } else {
                     self.record_epoch_exporters(&mls_group_id_hex, &group);
+                    if validated_group_data.nostr_group_id != current_group_data.nostr_group_id {
+                        self.record_rotated_nostr_route(
+                            &mls_group_id_hex,
+                            new_epoch,
+                            current_group_data.nostr_group_id_hex(),
+                        );
+                    } else {
+                        self.prune_past_nostr_routes(&mls_group_id_hex, new_epoch);
+                    }
                     self.group_index
                         .insert(mls_group_id_hex.clone(), validated_group_data);
                 }
@@ -314,6 +379,16 @@ impl MarmotEngine {
                     &sender_identity,
                     &staged_commit,
                 )?;
+                if validated_group_data.nostr_group_id != current_group_data.nostr_group_id {
+                    let new_h = validated_group_data.nostr_group_id_hex();
+                    if let Some(other_gid) = self.resolve_group_by_nostr_id(&new_h)
+                        && other_gid != mls_group_id_hex
+                    {
+                        return Err(format!(
+                            "rejecting MLS commit rotating nostr_group_id to colliding group route {new_h}"
+                        ));
+                    }
+                }
                 let self_removed = staged_commit.self_removed();
                 self.record_epoch_exporters(&mls_group_id_hex, &group);
                 group
@@ -325,6 +400,15 @@ impl MarmotEngine {
                     self.forget_local_group(&mls_group_id_hex);
                 } else {
                     self.record_epoch_exporters(&mls_group_id_hex, &group);
+                    if validated_group_data.nostr_group_id != current_group_data.nostr_group_id {
+                        self.record_rotated_nostr_route(
+                            &mls_group_id_hex,
+                            new_epoch,
+                            current_group_data.nostr_group_id_hex(),
+                        );
+                    } else {
+                        self.prune_past_nostr_routes(&mls_group_id_hex, new_epoch);
+                    }
                     self.group_index
                         .insert(mls_group_id_hex.clone(), validated_group_data);
                 }

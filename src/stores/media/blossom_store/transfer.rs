@@ -195,7 +195,18 @@ pub fn extract_image_placeholder_meta(
     if !mime_type.to_ascii_lowercase().starts_with("image/") {
         return (None, None, None);
     }
-    if let Ok(img) = image::load_from_memory(data) {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let decoded = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|mut reader| {
+            reader.limits(limits);
+            reader.decode().ok()
+        });
+    if let Some(img) = decoded {
         let ((w, h), blurhash, thumbhash) = compute_placeholders_from_image(&img);
         return (Some(format!("{w}x{h}")), blurhash, thumbhash);
     }

@@ -40,9 +40,15 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
         ('1'..='8').rev().collect()
     };
 
+    let allowed_color = match props.viewer_role {
+        ViewerRole::WhitePlayer => Some(Color::White),
+        ViewerRole::BlackPlayer => Some(Color::Black),
+        ViewerRole::Spectator => None,
+    };
     let is_interactive = props.interactive
         && !gs.read().is_game_over()
-        && !matches!(props.viewer_role, ViewerRole::Spectator);
+        && allowed_color.is_some()
+        && (props.on_move.is_none() || allowed_color == Some(gs.read().side_to_move()));
 
     let show_promotion = promotion_pending.read().is_some();
     let on_move = props.on_move;
@@ -96,7 +102,9 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                                                 let piece = gs.read().occupant(f, r);
                                                 if let Some(p) = piece {
                                                     let gs_read = gs.read();
-                                                    if p.color() == gs_read.side_to_move() {
+                                                    let color_allowed = on_move.is_none()
+                                                        || allowed_color == Some(p.color());
+                                                    if color_allowed && p.color() == gs_read.side_to_move() {
                                                         let moves = gs_read.legal_moves_from(f, r);
                                                         let targets: Vec<SquareCoord> = moves
                                                             .iter()
@@ -124,7 +132,9 @@ pub fn ChessBoard(props: ChessBoardProps) -> Element {
                                                     let piece = gs.read().occupant(f, r);
                                                     if let Some(p) = piece {
                                                         let gs_read = gs.read();
-                                                        if p.color() == gs_read.side_to_move() {
+                                                        let color_allowed = on_move.is_none()
+                                                            || allowed_color == Some(p.color());
+                                                        if color_allowed && p.color() == gs_read.side_to_move() {
                                                             let moves = gs_read.legal_moves_from(f, r);
                                                             let targets: Vec<SquareCoord> = moves
                                                                 .iter()
@@ -299,24 +309,35 @@ fn apply_move(
     mut _promotion_pending: Signal<Option<(SquareCoord, SquareCoord)>>,
     on_move: Option<EventHandler<String>>,
 ) {
-    let board = gs.read();
-    let legal_move = match promo {
-        Some(p) => board.get_legal_promotion_move(
-            src.file, src.rank, dst.file, dst.rank, p.to_piece_char(),
-        ),
-        None => board.get_legal_move(src.file, src.rank, dst.file, dst.rank),
+    let (san_result, is_at_end) = {
+        let board = gs.read();
+        let legal_move = match promo {
+            Some(p) => board.get_legal_promotion_move(
+                src.file,
+                src.rank,
+                dst.file,
+                dst.rank,
+                p.to_piece_char(),
+            ),
+            None => board.get_legal_move(src.file, src.rank, dst.file, dst.rank),
+        };
+        let at_end = board.pointer() == board.total_moves();
+        let san = legal_move.map(|m| board.current_board().move_to_san(m));
+        (san, at_end)
     };
-    drop(board);
 
-    if let Some(m) = legal_move {
-        let mut gs_w = gs.write();
-        let san_result = gs_w.current_board().move_to_san(m);
-        match san_result {
+    if let Some(san_res) = san_result {
+        match san_res {
             Ok(san) => {
-                if let Err(e) = gs_w.make_move_san(&san) {
+                if let Some(handler) = on_move {
+                    // Online/controlled mode: NEVER hold `gs.write()` across the callback
+                    // (avoids `AlreadyBorrowed` panic), and let the parent capture a clean
+                    // pre-move snapshot & apply `make_move_san` exactly once.
+                    if is_at_end {
+                        handler.call(san);
+                    }
+                } else if let Err(e) = gs.write().make_move_san(&san) {
                     log::warn!("Failed to make move: {}", e);
-                } else if let Some(handler) = on_move {
-                    handler.call(san);
                 }
             }
             Err(e) => {

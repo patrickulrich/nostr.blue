@@ -366,24 +366,39 @@ fn get_or_create_blob_master_key() -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-/// Read an encrypted large blob by `key`, transparently migrating any legacy
-/// copy previously saved directly in `secure_storage`.
-pub async fn get_blob(key: &str) -> Option<String> {
+/// Outcome of looking up an encrypted large blob in platform secure storage.
+///
+/// Mirrors [`SecretLookup`] so critical stores (like the Marmot MLS keystore)
+/// never silently wipe and reinitialize state on a transient I/O, decrypt,
+/// keyring, or locked-vault error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlobLookup {
+    Found(String),
+    NotFound,
+    Error(String),
+}
+
+/// Read an encrypted large blob by `key`, distinguishing genuine absence
+/// (`BlobLookup::NotFound`) from storage/decrypt/vault errors (`BlobLookup::Error`).
+pub async fn lookup_blob(key: &str) -> BlobLookup {
     #[cfg(feature = "native")]
     {
         let key_owned = key.to_string();
-        tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             if let Some(raw_enc) = blob_backend::read_raw_sync(&key_owned) {
-                match get_existing_blob_master_key() {
+                return match get_existing_blob_master_key() {
                     Ok(Some(master_key)) => {
                         match nostrblue_protocol::local_blob::open_local_blob(
                             &master_key,
                             &key_owned,
                             &raw_enc,
                         ) {
-                            Ok(plain) => return Some(plain),
+                            Ok(plain) => BlobLookup::Found(plain),
                             Err(e) => {
                                 log::warn!("Failed to decrypt local vault blob `{key_owned}`: {e}");
+                                BlobLookup::Error(format!(
+                                    "Failed to decrypt local vault blob `{key_owned}`: {e}"
+                                ))
                             }
                         }
                     }
@@ -391,70 +406,96 @@ pub async fn get_blob(key: &str) -> Option<String> {
                         log::warn!(
                             "Vault blob `{key_owned}` exists on disk but blob master key is absent"
                         );
+                        BlobLookup::Error(format!(
+                            "Vault blob `{key_owned}` exists on disk but blob master key is absent"
+                        ))
                     }
                     Err(e) => {
                         log::warn!("Cannot decrypt local vault blob `{key_owned}`: {e}");
+                        BlobLookup::Error(format!(
+                            "Cannot decrypt local vault blob `{key_owned}`: {e}"
+                        ))
                     }
-                }
+                };
             }
-            if let Some(legacy) = get_secret(&key_owned)
-                && !legacy.is_empty()
-            {
-                if let Ok(master_key) = get_or_create_blob_master_key()
-                    && let Ok(sealed) = nostrblue_protocol::local_blob::seal_local_blob(
-                        &master_key,
-                        &key_owned,
-                        &legacy,
-                    )
-                    && blob_backend::write_raw_sync(&key_owned, &sealed).is_ok()
-                {
-                    let _ = delete_secret(&key_owned);
+            match lookup_secret(&key_owned) {
+                SecretLookup::Found(legacy) if !legacy.is_empty() => {
+                    if let Ok(master_key) = get_or_create_blob_master_key()
+                        && let Ok(sealed) = nostrblue_protocol::local_blob::seal_local_blob(
+                            &master_key,
+                            &key_owned,
+                            &legacy,
+                        )
+                        && blob_backend::write_raw_sync(&key_owned, &sealed).is_ok()
+                    {
+                        let _ = delete_secret(&key_owned);
+                    }
+                    BlobLookup::Found(legacy)
                 }
-                return Some(legacy);
+                SecretLookup::Found(_) | SecretLookup::NotFound => BlobLookup::NotFound,
+                SecretLookup::Error(e) => BlobLookup::Error(e),
             }
-            None
         })
         .await
-        .ok()
-        .flatten()
+        {
+            Ok(res) => res,
+            Err(e) => BlobLookup::Error(format!("Blob lookup task failed: {e}")),
+        }
     }
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
-        web_vault::get_blob(key).await
+        web_vault::lookup_blob(key).await
     }
     #[cfg(not(any(feature = "native", all(feature = "web", target_arch = "wasm32"))))]
     {
         if let Some(raw_enc) = blob_backend::read_raw(key).await {
-            match get_existing_blob_master_key() {
+            return match get_existing_blob_master_key() {
                 Ok(Some(master_key)) => {
                     match nostrblue_protocol::local_blob::open_local_blob(
                         &master_key,
                         key,
                         &raw_enc,
                     ) {
-                        Ok(plain) => return Some(plain),
+                        Ok(plain) => BlobLookup::Found(plain),
                         Err(e) => {
                             log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
+                            BlobLookup::Error(format!(
+                                "Failed to decrypt local vault blob `{key}`: {e}"
+                            ))
                         }
                     }
                 }
                 Ok(None) => {
                     log::warn!("Vault blob `{key}` exists on disk but blob master key is absent");
+                    BlobLookup::Error(format!(
+                        "Vault blob `{key}` exists on disk but blob master key is absent"
+                    ))
                 }
                 Err(e) => {
                     log::warn!("Cannot decrypt local vault blob `{key}`: {e}");
+                    BlobLookup::Error(format!("Cannot decrypt local vault blob `{key}`: {e}"))
                 }
-            }
+            };
         }
-        if let Some(legacy) = get_secret(key)
-            && !legacy.is_empty()
-        {
-            if set_blob(key, &legacy).await.is_ok() {
-                let _ = delete_secret(key);
+        match lookup_secret(key) {
+            SecretLookup::Found(legacy) if !legacy.is_empty() => {
+                if set_blob(key, &legacy).await.is_ok() {
+                    let _ = delete_secret(key);
+                }
+                BlobLookup::Found(legacy)
             }
-            return Some(legacy);
+            SecretLookup::Found(_) | SecretLookup::NotFound => BlobLookup::NotFound,
+            SecretLookup::Error(e) => BlobLookup::Error(e),
         }
-        None
+    }
+}
+
+/// Read an encrypted large blob by `key`, transparently migrating any legacy
+/// copy previously saved directly in `secure_storage`.
+pub async fn get_blob(key: &str) -> Option<String> {
+    match lookup_blob(key).await {
+        BlobLookup::Found(v) => Some(v),
+        BlobLookup::NotFound | BlobLookup::Error(_) => None,
     }
 }
 
@@ -1350,45 +1391,80 @@ mod web_vault {
         }
     }
 
-    pub async fn get_blob(key: &str) -> Option<String> {
-        let (supported, locked, active_key) = STATE.with(|s| {
+    pub async fn lookup_blob(key: &str) -> super::BlobLookup {
+        let _io_guard = VAULT_IO_LOCK.lock().await;
+        let active_key = STATE.with(|s| {
             let st = s.borrow();
-            (
-                st.initialized && st.supported && st.vault_error.is_none(),
-                st.locked,
-                st.active_key.clone(),
-            )
+            if !st.initialized || !st.supported {
+                return Err("WebCrypto IndexedDB vault unavailable".to_string());
+            }
+            if let Some(ref err) = st.vault_error {
+                return Err(err.clone());
+            }
+            if st.locked {
+                return Err("Web vault is locked".to_string());
+            }
+            st.active_key
+                .clone()
+                .ok_or_else(|| "Web vault key unavailable".to_string())
         });
-        if !supported {
-            return None;
-        }
-        if locked {
-            log::warn!("Cannot read MLS blob `{key}` while Web vault is locked");
-            return None;
-        }
-        let active_key = active_key?;
-        let db = open_db().await.ok()?;
-        if let Some(raw_enc) = db.get(STORE_BLOBS, key).await.ok().flatten()
-            && raw_enc.starts_with(WC_PREFIX)
-        {
-            match wc_decrypt(&active_key, &blob_aad(key), &raw_enc).await {
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Ok(plain) => return Some(plain),
-                    Err(e) => log::warn!("Corrupt UTF-8 in MLS blob `{key}`: {e}"),
-                },
-                Err(e) => log::warn!("Failed to decrypt WebCrypto MLS blob `{key}`: {e}"),
+        let active_key = match active_key {
+            Ok(k) => k,
+            Err(e) => {
+                log::warn!("Cannot read WebCrypto blob `{key}`: {e}");
+                return super::BlobLookup::Error(e);
+            }
+        };
+        let db = match open_db().await {
+            Ok(db) => db,
+            Err(e) => {
+                log::warn!("Failed opening WebCrypto IndexedDB for blob `{key}`: {e}");
+                return super::BlobLookup::Error(format!("IndexedDB open failed: {e}"));
+            }
+        };
+        match db.get(STORE_BLOBS, key).await {
+            Ok(Some(raw_enc)) => {
+                if !raw_enc.starts_with(WC_PREFIX) {
+                    return super::BlobLookup::Error(format!(
+                        "Unrecognized encryption prefix for WebCrypto blob `{key}`"
+                    ));
+                }
+                match wc_decrypt(&active_key, &blob_aad(key), &raw_enc).await {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(plain) => return super::BlobLookup::Found(plain),
+                        Err(e) => {
+                            log::warn!("Corrupt UTF-8 in MLS blob `{key}`: {e}");
+                            return super::BlobLookup::Error(format!(
+                                "Corrupt UTF-8 in WebCrypto blob `{key}`: {e}"
+                            ));
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!("Failed to decrypt WebCrypto MLS blob `{key}`: {e}");
+                        return super::BlobLookup::Error(format!(
+                            "Failed to decrypt WebCrypto blob `{key}`: {e}"
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("IndexedDB read error for blob `{key}`: {e}");
+                return super::BlobLookup::Error(format!("IndexedDB read error: {e}"));
             }
         }
-        // One-time migration from legacy secret slot if present.
-        if let SecretLookup::Found(legacy) = lookup_secret(key)
-            && !legacy.is_empty()
-        {
-            if set_blob(key, &legacy).await.is_ok() {
-                let _ = delete_secret(key);
+        // Release the I/O lock before one-time migration so `set_blob` can re-acquire it cleanly.
+        drop(_io_guard);
+        match lookup_secret(key) {
+            SecretLookup::Found(legacy) if !legacy.is_empty() => {
+                if set_blob(key, &legacy).await.is_ok() {
+                    let _ = delete_secret(key);
+                }
+                super::BlobLookup::Found(legacy)
             }
-            return Some(legacy);
+            SecretLookup::Found(_) | SecretLookup::NotFound => super::BlobLookup::NotFound,
+            SecretLookup::Error(e) => super::BlobLookup::Error(e),
         }
-        None
     }
 
     pub async fn set_blob(key: &str, plaintext: &str) -> Result<(), String> {

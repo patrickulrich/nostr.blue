@@ -976,11 +976,7 @@ fn render_query_chips(
                 chips.push(format!("-{term}"));
             }
             if let Some(obs) = &parsed.observer {
-                let short = if obs.len() > 12 {
-                    &obs[..12]
-                } else {
-                    obs.as_str()
-                };
+                let short = nostrblue_protocol::format::safe_slice(obs, 12);
                 chips.push(format!("observer:{short}…"));
             }
             if let Some(sort) = parsed.sort {

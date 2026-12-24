@@ -232,6 +232,15 @@ pub trait PrefsBlob:
     /// Read the GlobalSignals this blob persists.
     fn snapshot() -> Self;
 
+    /// Fail-closed snapshot used by all remote NIP-78 publish paths.
+    ///
+    /// Returns `Err` if secure storage / keystore lookups fail (or Web vault is
+    /// locked) so a transient backend error can never publish an empty/wiped
+    /// recovery mnemonic or secret list over the user's remote NIP-78 blob.
+    fn try_snapshot() -> Result<Self, String> {
+        Ok(Self::snapshot())
+    }
+
     /// Write the blob back into those GlobalSignals.
     fn apply(&self, source: BlobSource);
 

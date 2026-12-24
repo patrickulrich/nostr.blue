@@ -57,6 +57,9 @@ struct MarmotEngineSnapshot {
     /// Persisted accepted/dismissed Welcome wrap event IDs (bounded FIFO).
     #[serde(default)]
     handled_welcome_ids: Vec<String>,
+    /// Prior rotated `0x8004` `(rotated_at_epoch, old_nostr_group_id_hex)` routes per group.
+    #[serde(default)]
+    past_nostr_routes: HashMap<String, Vec<(u64, String)>>,
 }
 
 
@@ -90,6 +93,7 @@ impl MarmotEngine {
             credential_with_key,
             account_identity_proof_v2: None,
             group_index: HashMap::new(),
+            past_nostr_routes: HashMap::new(),
             retained_group_event_keys: HashMap::new(),
             retained_media_keys: HashMap::new(),
             kp_slot_id: generate_random_kp_slot_id()?,
@@ -234,6 +238,7 @@ impl MarmotEngine {
             active_kp_ref_hex: self.active_kp_ref_hex.clone(),
             retired_key_packages: self.retired_key_packages.clone(),
             handled_welcome_ids: self.handled_welcome_ids.clone(),
+            past_nostr_routes: self.past_nostr_routes.clone(),
         };
         serde_json::to_string(&snapshot).map_err(|e| format!("serialize MLS snapshot: {e}"))
     }
@@ -333,6 +338,7 @@ impl MarmotEngine {
             credential_with_key,
             account_identity_proof_v2,
             group_index: snapshot.group_index,
+            past_nostr_routes: snapshot.past_nostr_routes,
             retained_group_event_keys: decode_key_map(snapshot.retained_group_event_keys),
             retained_media_keys: decode_key_map(snapshot.retained_media_keys),
             kp_slot_id,
@@ -358,9 +364,14 @@ impl MarmotEngine {
             "account identity proof (0x8009) must be signed before building MLS leaf nodes"
                 .to_string()
         })?;
-        let supported: BTreeSet<u16> = SUPPORTED_PRIVATE_APP_COMPONENTS.iter().copied().collect();
+        // Include `0x0001` self-listing alongside private Marmot components (do NOT advertise
+        // `0x0002` SafeAAD in `0x0001` since we do not implement SafeAAD framing, while still
+        // populating the empty `0x0002` dictionary entry to match MDK leaf expectations).
+        let mut supported: BTreeSet<u16> = SUPPORTED_PRIVATE_APP_COMPONENTS.iter().copied().collect();
+        supported.insert(COMP_APP_COMPONENTS);
         let mut dict = AppDataDictionary::new();
         dict.insert(COMP_APP_COMPONENTS, encode_components_list(&supported));
+        dict.insert(COMP_SAFE_AAD, encode_components_list(&BTreeSet::new()));
         dict.insert(COMP_ACCOUNT_IDENTITY_PROOF_V2, proof.clone());
         Extensions::single(Extension::AppDataDictionary(
             AppDataDictionaryExtension::new(dict),

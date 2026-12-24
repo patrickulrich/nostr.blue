@@ -388,16 +388,34 @@ pub async fn fetch_chapter_highlights(
         Err(e) => Err(format!("Failed to fetch chapter highlights: {}", e)),
     }
 }
+/// Upper bound on Bible verse numbers / range spans (Psalm 119 has 176 verses)
+/// to prevent remote UI-thread freeze or OOM from crafted highlight ranges like `John 3:1-4294967295`.
+const MAX_BIBLE_VERSE_NUMBER: u32 = 200;
+
 /// Extract verse number(s) from a reference string like "John 3:16 (BSB)" or "John 3:16-18 (BSB)".
 /// Returns (start_verse, end_verse) where start == end for single verses.
 fn extract_verses_from_reference(reference: &str) -> Option<(u32, u32)> {
     let after_colon = reference.split(':').nth(1)?;
     let verse_part = after_colon.split([' ', '(']).next()?.trim();
-    if let Some((start, end)) = verse_part.split_once('-') {
-        Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+    if let Some((start_str, end_str)) = verse_part.split_once('-') {
+        let start: u32 = start_str.trim().parse().ok()?;
+        let end: u32 = end_str.trim().parse().ok()?;
+        if start >= 1
+            && end >= start
+            && end <= MAX_BIBLE_VERSE_NUMBER
+            && end - start < MAX_BIBLE_VERSE_NUMBER
+        {
+            Some((start, end))
+        } else {
+            None
+        }
     } else {
-        let v = verse_part.parse().ok()?;
-        Some((v, v))
+        let v: u32 = verse_part.parse().ok()?;
+        if (1..=MAX_BIBLE_VERSE_NUMBER).contains(&v) {
+            Some((v, v))
+        } else {
+            None
+        }
     }
 }
 /// Check if a reference matches a specific verse number.
@@ -478,8 +496,15 @@ pub fn get_chapter_highlight_stats() -> ChapterHighlightStats {
         if let Some(ScriptureHighlightRef::Bible { ref verses, .. }) = h.scripture_ref
             && !verses.is_empty()
         {
-            for &verse in verses {
-                *stats.verse_counts.entry(verse).or_insert(0) += 1;
+            let mut seen_verses = std::collections::HashSet::new();
+            for &verse in verses
+                .iter()
+                .filter(|&&v| (1..=MAX_BIBLE_VERSE_NUMBER).contains(&v))
+                .take(MAX_BIBLE_VERSE_NUMBER as usize)
+            {
+                if seen_verses.insert(verse) {
+                    *stats.verse_counts.entry(verse).or_insert(0) += 1;
+                }
             }
         } else if let Some(reference) = get_highlight_reference(h)
             && let Some((start, end)) = extract_verses_from_reference(reference)
@@ -797,5 +822,20 @@ mod tests {
         assert_eq!(list.len(), 4);
         assert_eq!(list[0].book, "ROM");
         assert_eq!(list[0].chapter, 9);
+    }
+
+    #[test]
+    fn extract_verses_from_reference_bounds_malicious_ranges() {
+        assert_eq!(extract_verses_from_reference("John 3:16 (BSB)"), Some((16, 16)));
+        assert_eq!(extract_verses_from_reference("John 3:16-18 (BSB)"), Some((16, 18)));
+        assert_eq!(extract_verses_from_reference("Psalm 119:1-176"), Some((1, 176)));
+        assert_eq!(extract_verses_from_reference("Psalm 119:1-200"), Some((1, 200)));
+        // Reject zero, inverted, and DoS ranges
+        assert_eq!(extract_verses_from_reference("John 3:0"), None);
+        assert_eq!(extract_verses_from_reference("John 3:0-10"), None);
+        assert_eq!(extract_verses_from_reference("John 3:18-16"), None);
+        assert_eq!(extract_verses_from_reference("John 3:1-201"), None);
+        assert_eq!(extract_verses_from_reference("John 3:1-4294967295"), None);
+        assert_eq!(extract_verses_from_reference("John 3:999999"), None);
     }
 }

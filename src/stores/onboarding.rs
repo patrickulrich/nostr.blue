@@ -479,13 +479,28 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
 }
 
 /// Load the unified BIP-39 Funds Recovery Phrase for the active account from
+/// `secure_storage`, preserving backend errors so NIP-78 saves never overwrite
+/// remote recovery phrases with `None` during transient keystore/vault faults.
+pub fn try_load_funds_mnemonic() -> Result<Option<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(None);
+    };
+    match secure_storage::lookup_secret(&scoped_key(KEY_FUNDS_MNEMONIC, Some(&pk))) {
+        secure_storage::SecretLookup::Found(s) => {
+            let trimmed = s.trim().to_string();
+            Ok((!trimmed.is_empty()).then_some(ZeroizeString(trimmed)))
+        }
+        secure_storage::SecretLookup::NotFound => Ok(None),
+        secure_storage::SecretLookup::Error(e) => {
+            Err(format!("Failed reading funds mnemonic from secure storage: {e}"))
+        }
+    }
+}
+
+/// Load the unified BIP-39 Funds Recovery Phrase for the active account from
 /// `secure_storage`.
 pub fn load_funds_mnemonic() -> Option<ZeroizeString> {
-    let pk = active_pubkey_scope()?;
-    secure_storage::get_secret(&scoped_key(KEY_FUNDS_MNEMONIC, Some(&pk)))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(ZeroizeString)
+    try_load_funds_mnemonic().ok().flatten()
 }
 
 /// Update and persist the active account's funds schema version.
@@ -545,34 +560,62 @@ pub fn archive_legacy_cashu_keys(
     Ok(())
 }
 
-/// Load archived legacy Cashu P2PK private keys (hex) for the active account.
-pub fn load_legacy_cashu_p2pk_privkeys() -> Vec<ZeroizeString> {
+/// Load archived legacy Cashu P2PK private keys (hex) for the active account,
+/// failing closed on secure storage backend errors.
+pub fn try_load_legacy_cashu_p2pk_privkeys() -> Result<Vec<ZeroizeString>, String> {
     let Some(pk) = active_pubkey_scope() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let key = scoped_key(KEY_LEGACY_P2PK_PRIVKEYS, Some(&pk));
-    secure_storage::get_secret(&key)
-        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .map(ZeroizeString)
-        .collect()
+    match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => {
+            let parsed: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy Cashu P2PK keys: {e}"))?;
+            Ok(parsed
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .map(ZeroizeString)
+                .collect())
+        }
+        secure_storage::SecretLookup::NotFound => Ok(Vec::new()),
+        secure_storage::SecretLookup::Error(e) => {
+            Err(format!("Failed reading legacy Cashu P2PK keys from secure storage: {e}"))
+        }
+    }
+}
+
+/// Load archived legacy Cashu P2PK private keys (hex) for the active account.
+pub fn load_legacy_cashu_p2pk_privkeys() -> Vec<ZeroizeString> {
+    try_load_legacy_cashu_p2pk_privkeys().unwrap_or_default()
+}
+
+/// Load archived legacy Cashu 64-byte seeds as hex strings, failing closed on
+/// secure storage backend errors.
+pub fn try_load_legacy_cashu_seeds_hex() -> Result<Vec<ZeroizeString>, String> {
+    let Some(pk) = active_pubkey_scope() else {
+        return Ok(Vec::new());
+    };
+    let key = scoped_key(KEY_LEGACY_SEEDS, Some(&pk));
+    match secure_storage::lookup_secret(&key) {
+        secure_storage::SecretLookup::Found(json) => {
+            let parsed: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| format!("Corrupt archived legacy Cashu seeds: {e}"))?;
+            Ok(parsed
+                .into_iter()
+                .filter(|s| s.len() == 128 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                .map(ZeroizeString)
+                .collect())
+        }
+        secure_storage::SecretLookup::NotFound => Ok(Vec::new()),
+        secure_storage::SecretLookup::Error(e) => {
+            Err(format!("Failed reading legacy Cashu seeds from secure storage: {e}"))
+        }
+    }
 }
 
 /// Load archived legacy Cashu 64-byte seeds as hex strings (for NIP-44 `UserPrefsBlob`).
 pub fn load_legacy_cashu_seeds_hex() -> Vec<ZeroizeString> {
-    let Some(pk) = active_pubkey_scope() else {
-        return Vec::new();
-    };
-    let key = scoped_key(KEY_LEGACY_SEEDS, Some(&pk));
-    secure_storage::get_secret(&key)
-        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|s| s.len() == 128 && s.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(ZeroizeString)
-        .collect()
+    try_load_legacy_cashu_seeds_hex().unwrap_or_default()
 }
 
 /// Load archived legacy Cashu 64-byte seeds decoded as `[u8; 64]`.

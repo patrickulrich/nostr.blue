@@ -59,19 +59,19 @@ pub fn extract_quote_refs(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 10 <= bytes.len() {
-        if bytes[i] == b'>' && bytes[i + 1] == b'>' {
-            let slice = &content[i + 2..i + 10];
-            if slice.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-                let after_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_hexdigit();
-                if before_ok && after_ok {
-                    let norm = slice.to_ascii_lowercase();
-                    if !out.contains(&norm) {
-                        out.push(norm);
-                    }
-                    i += 10;
-                    continue;
+        if bytes[i] == b'>'
+            && bytes[i + 1] == b'>'
+            && bytes[i + 2..i + 10].iter().all(u8::is_ascii_hexdigit)
+        {
+            let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after_ok = i + 10 == bytes.len() || !bytes[i + 10].is_ascii_hexdigit();
+            if before_ok && after_ok {
+                let norm = content[i + 2..i + 10].to_ascii_lowercase();
+                if !out.contains(&norm) {
+                    out.push(norm);
                 }
+                i += 10;
+                continue;
             }
         }
         i += 1;

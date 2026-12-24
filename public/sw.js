@@ -1,6 +1,6 @@
 // nostr.blue Service Worker
 const CACHE_NAME = 'nostr-blue-v5';
-const NSITE_CACHE_NAME = 'nostr-blue-nsite-v1';
+const NSITE_CACHE_NAME = 'nostr-blue-nsite-v2';
 const DEFAULT_NOTIFICATION_PATH = '/notifications';
 const MAX_CACHED_NAV_ENTRIES = 20;
 const ROOT_NETWORK_FIRST = new Set([
@@ -45,6 +45,7 @@ function resolveNotificationUrl(raw) {
     return DEFAULT_NOTIFICATION_PATH;
   }
   if (parsed.origin !== self.location.origin) return DEFAULT_NOTIFICATION_PATH;
+  if (parsed.pathname.toLowerCase().startsWith('/__nsite__/')) return DEFAULT_NOTIFICATION_PATH;
   // Return a root-relative path so `openWindow` can only ever target us.
   return parsed.pathname + parsed.search + parsed.hash;
 }
@@ -145,6 +146,21 @@ self.addEventListener('fetch', (event) => {
   // Serve verified NIP-5A / NIP-5D nsite files from dedicated CacheStorage.
   const pathname = new URL(event.request.url).pathname;
   if (pathname.startsWith('/__nsite__/')) {
+    // Reject top-level document navigations to `/__nsite__/` so untrusted
+    // nsite HTML can never execute in the main nostr.blue browsing context.
+    if (event.request.destination === 'document') {
+      event.respondWith(
+        new Response('Direct top-level navigation to sandboxed nsite assets is forbidden', {
+          status: 403,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox;",
+          },
+        })
+      );
+      return;
+    }
     event.respondWith(
       (async () => {
         if (pathname.endsWith('/__nb_shim__.js')) {

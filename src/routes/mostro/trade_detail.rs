@@ -927,11 +927,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
 
     let peer_msgs_count = chat.messages.read().len();
     let solver_msgs_count = dispute_chat.messages.read().len();
-    let short_order_id = if order_id.len() > 14 {
-        format!("{}…{}", &order_id[..8], &order_id[order_id.len() - 4..])
-    } else {
-        order_id.clone()
-    };
+    let short_order_id = nostrblue_protocol::format::truncate_mid(&order_id, 8, 4, "…");
     let requires_payer_decl = node_cfg
         .as_ref()
         .and_then(|c| c.payer_declaration_required)

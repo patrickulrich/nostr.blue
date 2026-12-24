@@ -192,7 +192,23 @@ pub fn discard_pending() {
 
 /// Encrypt, sign and hand one blob to the publish queue. Records the event
 /// id in the slot's `last_published` signal for phantom-decrypt prevention.
+///
+/// Refuses to overwrite remote NIP-78 state unless the initial load for this
+/// slot has settled to `Loaded` or `LoadedDefaults` (never clobbering an
+/// unread or failed-to-load remote preference blob with local defaults).
 pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
+    let load_state = B::SLOT.load_state.peek().clone();
+    if !matches!(
+        load_state,
+        crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+            | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
+    ) {
+        return Err(format!(
+            "Refusing to publish {} prefs before initial NIP-78 load settles (state: {:?})",
+            B::SLOT.name,
+            load_state
+        ));
+    }
     let session_gen = crate::stores::auth_store::session_generation();
     let builder = blob.seal().await?;
     if !crate::stores::auth_store::session_current(session_gen) {

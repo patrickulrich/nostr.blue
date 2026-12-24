@@ -351,11 +351,7 @@ pub fn ShopMerchantOrders() -> Element {
                                     }
                                     div { class: "flex items-center gap-2",
                                         code { class: "text-[11px] font-mono break-all flex-1 bg-muted/50 px-2.5 py-1.5 rounded border border-border",
-                                            if proof.len() > 72 {
-                                                "{&proof[..36]}...{&proof[proof.len() - 24..]}"
-                                            } else {
-                                                "{proof}"
-                                            }
+                                            "{nostrblue_protocol::format::truncate_mid(proof, 36, 24, \"...\")}"
                                         }
                                         CopyButton {
                                             value: proof.clone(),

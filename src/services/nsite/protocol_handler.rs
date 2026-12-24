@@ -14,7 +14,25 @@ use nostrblue_protocol::nsite::{content_type_for_site_path, normalize_and_valida
 use super::{inject_shim_into_html, NSITE_SHIM_JS};
 use crate::stores::nsite::{blob_cache, manifests};
 
-const SANDBOX_CSP: &str = "default-src 'self' data: blob: https:; \
+// Desktop isolates every site on its own `nsite://s-<32hex>` custom scheme origin,
+// while Android shares `https://nsite.localhost/s-<32hex>/` across sites and therefore
+// MUST NOT grant `allow-same-origin`.
+#[cfg(feature = "desktop")]
+const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock allow-same-origin; \
+    base-uri 'none'; \
+    object-src 'none'; \
+    default-src 'self' data: blob: https:; \
+    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    style-src 'self' 'unsafe-inline' data: https:; \
+    img-src 'self' data: blob: https:; \
+    media-src 'self' data: blob: https:; \
+    connect-src 'self' https: wss: ws://127.0.0.1:* http://127.0.0.1:24242;";
+
+#[cfg(not(feature = "desktop"))]
+const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
+    base-uri 'none'; \
+    object-src 'none'; \
+    default-src 'self' data: blob: https:; \
     script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
     style-src 'self' 'unsafe-inline' data: https:; \
     img-src 'self' data: blob: https:; \
@@ -62,6 +80,25 @@ pub fn handle_nsite_protocol_request(
     request: wry::http::Request<Vec<u8>>,
     responder: RequestAsyncResponder,
 ) {
+    // Reject top-level document navigations whenever the WebView sends Fetch Metadata.
+    if request
+        .headers()
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|dest| dest.eq_ignore_ascii_case("document"))
+    {
+        let resp = wry::http::Response::builder()
+            .status(403)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Content-Security-Policy", "default-src 'none'; sandbox;")
+            .body(std::borrow::Cow::Borrowed(
+                b"Direct top-level navigation to sandboxed nsite assets is forbidden".as_slice(),
+            ))
+            .expect("valid 403 response");
+        responder.respond(resp);
+        return;
+    }
     let uri_str = request.uri().to_string();
     let Some((site_key, raw_path)) = parse_site_uri(&uri_str) else {
         responder.respond(plain_response(400, "Invalid nsite request URI"));

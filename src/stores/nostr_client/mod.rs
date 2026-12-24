@@ -109,13 +109,14 @@ pub use fetching::{
     fetch_events_from_author_coverage_relays_with_client, fetch_events_from_connected_relays,
     fetch_events_from_connected_relays_background,
     fetch_events_from_connected_relays_background_with_client, fetch_events_from_relays,
-    fetch_events_quorum, fetch_events_quorum_targeted, fetch_metadata_from_indexers,
-    fetch_metadata_targeted, fetch_newest_with_quorum, fetch_page_per_relay,
-    fetch_profile_events_db, fetch_profile_events_from_relays, fetch_profile_events_targeted,
+    fetch_events_per_relay_report, fetch_events_quorum, fetch_events_quorum_targeted,
+    fetch_metadata_from_indexers, fetch_metadata_targeted, fetch_newest_with_quorum,
+    fetch_page_per_relay, fetch_private_outbox_events_verified, fetch_profile_events_db,
+    fetch_profile_events_from_relays, fetch_profile_events_targeted,
     fetch_profile_events_targeted_for, fetch_radio_events, fetch_radio_events_multi,
     fetch_radio_events_targeted_only, fetch_radio_search_events, fetch_nest_events,
     fetch_topic_events, parse_metadata_content, query_db, query_db_multi, query_db_with_client,
-    sync_filter_with_relays_deduped,
+    sync_filter_with_relays_deduped, RelayPageOutcome,
 };
 #[cfg(feature = "nests")]
 pub use fetching::query_nest_db_cache;

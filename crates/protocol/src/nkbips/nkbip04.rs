@@ -21,6 +21,8 @@ pub const KIND_DIRECTORY: u16 = 30045;
 pub const DIR_BOOK_COLLECTION: &str = "my-book-collection";
 /// Maximum recursive traversal depth for nested directories
 pub const MAX_DIRECTORY_DEPTH: usize = 8;
+/// Global node budget across a directory tree expansion to prevent exponential DAG-bomb OOM
+pub const MAX_TREE_NODES: usize = 1_000;
 
 /// A single entry (file, publication, or nested subdirectory) inside a Kind 30045 directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +196,11 @@ pub struct Directory {
     pub entries: Vec<DirectoryEntry>,
     /// True when the raw event carried non-empty encrypted ciphertext in `content`
     pub has_encrypted_content: bool,
+    /// True when `has_encrypted_content` is set and private entries have not been successfully
+    /// decrypted/parsed (so updates must preserve `raw_encrypted_content` verbatim instead of
+    /// guessing from `private_entries.is_empty()`).
+    #[serde(default)]
+    pub decryption_failed: bool,
     /// Original ciphertext preserved verbatim so un-decryptable private members are never clobbered
     pub raw_encrypted_content: Option<String>,
     /// Created timestamp (seconds)
@@ -330,9 +337,12 @@ pub fn parse_directory(event: &Event) -> Result<Directory, String> {
     let naddr = build_naddr(KIND_DIRECTORY, &pubkey, &d_tag).unwrap_or_default();
 
     let mut entries = Vec::new();
+    let mut seen_targets = HashSet::new();
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
-        if let Some(entry) = parse_raw_entry_tag(slice, &coordinate, &event_id, false) {
+        if let Some(entry) = parse_raw_entry_tag(slice, &coordinate, &event_id, false)
+            && seen_targets.insert(entry.target_id().to_string())
+        {
             entries.push(entry);
         }
     }
@@ -354,6 +364,8 @@ pub fn parse_directory(event: &Event) -> Result<Directory, String> {
         naddr,
         entries,
         has_encrypted_content,
+        // Fail closed until `try_decrypt_directory_entries` explicitly succeeds.
+        decryption_failed: has_encrypted_content,
         raw_encrypted_content,
         created_at: event.created_at.as_secs(),
     })
@@ -367,9 +379,11 @@ pub fn parse_private_entries_json(
 ) -> Result<Vec<DirectoryEntry>, String> {
     let raw_tags: Vec<Vec<String>> = serde_json::from_str(plaintext_json)
         .map_err(|e| format!("Invalid private directory member JSON: {}", e))?;
+    let mut seen_targets = HashSet::new();
     Ok(raw_tags
         .iter()
         .filter_map(|tag| parse_raw_entry_tag(tag, self_coordinate, self_event_id, true))
+        .filter(|entry| seen_targets.insert(entry.target_id().to_string()))
         .collect())
 }
 
@@ -378,9 +392,11 @@ pub fn serialize_private_entries_json(
     entries: &[DirectoryEntry],
     self_coordinate: Option<&str>,
 ) -> Result<String, String> {
+    let mut seen_targets = HashSet::new();
     let raw_tags: Vec<Vec<String>> = entries
         .iter()
         .filter(|e| self_coordinate.is_none_or(|c| e.target_id() != c))
+        .filter(|e| seen_targets.insert(e.target_id().to_string()))
         .map(DirectoryEntry::to_raw_tag)
         .collect();
     serde_json::to_string(&raw_tags)
@@ -390,7 +406,7 @@ pub fn serialize_private_entries_json(
 /// Build the public Nostr tags for publishing a Kind 30045 directory event.
 ///
 /// Normalizes `d_tag` per NIP-54, appends optional `title`, NKBIP-06 MIME tags,
-/// and all non-self-referencing public entries.
+/// and all non-self-referencing deduplicated public entries.
 pub fn build_directory_tags(
     d_tag: &str,
     title: Option<&str>,
@@ -403,13 +419,28 @@ pub fn build_directory_tags(
     } else {
         normalized_d
     };
-    let mut tags = vec![Tag::identifier(effective_d)];
+    build_directory_tags_exact(&effective_d, title, public_entries, self_coordinate)
+}
+
+/// Build public Nostr tags while preserving an existing `d_tag` verbatim (so updates to
+/// pre-existing directories with non-normalized `d` tags never fork/orphan the original coordinate).
+pub fn build_directory_tags_exact(
+    exact_d_tag: &str,
+    title: Option<&str>,
+    public_entries: &[DirectoryEntry],
+    self_coordinate: Option<&str>,
+) -> Vec<Tag> {
+    let mut tags = vec![Tag::identifier(exact_d_tag)];
     if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
         tags.push(Tag::custom("title", vec![t.to_string()]));
     }
     tags.extend(generate_mime_tags(KIND_DIRECTORY));
+    let mut seen_targets = HashSet::new();
     for entry in public_entries {
         if self_coordinate.is_some_and(|c| entry.target_id() == c) {
+            continue;
+        }
+        if !seen_targets.insert(entry.target_id().to_string()) {
             continue;
         }
         tags.push(entry.to_tag());
@@ -417,14 +448,22 @@ pub fn build_directory_tags(
     tags
 }
 
-/// Walk nested `30045` directories into a cycle-safe, depth-bounded tree.
+/// Walk nested `30045` directories into a cycle-safe, depth- and node-budget-bounded tree.
 pub fn build_directory_tree(
     root_coordinate: &str,
     directories: &HashMap<String, Directory>,
     max_depth: usize,
 ) -> Option<DirectoryTreeNode> {
     let mut visited = HashSet::new();
-    build_tree_inner(root_coordinate, directories, 0, max_depth, &mut visited)
+    let mut remaining_nodes = MAX_TREE_NODES;
+    build_tree_inner(
+        root_coordinate,
+        directories,
+        0,
+        max_depth,
+        &mut visited,
+        &mut remaining_nodes,
+    )
 }
 
 fn build_tree_inner(
@@ -433,20 +472,35 @@ fn build_tree_inner(
     depth: usize,
     max_depth: usize,
     visited: &mut HashSet<String>,
+    remaining_nodes: &mut usize,
 ) -> Option<DirectoryTreeNode> {
-    if depth > max_depth || !visited.insert(coordinate.to_string()) {
+    if depth > max_depth || *remaining_nodes == 0 || !visited.insert(coordinate.to_string()) {
         return None;
     }
     let dir = directories.get(coordinate)?;
+    *remaining_nodes -= 1;
     let mut children = Vec::new();
+    let mut seen_child_targets = HashSet::new();
     for entry in &dir.entries {
+        if *remaining_nodes == 0 {
+            break;
+        }
+        if !seen_child_targets.insert(entry.target_id().to_string()) {
+            continue;
+        }
         if entry.is_subdirectory() {
             let child_coord = entry.target_id();
-            if let Some(subtree) =
-                build_tree_inner(child_coord, directories, depth + 1, max_depth, visited)
-            {
+            if let Some(subtree) = build_tree_inner(
+                child_coord,
+                directories,
+                depth + 1,
+                max_depth,
+                visited,
+                remaining_nodes,
+            ) {
                 children.push(subtree);
-            } else if !visited.contains(child_coord) {
+            } else if *remaining_nodes > 0 && !visited.contains(child_coord) {
+                *remaining_nodes -= 1;
                 children.push(DirectoryTreeNode {
                     coordinate: child_coord.to_string(),
                     name: entry.display_label(),
@@ -458,6 +512,7 @@ fn build_tree_inner(
                 });
             }
         } else {
+            *remaining_nodes -= 1;
             children.push(DirectoryTreeNode {
                 coordinate: entry.target_id().to_string(),
                 name: entry.display_label(),
@@ -568,6 +623,7 @@ mod tests {
                     is_private: false,
                 }],
                 has_encrypted_content: false,
+                decryption_failed: false,
                 raw_encrypted_content: None,
                 created_at: 1,
             },
@@ -588,6 +644,7 @@ mod tests {
                     is_private: false,
                 }],
                 has_encrypted_content: false,
+                decryption_failed: false,
                 raw_encrypted_content: None,
                 created_at: 2,
             },
@@ -598,5 +655,78 @@ mod tests {
         assert_eq!(tree.children.len(), 1);
         assert_eq!(tree.children[0].name, "B");
         assert!(tree.children[0].children.is_empty()); // Cycle back to A broken!
+    }
+
+    #[test]
+    fn test_directory_tree_bounds_exponential_dag_bomb_and_dedups_entries() {
+        fn count_nodes(node: &DirectoryTreeNode) -> usize {
+            1 + node.children.iter().map(count_nodes).sum::<usize>()
+        }
+
+        // Construct a layered diamond DAG (depth 8, branching factor 4 per layer -> 4^8 = 65,536 paths
+        // without a global node budget) plus duplicate entries at each level.
+        let mut map = HashMap::new();
+        for level in 0..=8usize {
+            let next_level = level + 1;
+            let entries: Vec<DirectoryEntry> = if level < 8 {
+                (0..4usize)
+                    .flat_map(|branch| {
+                        let coord = format!("30045:pk:L{next_level}_{branch}");
+                        // Intentional duplicate to verify deduplication too
+                        vec![
+                            DirectoryEntry::Address {
+                                coordinate: coord.clone(),
+                                relay_hint: None,
+                                label: None,
+                                is_private: false,
+                            },
+                            DirectoryEntry::Address {
+                                coordinate: coord,
+                                relay_hint: None,
+                                label: None,
+                                is_private: false,
+                            },
+                        ]
+                    })
+                    .collect()
+            } else {
+                vec![DirectoryEntry::Address {
+                    coordinate: "30040:pk:leaf".into(),
+                    relay_hint: None,
+                    label: Some("Leaf".into()),
+                    is_private: false,
+                }]
+            };
+            let width = if level == 0 { 1 } else { 4 };
+            for idx in 0..width {
+                let coord = format!("30045:pk:L{level}_{idx}");
+                map.insert(
+                    coord.clone(),
+                    Directory {
+                        event_id: format!("ev_{level}_{idx}"),
+                        pubkey: "pk".into(),
+                        d_tag: format!("L{level}_{idx}"),
+                        title: None,
+                        coordinate: coord,
+                        naddr: String::new(),
+                        entries: entries.clone(),
+                        has_encrypted_content: false,
+                        decryption_failed: false,
+                        raw_encrypted_content: None,
+                        created_at: 1,
+                    },
+                );
+            }
+        }
+
+        let tree = build_directory_tree("30045:pk:L0_0", &map, MAX_DIRECTORY_DEPTH).unwrap();
+        let total = count_nodes(&tree);
+        assert_eq!(
+            total, MAX_TREE_NODES,
+            "DAG tree expanded to {total} nodes instead of stopping cleanly at MAX_TREE_NODES ({MAX_TREE_NODES})"
+        );
+        // Verify deduplication directly on a small shallow directory
+        let shallow_tree = build_directory_tree("30045:pk:L7_0", &map, 1).unwrap();
+        assert_eq!(shallow_tree.children.len(), 4);
     }
 }

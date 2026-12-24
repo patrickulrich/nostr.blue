@@ -5,7 +5,7 @@
 //! Zero external CDN requests (no third-party Mermaid script loads), relative
 //! image URL resolution against forge raw mirrors, and touch-friendly code copy.
 use crate::components::icons;
-use crate::utils::markdown::render_markdown;
+use crate::utils::markdown::{render_markdown, render_markdown_with_image_base};
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -63,67 +63,58 @@ extern "C" {
     fn injectCodeBlockCopyButtons(root_id: &str);
 }
 
+fn encode_path_segments(path: &str) -> Option<String> {
+    let mut encoded = Vec::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if seg == "."
+            || seg == ".."
+            || seg.bytes().any(|b| {
+                b.is_ascii_control()
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\' | b'?' | b'#')
+            })
+        {
+            return None;
+        }
+        encoded.push(urlencoding::encode(seg).into_owned());
+    }
+    if encoded.is_empty() {
+        None
+    } else {
+        Some(encoded.join("/"))
+    }
+}
+
 /// Derive a raw file base URL (e.g. `https://raw.githubusercontent.com/owner/repo/main/`)
 /// so relative README image links (`./assets/screenshot.png`) render properly.
 fn raw_base_url_for_repo(repo: &Repository, git_ref: &str) -> Option<String> {
-    let branch = if git_ref.trim().is_empty() || git_ref == "HEAD" {
+    let raw_branch = if git_ref.trim().is_empty() || git_ref == "HEAD" {
         "main"
     } else {
         git_ref.trim()
     };
+    let branch = encode_path_segments(raw_branch)?;
     for raw in repo.clone.iter().chain(repo.web.iter()) {
         if let Some((owner, name)) = crate::services::git_hosting::file_fetcher::parse_github_url(raw) {
+            let owner = encode_path_segments(&owner)?;
+            let name = encode_path_segments(&name)?;
             return Some(format!(
                 "https://raw.githubusercontent.com/{owner}/{name}/{branch}/"
             ));
         }
         if let Some(proj) = crate::services::git_hosting::file_fetcher::parse_gitlab_project_path(raw) {
+            let proj = encode_path_segments(&proj)?;
             return Some(format!("https://gitlab.com/{proj}/-/raw/{branch}/"));
         }
         if let Some((owner, name)) = crate::services::git_hosting::file_fetcher::parse_codeberg_url(raw) {
+            let owner = encode_path_segments(&owner)?;
+            let name = encode_path_segments(&name)?;
             return Some(format!(
                 "https://codeberg.org/{owner}/{name}/raw/branch/{branch}/"
             ));
         }
     }
     None
-}
-
-/// Rewrite relative `src="..."` attributes on `<img>` tags in sanitized HTML
-/// against `raw_base` (never touching `http://`, `https://`, `data:`, or `#`).
-fn rewrite_relative_img_srcs(html: &str, raw_base: &str) -> String {
-    let mut out = String::with_capacity(html.len() + 64);
-    let mut rest = html;
-    while let Some(pos) = rest.find("src=\"") {
-        let after_prefix = pos + 5;
-        out.push_str(&rest[..after_prefix]);
-        rest = &rest[after_prefix..];
-        let Some(end_quote) = rest.find('"') else {
-            out.push_str(rest);
-            return out;
-        };
-        let src = &rest[..end_quote];
-        let lower = src.to_ascii_lowercase();
-        let is_absolute = lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("data:")
-            || lower.starts_with("//")
-            || src.starts_with('#');
-        if !is_absolute && !src.is_empty() {
-            let clean = src.trim_start_matches("./").trim_start_matches('/');
-            if !clean.contains("..") {
-                out.push_str(raw_base);
-                out.push_str(clean);
-            } else {
-                out.push_str(src);
-            }
-        } else {
-            out.push_str(src);
-        }
-        rest = &rest[end_quote..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// README viewer with loading/error states, relative image resolution, and copy buttons.
@@ -156,14 +147,10 @@ pub fn ReadmeViewer(
     }));
 
     let rendered_html = content.as_ref().map(|md| {
-        let html = render_markdown(md);
-        if let Some(ref r) = repo
-            && let Some(base) = raw_base_url_for_repo(r, &git_ref)
-        {
-            rewrite_relative_img_srcs(&html, &base)
-        } else {
-            html
-        }
+        let base = repo
+            .as_ref()
+            .and_then(|r| raw_base_url_for_repo(r, &git_ref));
+        render_markdown_with_image_base(md, base.as_deref())
     });
 
     rsx! {

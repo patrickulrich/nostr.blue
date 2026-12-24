@@ -236,13 +236,25 @@ impl MarmotEngine {
 
     /// Merge a previously staged pending commit AFTER relays confirm acceptance.
     pub fn commit_pending(&mut self, mls_group_id_hex: &str) -> Result<MarmotGroupSummary, String> {
+        let prev_nostr_id = self
+            .group_index
+            .get(mls_group_id_hex)
+            .map(|d| d.nostr_group_id_hex());
         let mut group = self.load_group(mls_group_id_hex)?;
         self.record_epoch_exporters(mls_group_id_hex, &group);
         group
             .merge_pending_commit(&self.provider)
             .map_err(|e| format!("merge pending MLS commit: {e:?}"))?;
+        let new_epoch = group.epoch().as_u64();
         self.record_epoch_exporters(mls_group_id_hex, &group);
         if let Ok(updated) = extract_group_data_from_group(&group) {
+            if let Some(old_h) = prev_nostr_id
+                && updated.nostr_group_id_hex() != old_h
+            {
+                self.record_rotated_nostr_route(mls_group_id_hex, new_epoch, old_h);
+            } else {
+                self.prune_past_nostr_routes(mls_group_id_hex, new_epoch);
+            }
             self.group_index.insert(mls_group_id_hex.to_string(), updated);
         }
         self.group_summary(mls_group_id_hex)
@@ -449,43 +461,72 @@ impl MarmotEngine {
             return Err("legacy 0xF2EE groups do not support AppDataUpdate metadata edits".into());
         }
 
+        if disband
+            && (name.is_some()
+                || description.is_some()
+                || relays.is_some()
+                || admin_pubkeys.is_some())
+        {
+            return Err("disband commit must not bundle other metadata edits".into());
+        }
+
         let mut proposals = Vec::new();
         let mut app_updates: Vec<(u16, Vec<u8>)> = Vec::new();
-        if name.is_some() || description.is_some() {
-            let new_name = name.unwrap_or_else(|| group_data.name.clone());
-            let new_desc = description.unwrap_or_else(|| group_data.description.clone());
-            let encoded = encode_group_profile_v1(&new_name, &new_desc)?;
-            proposals.push(Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(COMP_GROUP_PROFILE, encoded.clone()),
-            )));
-            app_updates.push((COMP_GROUP_PROFILE, encoded));
-        }
-        if let Some(new_relays) = relays {
-            let encoded = encode_nostr_routing_v1(group_data.nostr_group_id, &new_relays)?;
-            proposals.push(Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(COMP_NOSTR_ROUTING, encoded.clone()),
-            )));
-            app_updates.push((COMP_NOSTR_ROUTING, encoded));
-        }
-        if let Some(new_admins) = admin_pubkeys {
-            let mut admin_bytes = Vec::new();
-            for a in new_admins {
-                let pk = PublicKey::parse(a.trim())
-                    .map_err(|e| format!("invalid admin pubkey `{a}`: {e}"))?;
-                admin_bytes.push(pk.to_bytes());
-            }
-            let encoded = encode_admin_policy_v1(&admin_bytes)?;
-            proposals.push(Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(COMP_GROUP_ADMIN_POLICY, encoded.clone()),
-            )));
-            app_updates.push((COMP_GROUP_ADMIN_POLICY, encoded));
-        }
+        let mut disband_removals: Vec<LeafNodeIndex> = Vec::new();
+        let own_leaf = group.own_leaf_index();
+
         if disband {
-            let encoded = encode_group_lifecycle_v1(GroupLifecycle::Disbanded);
+            // MDK-compliant atomic Disband commit:
+            // 1. Remove every other leaf inline.
+            // 2. Narrow `0x8003` admin policy strictly to `[self]`.
+            // 3. Set `0x800c` lifecycle to `Disbanded`.
+            // 4. Include zero queued external proposals.
+            disband_removals = group
+                .members()
+                .filter(|m| m.index != own_leaf)
+                .map(|m| m.index)
+                .collect();
+            let encoded_self_admin = encode_admin_policy_v1(&[self.identity_pubkey_bytes])?;
             proposals.push(Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(COMP_GROUP_LIFECYCLE, encoded.clone()),
+                AppDataUpdateProposal::update(COMP_GROUP_ADMIN_POLICY, encoded_self_admin.clone()),
             )));
-            app_updates.push((COMP_GROUP_LIFECYCLE, encoded));
+            app_updates.push((COMP_GROUP_ADMIN_POLICY, encoded_self_admin));
+
+            let encoded_lifecycle = encode_group_lifecycle_v1(GroupLifecycle::Disbanded);
+            proposals.push(Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::update(COMP_GROUP_LIFECYCLE, encoded_lifecycle.clone()),
+            )));
+            app_updates.push((COMP_GROUP_LIFECYCLE, encoded_lifecycle));
+        } else {
+            if name.is_some() || description.is_some() {
+                let new_name = name.unwrap_or_else(|| group_data.name.clone());
+                let new_desc = description.unwrap_or_else(|| group_data.description.clone());
+                let encoded = encode_group_profile_v1(&new_name, &new_desc)?;
+                proposals.push(Proposal::AppDataUpdate(Box::new(
+                    AppDataUpdateProposal::update(COMP_GROUP_PROFILE, encoded.clone()),
+                )));
+                app_updates.push((COMP_GROUP_PROFILE, encoded));
+            }
+            if let Some(new_relays) = relays {
+                let encoded = encode_nostr_routing_v1(group_data.nostr_group_id, &new_relays)?;
+                proposals.push(Proposal::AppDataUpdate(Box::new(
+                    AppDataUpdateProposal::update(COMP_NOSTR_ROUTING, encoded.clone()),
+                )));
+                app_updates.push((COMP_NOSTR_ROUTING, encoded));
+            }
+            if let Some(new_admins) = admin_pubkeys {
+                let mut admin_bytes = Vec::new();
+                for a in new_admins {
+                    let pk = PublicKey::parse(a.trim())
+                        .map_err(|e| format!("invalid admin pubkey `{a}`: {e}"))?;
+                    admin_bytes.push(pk.to_bytes());
+                }
+                let encoded = encode_admin_policy_v1(&admin_bytes)?;
+                proposals.push(Proposal::AppDataUpdate(Box::new(
+                    AppDataUpdateProposal::update(COMP_GROUP_ADMIN_POLICY, encoded.clone()),
+                )));
+                app_updates.push((COMP_GROUP_ADMIN_POLICY, encoded));
+            }
         }
         if proposals.is_empty() {
             return Err("no group metadata changes requested".into());
@@ -493,10 +534,10 @@ impl MarmotEngine {
 
         let pre_commit_key = self.export_group_event_key(&group)?;
         let target_epoch = group.epoch().as_u64() + 1;
-        let own_leaf = group.own_leaf_index();
         let member_pks = snapshot_member_pubkeys(&group);
         let mut builder = group
             .commit_builder()
+            .propose_removals(disband_removals)
             .add_proposals(proposals)
             .load_psks(self.provider.storage())
             .map_err(|e| format!("load PSKs for metadata commit: {e:?}"))?;
@@ -507,7 +548,11 @@ impl MarmotEngine {
         let changes = updater.changes();
         builder.with_app_data_dictionary_updates(changes);
         let committable_filter = |qp: &QueuedProposal| {
-            allow_safe_proposal_for_commit(&member_pks, &group_data, own_leaf, qp)
+            if disband {
+                qp.proposal_or_ref_type() == ProposalOrRefType::Proposal
+            } else {
+                allow_safe_proposal_for_commit(&member_pks, &group_data, own_leaf, qp)
+            }
         };
         let commit_bundle = builder
             .build(
@@ -636,6 +681,7 @@ impl MarmotEngine {
     /// Remove a group from local state (used after leaving or on desync reset).
     pub fn forget_local_group(&mut self, mls_group_id_hex: &str) {
         self.group_index.remove(mls_group_id_hex);
+        self.past_nostr_routes.remove(mls_group_id_hex);
         self.retained_group_event_keys.remove(mls_group_id_hex);
         self.retained_media_keys.remove(mls_group_id_hex);
         if let Ok(mut group) = self.load_group(mls_group_id_hex) {
@@ -1034,11 +1080,62 @@ pub(super) fn validate_staged_commit(
     }
 
     let updated_data = extract_group_data_from_extensions(staged_commit.group_context().extensions())?;
-    if updated_data.nostr_group_id != current_group_data.nostr_group_id {
-        return Err("rejecting MLS commit that alters immutable nostr_group_id".to_string());
+    if updated_data.nostr_group_id != current_group_data.nostr_group_id && !committer_is_admin {
+        return Err("rejecting non-admin MLS commit altering 0x8004 nostr_group_id".to_string());
     }
     if updated_data.admin_pubkeys.is_empty() {
         return Err("rejecting MLS commit with empty admin list".to_string());
+    }
+    if updated_data.lifecycle == GroupLifecycle::Disbanded {
+        if !committer_is_admin {
+            return Err("rejecting non-admin MLS disband commit".to_string());
+        }
+        let sender_lower = sender_identity.to_ascii_lowercase();
+        if updated_data.admin_pubkeys.len() != 1
+            || !updated_data.admin_pubkeys[0].eq_ignore_ascii_case(&sender_lower)
+        {
+            return Err(
+                "rejecting MLS disband commit whose 0x8003 admin list is not narrowed strictly to the committer"
+                    .to_string(),
+            );
+        }
+        let mut removed_leaves = BTreeSet::new();
+        for qp in staged_commit.queued_proposals() {
+            match qp.proposal() {
+                Proposal::Remove(rm) => {
+                    removed_leaves.insert(rm.removed());
+                }
+                Proposal::AppDataUpdate(upd)
+                    if matches!(
+                        upd.component_id(),
+                        COMP_GROUP_ADMIN_POLICY | COMP_GROUP_LIFECYCLE
+                    ) => {}
+                other => {
+                    return Err(format!(
+                        "rejecting MLS disband commit containing disallowed proposal: {other:?}"
+                    ));
+                }
+            }
+        }
+        let committer_leaf = staged_commit.queued_proposals().find_map(|qp| match qp.sender() {
+            Sender::Member(idx) => Some(*idx),
+            _ => None,
+        });
+        for m in group.members() {
+            let is_committer = committer_leaf.map_or_else(
+                || {
+                    extract_basic_credential_identity(&m.credential)
+                        .is_ok_and(|pk| pk.eq_ignore_ascii_case(&sender_lower))
+                },
+                |idx| m.index == idx,
+            );
+            if !is_committer && !removed_leaves.contains(&m.index) {
+                return Err(
+                    "rejecting MLS disband commit that leaves non-committer members in the group"
+                        .to_string(),
+                );
+            }
+        }
     }
     Ok(updated_data)
 }
@@ -1083,7 +1180,10 @@ pub(super) fn extract_group_data_from_extensions(
                 .get(&COMP_APP_COMPONENTS)
                 .and_then(|b| decode_components_list(b).ok())
                 .unwrap_or_default();
-            let encrypted_media_v2 = required_components.contains(&COMP_ENCRYPTED_MEDIA_V2)
+            // Current-profile (`0x0006`) groups use MIP-04 v2 media unless explicitly
+            // pinned to frozen v1 (`0x8008`) without v2 (`0x800b`).
+            let encrypted_media_v2 = !dict.contains(&COMP_ENCRYPTED_MEDIA_V1)
+                || required_components.contains(&COMP_ENCRYPTED_MEDIA_V2)
                 || dict.contains(&COMP_ENCRYPTED_MEDIA_V2);
 
             Ok(MarmotGroupData {

@@ -63,39 +63,26 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
             .ok()
     });
 
-    let amount_sats = lightning
-        .as_ref()
-        .map(|l| l.amount_sats)
-        .or({
-            #[cfg(feature = "cashu")]
-            {
-                cashu.as_ref().map(|c| c.amount)
-            }
-            #[cfg(not(feature = "cashu"))]
-            {
-                None
-            }
-        })
-        .unwrap_or(0);
+    let lightning_amount_sats = lightning.as_ref().map(|l| l.amount_sats);
+    #[cfg(feature = "cashu")]
+    let cashu_amount_sats = cashu.as_ref().map(|c| c.amount);
 
-    let target = PaymentTarget {
-        amount_sats,
+    #[cfg(feature = "cashu")]
+    let amount_mismatch = lightning_amount_sats
+        .zip(cashu_amount_sats)
+        .filter(|(ln, c)| ln != c);
+    #[cfg(not(feature = "cashu"))]
+    let amount_mismatch: Option<(u64, u64)> = None;
+
+    // Evaluate each rail strictly against its own verified challenge amount so
+    // an attacker cannot advertise a cheap `X-Lightning` fee while charging a
+    // higher `X-Cashu` amount (or vice versa).
+    let lightning_target = PaymentTarget {
+        amount_sats: lightning_amount_sats.unwrap_or(0),
         bolt11: lightning.as_ref().map(|l| l.invoice.clone()),
         recipient_pubkey: None,
         recipient_lud16: None,
-        recipient_cashu_mints: {
-            #[cfg(feature = "cashu")]
-            {
-                cashu
-                    .as_ref()
-                    .map(|c| c.mints.clone())
-                    .unwrap_or_default()
-            }
-            #[cfg(not(feature = "cashu"))]
-            {
-                Vec::new()
-            }
-        },
+        recipient_cashu_mints: Vec::new(),
         recipient_cashu_p2pk: None,
         recipient_payto: Vec::new(),
         allow_pay_later: false,
@@ -103,7 +90,36 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
         ..Default::default()
     };
 
-    let options = coordinator::evaluate_available_rails(&target);
+    let mut options: Vec<coordinator::AvailableRailOption> = Vec::new();
+    #[cfg(feature = "cashu")]
+    if let Some(ref c) = cashu {
+        let cashu_target = PaymentTarget {
+            amount_sats: c.amount,
+            bolt11: None,
+            recipient_pubkey: None,
+            recipient_lud16: None,
+            recipient_cashu_mints: c.mints.clone(),
+            recipient_cashu_p2pk: None,
+            recipient_payto: Vec::new(),
+            allow_pay_later: false,
+            allowed_currencies: None,
+            ..Default::default()
+        };
+        for opt in coordinator::evaluate_available_rails(&cashu_target) {
+            if opt.rail_id == rail_ids::CASHU_DIRECT {
+                options.push(opt);
+            }
+        }
+    }
+    if lightning.is_some() {
+        for opt in coordinator::evaluate_available_rails(&lightning_target) {
+            if opt.rail_id != rail_ids::CASHU_DIRECT
+                && !options.iter().any(|existing| existing.rail_id == opt.rail_id)
+            {
+                options.push(opt);
+            }
+        }
+    }
     let default_rail = coordinator::default_selected_rail(&options);
     let mut selected_rail = use_signal(move || default_rail);
 
@@ -117,6 +133,17 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
         .find(|o| Some(o.rail_id.as_str()) == active_rail.as_deref())
         .cloned();
 
+    // Derive the displayed and approved fee exclusively from the active rail's
+    // verified challenge.
+    #[cfg(feature = "cashu")]
+    let active_amount_sats = if active_rail.as_deref() == Some(rail_ids::CASHU_DIRECT) {
+        cashu_amount_sats.unwrap_or(0)
+    } else {
+        lightning_amount_sats.or(cashu_amount_sats).unwrap_or(0)
+    };
+    #[cfg(not(feature = "cashu"))]
+    let active_amount_sats = lightning_amount_sats.unwrap_or(0);
+
     let mut close = move || {
         dismiss_prompt();
         status.set(None);
@@ -126,7 +153,7 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
 
     let server_for_pay = server.clone();
     let sha_for_pay = sha.clone();
-    let target_for_pay = target.clone();
+    let target_for_pay = lightning_target.clone();
     #[cfg(feature = "cashu")]
     let cashu_for_pay = cashu.clone();
     let lightning_for_qr = lightning.clone();
@@ -158,12 +185,24 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                 if rail_id == rail_ids::CASHU_DIRECT
                     && let Some(details) = cashu_details
                 {
+                    if details.amount != active_amount_sats {
+                        error.set(Some("Cashu challenge amount mismatch; please re-select rail".to_string()));
+                        paying.set(false);
+                        return;
+                    }
                     match blossom_payment::pay_with_cashu(&details).await {
                         Ok(proof) => {
                             submit_proof(&server, &sha, proof);
                         }
                         Err(e) => error.set(Some(e)),
                     }
+                    paying.set(false);
+                    return;
+                }
+
+                // Refuse Lightning execution if no verified BOLT11 invoice exists.
+                if target.bolt11.is_none() || target.amount_sats == 0 {
+                    error.set(Some("No verified Lightning invoice is available for this rail".to_string()));
                     paying.set(false);
                     return;
                 }
@@ -222,11 +261,7 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
     let has_any_supported_method = lightning.is_some() || cashu.is_some();
     #[cfg(not(feature = "cashu"))]
     let has_any_supported_method = lightning.is_some();
-    let short_sha = if sha.len() > 16 {
-        format!("{}…{}", &sha[..8], &sha[sha.len() - 6..])
-    } else {
-        sha.clone()
-    };
+    let short_sha = nostrblue_protocol::format::truncate_mid(&sha, 8, 6, "…");
 
     rsx! {
         Modal {
@@ -259,10 +294,19 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                 }
             }
 
-            if amount_sats > 0 {
+            if active_amount_sats > 0 {
                 div { class: "flex items-baseline justify-between px-3.5 py-2.5 rounded-xl bg-muted/40 border border-border",
                     span { class: "text-xs font-medium text-muted-foreground", "Server fee" }
-                    span { class: "text-xl font-bold text-foreground", "{amount_sats} sats" }
+                    span { class: "text-xl font-bold text-foreground", "{active_amount_sats} sats" }
+                }
+            }
+
+            if let Some((ln_sats, cashu_sats)) = amount_mismatch {
+                div { class: "p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs flex items-start gap-2",
+                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                    span {
+                        "This server quoted different amounts per rail ({ln_sats} sats via Lightning vs {cashu_sats} sats via Cashu). Verify the active rail's fee above before paying."
+                    }
                 }
             }
 
@@ -387,8 +431,8 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                         onclick: handle_execute,
                         if *paying.read() {
                             "Paying…"
-                        } else if amount_sats > 0 {
-                            "Pay {amount_sats} sats & {op_verb}"
+                        } else if active_amount_sats > 0 {
+                            "Pay {active_amount_sats} sats & {op_verb}"
                         } else {
                             "Pay & {op_verb}"
                         }

@@ -167,8 +167,8 @@ fn render_section(
             }
             div { class: "space-y-2.5",
                 {events.iter().map(|e| {
-                    let display_id: String = if e.event_id.len() > 16 {
-                        format!("{}…", &e.event_id[..16])
+                    let display_id: String = if e.event_id.chars().count() > 16 {
+                        format!("{}…", e.event_id.chars().take(16).collect::<String>())
                     } else {
                         e.event_id.clone()
                     };

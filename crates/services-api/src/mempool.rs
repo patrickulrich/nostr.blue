@@ -176,9 +176,5 @@ pub async fn get_block_header_hex(endpoint: &str, block_hash: &str) -> Result<St
 
 /// Truncate a txid or address for display
 pub fn truncate_bitcoin_id(id: &str) -> String {
-    if id.len() > 16 {
-        format!("{}...{}", &id[0..8], &id[id.len() - 8..])
-    } else {
-        id.to_string()
-    }
+    nostrblue_protocol::format::truncate_mid(id, 8, 8, "...")
 }

@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use dioxus::prelude::document;
 
 /// Static zero-interpolation script that writes one verified asset into the
-/// dedicated `nostr-blue-nsite-v1` CacheStorage bucket for `/__nsite__/` serving.
+/// dedicated `nostr-blue-nsite-v2` CacheStorage bucket for `/__nsite__/` serving.
 #[cfg(feature = "web")]
 const SW_CACHE_PUT_JS: &str = r#"
 (async function () {
@@ -20,7 +20,7 @@ const SW_CACHE_PUT_JS: &str = r#"
     const binStr = atob(payload.b64);
     const bytes = new Uint8Array(binStr.length);
     for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-    const cache = await caches.open('nostr-blue-nsite-v1');
+    const cache = await caches.open('nostr-blue-nsite-v2');
     const resp = new Response(bytes, {
       status: 200,
       headers: {
@@ -37,6 +37,23 @@ const SW_CACHE_PUT_JS: &str = r#"
 })();
 "#;
 
+/// Static zero-interpolation script that clears all nsite CacheStorage buckets on logout.
+#[cfg(feature = "web")]
+const SW_CACHE_CLEAR_JS: &str = r#"
+(async function () {
+  if (typeof caches === 'undefined') return false;
+  try {
+    await Promise.all([
+      caches.delete('nostr-blue-nsite-v2'),
+      caches.delete('nostr-blue-nsite-v1'),
+    ]);
+    return true;
+  } catch (_) {
+    return false;
+  }
+})();
+"#;
+
 /// Static zero-interpolation script that checks whether a Service Worker
 /// controller is active for `/__nsite__/` interception.
 #[cfg(feature = "web")]
@@ -45,12 +62,22 @@ return !!(navigator && navigator.serviceWorker && navigator.serviceWorker.contro
 "#;
 
 #[cfg(feature = "web")]
-const WEB_SANDBOX_CSP: &str = "default-src 'self' data: blob: https:; \
+const WEB_SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock; \
+    base-uri 'none'; \
+    object-src 'none'; \
+    frame-ancestors 'self'; \
+    default-src 'self' data: blob: https:; \
     script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
     style-src 'self' 'unsafe-inline' data: https:; \
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
     connect-src 'self' https: wss: ws://127.0.0.1:*;";
+
+/// Delete the Web Service Worker's nsite CacheStorage buckets (called on logout).
+#[cfg(feature = "web")]
+pub async fn clear_web_nsite_cache() {
+    let _ = document::eval(SW_CACHE_CLEAR_JS).await;
+}
 
 /// Returns `true` on Web when the Service Worker is actively controlling the page
 /// and can serve `/__nsite__/<site_key>/<path>` responses directly.

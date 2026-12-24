@@ -30,12 +30,7 @@ pub fn PopularSidebar(props: PopularSidebarProps) -> Element {
                                     .and_then(|p| p.display_name.clone())
                                     .or_else(|| profile.and_then(|p| p.name.clone()))
                                     .unwrap_or_else(|| {
-                                        let pk = &user.pubkey;
-                                        if pk.len() >= 8 {
-                                            format!("{}..{}", &pk[..4], &pk[pk.len()-4..])
-                                        } else {
-                                            pk.clone()
-                                        }
+                                        nostrblue_protocol::format::truncate_mid(&user.pubkey, 4, 4, "..")
                                     });
                                 let pk_hex = user.pubkey.clone();
                                 let post_count = user.post_count;

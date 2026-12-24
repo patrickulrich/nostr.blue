@@ -134,22 +134,28 @@ pub fn format_sats_with_unit(sats: u64) -> String {
         format!("{} sats", sats)
     }
 }
+/// Truncate `s` in the middle keeping `head_chars` leading and `tail_chars`
+/// trailing Unicode scalar values separated by `sep` (e.g. `"…"` or `"..."`),
+/// returning `s` unchanged when it is already short enough. Never panics on
+/// multibyte UTF-8.
+pub fn truncate_mid(s: &str, head_chars: usize, tail_chars: usize, sep: &str) -> String {
+    let char_count = s.chars().count();
+    if char_count
+        <= head_chars
+            .saturating_add(tail_chars)
+            .saturating_add(sep.chars().count())
+    {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(head_chars).collect();
+    let tail: String = s.chars().skip(char_count - tail_chars).collect();
+    format!("{head}{sep}{tail}")
+}
+
 /// Truncates a pubkey/hex string to show first 8 and last 8 chars
 /// Returns "abcd1234...wxyz5678" format for long strings
 pub fn truncate_pubkey(pubkey: &str) -> String {
-    if pubkey.len() <= 19 {
-        return pubkey.to_string();
-    }
-    if pubkey.is_ascii() {
-        return format!("{}...{}", &pubkey[..8], &pubkey[pubkey.len() - 8..]);
-    }
-    let chars: Vec<char> = pubkey.chars().collect();
-    if chars.len() <= 19 {
-        return pubkey.to_string();
-    }
-    let prefix: String = chars[..8].iter().collect();
-    let suffix: String = chars[chars.len() - 8..].iter().collect();
-    format!("{}...{}", prefix, suffix)
+    truncate_mid(pubkey, 8, 8, "...")
 }
 /// Truncates a git commit hash to the first 7 characters
 /// Standard short-form for git commits (e.g., "abc1234")

@@ -128,14 +128,9 @@ pub fn MostroOrderDetail(naddr: String) -> Element {
     ));
 
     let order = cached_order.or_else(|| fetched_order.read().clone());
-    let subtitle = order.as_ref().map(|o| {
-        let oid = &o.order_id;
-        if oid.len() > 12 {
-            format!("{}…{}", &oid[..8], &oid[oid.len() - 4..])
-        } else {
-            oid.clone()
-        }
-    });
+    let subtitle = order
+        .as_ref()
+        .map(|o| nostrblue_protocol::format::truncate_mid(&o.order_id, 8, 4, "…"));
 
     rsx! {
         div { class: "min-h-screen bg-background pb-24",

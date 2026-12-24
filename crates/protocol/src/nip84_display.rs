@@ -342,7 +342,11 @@ impl Nip73ExternalWork {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if prefix.is_ascii()
+        && s.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -438,7 +442,12 @@ pub fn title_from_url(url: &str) -> Option<String> {
 pub fn title_from_slug(slug: &str) -> Option<String> {
     let mut text = percent_decode(slug).trim().to_string();
     for ext in PAGE_EXTENSIONS {
-        if text.len() > ext.len() && text[text.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+        if text.len() > ext.len()
+            && text
+                .as_bytes()
+                .get(text.len() - ext.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ext.as_bytes()))
+        {
             text.truncate(text.len() - ext.len());
             break;
         }

@@ -427,7 +427,12 @@ pub fn extract_scruple_chat_hints(messages: &[&str]) -> ScrupleChatHints {
                 hints.has_ecash_token = true;
                 continue;
             }
-            if tok.len() >= 10 && tok[..8].eq_ignore_ascii_case("scruple:") {
+            if tok.len() >= 10
+                && tok
+                    .as_bytes()
+                    .get(..8)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"scruple:"))
+            {
                 if let Ok(uri) = parse_payment_uri(tok) {
                     if !hints
                         .addresses

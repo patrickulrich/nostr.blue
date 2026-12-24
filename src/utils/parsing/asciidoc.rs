@@ -338,7 +338,7 @@ pub fn render_document(content: &str, opts: &DocumentRenderOptions<'_>) -> Rende
         ),
         ContentFormat::Markdown => {
             // Protect fenced code blocks before running NKBIP/NIP-54 macros on Markdown text.
-            let (protected, blocks) = extract_markdown_code_fences(content);
+            let (protected, blocks, prefix) = extract_markdown_code_fences(content);
             let mut pre = protected;
             if has_cit {
                 pre = render_citations_with_data(&pre, resolved_map);
@@ -349,7 +349,11 @@ pub fn render_document(content: &str, opts: &DocumentRenderOptions<'_>) -> Rende
             if opts.enable_wikilinks {
                 pre = render_wikilinks_to_html(&pre, opts.preferred_author_npub);
             }
-            let restored = restore_sentinels(&pre, &blocks);
+            let max_out = content
+                .len()
+                .saturating_mul(16)
+                .clamp(256 * 1024, 16 * 1024 * 1024);
+            let restored = restore_sentinels_linear(&pre, &prefix, &blocks, max_out);
             render_article_document(
                 &restored,
                 &ArticleRenderOptions {
@@ -388,28 +392,130 @@ pub fn render_document(content: &str, opts: &DocumentRenderOptions<'_>) -> Rende
     }
 }
 
+static SENTINEL_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+const MAX_ADOC_ATTRS: usize = 256;
+const MAX_ADOC_ATTR_VAL_BYTES: usize = 4_096;
+
+/// Produce a per-render sentinel prefix guaranteed not to appear anywhere in `content`
+/// so attacker-controlled input can never forge or amplify placeholder tokens.
+fn unique_sentinel_prefix(content: &str, kind: &str) -> String {
+    loop {
+        let n = SENTINEL_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = format!("\u{1F}NB_{kind}_{n:x}_");
+        if !content.contains(&candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Extract Markdown fenced code blocks (` ``` ` / ` ~~~ `) into unique sentinels so macro
 /// regexes never corrupt code snippets inside Markdown specs or articles.
-fn extract_markdown_code_fences(content: &str) -> (String, Vec<String>) {
+fn extract_markdown_code_fences(content: &str) -> (String, Vec<String>, String) {
     static MD_FENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?ms)^(`{3,}|~{3,})[^\n]*\n.*?\n(?:`{3,}|~{3,})[ \t]*$")
             .expect("md fence regex")
     });
+    let prefix = unique_sentinel_prefix(content, "MDFENCE");
     let mut blocks = Vec::new();
     let out = MD_FENCE_RE
         .replace_all(content, |caps: &regex::Captures| {
             let idx = blocks.len();
             blocks.push(caps[0].to_string());
-            format!("@@NB_MDFENCE_{idx}@@")
+            format!("{prefix}{idx}\u{1F}")
         })
         .into_owned();
-    (out, blocks)
+    (out, blocks, prefix)
 }
 
-fn restore_sentinels(text: &str, blocks: &[String]) -> String {
-    let mut out = text.to_string();
-    for (idx, block) in blocks.iter().enumerate() {
-        out = out.replace(&format!("@@NB_MDFENCE_{idx}@@"), block);
+/// Single-pass bounded sentinel restoration (handles up to 4 levels of nested sentinels
+/// without quadratic `.replace()` scans or attacker-driven amplification).
+fn restore_sentinels_linear(
+    text: &str,
+    prefix: &str,
+    blocks: &[String],
+    max_output_bytes: usize,
+) -> String {
+    if blocks.is_empty() || !text.contains(prefix) {
+        return text.to_string();
+    }
+    let mut current = text.to_string();
+    for _depth in 0..4 {
+        if !current.contains(prefix) {
+            break;
+        }
+        let mut out = String::with_capacity(current.len().min(max_output_bytes));
+        let mut rest = current.as_str();
+        let mut replaced_any = false;
+        while let Some(pos) = rest.find(prefix) {
+            let before = &rest[..pos];
+            if out.len().saturating_add(before.len()) > max_output_bytes {
+                break;
+            }
+            out.push_str(before);
+            let after_prefix = &rest[pos + prefix.len()..];
+            if let Some(end_marker) = after_prefix.find('\u{1F}')
+                && let Ok(idx) = after_prefix[..end_marker].parse::<usize>()
+                && let Some(chunk) = blocks.get(idx)
+            {
+                if out.len().saturating_add(chunk.len()) <= max_output_bytes {
+                    out.push_str(chunk);
+                }
+                rest = &after_prefix[end_marker + 1..];
+                replaced_any = true;
+                continue;
+            }
+            // Literal prefix without valid terminator (should not happen).
+            out.push_str(prefix);
+            rest = after_prefix;
+        }
+        if out.len().saturating_add(rest.len()) <= max_output_bytes {
+            out.push_str(rest);
+        }
+        current = out;
+        if !replaced_any {
+            break;
+        }
+    }
+    current
+}
+
+/// Single-pass bounded AsciiDoc `{attr}` expansion that never re-scans substituted
+/// values (immune to recursive/chained Billion-Laughs attribute amplification).
+fn expand_asciidoc_attrs(
+    input: &str,
+    attrs: &HashMap<String, String>,
+    max_output_bytes: usize,
+) -> String {
+    if attrs.is_empty() || !input.contains('{') {
+        return input.to_string();
+    }
+    static ATTR_REF_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\{([A-Za-z0-9_-]+)\}").expect("Invalid attr ref regex"));
+    let mut out = String::with_capacity(input.len().min(max_output_bytes));
+    let mut last = 0usize;
+    for caps in ATTR_REF_RE.captures_iter(input) {
+        let Some(m) = caps.get(0) else { continue };
+        let key = caps.get(1).map(|k| k.as_str()).unwrap_or("");
+        let plain = &input[last..m.start()];
+        if out.len().saturating_add(plain.len()) > max_output_bytes {
+            return out;
+        }
+        out.push_str(plain);
+        let replacement = attrs
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .map(String::as_str)
+            .unwrap_or(m.as_str());
+        if out.len().saturating_add(replacement.len()) > max_output_bytes {
+            return out;
+        }
+        out.push_str(replacement);
+        last = m.end();
+    }
+    let tail = &input[last..];
+    if out.len().saturating_add(tail.len()) <= max_output_bytes {
+        out.push_str(tail);
     }
     out
 }
@@ -509,6 +615,7 @@ fn render_asciidoc_article(
     resolved_citations: &HashMap<String, ResolvedCitation>,
     has_cit: bool,
 ) -> RenderedArticle {
+    let sentinel_prefix = unique_sentinel_prefix(content, "ADOC");
     let mut sentinels: Vec<String> = Vec::new();
     let mut headings: Vec<ArticleHeading> = Vec::new();
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
@@ -546,7 +653,7 @@ fn render_asciidoc_article(
             } else {
                 format!(r#"<div class="article-code-block"><pre><code>{escaped}</code></pre></div>"#)
             };
-            push_sentinel(&mut sentinels, block)
+            push_sentinel(&mut sentinels, &sentinel_prefix, block)
         })
         .into_owned();
 
@@ -557,7 +664,7 @@ fn render_asciidoc_article(
                 r#"<div class="article-code-block"><pre><code>{}</code></pre></div>"#,
                 html_escape(code)
             );
-            push_sentinel(&mut sentinels, block)
+            push_sentinel(&mut sentinels, &sentinel_prefix, block)
         })
         .into_owned();
 
@@ -565,14 +672,14 @@ fn render_asciidoc_article(
         .replace_all(&work, |caps: &regex::Captures| {
             let text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let block = format!(r#"<pre>{}</pre>"#, html_escape(text));
-            push_sentinel(&mut sentinels, block)
+            push_sentinel(&mut sentinels, &sentinel_prefix, block)
         })
         .into_owned();
 
     work = PASSTHROUGH_BLOCK_REGEX
         .replace_all(&work, |caps: &regex::Captures| {
             let text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            push_sentinel(&mut sentinels, text.to_string())
+            push_sentinel(&mut sentinels, &sentinel_prefix, text.to_string())
         })
         .into_owned();
 
@@ -587,17 +694,17 @@ fn render_asciidoc_article(
                 .map(|m| m.as_str().trim())
                 .unwrap_or("")
                 .to_string();
-            if !k.is_empty() {
+            if !k.is_empty() && attrs.len() < MAX_ADOC_ATTRS && v.len() <= MAX_ADOC_ATTR_VAL_BYTES {
                 attrs.insert(k, v);
             }
             String::new()
         })
         .into_owned();
-    for (k, v) in &attrs {
-        if !v.is_empty() {
-            work = work.replace(&format!("{{{k}}}"), v);
-        }
-    }
+    let max_attr_bytes = work
+        .len()
+        .saturating_mul(4)
+        .clamp(64 * 1024, 4 * 1024 * 1024);
+    work = expand_asciidoc_attrs(&work, &attrs, max_attr_bytes);
 
     // Protect inline `code` spans before running macros/bold/italic so backticks stay verbatim.
     work = MONO_REGEX
@@ -608,14 +715,14 @@ fn render_asciidoc_article(
                 .map(|m| m.as_str())
                 .unwrap_or("");
             let span = format!("<code>{}</code>", html_escape(text));
-            push_sentinel(&mut sentinels, span)
+            push_sentinel(&mut sentinels, &sentinel_prefix, span)
         })
         .into_owned();
 
     // Compute approximate prose word count before HTML tags are injected.
     let word_count = work
         .split_whitespace()
-        .filter(|w| !w.starts_with("@@NB_ADOC_") && !w.starts_with("http"))
+        .filter(|w| !w.starts_with(&sentinel_prefix) && !w.starts_with("http"))
         .count();
 
     // Step 2: NKBIP-03 citations
@@ -658,7 +765,7 @@ fn render_asciidoc_article(
                 html_escape(url),
                 html_escape(alt),
             );
-            push_sentinel(&mut sentinels, img_html)
+            push_sentinel(&mut sentinels, &sentinel_prefix, img_html)
         })
         .into_owned();
 
@@ -672,12 +779,12 @@ fn render_asciidoc_article(
                 html_escape(url),
                 html_escape(display),
             );
-            push_sentinel(&mut sentinels, link_html)
+            push_sentinel(&mut sentinels, &sentinel_prefix, link_html)
         })
         .into_owned();
 
     // Step 6: Inline NIP-21 `nostr:` mentions outside already-emitted HTML tags
-    work = replace_nostr_mentions_outside_html(&work, &mut inline_uris, &mut sentinels);
+    work = replace_nostr_mentions_outside_html(&work, &mut inline_uris, &mut sentinels, &sentinel_prefix);
 
     // Step 7: AsciiDoc inline footnotes `footnote:[text]`
     work = FOOTNOTE_INLINE_REGEX
@@ -688,7 +795,7 @@ fn render_asciidoc_article(
             let sup = format!(
                 r##"<sup id="adoc-fnref{n}" class="footnote-reference"><a href="#adoc-fn{n}">{n}</a></sup>"##
             );
-            push_sentinel(&mut sentinels, sup)
+            push_sentinel(&mut sentinels, &sentinel_prefix, sup)
         })
         .into_owned();
 
@@ -749,12 +856,14 @@ fn render_asciidoc_article(
     work = LINE_BREAK_REGEX.replace_all(&work, "<br>\n").into_owned();
 
     // Step 10: Paragraphs (recognizing all block HTML elements + sentinels)
-    work = render_paragraphs(&work);
+    work = render_paragraphs(&work, &sentinel_prefix);
 
-    // Restore sentinels in reverse order (handles nested sentinels cleanly)
-    for (idx, html_chunk) in sentinels.iter().enumerate().rev() {
-        work = work.replace(&format!("@@NB_ADOC_{idx}@@"), html_chunk);
-    }
+    // Restore sentinels in a bounded linear pass (handles nested sentinels cleanly)
+    let max_out = content
+        .len()
+        .saturating_mul(16)
+        .clamp(256 * 1024, 16 * 1024 * 1024);
+    work = restore_sentinels_linear(&work, &sentinel_prefix, &sentinels, max_out);
 
     // Append AsciiDoc inline footnotes section if any `footnote:[...]` were present
     if !inline_footnotes.is_empty() {
@@ -790,22 +899,28 @@ fn render_asciidoc_article(
     }
 }
 
-fn push_sentinel(sentinels: &mut Vec<String>, html: String) -> String {
+fn push_sentinel(sentinels: &mut Vec<String>, prefix: &str, html: String) -> String {
     let idx = sentinels.len();
     sentinels.push(html);
-    format!("@@NB_ADOC_{idx}@@")
+    format!("{prefix}{idx}\u{1F}")
 }
 
 fn replace_nostr_mentions_outside_html(
     input: &str,
     inline_uris: &mut Vec<String>,
     sentinels: &mut Vec<String>,
+    sentinel_prefix: &str,
 ) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(lt) = rest.find('<') {
         let plain = &rest[..lt];
-        out.push_str(&replace_nostr_in_plain(plain, inline_uris, sentinels));
+        out.push_str(&replace_nostr_in_plain(
+            plain,
+            inline_uris,
+            sentinels,
+            sentinel_prefix,
+        ));
         let after_lt = &rest[lt..];
         if let Some(gt) = after_lt.find('>') {
             out.push_str(&after_lt[..=gt]);
@@ -817,7 +932,12 @@ fn replace_nostr_mentions_outside_html(
         }
     }
     if !rest.is_empty() {
-        out.push_str(&replace_nostr_in_plain(rest, inline_uris, sentinels));
+        out.push_str(&replace_nostr_in_plain(
+            rest,
+            inline_uris,
+            sentinels,
+            sentinel_prefix,
+        ));
     }
     out
 }
@@ -826,6 +946,7 @@ fn replace_nostr_in_plain(
     plain: &str,
     inline_uris: &mut Vec<String>,
     sentinels: &mut Vec<String>,
+    sentinel_prefix: &str,
 ) -> String {
     NOSTR_URI_IN_PROSE_REGEX
         .replace_all(plain, |caps: &regex::Captures| {
@@ -858,7 +979,7 @@ fn replace_nostr_in_plain(
                     r#"<a href="/{cleaned}" class="nostr-inline-mention" data-nostr-uri="{uri}">{}</a>"#,
                     html_escape(&label),
                 );
-                let token = push_sentinel(sentinels, anchor);
+                let token = push_sentinel(sentinels, sentinel_prefix, anchor);
                 format!("{token}{trailing}")
             } else {
                 raw.to_string()
@@ -1141,8 +1262,8 @@ fn format_inline_plain(text: &str) -> String {
         .replace_all(&s, |caps: &regex::Captures| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            // Never split inside `@@NB_ADOC_N@@` sentinels!
-            if full.contains("NB_ADOC") || inner.contains("NB_ADOC") {
+            // Never split inside per-render sentinels (`\u{1F}NB_ADOC_...`).
+            if full.contains("NB_ADOC_") || inner.contains("NB_ADOC_") || full.contains('\u{1F}') {
                 return full.to_string();
             }
             let leading: String = if full.starts_with('_') {
@@ -1163,12 +1284,14 @@ fn format_inline_plain(text: &str) -> String {
     s
 }
 
-fn render_paragraphs(content: &str) -> String {
+fn render_paragraphs(content: &str, sentinel_prefix: &str) -> String {
     let mut result = Vec::new();
     let mut paragraph: Vec<&str> = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        let is_block_sentinel = trimmed.starts_with("@@NB_ADOC_") && trimmed.ends_with("@@") && !trimmed.contains(' ');
+        let is_block_sentinel = trimmed.starts_with(sentinel_prefix)
+            && trimmed.ends_with('\u{1F}')
+            && !trimmed.contains(' ');
         let is_block_element = is_block_sentinel
             || (trimmed.starts_with('<')
                 && (trimmed.starts_with("<h")
@@ -1421,5 +1544,30 @@ mod tests {
                 && rendered.contains("rel=\"noopener noreferrer\""),
             "safe link must retain rel=noopener noreferrer: {rendered}"
         );
+    }
+
+    #[test]
+    fn test_asciidoc_billion_laughs_and_forged_sentinels_are_bounded() {
+        // Recursive/chained attributes must expand in a single pass without exponential blowup.
+        let bomb = concat!(
+            ":a: {b}{b}{b}{b}{b}{b}{b}{b}\n",
+            ":b: {c}{c}{c}{c}{c}{c}{c}{c}\n",
+            ":c: {d}{d}{d}{d}{d}{d}{d}{d}\n",
+            ":d: XXXXXXXX\n\n",
+            "Result: {a} {a} {a} {a}\n\n",
+            "----\nsecret_code_block\n----\n\n",
+            "Forged literal: @@NB_ADOC_0@@ @@NB_MDFENCE_0@@\n",
+        );
+        let doc = render_document(
+            bomb,
+            &DocumentRenderOptions {
+                format: Some(ContentFormat::AsciiDoc),
+                ..Default::default()
+            },
+        );
+        assert!(doc.article.html.len() < 4096, "output grew unexpectedly: {}", doc.article.html.len());
+        // Forged sentinel strings in prose must NOT interpolate the code block.
+        assert_eq!(doc.article.html.matches("secret_code_block").count(), 1);
+        assert!(doc.article.html.contains("@@NB_ADOC_0@@"));
     }
 }

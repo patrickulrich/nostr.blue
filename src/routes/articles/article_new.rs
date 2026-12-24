@@ -45,6 +45,7 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
     let mut summary = use_signal(String::new);
     let mut content = use_signal(String::new);
     let mut identifier = use_signal(String::new);
+    let mut auto_identifier = use_signal(|| !is_editing_published);
     let mut cover_image = use_signal(String::new);
     let mut hashtags = use_signal(Vec::<String>::new);
     let nostr_opts = use_signal(NostrOptionsState::default);
@@ -131,6 +132,7 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                                 title.set(t);
                                 summary.set(sum);
                                 content.set(body);
+                                auto_identifier.set(false);
                                 identifier.set(id_slug);
                                 cover_image.set(img);
                                 hashtags.set(tags);
@@ -183,20 +185,21 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         });
     });
     use_effect(move || {
-        if identifier.read().is_empty() && !title.read().is_empty() {
-            let slug = title
-                .read()
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .split('-')
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("-");
-            if !slug.is_empty() {
-                identifier.set(slug);
-            }
+        if !*auto_identifier.read() {
+            return;
+        }
+        let slug = title
+            .read()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        if *identifier.peek() != slug {
+            identifier.set(slug);
         }
     });
     use_effect(move || {
@@ -396,6 +399,7 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         title.set(draft.draft.title);
         summary.set(draft.draft.summary);
         content.set(draft.draft.content);
+        auto_identifier.set(false);
         identifier.set(draft.draft.identifier.clone());
         cover_image.set(draft.draft.cover_image);
         hashtags.set(draft.draft.hashtags);
@@ -405,6 +409,7 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         editor_state.set(EditorState::Editing);
     };
     let handle_new_article = move |_| {
+        auto_identifier.set(true);
         editor_state.set(EditorState::Editing);
     };
     let handle_mention_select = move |selection: MentionSelection| {
@@ -602,7 +607,10 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                             class: "w-full px-3.5 py-2 text-sm font-mono bg-background border border-border rounded-xl focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 transition disabled:opacity-60 disabled:cursor-not-allowed",
                             placeholder: "unique-article-identifier",
                             value: "{identifier}",
-                            oninput: move |e| identifier.set(e.value()),
+                            oninput: move |e| {
+                                auto_identifier.set(false);
+                                identifier.set(e.value());
+                            },
                         }
                     }
                     ComposerField {

@@ -257,8 +257,10 @@ fn parse_admonition_marker(text: &str) -> Option<(&'static str, &'static str, &s
         ("[!CAUTION]", "caution", "Caution"),
     ];
     for &(prefix, cls, label) in KINDS {
-        if trimmed.len() >= prefix.len()
-            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        if trimmed
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
         {
             let rest = trimmed[prefix.len()..].trim_start_matches([' ', '\t', '\r', '\n']);
             return Some((cls, label, rest));
@@ -876,6 +878,14 @@ pub fn render_markdown(markdown: &str) -> String {
     sanitize_html(&mermaid)
 }
 
+/// Render markdown to sanitized HTML with relative `<img>` sources rewritten
+/// against `image_base` *inside* `ammonia`'s HTML5 attribute filter (never via
+/// post-sanitization string rewriting).
+pub fn render_markdown_with_image_base(markdown: &str, image_base: Option<&str>) -> String {
+    let mermaid = render_markdown_unsanitized(markdown);
+    sanitize_html_with_options_and_image_base(&mermaid, true, image_base)
+}
+
 /// Render markdown to safe HTML with `<img>` tags stripped.
 ///
 /// Used for untrusted AI assistant responses so indirect prompt injection cannot
@@ -975,7 +985,110 @@ fn is_safe_code_language_class(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
 }
 
+fn decode_ascii_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let b = ((h << 4) | l) as u8;
+                if b.is_ascii() {
+                    out.push(b as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Returns `true` when a URL targets the internal `/__nsite__/` Service Worker
+/// namespace (via relative path, path traversal, percent-encoding, or same-host
+/// absolute URL).
+fn is_forbidden_nsite_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        if let Some((_, rest)) = lower.split_once("://")
+            && let Some(slash_idx) = rest.find('/')
+        {
+            let decoded_path = decode_ascii_percent(&rest[slash_idx..]).to_ascii_lowercase();
+            return decoded_path.starts_with("/__nsite__")
+                || decoded_path.contains("/__nsite__/");
+        }
+        return false;
+    }
+    if lower.starts_with("mailto:") {
+        return false;
+    }
+    let decoded = decode_ascii_percent(&lower).to_ascii_lowercase();
+    decoded.contains("__nsite__")
+}
+
+/// Resolve a safe relative image `src` against a validated `https://.../` base URL.
+fn resolve_relative_image_src(src: &str, raw_base: &str) -> Option<String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("//")
+        || trimmed.starts_with('#')
+    {
+        return None;
+    }
+    if !raw_base.starts_with("https://")
+        || !raw_base.ends_with('/')
+        || raw_base.bytes().any(|b| {
+            b.is_ascii_control() || matches!(b, b' ' | b'"' | b'\'' | b'<' | b'>' | b'\\')
+        })
+    {
+        return None;
+    }
+    let mut clean = trimmed;
+    loop {
+        if let Some(rest) = clean.strip_prefix("./") {
+            clean = rest;
+        } else if let Some(rest) = clean.strip_prefix('/') {
+            clean = rest;
+        } else {
+            break;
+        }
+    }
+    if clean.is_empty()
+        || clean.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+        || clean.split(['/', '?', '#']).any(|seg| seg == "..")
+    {
+        return None;
+    }
+    Some(format!("{raw_base}{clean}"))
+}
+
 pub(crate) fn sanitize_html_with_options(html: &str, allow_images: bool) -> String {
+    sanitize_html_with_options_and_image_base(html, allow_images, None)
+}
+
+pub(crate) fn sanitize_html_with_options_and_image_base(
+    html: &str,
+    allow_images: bool,
+    image_base: Option<&str>,
+) -> String {
     use ammonia::Builder;
     use std::borrow::Cow;
     use std::collections::{HashMap, HashSet};
@@ -1051,6 +1164,7 @@ pub(crate) fn sanitize_html_with_options(html: &str, allow_images: bool) -> Stri
         );
     }
 
+    let image_base = image_base.map(str::to_string);
     let mut builder = Builder::default();
     builder
         .tags(tags)
@@ -1144,7 +1258,7 @@ pub(crate) fn sanitize_html_with_options(html: &str, allow_images: bool) -> Stri
             ],
         )
         .id_prefix(Some("user-content-"))
-        .attribute_filter(|element, attribute, value| {
+        .attribute_filter(move |element, attribute, value| {
             if element == "code" && attribute == "class" {
                 let kept: Vec<&str> = value
                     .split_whitespace()
@@ -1186,9 +1300,20 @@ pub(crate) fn sanitize_html_with_options(html: &str, allow_images: bool) -> Stri
                         .all(|b| b.is_ascii_alphanumeric() || b == b':'))
                 .then_some(Cow::Borrowed(value));
             }
+            if element == "img" && attribute == "src" {
+                if value.starts_with("//") || is_forbidden_nsite_url(value) {
+                    return None;
+                }
+                if let Some(ref base) = image_base
+                    && let Some(rewritten) = resolve_relative_image_src(value, base)
+                {
+                    return Some(Cow::Owned(rewritten));
+                }
+            }
             if element == "a" && attribute == "href" {
-                // Reject protocol-relative URLs (e.g. `//evil.example`).
-                if value.starts_with("//") {
+                // Reject protocol-relative URLs (e.g. `//evil.example`) and any
+                // link targeting the internal `/__nsite__/` Service Worker namespace.
+                if value.starts_with("//") || is_forbidden_nsite_url(value) {
                     return None;
                 }
                 // Prefix EVERY in-document fragment (including `#fn*` / `#en*`)
@@ -1575,5 +1700,38 @@ Key quote about sovereign publishing lives here."#;
             "{}",
             rendered.html
         );
+    }
+
+    #[test]
+    fn sanitize_blocks_nsite_internal_links_and_rewrites_images_safely() {
+        let md = concat!(
+            "[escape](/__nsite__/s-0123456789abcdef0123456789abcdef/index.html) ",
+            "[encoded](/%5f%5fnsite%5f%5f/s-0123456789abcdef0123456789abcdef/index.html) ",
+            "[abs](https://nostr.blue/__nsite__/s-0123456789abcdef0123456789abcdef/) ",
+            "[ok](/wiki/nsite)\n\n",
+            "![shot](./assets/shot.png)\n\n",
+            "Prose literal: src=\"./not-an-img.png\"\n"
+        );
+        let html = render_markdown_with_image_base(
+            md,
+            Some("https://raw.githubusercontent.com/owner/repo/main/"),
+        );
+        assert!(!html.contains("__nsite__"), "nsite href must be stripped: {html}");
+        assert!(html.contains(r#"href="/wiki/nsite""#), "legit wiki link kept: {html}");
+        assert!(
+            html.contains(r#"src="https://raw.githubusercontent.com/owner/repo/main/assets/shot.png""#),
+            "relative img rewritten inside ammonia: {html}"
+        );
+        assert!(
+            html.contains(r#"Prose literal: src="./not-an-img.png""#),
+            "prose text must never be mutated: {html}"
+        );
+
+        // Adversarial image_base containing quote/tag breakout must be ignored cleanly.
+        let xss = render_markdown_with_image_base(
+            "![x](./a.png)",
+            Some("https://raw.githubusercontent.com/o/r/main\" onerror=\"alert(1)/"),
+        );
+        assert!(!tag_contains(&xss, "onerror"), "xss breakout must be impossible: {xss}");
     }
 }

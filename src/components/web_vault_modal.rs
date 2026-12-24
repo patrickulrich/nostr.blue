@@ -100,19 +100,27 @@ fn WebVaultUnlockModalInner() -> Element {
             match res {
                 Ok(()) => {
                     passphrase.set(ZeroizeString::default());
-                    refresh_web_vault_signals();
-                    #[cfg(feature = "mostro")]
-                    crate::stores::mostro::init();
-                    if BOOT_RESTORE_DEFERRED.swap(false, Ordering::SeqCst) {
-                        wait_for_client_initialized().await;
-                        auth_store::restore_session_async().await;
-                        *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
-                        nostr_client::notify_readiness_gates();
-                        if auth_store::is_authenticated() {
-                            nwc_store::restore_connection().await;
-                        }
-                    }
                     loading.set(false);
+                    // Detach post-unlock restoration BEFORE calling `refresh_web_vault_signals()`,
+                    // because clearing `WEB_VAULT_LOCKED` immediately unmounts this modal and
+                    // cancels component-scoped `spawn` tasks (which would strand `AUTH_RESTORING`).
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "web_vault_post_unlock_restore",
+                        async move {
+                            #[cfg(feature = "mostro")]
+                            crate::stores::mostro::init();
+                            if BOOT_RESTORE_DEFERRED.swap(false, Ordering::SeqCst) {
+                                wait_for_client_initialized().await;
+                                auth_store::restore_session_async().await;
+                                *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                                nostr_client::notify_readiness_gates();
+                                if auth_store::is_authenticated() {
+                                    nwc_store::restore_connection().await;
+                                }
+                            }
+                        },
+                    );
+                    refresh_web_vault_signals();
                 }
                 Err(e) => {
                     error.set(Some(e));
@@ -132,16 +140,23 @@ fn WebVaultUnlockModalInner() -> Element {
             match secure_storage::reset_locked_web_vault().await {
                 Ok(()) => {
                     passphrase.set(ZeroizeString::default());
-                    refresh_web_vault_signals();
-                    if BOOT_RESTORE_DEFERRED.swap(false, Ordering::SeqCst) {
-                        wait_for_client_initialized().await;
-                        auth_store::restore_session_async().await;
-                        *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
-                        nostr_client::notify_readiness_gates();
-                    } else if auth_store::is_authenticated() {
-                        let _ = auth_store::logout().await;
-                    }
                     loading.set(false);
+                    // Detach post-reset restoration/logout so unmounting this modal never
+                    // cancels `restore_session_async()` or `auth_store::logout()`.
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "web_vault_post_reset_restore",
+                        async move {
+                            if BOOT_RESTORE_DEFERRED.swap(false, Ordering::SeqCst) {
+                                wait_for_client_initialized().await;
+                                auth_store::restore_session_async().await;
+                                *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                                nostr_client::notify_readiness_gates();
+                            } else if auth_store::is_authenticated() {
+                                let _ = auth_store::logout().await;
+                            }
+                        },
+                    );
+                    refresh_web_vault_signals();
                 }
                 Err(e) => {
                     error.set(Some(e));

@@ -138,15 +138,22 @@ fn check_network_policy() -> Result<(), String> {
     Ok(())
 }
 
+struct MapProgressGuard;
+
+impl Drop for MapProgressGuard {
+    fn drop(&mut self) {
+        *MAP_DOWNLOAD_PROGRESS.write() = None;
+    }
+}
+
 #[cfg(feature = "native")]
-async fn write_pack_bytes(id: &str, bytes: &[u8]) -> Result<(), String> {
+async fn write_pack_bytes(id: &str, data: Vec<u8>) -> Result<(), String> {
     if !is_safe_pack_id(id) {
         return Err("Invalid pack ID".into());
     }
     let dir = maps_dir();
     let target = dir.join(format!("{id}.pmtiles"));
     let tmp = dir.join(format!("{id}.pmtiles.part"));
-    let data = bytes.to_vec();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed to create maps directory: {e}"))?;
@@ -159,6 +166,112 @@ async fn write_pack_bytes(id: &str, bytes: &[u8]) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("Map save task failed: {e}"))?
+}
+
+/// Stream a direct `.pmtiles` URL straight to `{id}.pmtiles.part` on native
+/// targets so large map packs never buffer hundreds of megabytes in RAM.
+#[cfg(feature = "native")]
+async fn stream_direct_pmtiles_to_disk<F>(
+    id: &str,
+    url: &str,
+    max_bytes: u64,
+    mut on_progress: F,
+) -> Result<(PmtilesHeader, u64), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    if !is_safe_pack_id(id) {
+        return Err("Invalid pack ID".into());
+    }
+    crate::platform::http::validate_outbound_url(url, false)?;
+    let client = crate::platform::http::download_http_client()?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!("Server returned HTTP {}", resp.status()));
+    }
+    let total = resp.content_length();
+    if let Some(len) = total
+        && len > max_bytes
+    {
+        return Err(format!(
+            "Archive ({:.1} MB) exceeds the {:.0} MB download limit",
+            len as f64 / (1024.0 * 1024.0),
+            max_bytes as f64 / (1024.0 * 1024.0),
+        ));
+    }
+
+    let dir = maps_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| format!("Failed to create maps directory: {e}"))?;
+    let target = dir.join(format!("{id}.pmtiles"));
+    let tmp = dir.join(format!("{id}.pmtiles.part"));
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| format!("Failed to create map pack file: {e}"))?;
+
+    let mut header_buf = Vec::with_capacity(pmtiles_extract::PMTILES_HEADER_SIZE);
+    let mut header: Option<PmtilesHeader> = None;
+    let mut written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+
+    let res: Result<PmtilesHeader, String> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Download interrupted: {}", e.without_url()))?;
+            let next_written = written
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "Archive size overflow".to_string())?;
+            if next_written > max_bytes {
+                return Err(format!(
+                    "Archive exceeded {:.0} MB download limit",
+                    max_bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            if header_buf.len() < pmtiles_extract::PMTILES_HEADER_SIZE {
+                let need = pmtiles_extract::PMTILES_HEADER_SIZE - header_buf.len();
+                header_buf.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                if header_buf.len() >= pmtiles_extract::PMTILES_HEADER_SIZE && header.is_none() {
+                    header = Some(pmtiles_extract::parse_header(&header_buf)?);
+                }
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("Failed writing map pack: {e}"))?;
+            written = next_written;
+            on_progress(written, total);
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("Failed flushing map pack: {e}"))?;
+        let parsed = match header {
+            Some(h) => h,
+            None => pmtiles_extract::parse_header(&header_buf)?,
+        };
+        Ok(parsed)
+    }
+    .await;
+
+    drop(file);
+    match res {
+        Ok(parsed) => {
+            tokio::fs::rename(&tmp, &target).await.map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("Failed to finalize map pack: {e}")
+            })?;
+            Ok((parsed, written))
+        }
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(not(feature = "native"))]
@@ -190,7 +303,7 @@ return Boolean(window.nbMapStorage);
 }
 
 #[cfg(not(feature = "native"))]
-async fn write_pack_bytes(id: &str, bytes: &[u8]) -> Result<(), String> {
+async fn write_pack_bytes(id: &str, bytes: Vec<u8>) -> Result<(), String> {
     use base64::Engine as _;
     if !is_safe_pack_id(id) {
         return Err("Invalid pack ID".into());
@@ -336,21 +449,15 @@ pub async fn import_local_bytes(name: String, bytes: Vec<u8>) -> Result<MapPack,
     }
     let header = pmtiles_extract::parse_header(&bytes)?;
     let id = new_pack_id();
+    let bytes_len = bytes.len() as u64;
+    let _progress_guard = MapProgressGuard;
     *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
         label: format!("Saving {name}…"),
-        fetched_bytes: bytes.len() as u64,
-        total_bytes: Some(bytes.len() as u64),
+        fetched_bytes: bytes_len,
+        total_bytes: Some(bytes_len),
     });
-    let res = write_pack_bytes(&id, &bytes).await;
-    *MAP_DOWNLOAD_PROGRESS.write() = None;
-    res?;
-    Ok(register_saved_pack(
-        id,
-        name,
-        &header,
-        bytes.len() as u64,
-        None,
-    ))
+    write_pack_bytes(&id, bytes).await?;
+    Ok(register_saved_pack(id, name, &header, bytes_len, None))
 }
 
 /// Download a direct regional `.pmtiles` URL and save it to on-device storage.
@@ -358,43 +465,47 @@ pub async fn download_direct_url(name: String, url: String) -> Result<MapPack, S
     check_network_policy()?;
     let url = url.trim().to_string();
     crate::platform::http::validate_outbound_url(&url, false)?;
+    let id = new_pack_id();
+    let _progress_guard = MapProgressGuard;
     *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
         label: format!("Downloading {name}…"),
         fetched_bytes: 0,
         total_bytes: None,
     });
     let label_copy = format!("Downloading {name}…");
-    let dl = pmtiles_extract::download_direct_pmtiles(&url, MAX_MAP_PACK_BYTES, |got, total| {
+    #[cfg(feature = "native")]
+    let (header, bytes_len) = stream_direct_pmtiles_to_disk(&id, &url, MAX_MAP_PACK_BYTES, |got, total| {
         *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
             label: label_copy.clone(),
             fetched_bytes: got,
             total_bytes: total,
         });
     })
-    .await;
-    let (header, bytes) = match dl {
-        Ok(v) => v,
-        Err(e) => {
-            *MAP_DOWNLOAD_PROGRESS.write() = None;
-            return Err(e);
-        }
+    .await?;
+    #[cfg(not(feature = "native"))]
+    let (header, bytes_len) = {
+        let (header, bytes) = pmtiles_extract::download_direct_pmtiles(
+            &url,
+            MAX_MAP_PACK_BYTES,
+            |got, total| {
+                *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
+                    label: label_copy.clone(),
+                    fetched_bytes: got,
+                    total_bytes: total,
+                });
+            },
+        )
+        .await?;
+        let len = bytes.len() as u64;
+        *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
+            label: format!("Saving {name}…"),
+            fetched_bytes: len,
+            total_bytes: Some(len),
+        });
+        write_pack_bytes(&id, bytes).await?;
+        (header, len)
     };
-    let id = new_pack_id();
-    *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
-        label: format!("Saving {name}…"),
-        fetched_bytes: bytes.len() as u64,
-        total_bytes: Some(bytes.len() as u64),
-    });
-    let save = write_pack_bytes(&id, &bytes).await;
-    *MAP_DOWNLOAD_PROGRESS.write() = None;
-    save?;
-    Ok(register_saved_pack(
-        id,
-        name,
-        &header,
-        bytes.len() as u64,
-        Some(url),
-    ))
+    Ok(register_saved_pack(id, name, &header, bytes_len, Some(url)))
 }
 
 /// Plan a bounding-box extraction from a remote `.pmtiles` archive (fetches only
@@ -414,13 +525,14 @@ pub async fn plan_area_extract(
 /// Execute a planned bounding-box extraction and save the assembled `.pmtiles` pack.
 pub async fn download_area_extract(name: String, plan: ExtractPlan) -> Result<MapPack, String> {
     check_network_policy()?;
+    let _progress_guard = MapProgressGuard;
     let label_copy = format!("Extracting {name}…");
     *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
         label: label_copy.clone(),
         fetched_bytes: 0,
         total_bytes: Some(plan.estimated_bytes),
     });
-    let extracted = pmtiles_extract::execute_extract(&plan, MAX_MAP_PACK_BYTES, |prog| {
+    let bytes = pmtiles_extract::execute_extract(&plan, MAX_MAP_PACK_BYTES, |prog| {
         *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
             label: format!(
                 "{label_copy} ({}/{})",
@@ -430,29 +542,21 @@ pub async fn download_area_extract(name: String, plan: ExtractPlan) -> Result<Ma
             total_bytes: Some(prog.total_bytes.max(1)),
         });
     })
-    .await;
-    let bytes = match extracted {
-        Ok(b) => b,
-        Err(e) => {
-            *MAP_DOWNLOAD_PROGRESS.write() = None;
-            return Err(e);
-        }
-    };
+    .await?;
     let header = pmtiles_extract::parse_header(&bytes)?;
     let id = new_pack_id();
+    let bytes_len = bytes.len() as u64;
     *MAP_DOWNLOAD_PROGRESS.write() = Some(MapDownloadProgress {
         label: format!("Saving {name}…"),
-        fetched_bytes: bytes.len() as u64,
-        total_bytes: Some(bytes.len() as u64),
+        fetched_bytes: bytes_len,
+        total_bytes: Some(bytes_len),
     });
-    let save = write_pack_bytes(&id, &bytes).await;
-    *MAP_DOWNLOAD_PROGRESS.write() = None;
-    save?;
+    write_pack_bytes(&id, bytes).await?;
     Ok(register_saved_pack(
         id,
         name,
         &header,
-        bytes.len() as u64,
+        bytes_len,
         Some(plan.source_url),
     ))
 }

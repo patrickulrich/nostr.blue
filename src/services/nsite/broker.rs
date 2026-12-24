@@ -22,8 +22,13 @@ use crate::stores::nsite::pinned::{get_site_permission, grant_site_permission};
 use crate::stores::{auth_store, nostr_client, relay};
 
 /// High-risk Nostr event kinds that can overwrite a user's identity, follows,
-/// relay routing, Blossom servers, or encrypted app prefs — never auto-approved!
-const HIGH_RISK_KINDS: &[u16] = &[0, 3, 10002, 10050, 10063, 10019, 10022, 30078, 17375, 7375, 5];
+/// relay routing, Blossom servers, DM/auth/payment payloads, nsite manifests,
+/// or encrypted app prefs — never auto-approved!
+const HIGH_RISK_KINDS: &[u16] = &[
+    0, 3, 5, 13, 14, 62, 1059, 7375, 7376, 10000, 10001, 10002, 10003, 10009, 10013, 10019, 10022,
+    10026, 10050, 10051, 10063, 15128, 15129, 17375, 22242, 23194, 24133, 24242, 27235, 30078,
+    35128, 35129,
+];
 
 /// Incoming RPC message received from `public/nsite-host-bridge.js`.
 #[derive(Clone, Debug, Deserialize)]
@@ -143,8 +148,8 @@ fn clear_denial(site_key: &str) {
 }
 
 fn is_already_granted(site_key: &str, method: &str, event_kind: Option<u16>) -> bool {
-    // Payments & high-risk kinds NEVER auto-approve.
-    if method == "pay" || method == "value" {
+    // Payments, NIP-44 decryption, and high-risk kinds NEVER auto-approve.
+    if method == "pay" || method == "value" || method == "nip44.decrypt" {
         return false;
     }
     if method == "signEvent"
@@ -386,6 +391,18 @@ async fn dispatch_rpc(
                 .or_else(|_| PublicKey::from_bech32(peer_hex))
                 .map_err(|e| format!("Invalid peer pubkey: {e}"))?;
 
+            // Never allow sandboxed sites/napplets to decrypt self-encrypted account
+            // blobs (NIP-78 prefs, funding keys, Cashu tokens, AI keys, Trip Passports).
+            let own_pk = auth_store::get_pubkey()
+                .and_then(|pk| PublicKey::from_bech32(&pk).or_else(|_| PublicKey::from_hex(&pk)).ok())
+                .ok_or("No active public key")?;
+            if peer == own_pk {
+                return Err(
+                    "Sandboxed apps cannot decrypt self-encrypted account data (NIP-44 to your own pubkey)"
+                        .to_string(),
+                );
+            }
+
             ensure_consent(
                 site_key,
                 site_title,
@@ -397,13 +414,23 @@ async fn dispatch_rpc(
                     &peer.to_hex()[..8]
                 ),
                 None,
-                false,
+                true,
             )
             .await?;
 
             let signer = nostr_client::get_signer()
                 .ok_or("No active signer")?
                 .as_nostr_signer();
+            let signer_pk = signer
+                .get_public_key()
+                .await
+                .map_err(|e| format!("Signer pubkey failed: {e}"))?;
+            if peer == signer_pk {
+                return Err(
+                    "Sandboxed apps cannot decrypt self-encrypted account data (NIP-44 to your own pubkey)"
+                        .to_string(),
+                );
+            }
             let pt = signer
                 .nip44_decrypt(&peer, ciphertext)
                 .await

@@ -73,6 +73,7 @@ pub const MARMOT_GROUP_DATA_EXT_TYPE: u16 = 0xF2EE;
 
 /// MLS `AppDataDictionary` component IDs (`0x0006`).
 pub const COMP_APP_COMPONENTS: u16 = 0x0001;
+pub const COMP_SAFE_AAD: u16 = 0x0002;
 pub const COMP_GROUP_PROFILE: u16 = 0x8001;
 pub const COMP_GROUP_ADMIN_POLICY: u16 = 0x8003;
 pub const COMP_NOSTR_ROUTING: u16 = 0x8004;
@@ -92,13 +93,17 @@ pub const SUPPORTED_PRIVATE_APP_COMPONENTS: &[u16] = &[
     COMP_GROUP_LIFECYCLE,
 ];
 
-/// Private-use components required in newly created GroupContexts.
+/// Components required in newly created GroupContexts (`0x0001`).
+///
+/// NOTE: `0x800b` (`COMP_ENCRYPTED_MEDIA_V2`) is intentionally omitted here
+/// unless an `EncryptedMediaPolicyV2` dictionary entry is also written (MDK
+/// rejects any group requiring `0x800b` without a matching dict entry). It
+/// remains advertised in [`SUPPORTED_PRIVATE_APP_COMPONENTS`].
 pub const REQUIRED_GROUP_APP_COMPONENTS: &[u16] = &[
     COMP_GROUP_PROFILE,
     COMP_GROUP_ADMIN_POLICY,
     COMP_NOSTR_ROUTING,
     COMP_ACCOUNT_IDENTITY_PROOF_V2,
-    COMP_ENCRYPTED_MEDIA_V2,
     COMP_GROUP_LIFECYCLE,
 ];
 
@@ -131,6 +136,9 @@ const DEFAULT_MAX_PAST_EPOCHS: usize = 16;
 const DEFAULT_OUT_OF_ORDER_TOLERANCE: u32 = 100;
 const DEFAULT_MAX_FORWARD_DISTANCE: u32 = 1000;
 const MAX_RETAINED_EXPORTER_EPOCHS: usize = 16;
+/// Number of epochs to keep accepting delayed events addressed to a prior
+/// rotated `0x8004` `nostr_group_id` (matches MDK's 5-epoch route retention).
+const MAX_RETAINED_PAST_ROUTE_EPOCHS: u64 = 5;
 /// Grace window (24h) before superseded `last_resort` KeyPackage private keys
 /// are deleted from OpenMLS storage so concurrent invites still decrypt.
 pub const RETIRED_KP_GRACE_SECS: u64 = 24 * 60 * 60;
@@ -158,6 +166,9 @@ pub struct MarmotEngine {
     account_identity_proof_v2: Option<Vec<u8>>,
     /// Map from `mls_group_id_hex` -> `MarmotGroupData`.
     group_index: HashMap<String, MarmotGroupData>,
+    /// Prior rotated `0x8004` `(rotated_at_epoch, old_nostr_group_id_hex)` routes
+    /// retained for [`MAX_RETAINED_PAST_ROUTE_EPOCHS`] epochs per group.
+    past_nostr_routes: HashMap<String, Vec<(u64, String)>>,
     /// Retained past-epoch `"group-event"` 32-byte exporter keys per group.
     retained_group_event_keys: HashMap<String, Vec<(u64, [u8; 32])>>,
     /// Retained past-epoch `"encrypted-media"` 32-byte exporter secrets per group.

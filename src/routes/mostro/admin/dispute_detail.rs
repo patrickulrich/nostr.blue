@@ -671,15 +671,7 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
     let buyer_key_hex = buyer_shared_val.as_ref().map(|sk| sk.to_hex());
     let seller_key_hex = seller_shared_val.as_ref().map(|sk| sk.to_hex());
 
-    let short_did = if dispute_id.len() > 14 {
-        format!(
-            "{}…{}",
-            &dispute_id[..8],
-            &dispute_id[dispute_id.len() - 4..]
-        )
-    } else {
-        dispute_id.clone()
-    };
+    let short_did = nostrblue_protocol::format::truncate_mid(&dispute_id, 8, 4, "…");
     let header_status_extra = existing_dispute.as_ref().map(|d| {
         let label = d.status.label();
         rsx! {

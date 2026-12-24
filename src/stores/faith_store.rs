@@ -27,8 +27,10 @@ use nostr_sdk::prelude::{Filter, Kind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+
+const PRIVATE_HIGHLIGHTS_SCHEMA_VERSION: u32 = 1;
 
 const PRIVATE_HIGHLIGHTS_D_TAG: &str = "nostr.blue/faith/private-highlights";
 const PRIVATE_HIGHLIGHTS_STORAGE_PREFIX: &str = "nostr_blue_faith_private_highlights";
@@ -81,7 +83,38 @@ struct PrivateHighlightsEnvelope {
 }
 
 fn default_envelope_version() -> u32 {
-    1
+    PRIVATE_HIGHLIGHTS_SCHEMA_VERSION
+}
+
+impl PrivateHighlightsEnvelope {
+    fn is_read_only_future_schema(&self) -> bool {
+        self.version > PRIVATE_HIGHLIGHTS_SCHEMA_VERSION
+    }
+}
+
+static PRIVATE_HIGHLIGHTS_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// Session generation at which remote private highlights were verified-hydrated (0 = unhydrated).
+static PRIVATE_HIGHLIGHTS_REMOTE_GEN: AtomicU64 = AtomicU64::new(0);
+static PRIVATE_HIGHLIGHTS_VERSION: AtomicU32 = AtomicU32::new(PRIVATE_HIGHLIGHTS_SCHEMA_VERSION);
+
+struct SyncingGuard;
+
+impl SyncingGuard {
+    fn acquire() -> Self {
+        if dioxus::core::Runtime::try_current().is_some() {
+            *PRIVATE_HIGHLIGHTS_SYNCING.write() = true;
+        }
+        Self
+    }
+}
+
+impl Drop for SyncingGuard {
+    fn drop(&mut self) {
+        if dioxus::core::Runtime::try_current().is_some() {
+            *PRIVATE_HIGHLIGHTS_SYNCING.write() = false;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -195,99 +228,116 @@ fn merge_envelopes(
 }
 
 fn apply_envelope(env: PrivateHighlightsEnvelope) {
+    PRIVATE_HIGHLIGHTS_VERSION.store(env.version, Ordering::Release);
     save_local_envelope(&env);
-    *PRIVATE_HIGHLIGHTS.write() = env.items;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *PRIVATE_HIGHLIGHTS.write() = env.items;
+        *PRIVATE_HIGHLIGHTS_LOADED.write() = true;
+    }
     *PRIVATE_HIGHLIGHTS_DELETED
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = env.deleted;
-    *PRIVATE_HIGHLIGHTS_LOADED.write() = true;
+}
+
+async fn ensure_private_highlights_hydrated_locked(generation: u64) -> Result<(), String> {
+    let local = load_local_envelope();
+    if !*PRIVATE_HIGHLIGHTS_LOADED.peek() {
+        apply_envelope(local);
+    }
+
+    if !auth_store::is_authenticated() || !nostr_client::has_signer() {
+        return Ok(());
+    }
+    if PRIVATE_HIGHLIGHTS_REMOTE_GEN.load(Ordering::Acquire) == generation {
+        return Ok(());
+    }
+    let pubkey = nostr_client::get_cached_pubkey()?;
+
+    let _syncing = SyncingGuard::acquire();
+    let filter = Filter::new()
+        .author(pubkey)
+        .kind(Kind::from(30078))
+        .identifier(PRIVATE_HIGHLIGHTS_D_TAG)
+        .limit(3);
+
+    let events = nostr_client::fetch_private_outbox_events_verified(
+        filter,
+        "faith_store::load_private_highlights",
+    )
+    .await?;
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed during private highlights sync.".to_string());
+    }
+
+    if let Some(newest) = events
+        .iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
+        let remote = crate::stores::user_prefs::encrypt::decrypt_from_self_signer::<
+            PrivateHighlightsEnvelope,
+        >(&newest.content)
+        .await
+        .map_err(|e| {
+            log::warn!("Failed to decrypt private scripture highlights: {e}");
+            e
+        })?;
+        if !auth_store::session_current(generation) {
+            return Err("Account session changed during private highlights sync.".to_string());
+        }
+        let max_version = remote.version.max(PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire));
+        let mut merged = merge_envelopes(&current_envelope(), &remote);
+        merged.version = max_version;
+        apply_envelope(merged);
+    }
+
+    PRIVATE_HIGHLIGHTS_REMOTE_GEN.store(generation, Ordering::Release);
+    Ok(())
 }
 
 /// Hydrate private highlights from local storage immediately, then merge any
 /// encrypted NIP-78 backup from relays when authenticated.
 pub async fn load_private_highlights() -> Result<(), String> {
-    let local = load_local_envelope();
-    if !*PRIVATE_HIGHLIGHTS_LOADED.peek() {
-        apply_envelope(local.clone());
-    }
-
-    if !auth_store::is_authenticated() || !nostr_client::has_signer() {
-        return Ok(());
-    }
-    if *PRIVATE_HIGHLIGHTS_SYNCING.peek() {
-        return Ok(());
-    }
     let generation = auth_store::session_generation();
-    let Some(client) = nostr_client::get_client() else {
-        return Ok(());
-    };
-    let Ok(pubkey) = nostr_client::get_cached_pubkey() else {
-        return Ok(());
-    };
-
-    *PRIVATE_HIGHLIGHTS_SYNCING.write() = true;
-    relay::wait_for_user_relays(Duration::from_secs(4), "faith_store::load_private_highlights").await;
-    nostr_client::ensure_relays_ready(&client).await;
-
-    let filter = Filter::new()
-        .author(pubkey)
-        .kind(Kind::from(30078))
-        .identifier(PRIVATE_HIGHLIGHTS_D_TAG)
-        .limit(1);
-
-    let fetched = nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(6)).await;
-    *PRIVATE_HIGHLIGHTS_SYNCING.write() = false;
-
-    if !auth_store::session_current(generation) {
-        return Ok(());
-    }
-
-    match fetched {
-        Ok(Some(event)) => {
-            match crate::stores::user_prefs::encrypt::decrypt_from_self_signer::<
-                PrivateHighlightsEnvelope,
-            >(&event.content)
-            .await
-            {
-                Ok(remote) => {
-                    if !auth_store::session_current(generation) {
-                        return Ok(());
-                    }
-                    let merged = merge_envelopes(&current_envelope(), &remote);
-                    apply_envelope(merged);
-                    Ok(())
-                }
-                Err(e) => {
-                    log::warn!("Failed to decrypt private scripture highlights: {e}");
-                    Err(e)
-                }
-            }
-        }
-        Ok(None) => Ok(()),
-        Err(e) => {
-            log::warn!("Failed to fetch private scripture highlights: {e}");
-            Err(e)
-        }
-    }
+    let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
+    ensure_private_highlights_hydrated_locked(generation).await
 }
 
-async fn sync_private_highlights_to_nostr(env: &PrivateHighlightsEnvelope) -> Result<(), String> {
+async fn sync_private_highlights_to_nostr(
+    env: &PrivateHighlightsEnvelope,
+    generation: u64,
+) -> Result<(), String> {
     if !auth_store::is_authenticated() || !nostr_client::has_signer() {
         return Ok(());
+    }
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed before publishing private highlights.".to_string());
     }
     let builder = crate::stores::user_prefs::encrypt::build_encrypted_signer_event_builder(
         PRIVATE_HIGHLIGHTS_D_TAG,
         env,
     )
     .await?;
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other(
-            "faith_private_highlights".to_string(),
-        ),
-    )
-    .await
-    .map_err(|e| format!("Failed to publish encrypted private highlights: {e}"))?;
+    let outbox = relay::nip65::OUTBOX_RELAYS.peek().clone();
+    if !outbox.is_empty() {
+        crate::stores::publish_queue::enqueue_builder_targeted(
+            builder,
+            crate::stores::publish_queue::types::QueueEventType::Other(
+                "faith_private_highlights".to_string(),
+            ),
+            outbox,
+        )
+        .await
+        .map_err(|e| format!("Failed to publish encrypted private highlights: {e}"))?;
+    } else {
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
+            crate::stores::publish_queue::types::QueueEventType::Other(
+                "faith_private_highlights".to_string(),
+            ),
+        )
+        .await
+        .map_err(|e| format!("Failed to publish encrypted private highlights: {e}"))?;
+    }
     Ok(())
 }
 
@@ -307,6 +357,18 @@ pub async fn save_private_highlight(
     color: HighlightColor,
     tags: Vec<String>,
 ) -> Result<PrivateHighlight, String> {
+    let generation = auth_store::session_generation();
+    let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
+    ensure_private_highlights_hydrated_locked(generation).await?;
+
+    let mut env = current_envelope();
+    env.version = PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire);
+    if env.is_read_only_future_schema() {
+        return Err(
+            "Private scripture highlights use a newer schema version (read-only).".to_string(),
+        );
+    }
+
     let now = timestamp::now_secs();
     let mut sorted_verses = verses;
     sorted_verses.sort_unstable();
@@ -347,14 +409,12 @@ pub async fn save_private_highlight(
         updated_at: now,
     };
 
-    let mut env = if *PRIVATE_HIGHLIGHTS_LOADED.peek() {
-        current_envelope()
-    } else {
-        load_local_envelope()
-    };
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed before saving highlight.".to_string());
+    }
     env.items.insert(0, entry.clone());
     apply_envelope(env.clone());
-    let _ = sync_private_highlights_to_nostr(&env).await;
+    sync_private_highlights_to_nostr(&env, generation).await?;
     Ok(entry)
 }
 
@@ -365,8 +425,19 @@ pub async fn update_private_highlight(
     color: HighlightColor,
     tags: Vec<String>,
 ) -> Result<(), String> {
-    let now = timestamp::now_secs();
+    let generation = auth_store::session_generation();
+    let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
+    ensure_private_highlights_hydrated_locked(generation).await?;
+
     let mut env = current_envelope();
+    env.version = PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire);
+    if env.is_read_only_future_schema() {
+        return Err(
+            "Private scripture highlights use a newer schema version (read-only).".to_string(),
+        );
+    }
+
+    let now = timestamp::now_secs();
     let Some(item) = env.items.iter_mut().find(|h| h.id == id) else {
         return Err("Private highlight not found".to_string());
     };
@@ -378,18 +449,35 @@ pub async fn update_private_highlight(
         .filter(|t| !t.is_empty())
         .collect();
     item.updated_at = now;
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed before updating highlight.".to_string());
+    }
     apply_envelope(env.clone());
-    sync_private_highlights_to_nostr(&env).await
+    sync_private_highlights_to_nostr(&env, generation).await
 }
 
 /// Delete a private highlight (recording a tombstone so deletions propagate across devices).
 pub async fn delete_private_highlight(id: &str) -> Result<(), String> {
-    let now = timestamp::now_secs();
+    let generation = auth_store::session_generation();
+    let _guard = PRIVATE_HIGHLIGHTS_LOCK.lock().await;
+    ensure_private_highlights_hydrated_locked(generation).await?;
+
     let mut env = current_envelope();
+    env.version = PRIVATE_HIGHLIGHTS_VERSION.load(Ordering::Acquire);
+    if env.is_read_only_future_schema() {
+        return Err(
+            "Private scripture highlights use a newer schema version (read-only).".to_string(),
+        );
+    }
+
+    let now = timestamp::now_secs();
     env.items.retain(|h| h.id != id);
     env.deleted.insert(id.to_string(), now);
+    if !auth_store::session_current(generation) {
+        return Err("Account session changed before deleting highlight.".to_string());
+    }
     apply_envelope(env.clone());
-    sync_private_highlights_to_nostr(&env).await
+    sync_private_highlights_to_nostr(&env, generation).await
 }
 
 /// Promote a private highlight to a public NIP-84 (`kind: 9802`) highlight on Nostr,
@@ -751,6 +839,8 @@ pub async fn load_audio_timings(
 
 /// Clear all account-scoped faith store signals on logout.
 pub fn clear_store() {
+    PRIVATE_HIGHLIGHTS_REMOTE_GEN.store(0, Ordering::Release);
+    PRIVATE_HIGHLIGHTS_VERSION.store(PRIVATE_HIGHLIGHTS_SCHEMA_VERSION, Ordering::Release);
     *PRIVATE_HIGHLIGHTS.write() = Vec::new();
     PRIVATE_HIGHLIGHTS_DELETED
         .lock()

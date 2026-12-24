@@ -48,6 +48,10 @@ pub fn RecipeKitchen() -> Element {
     let grocery = GROCERY_LIST.read().clone();
     let pantry = PANTRY_INVENTORY.read().clone();
     let plan = MEAL_PLAN.read().clone();
+    let kitchen_hydrated = *kitchen_store::KITCHEN_HYDRATED.read();
+    let can_edit_grocery = kitchen_hydrated && !grocery.is_read_only_future_schema();
+    let can_edit_pantry = kitchen_hydrated && !pantry.is_read_only_future_schema();
+    let can_edit_plan = kitchen_hydrated && !plan.is_read_only_future_schema();
 
     // Offline "Cook From My Pantry" matcher against cached recipes
     let pantry_matches = {
@@ -146,16 +150,18 @@ pub fn RecipeKitchen() -> Element {
                                 }
                                 button {
                                     r#type: "submit",
-                                    class: "inline-flex items-center gap-1 px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer",
+                                    disabled: !can_edit_grocery,
+                                    class: "inline-flex items-center gap-1 px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
                                     PlusIcon { class: "w-3.5 h-3.5".to_string() }
-                                    "Add"
+                                    if kitchen_hydrated { "Add" } else { "Syncing…" }
                                 }
                             }
                             if grocery.items.iter().any(|i| i.checked) {
                                 div { class: "flex justify-end",
                                     button {
                                         r#type: "button",
-                                        class: "text-xs text-muted-foreground hover:text-destructive cursor-pointer",
+                                        disabled: !can_edit_grocery,
+                                        class: "text-xs text-muted-foreground hover:text-destructive cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
                                         onclick: move |_| {
                                             spawn(async {
                                                 let _ = kitchen_store::clear_checked_groceries().await;
@@ -268,8 +274,9 @@ pub fn RecipeKitchen() -> Element {
                                     }
                                     button {
                                         r#type: "submit",
-                                        class: "px-3.5 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer",
-                                        "Add"
+                                        disabled: !can_edit_pantry,
+                                        class: "px-3.5 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                                        if kitchen_hydrated { "Add" } else { "Syncing…" }
                                     }
                                 }
                                 if pantry.items.is_empty() {
@@ -383,8 +390,9 @@ pub fn RecipeKitchen() -> Element {
                                 }
                                 button {
                                     r#type: "submit",
-                                    class: "px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer",
-                                    "Plan"
+                                    disabled: !can_edit_plan,
+                                    class: "px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                                    if kitchen_hydrated { "Plan" } else { "Syncing…" }
                                 }
                             }
                             div { class: "grid sm:grid-cols-2 lg:grid-cols-3 gap-3",

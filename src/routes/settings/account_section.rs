@@ -166,13 +166,7 @@ pub(super) fn render_account_info() -> Element {
                         }
                         if let Ok(uri) = storage::get::<String>("nostr_bunker_uri") {
                             p { class: "font-mono text-xs text-foreground break-all",
-                                {
-                                    if uri.len() > 60 {
-                                        format!("{}...{}", &uri[..30], &uri[uri.len() - 25..])
-                                    } else {
-                                        uri
-                                    }
-                                }
+                                "{nostrblue_protocol::format::truncate_mid(&uri, 30, 25, \"...\")}"
                             }
                         }
                     }

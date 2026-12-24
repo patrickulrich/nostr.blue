@@ -261,11 +261,7 @@ pub fn SettingsMuted() -> Element {
                                 {
                                     let snippet = post_snippets.read().get(event_id).cloned();
                                     let note_bech32 = crate::utils::nips::nip19_urls::note_route_id(event_id, None);
-                                    let short_note = if note_bech32.len() > 26 {
-                                        format!("{}...{}", &note_bech32[..14], &note_bech32[note_bech32.len() - 8..])
-                                    } else {
-                                        note_bech32.clone()
-                                    };
+                                    let short_note = nostrblue_protocol::format::truncate_mid(&note_bech32, 14, 8, "...");
                                     let eid_btn = event_id.clone();
                                     rsx! {
                                         div {

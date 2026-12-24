@@ -85,7 +85,9 @@ static SEEN_EVENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// until an intervening Commit advances the local epoch.
 static PENDING_FUTURE_EVENTS: OnceLock<Mutex<HashMap<String, Vec<Event>>>> = OnceLock::new();
 static STATE_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_WRITTEN_STATE_GEN: AtomicU64 = AtomicU64::new(0);
 static MESSAGES_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_WRITTEN_MESSAGES_GEN: AtomicU64 = AtomicU64::new(0);
 /// Async write mutexes serializing all encrypted vault writes so out-of-order
 /// background tasks can never roll back MLS epoch state or message history.
 static STATE_WRITE_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -164,69 +166,141 @@ fn active_pubkey_hex() -> Result<String, String> {
         .map(|pk| pk.to_ascii_lowercase())
 }
 
-fn export_engine_snapshot_locked(engine: &MarmotEngine) -> Result<(String, String), String> {
-    let snapshot = engine.export_snapshot()?;
-    let key = state_storage_key(engine.identity_pubkey_hex());
-    Ok((key, snapshot))
+/// RAII guard mirroring MDK's `PendingCommitCleanupGuard`: if an async task
+/// staging a commit is cancelled, dropped mid-await, or returns early before
+/// committing/aborting, Drop aborts the uncommitted `PendingCommit` so the
+/// local MLS group is never wedged in an uncommitted epoch.
+struct PendingCommitCleanupGuard {
+    mls_group_id_hex: String,
+    active: bool,
 }
 
-async fn persist_engine_snapshot_now(key: String, snapshot: String) -> Result<(), String> {
+impl PendingCommitCleanupGuard {
+    fn arm(mls_group_id_hex: impl Into<String>) -> Self {
+        Self {
+            mls_group_id_hex: mls_group_id_hex.into(),
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingCommitCleanupGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut guard) = engine_lock().lock()
+            && let Some(engine) = guard.as_mut()
+        {
+            if let Err(e) = engine.abort_pending_commit(&self.mls_group_id_hex) {
+                log::warn!(
+                    "PendingCommitCleanupGuard failed aborting commit for {}: {e}",
+                    self.mls_group_id_hex
+                );
+            } else {
+                SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Export an engine snapshot AND mint its monotonic `generation` strictly
+/// while the caller holds `engine_lock()` so out-of-order tasks can never
+/// persist an older sender ratchet state over a newer one.
+fn export_engine_snapshot_locked(engine: &MarmotEngine) -> Result<(u64, String, String), String> {
+    let snapshot = engine.export_snapshot()?;
+    let key = state_storage_key(engine.identity_pubkey_hex());
     let generation = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok((generation, key, snapshot))
+}
+
+async fn persist_engine_snapshot_now(
+    generation: u64,
+    key: String,
+    snapshot: String,
+) -> Result<(), String> {
     let _write_guard = state_write_mutex().lock().await;
-    if STATE_SAVE_GEN.load(Ordering::SeqCst) != generation {
+    let latest = STATE_SAVE_GEN.load(Ordering::SeqCst);
+    let last_written = LAST_WRITTEN_STATE_GEN.load(Ordering::SeqCst);
+    if generation != latest || generation <= last_written {
         return Ok(());
     }
     secure_storage::set_blob(&key, &snapshot)
         .await
-        .map_err(|e| format!("Failed to persist encrypted MLS state: {e}"))
+        .map_err(|e| format!("Failed to persist encrypted MLS state: {e}"))?;
+    LAST_WRITTEN_STATE_GEN.store(generation, Ordering::SeqCst);
+    Ok(())
 }
 
-fn spawn_persist_engine_snapshot(key: String, snapshot: String) {
-    let generation = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+fn spawn_persist_engine_snapshot(generation: u64, key: String, snapshot: String) {
     platform_spawn::spawn_detached(async move {
         let _write_guard = state_write_mutex().lock().await;
-        if STATE_SAVE_GEN.load(Ordering::SeqCst) != generation {
+        let latest = STATE_SAVE_GEN.load(Ordering::SeqCst);
+        let last_written = LAST_WRITTEN_STATE_GEN.load(Ordering::SeqCst);
+        if generation != latest || generation <= last_written {
             return;
         }
-        if let Err(e) = secure_storage::set_blob(&key, &snapshot).await {
-            log::warn!("Background MLS state persist failed: {e}");
+        match secure_storage::set_blob(&key, &snapshot).await {
+            Ok(()) => {
+                LAST_WRITTEN_STATE_GEN.store(generation, Ordering::SeqCst);
+            }
+            Err(e) => {
+                log::warn!("Background MLS state persist failed: {e}");
+            }
         }
     });
 }
 
-fn capture_messages_snapshot() -> Option<(String, String)> {
+fn capture_messages_snapshot() -> Option<(u64, String, String)> {
     let pubkey_hex = active_pubkey_hex().ok()?;
     let map = MARMOT_MESSAGES.resolve().snapshot_entries();
     let json = serde_json::to_string(&map).ok()?;
-    Some((messages_storage_key(&pubkey_hex), json))
+    let generation = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    Some((generation, messages_storage_key(&pubkey_hex), json))
 }
 
 async fn persist_messages_now() {
-    let Some((key, json)) = capture_messages_snapshot() else {
+    let Some((generation, key, json)) = capture_messages_snapshot() else {
         return;
     };
-    let generation = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let _write_guard = messages_write_mutex().lock().await;
-    if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != generation {
+    let latest = MESSAGES_SAVE_GEN.load(Ordering::SeqCst);
+    let last_written = LAST_WRITTEN_MESSAGES_GEN.load(Ordering::SeqCst);
+    if generation != latest || generation <= last_written {
         return;
     }
-    if let Err(e) = secure_storage::set_blob(&key, &json).await {
-        log::warn!("Failed to persist encrypted MLS message log: {e}");
+    match secure_storage::set_blob(&key, &json).await {
+        Ok(()) => {
+            LAST_WRITTEN_MESSAGES_GEN.store(generation, Ordering::SeqCst);
+        }
+        Err(e) => {
+            log::warn!("Failed to persist encrypted MLS message log: {e}");
+        }
     }
 }
 
 fn spawn_persist_messages() {
-    let Some((key, json)) = capture_messages_snapshot() else {
+    let Some((generation, key, json)) = capture_messages_snapshot() else {
         return;
     };
-    let generation = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     platform_spawn::spawn_detached(async move {
         let _write_guard = messages_write_mutex().lock().await;
-        if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != generation {
+        let latest = MESSAGES_SAVE_GEN.load(Ordering::SeqCst);
+        let last_written = LAST_WRITTEN_MESSAGES_GEN.load(Ordering::SeqCst);
+        if generation != latest || generation <= last_written {
             return;
         }
-        if let Err(e) = secure_storage::set_blob(&key, &json).await {
-            log::warn!("Background MLS message log persist failed: {e}");
+        match secure_storage::set_blob(&key, &json).await {
+            Ok(()) => {
+                LAST_WRITTEN_MESSAGES_GEN.store(generation, Ordering::SeqCst);
+            }
+            Err(e) => {
+                log::warn!("Background MLS message log persist failed: {e}");
+            }
         }
     });
 }
@@ -335,26 +409,45 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
 
     let state_key = state_storage_key(&pubkey_hex);
     let msgs_key = messages_storage_key(&pubkey_hex);
-    let saved_state = secure_storage::get_blob(&state_key).await;
-    let saved_messages_json = secure_storage::get_blob(&msgs_key).await;
+    let saved_state_lookup = secure_storage::lookup_blob(&state_key).await;
+    let saved_messages_lookup = secure_storage::lookup_blob(&msgs_key).await;
 
     // Abort if the signed-in account changed while awaiting storage I/O.
     if active_pubkey_hex().ok().as_deref() != Some(pubkey_hex.as_str()) {
         return Ok(());
     }
 
-    let restored_messages: HashMap<String, Vec<DecryptedMarmotMessage>> = saved_messages_json
-        .as_deref()
-        .and_then(|json| match serde_json::from_str(json) {
-            Ok(map) => Some(map),
-            Err(e) => {
-                log::warn!("Failed to parse persisted MLS message history: {e}");
-                None
-            }
-        })
-        .unwrap_or_default();
+    // Fail closed on storage/decrypt/vault errors — NEVER silently wipe an
+    // existing MLS keystore or message log by reinitializing a fresh engine.
+    let saved_state = match saved_state_lookup {
+        secure_storage::BlobLookup::Found(s) => Some(s),
+        secure_storage::BlobLookup::NotFound => None,
+        secure_storage::BlobLookup::Error(e) => {
+            return Err(format!(
+                "Unable to access encrypted MLS keystore (refusing to overwrite existing groups): {e}"
+            ));
+        }
+    };
+    let saved_messages_json = match saved_messages_lookup {
+        secure_storage::BlobLookup::Found(s) => Some(s),
+        secure_storage::BlobLookup::NotFound => None,
+        secure_storage::BlobLookup::Error(e) => {
+            return Err(format!(
+                "Unable to access encrypted MLS message log (refusing to overwrite): {e}"
+            ));
+        }
+    };
 
-    let fresh_snapshot_to_persist: Option<(String, String)> = {
+    let restored_messages: HashMap<String, Vec<DecryptedMarmotMessage>> = match saved_messages_json
+        .as_deref()
+    {
+        Some(json) if !json.is_empty() => serde_json::from_str(json).map_err(|e| {
+            format!("Corrupt persisted MLS message history (refusing to overwrite): {e}")
+        })?,
+        _ => HashMap::new(),
+    };
+
+    let fresh_snapshot_to_persist: Option<(u64, String, String)> = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -374,13 +467,14 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
         }
 
         let (mut engine, mut should_persist) = match saved_state.as_deref() {
-            Some(saved) if !saved.is_empty() => match MarmotEngine::import_snapshot(saved) {
-                Ok(restored) => (restored, false),
-                Err(e) => {
-                    log::warn!("Failed to restore MLS state, initializing fresh engine: {e}");
-                    (MarmotEngine::new(&pubkey_hex)?, true)
-                }
-            },
+            Some(saved) if !saved.is_empty() => {
+                let restored = MarmotEngine::import_snapshot(saved).map_err(|e| {
+                    format!(
+                        "Failed to restore persisted MLS keystore (refusing to wipe groups): {e}"
+                    )
+                })?;
+                (restored, false)
+            }
             _ => (MarmotEngine::new(&pubkey_hex)?, true),
         };
         if engine.prune_retired_key_packages(timestamp::now_secs()) > 0 {
@@ -425,8 +519,8 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
         }
     }
 
-    if let Some((key, snapshot)) = fresh_snapshot_to_persist {
-        let _ = persist_engine_snapshot_now(key, snapshot).await;
+    if let Some((save_gen, key, snapshot)) = fresh_snapshot_to_persist {
+        let _ = persist_engine_snapshot_now(save_gen, key, snapshot).await;
     }
 
     Ok(())
@@ -458,7 +552,8 @@ async fn ensure_account_identity_proof_signed() -> Result<(), String> {
         .await
         .map_err(|e| format!("Failed to sign kind-450 MLS identity proof: {e}"))?;
 
-    let (key, snapshot) = {
+    let _snap_read = engine_snapshot_lock().read().await;
+    let state_snap = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -466,9 +561,17 @@ async fn ensure_account_identity_proof_signed() -> Result<(), String> {
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         engine.set_signed_account_identity_proof(&signed)?;
-        export_engine_snapshot_locked(engine)?
+        if engine.has_any_pending_commit() {
+            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+            None
+        } else {
+            Some(export_engine_snapshot_locked(engine)?)
+        }
     };
-    persist_engine_snapshot_now(key, snapshot).await?;
+    if let Some((save_gen, key, snapshot)) = state_snap {
+        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
+    }
+    drop(_snap_read);
     Ok(())
 }
 
@@ -499,7 +602,7 @@ pub async fn publish_key_package() -> Result<String, String> {
         let state_pair = export_engine_snapshot_locked(engine)?;
         (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string(), state_pair)
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
     drop(_snap_read);
 
     let signed_event = publish_queue::signing::sign_event_builder(builder).await?;
@@ -529,7 +632,8 @@ pub async fn create_group(name: String, description: String) -> Result<MarmotGro
     ensure_account_identity_proof_signed().await?;
     let relays = fallback_group_relays();
 
-    let (summary, state_pair) = {
+    let _snap_read = engine_snapshot_lock().read().await;
+    let (summary, state_snap) = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -537,11 +641,19 @@ pub async fn create_group(name: String, description: String) -> Result<MarmotGro
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         let summary = engine.create_group(trimmed, description.trim().to_string(), relays, Vec::new())?;
-        let state_pair = export_engine_snapshot_locked(engine)?;
+        let state_snap = if engine.has_any_pending_commit() {
+            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+            None
+        } else {
+            Some(export_engine_snapshot_locked(engine)?)
+        };
         refresh_group_signal_locked(engine);
-        (summary, state_pair)
+        (summary, state_snap)
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    if let Some((save_gen, key, snapshot)) = state_snap {
+        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
+    }
+    drop(_snap_read);
     Ok(summary)
 }
 
@@ -738,6 +850,7 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         let bundle = staged.ok_or(last_err)?;
         (bundle, group_relays)
     };
+    let mut pending_guard = PendingCommitCleanupGuard::arm(mls_group_id_hex);
 
     // 4. Publish kind-445 Commit to group relays and confirm >=1 relay OK BEFORE merging.
     let commit_id_hex = bundle.commit_event_445.id.to_hex();
@@ -748,6 +861,7 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     }
     let commit_accepted = publish_res.as_ref().is_ok_and(|r| r.is_success());
     if !commit_accepted {
+        pending_guard.disarm();
         let dirty_snapshot = {
             if let Ok(mut guard) = engine_lock().lock()
                 && let Some(engine) = guard.as_mut()
@@ -762,8 +876,8 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
                 None
             }
         };
-        if let Some((k, s)) = dirty_snapshot {
-            let _ = persist_engine_snapshot_now(k, s).await;
+        if let Some((save_gen, k, s)) = dirty_snapshot {
+            let _ = persist_engine_snapshot_now(save_gen, k, s).await;
         }
         let detail = match publish_res {
             Err(e) => e,
@@ -787,12 +901,13 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         engine.commit_pending(mls_group_id_hex)?;
+        pending_guard.disarm();
         SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
         let pair = export_engine_snapshot_locked(engine)?;
         refresh_group_signal_locked(engine);
         pair
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
     // Release commit & snapshot locks BEFORE awaiting external signer `gift_wrap`.
     drop(_snap_write);
     drop(_commit_guard);
@@ -905,8 +1020,8 @@ async fn send_app_event_at_epoch(
         seen.insert(local_msg.event_id.clone());
     }
     append_decrypted_message(local_msg.clone());
-    if let Some((key, snapshot)) = state_pair {
-        persist_engine_snapshot_now(key, snapshot).await?;
+    if let Some((save_gen, key, snapshot)) = state_pair {
+        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
     }
     drop(_snap_read);
     drop(_commit_guard);
@@ -1117,6 +1232,7 @@ async fn publish_and_commit_staged(
     group_relays: Vec<String>,
     session_gen: u64,
 ) -> Result<MarmotGroupSummary, String> {
+    let mut pending_guard = PendingCommitCleanupGuard::arm(mls_group_id_hex);
     let commit_id = commit_event.id.to_hex();
     let res = nostr_client::send_presigned_event_confirmed(commit_event, group_relays).await;
     if !auth_store::session_current(session_gen) {
@@ -1124,6 +1240,7 @@ async fn publish_and_commit_staged(
     }
     let accepted = res.as_ref().is_ok_and(|r| r.is_success());
     if !accepted {
+        pending_guard.disarm();
         let dirty_snapshot = {
             if let Ok(mut guard) = engine_lock().lock()
                 && let Some(engine) = guard.as_mut()
@@ -1138,8 +1255,8 @@ async fn publish_and_commit_staged(
                 None
             }
         };
-        if let Some((k, s)) = dirty_snapshot {
-            let _ = persist_engine_snapshot_now(k, s).await;
+        if let Some((save_gen, k, s)) = dirty_snapshot {
+            let _ = persist_engine_snapshot_now(save_gen, k, s).await;
         }
         let detail = match res {
             Err(e) => e,
@@ -1162,12 +1279,13 @@ async fn publish_and_commit_staged(
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         let summary = engine.commit_pending(mls_group_id_hex)?;
+        pending_guard.disarm();
         SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
         let state_pair = export_engine_snapshot_locked(engine)?;
         refresh_group_signal_locked(engine);
         (summary, state_pair)
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
     Ok(summary)
 }
 
@@ -1423,7 +1541,7 @@ async fn reset_group_local_state_locked(
     if ACTIVE_MLS_GROUP.peek().as_deref() == Some(mls_group_id_hex) {
         *ACTIVE_MLS_GROUP.write() = None;
     }
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
     persist_messages_now().await;
     Ok(())
 }
@@ -1447,8 +1565,8 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
             None
         }
     });
-    if let Some((key, snapshot)) = to_persist {
-        spawn_persist_engine_snapshot(key, snapshot);
+    if let Some((save_gen, key, snapshot)) = to_persist {
+        spawn_persist_engine_snapshot(save_gen, key, snapshot);
     }
 }
 
@@ -1484,7 +1602,7 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         refresh_group_signal_locked(engine);
         (summary, pair)
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
     drop(_snap_write);
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
@@ -1715,7 +1833,7 @@ fn process_incoming_group_events_inner(
     let mut new_messages = Vec::new();
     let mut state_changed = false;
     let mut processed = 0usize;
-    let mut state_to_persist: Option<(String, String)> = None;
+    let mut state_to_persist: Option<(u64, String, String)> = None;
     let mut proposal_queued_groups: HashSet<String> = HashSet::new();
 
     {
@@ -1872,8 +1990,8 @@ fn process_incoming_group_events_inner(
         }
     }
 
-    if let Some((key, snapshot)) = state_to_persist {
-        spawn_persist_engine_snapshot(key, snapshot);
+    if let Some((save_gen, key, snapshot)) = state_to_persist {
+        spawn_persist_engine_snapshot(save_gen, key, snapshot);
     }
 
     if !new_messages.is_empty() {

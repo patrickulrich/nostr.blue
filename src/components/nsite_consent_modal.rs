@@ -104,9 +104,16 @@ pub fn NsiteConsentModal() -> Element {
                             }
                         } else if req.is_high_risk {
                             div { class: "p-3 rounded-xl border border-destructive/40 bg-destructive/10 text-xs text-destructive space-y-1",
-                                p { class: "font-semibold", "High-risk Nostr event kind" }
-                                p {
-                                    "This event can modify core account state (profile, follows, relays, Blossom servers, or encrypted wallet/settings data). It can never be auto-approved — inspect carefully before allowing."
+                                if req.method == "nip44.decrypt" {
+                                    p { class: "font-semibold", "Sensitive decryption request" }
+                                    p {
+                                        "This app is requesting to decrypt a private NIP-44 message using your account keys. Decryption can never be auto-approved — allow only if you trust this app with the message."
+                                    }
+                                } else {
+                                    p { class: "font-semibold", "High-risk Nostr event kind" }
+                                    p {
+                                        "This event can modify core account state (profile, follows, relays, Blossom servers, auth/payment tokens, or encrypted wallet/settings data). It can never be auto-approved — inspect carefully before allowing."
+                                    }
                                 }
                             }
                         }

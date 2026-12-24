@@ -6,11 +6,16 @@ use super::game_state::GameState;
 use super::jester::{JesterContent, JESTER_CONTENT_KIND_MOVE, JESTER_CONTENT_KIND_START};
 use super::types::ViewerRole;
 
+/// Minimum opponent inactivity (3 days) before an abandonment victory claim is valid.
+pub const ABANDONMENT_CLAIM_SECS: u64 = 3 * 24 * 60 * 60;
+
 #[derive(Debug, Clone)]
 pub struct ReconstructedGameState {
     #[allow(dead_code)]
     pub game_id: EventId,
     pub start_event_id: EventId,
+    pub head_event_id: EventId,
+    pub last_move_at: u64,
     pub white_pubkey: PublicKey,
     pub black_pubkey: Option<PublicKey>,
     pub viewer_role: ViewerRole,
@@ -21,6 +26,10 @@ pub struct ReconstructedGameState {
     #[allow(dead_code)]
     pub termination: Option<String>,
     pub is_game_over: bool,
+    /// Authenticated pubkey of the player with an active draw offer at the current ply.
+    pub draw_offered_by: Option<PublicKey>,
+    /// Reported FEN from the verified head move event (for optional relay desync check).
+    pub reported_head_fen: Option<String>,
 }
 
 fn replay_san_history(history: &[String]) -> Option<GameState> {
@@ -34,7 +43,7 @@ fn replay_san_history(history: &[String]) -> Option<GameState> {
 fn is_terminal_only_event(content: &JesterContent) -> bool {
     matches!(
         content.termination.as_deref(),
-        Some("resignation") | Some("draw_agreement")
+        Some("resignation") | Some("draw_agreement") | Some("abandonment")
     )
 }
 
@@ -207,12 +216,27 @@ pub fn find_best_move_event(events: &[Event]) -> Option<&Event> {
     chain.last().copied()
 }
 
-pub fn find_start_event(events: &[Event]) -> Option<&Event> {
+pub fn find_start_event_by_id<'a>(
+    events: &'a [Event],
+    expected_game_id: Option<&EventId>,
+) -> Option<&'a Event> {
+    if let Some(expected_id) = expected_game_id {
+        return events.iter().find(|event| {
+            event.id == *expected_id
+                && JesterContent::parse(&event.content)
+                    .map(|c| c.kind == JESTER_CONTENT_KIND_START && c.history.is_empty())
+                    .unwrap_or(false)
+        });
+    }
     events.iter().find(|event| {
         JesterContent::parse(&event.content)
             .map(|c| c.kind == JESTER_CONTENT_KIND_START && c.history.is_empty())
             .unwrap_or(false)
     })
+}
+
+pub fn find_start_event(events: &[Event]) -> Option<&Event> {
+    find_start_event_by_id(events, None)
 }
 
 pub fn get_ptag_opponent(event: &Event) -> Option<PublicKey> {
@@ -229,23 +253,38 @@ pub fn reconstruct(
     events: &[Event],
     viewer_pubkey: &PublicKey,
 ) -> Result<ReconstructedGameState, String> {
-    let start_event = find_start_event(events).ok_or("No start event found")?;
+    reconstruct_for_game(events, None, Some(viewer_pubkey))
+}
+
+pub fn reconstruct_for_game(
+    events: &[Event],
+    expected_game_id: Option<&EventId>,
+    viewer_pubkey: Option<&PublicKey>,
+) -> Result<ReconstructedGameState, String> {
+    let start_event =
+        find_start_event_by_id(events, expected_game_id).ok_or("No start event found")?;
     let start_content =
         JesterContent::parse(&start_event.content).ok_or("Invalid start content")?;
 
     let (white_pubkey, black_pubkey, white_seat_bound) =
         resolve_players(start_event, &start_content, events);
 
-    let viewer_role = if white_seat_bound && viewer_pubkey == &white_pubkey {
-        ViewerRole::WhitePlayer
-    } else if black_pubkey.as_ref() == Some(viewer_pubkey) {
-        ViewerRole::BlackPlayer
-    } else {
-        ViewerRole::Spectator
+    let viewer_role = match viewer_pubkey {
+        Some(pk) if white_seat_bound && pk == &white_pubkey => ViewerRole::WhitePlayer,
+        Some(pk) if black_pubkey.as_ref() == Some(pk) => ViewerRole::BlackPlayer,
+        _ => ViewerRole::Spectator,
     };
 
     let (chain, game_state, move_history) =
         walk_verified_chain(events, white_pubkey, black_pubkey, white_seat_bound);
+
+    let head_event = chain.last().copied().unwrap_or(start_event);
+    let head_event_id = head_event.id;
+    let last_move_at = head_event.created_at.as_secs();
+    let reported_head_fen = chain
+        .last()
+        .and_then(|ev| JesterContent::parse(&ev.content))
+        .and_then(|c| c.fen);
 
     // Derive board game-over strictly from the verified board state — never
     // trust unverified `content.result` or `content.fen` from remote events.
@@ -262,13 +301,37 @@ pub fn reconstruct(
         (None, None)
     };
 
-    // If the board is not naturally over, check for a verified resignation or
-    // mutual draw agreement signed by an authorized player.
+    // Determine whether an authorized player has an active draw offer at the current ply
+    // (either attached to the latest verified move or sent as a standalone offer at the same ply).
+    let mut draw_offered_by: Option<PublicKey> = None;
     if result.is_none() && white_seat_bound && let Some(black_pk) = black_pubkey {
-        let last_move_offered_draw_by = chain.last().and_then(|ev| {
+        let mut active_offer: Option<(u64, EventId, PublicKey)> = chain.last().and_then(|ev| {
             let c = JesterContent::parse(&ev.content)?;
-            (c.draw_offered == Some(true)).then_some(ev.pubkey)
+            (c.draw_offered == Some(true)).then_some((ev.created_at.as_secs(), ev.id, ev.pubkey))
         });
+        for ev in events {
+            if ev.pubkey != white_pubkey && ev.pubkey != black_pk {
+                continue;
+            }
+            let Some(c) = JesterContent::parse(&ev.content) else {
+                continue;
+            };
+            if c.kind == JESTER_CONTENT_KIND_MOVE
+                && !is_terminal_only_event(&c)
+                && c.draw_offered == Some(true)
+                && c.history == move_history
+                && ev.created_at.as_secs() >= last_move_at
+            {
+                let candidate = (ev.created_at.as_secs(), ev.id, ev.pubkey);
+                if active_offer
+                    .as_ref()
+                    .is_none_or(|cur| (candidate.0, candidate.1) > (cur.0, cur.1))
+                {
+                    active_offer = Some(candidate);
+                }
+            }
+        }
+        draw_offered_by = active_offer.map(|(_, _, pk)| pk);
 
         let mut terminal_events: Vec<(&Event, JesterContent)> = events
             .iter()
@@ -299,12 +362,35 @@ pub fn reconstruct(
                     termination = Some("resignation".to_string());
                     break;
                 }
-                // Mutual draw requires an active draw offer from the opponent.
+                // Mutual draw requires an active draw offer from the opponent at the current ply.
                 (Some("draw_agreement"), Some("1/2-1/2"))
-                    if last_move_offered_draw_by.is_some_and(|offerer| offerer != ev.pubkey) =>
+                    if draw_offered_by.is_some_and(|offerer| offerer != ev.pubkey) =>
                 {
                     result = Some("1/2-1/2".to_string());
                     termination = Some("draw_agreement".to_string());
+                    break;
+                }
+                // Abandonment claim requires at least 1 move played, opponent's turn to move,
+                // and >= 3 days elapsed since the verified head move timestamp.
+                (Some("abandonment"), Some("1-0"))
+                    if ev.pubkey == white_pubkey
+                        && move_history.len() % 2 == 1
+                        && ev.created_at.as_secs().saturating_sub(last_move_at)
+                            >= ABANDONMENT_CLAIM_SECS =>
+                {
+                    result = Some("1-0".to_string());
+                    termination = Some("abandonment".to_string());
+                    break;
+                }
+                (Some("abandonment"), Some("0-1"))
+                    if ev.pubkey == black_pk
+                        && !move_history.is_empty()
+                        && move_history.len() % 2 == 0
+                        && ev.created_at.as_secs().saturating_sub(last_move_at)
+                            >= ABANDONMENT_CLAIM_SECS =>
+                {
+                    result = Some("0-1".to_string());
+                    termination = Some("abandonment".to_string());
                     break;
                 }
                 _ => {}
@@ -313,10 +399,15 @@ pub fn reconstruct(
     }
 
     let is_game_over = game_state.is_game_over() || result.is_some();
+    if is_game_over {
+        draw_offered_by = None;
+    }
 
     Ok(ReconstructedGameState {
         game_id: start_event.id,
         start_event_id: start_event.id,
+        head_event_id,
+        last_move_at,
         white_pubkey,
         black_pubkey,
         viewer_role,
@@ -325,6 +416,8 @@ pub fn reconstruct(
         result,
         termination,
         is_game_over,
+        draw_offered_by,
+        reported_head_fen,
     })
 }
 
@@ -437,6 +530,72 @@ mod tests {
         assert_eq!(state.result.as_deref(), Some("0-1"));
         assert_eq!(state.termination.as_deref(), Some("resignation"));
         assert!(state.is_game_over);
+    }
+
+    #[test]
+    fn abandonment_and_standalone_draw_offer_require_authorized_players_and_elapsed_time() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+        let attacker = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(Color::White),
+            vec![Tag::public_key(black.public_key())],
+            1_000,
+        );
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id)],
+            1_100,
+        );
+        // Third-party forged draw offer must be ignored.
+        let mut fake_draw = JesterContent::new_terminal("", &["e4".into()], "", "");
+        fake_draw.termination = None;
+        fake_draw.result = None;
+        fake_draw.draw_offered = Some(true);
+        let forged_offer = sign_jester(&attacker, &fake_draw, vec![Tag::event(start.id)], 1_200);
+        let state_forged = reconstruct_for_game(
+            &[start.clone(), m1.clone(), forged_offer],
+            Some(&start.id),
+            Some(&white.public_key()),
+        )
+        .unwrap();
+        assert_eq!(state_forged.draw_offered_by, None);
+
+        // Premature abandonment claim (before 3 days) must be ignored.
+        let early_abandon = sign_jester(
+            &white,
+            &JesterContent::new_terminal("", &["e4".into()], "1-0", "abandonment"),
+            vec![Tag::event(start.id)],
+            1_100 + ABANDONMENT_CLAIM_SECS - 1,
+        );
+        let state_early = reconstruct_for_game(
+            &[start.clone(), m1.clone(), early_abandon],
+            Some(&start.id),
+            Some(&white.public_key()),
+        )
+        .unwrap();
+        assert!(!state_early.is_game_over);
+
+        // Valid abandonment claim after 3 days by White (while Black is to move) settles 1-0.
+        let valid_abandon = sign_jester(
+            &white,
+            &JesterContent::new_terminal("", &["e4".into()], "1-0", "abandonment"),
+            vec![Tag::event(start.id)],
+            1_100 + ABANDONMENT_CLAIM_SECS,
+        );
+        let start_id = start.id;
+        let state_abandon = reconstruct_for_game(
+            &[start, m1, valid_abandon],
+            Some(&start_id),
+            Some(&white.public_key()),
+        )
+        .unwrap();
+        assert!(state_abandon.is_game_over);
+        assert_eq!(state_abandon.result.as_deref(), Some("1-0"));
+        assert_eq!(state_abandon.termination.as_deref(), Some("abandonment"));
     }
 }
 

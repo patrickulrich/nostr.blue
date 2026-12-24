@@ -58,6 +58,11 @@ impl GameState {
     }
 
     pub fn from_pgn(pgn_text: &str) -> Result<(Self, Vec<(String, String)>), String> {
+        const MAX_PGN_BYTES: usize = 256 * 1024;
+        const MAX_PGN_PLIES: usize = 1_000;
+        if pgn_text.len() > MAX_PGN_BYTES {
+            return Err("Invalid PGN: input exceeds maximum allowed size".to_string());
+        }
         let text = pgn_text.strip_prefix('\u{feff}').unwrap_or(pgn_text).trim();
         if text.is_empty() {
             return Err("Invalid PGN: empty input".to_string());
@@ -83,6 +88,11 @@ impl GameState {
         };
 
         let (tokens, saw_termination) = tokenize_pgn_movetext(movetext_rest);
+        if tokens.len() > MAX_PGN_PLIES {
+            return Err(format!(
+                "Invalid PGN: exceeds maximum supported move count ({MAX_PGN_PLIES} plies)"
+            ));
+        }
 
         if tags.is_empty() && tokens.is_empty() && !saw_termination {
             return Err("Invalid PGN: no headers or moves found".to_string());
