@@ -17,7 +17,6 @@
 //! interaction counts / notification badge) is the Phase 6 follow-up and
 //! needs live `dx serve` validation of the live-refresh path.
 use std::sync::Arc;
-use std::time::Duration;
 
 use nostr::filter::Filter;
 use nostr_sdk::client::Client;
@@ -196,6 +195,7 @@ mod tests {
     async fn observe_initial_read_emits_db_results() {
         use nostr::event::{EventBuilder, FinalizeEvent, Kind};
         use nostr::key::Keys;
+        use std::time::Duration;
 
         let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();

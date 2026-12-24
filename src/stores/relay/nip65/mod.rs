@@ -4,23 +4,11 @@
 //! This module provides centralized relay management using Nostr-native relay lists.
 //! It implements the Outbox model for intelligent relay routing.
 
-#[cfg(feature = "web")]
-use crate::platform::storage;
-use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use futures::StreamExt;
-use nostr_sdk::prelude::{
-    Client, EventBuilder, Filter, FromBech32, Kind, PublicKey, RelayCapabilities, RelayUrl,
-    SubscriptionId, Tag, };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(feature = "native", not(feature = "web")))]
-use std::fs;
-use std::sync::Arc;
-use std::time::Duration;
-use super::nip51_lists;
 
 mod apply;
 mod indexers;

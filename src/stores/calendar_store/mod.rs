@@ -11,8 +11,6 @@
 //!   batched RSVPs, follows-going, NIP-29, Marmot MLS folding, and `.ics` feeds
 //! - `publish`: Event creation, lossless updates, RSVP submission, 2-mode
 //!   cancel/delete, calendar collection management, and Marmot E2EE events
-#![allow(dead_code)]
-#![allow(unused_imports)]
 
 mod fetch;
 mod filters;
@@ -28,7 +26,7 @@ use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::utils::calendar_time;
 pub use crate::utils::nip52::{
     AvailabilityBlock, AvailabilityTemplate, AvailableSlot, Calendar, CalendarEvent,
-    CalendarEventStatus, CalendarRsvp, EventSource, EventTime, FreeBusy, RsvpStatus, ScheduleEntry,
+    CalendarEventStatus, CalendarRsvp, EventSource, EventTime, FreeBusy, RsvpStatus,
 };
 use crate::utils::nip52::{
     parse_availability_block, parse_availability_template, parse_calendar, parse_calendar_event,
@@ -40,11 +38,9 @@ use crate::utils::nip53::{
     RoomPresence, KIND_MEETING_ROOM, KIND_MEETING_SPACE, KIND_ROOM_PRESENCE,
 };
 use dioxus::prelude::*;
-use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::num::NonZeroUsize;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 

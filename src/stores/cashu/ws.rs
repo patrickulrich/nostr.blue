@@ -64,8 +64,9 @@ thread_local! {
         HashMap::new(),
     );
 }
-/// Stored closures for a WebSocket connection
+/// Stored closures for a WebSocket connection (kept alive so JS event handlers stay rooted).
 #[cfg(feature = "web")]
+#[allow(dead_code)]
 struct WsClosures {
     onopen: Closure<dyn FnMut(web_sys::Event)>,
     onmessage: Closure<dyn FnMut(MessageEvent)>,
@@ -73,6 +74,7 @@ struct WsClosures {
     onclose: Closure<dyn FnMut(CloseEvent)>,
 }
 /// State of a WebSocket connection
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct WsConnectionState {
     /// Whether the connection is active
@@ -170,6 +172,7 @@ pub fn close_connection(mint_url: &str) {
 }
 
 #[cfg(not(feature = "web"))]
+#[allow(dead_code)]
 pub fn close_connection(mint_url: &str) {
     with_ws_connections(|connections| {
         connections.remove(mint_url);
@@ -207,10 +210,12 @@ pub fn close_all_connections() {
 /// Derefs to the receiver, so `sub.recv().await` reads as before.
 pub struct WsSubscription<T> {
     // Declared first so the subscription is released before the channel ends.
+    #[allow(dead_code)] // RAII drop guard releasing the NUT-17 subscription
     lease: SubscriptionLease<fn(&str, &str)>,
     receiver: mpsc::Receiver<T>,
 }
 impl<T> WsSubscription<T> {
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     fn new(mint_url: String, sub_id: String, receiver: mpsc::Receiver<T>) -> Self {
         Self {
             lease: SubscriptionLease::new(mint_url, sub_id, unsubscribe),
@@ -238,6 +243,7 @@ pub(crate) struct SubscriptionLease<R: FnMut(&str, &str)> {
     on_release: R,
 }
 impl<R: FnMut(&str, &str)> SubscriptionLease<R> {
+    #[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
     fn new(mint_url: String, sub_id: String, on_release: R) -> Self {
         Self {
             mint_url,
@@ -270,6 +276,7 @@ pub fn unsubscribe(mint_url: &str, sub_id: &str) {
 }
 
 #[cfg(not(feature = "web"))]
+#[allow(dead_code)]
 pub fn unsubscribe(mint_url: &str, _sub_id: &str) {
     close_connection(mint_url);
 }
@@ -283,6 +290,7 @@ pub enum SubscriptionKind {
     ProofState,
 }
 impl SubscriptionKind {
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     fn as_str(&self) -> &'static str {
         match self {
             SubscriptionKind::Bolt11MintQuote => "bolt11_mint_quote",
@@ -292,6 +300,7 @@ impl SubscriptionKind {
     }
 }
 /// JSON-RPC subscribe request
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Debug, Serialize)]
 struct SubscribeRequest {
     jsonrpc: &'static str,
@@ -299,6 +308,7 @@ struct SubscribeRequest {
     params: SubscribeParams,
     id: u64,
 }
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Debug, Serialize)]
 struct SubscribeParams {
     kind: String,
@@ -307,6 +317,7 @@ struct SubscribeParams {
     filters: Vec<String>,
 }
 /// JSON-RPC unsubscribe request (NUT-17: params is just the `subId`)
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Debug, Serialize)]
 struct UnsubscribeRequest {
     jsonrpc: &'static str,
@@ -314,19 +325,22 @@ struct UnsubscribeRequest {
     params: UnsubscribeParams,
     id: u64,
 }
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Debug, Serialize)]
 struct UnsubscribeParams {
     #[serde(rename = "subId")]
     sub_id: String,
 }
 /// Notification payload for quote status
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuoteNotification {
     #[serde(rename = "subId")]
     pub sub_id: String,
     pub payload: QuotePayload,
 }
-/// Quote status payload
+/// Quote status payload (NUT-17 wire fields deserialized via serde)
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuotePayload {
     #[serde(default)]
@@ -337,7 +351,8 @@ pub struct QuotePayload {
     #[serde(default)]
     pub paid: Option<bool>,
 }
-/// JSON-RPC message types
+/// JSON-RPC message types (NUT-17 wire fields deserialized via serde)
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum WsMessage {
@@ -357,6 +372,7 @@ enum WsMessage {
         id: u64,
     },
 }
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct WsJsonRpcError {
     code: i32,
@@ -425,7 +441,8 @@ pub struct ProofStateNotification {
     pub y: String,
     /// Current state
     pub state: ProofState,
-    /// Witness data if spent
+    /// Witness data if spent (NUT-17 wire field deserialized via serde)
+    #[allow(dead_code)]
     #[serde(default)]
     pub witness: Option<String>,
 }

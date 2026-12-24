@@ -6,7 +6,6 @@
 //!   sentinel into the reactive store.
 //! - Uses `platform::http::http_client()` + user's configured Mempool endpoint (`settings_store::get_mempool_endpoint`)
 //!   so self-hosted Mempool and Tor/SOCKS5 proxies are respected automatically.
-#![allow(dead_code)]
 
 use crate::platform::http::http_client;
 use crate::platform::timestamp::now_secs;

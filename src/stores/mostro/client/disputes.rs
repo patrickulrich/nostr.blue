@@ -1,7 +1,5 @@
-#![allow(unused_imports)]
 use super::*;
 use crate::stores::nostr_client;
-use mostro_core::prelude::*;
 use nostr::prelude::*;
 
 use std::sync::atomic::{AtomicU64, Ordering};

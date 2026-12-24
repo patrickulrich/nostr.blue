@@ -17,12 +17,12 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
     timeout: 20_000,
   });
   await expect(page.getByText('Available Wallets & Payment Rails')).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText('Unified BIP-39 Funding Key')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Unified 24-Word BIP-39 Funding Key' })).toBeVisible();
   await expect(page.getByText('Secondary Display Currency')).toBeVisible();
 
-  // Future funding-key-derived asset paths should be visible as reserved roadmap tiles
-  await expect(page.getByText(/m\/84'\/0'\/0'/)).toBeVisible();
-  await expect(page.getByText(/m\/44'\/60'\/0'\/0\/0/)).toBeVisible();
+  // Derived wallet key paths (Cashu, Mostro, Scruple) should be visible under the Funding Key portal
+  await expect(page.getByText(/m\/44'\/1237'\/17375'\/0\/0/)).toBeVisible();
+  await expect(page.getByText(/scruple-hd-v1/)).toBeVisible();
 
   // Mock default Cashu mint endpoints locally so CDK executes real WASM HTTP calls
   // (exercises both add_mint and reload -> load_wallets -> set_mint_config without
@@ -79,7 +79,7 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
 
   // Open Cashu Wallet in-app, create wallet with mocked mint, reload & refresh to
   // verify zero WASM executor panics on both fresh-add and DB-reloaded CDK wallets.
-  await page.getByRole('link', { name: 'Open Wallet', exact: true }).click();
+  await page.locator('a[href="/cashuwallet"]').click();
   await expect(page).toHaveURL(/\/cashuwallet/, { timeout: 15_000 });
   await expect(page.getByRole('heading', { name: /Cashu Wallet/i }).first()).toBeVisible({
     timeout: 20_000,

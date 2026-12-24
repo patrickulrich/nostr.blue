@@ -925,6 +925,40 @@ fn every_rule_fails_on_its_fixture() {
         "only the unregistered composer route fixture is flagged: {composer_routes:?}"
     );
 
+    let blankets = shown(&file_level_dead_code_or_unused_imports_allows(&root));
+    flagged("blanket dead_code allow", &blankets, "other/blanket_allow.rs:1");
+    flagged("blanket unused_imports allow", &blankets, "other/blanket_allow.rs:2");
+    assert_eq!(
+        blankets.len(),
+        2,
+        "only the two active blanket allows in other/blanket_allow.rs should be flagged: {blankets:?}"
+    );
+
+    let orphans = shown(&uncompiled_orphan_rs_files(&root.join("orphan_tree")));
+    flagged("uncompiled orphan .rs file", &orphans, "orphan.rs:1");
+    assert_eq!(
+        orphans.len(),
+        1,
+        "only orphan.rs should be flagged in orphan_tree: {orphans:?}"
+    );
+
+    let dead_comps = shown(&dead_components(&root));
+    flagged("dead #[component]", &dead_comps, "components/dead_widget.rs:9");
+    let paths: BTreeSet<&str> = dead_comps
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["components/dead_widget.rs"]),
+        "only DeadWidget in components/dead_widget.rs should be flagged: {dead_comps:?}"
+    );
+    assert_eq!(
+        dead_comps.len(),
+        1,
+        "LiveWidget must not be flagged alongside DeadWidget: {dead_comps:?}"
+    );
+
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {
         assert!(
@@ -1951,5 +1985,364 @@ fn every_composer_shell_route_is_in_is_composer() {
         shown(&composer_shell_routes_missing_from_is_composer(&src_root())),
         BTreeSet::new(),
         "every route component using ComposerShell must be listed in Route::is_composer()"
+    );
+}
+
+// ─── rule 17: no file-level `#![allow(dead_code)]` / `#![allow(unused_imports)]` ─
+//
+// Blanket crate- or module-level `#![allow(dead_code)]` and
+// `#![allow(unused_imports)]` directives silence rustc across entire subsystems
+// and hide abandoned code and stale re-exports. Use narrow item-level
+// `#[cfg(...)]` or reason-documented `#[cfg_attr(..., allow(dead_code))]`
+// instead.
+
+fn contains_ident_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(token) {
+        let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        let end = idx + token.len();
+        let after_ok = end >= bytes.len() || !is_ident_char(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_level_dead_code_or_unused_imports_allows(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "file-level `#![allow(dead_code)]` / `#![allow(unused_imports)]` blanket hides dead code; remove unused items or use narrow item-level cfg gates";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = without_comment(line).trim_start();
+            if trimmed.starts_with("#![allow(")
+                && (contains_ident_token(trimmed, "dead_code")
+                    || contains_ident_token(trimmed, "unused_imports"))
+            {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_file_level_allow_dead_code_or_unused_imports() {
+    assert_eq!(
+        shown(&file_level_dead_code_or_unused_imports_allows(&src_root())),
+        BTreeSet::new(),
+        "file-level `#![allow(dead_code)]` and `#![allow(unused_imports)]` blankets are forbidden in src/ and crates/"
+    );
+}
+
+// ─── rule 18: no uncompiled orphan `.rs` files ──────────────────────────
+//
+// A `.rs` file sitting on disk without a matching `mod` declaration from
+// `src/main.rs` or a workspace crate's `src/lib.rs` is invisible to rustc and
+// clippy. Walk `mod <ident>;` (and `#[path = "..."]`) declarations from each
+// crate root and ensure every `.rs` file in the tree is wired in.
+
+fn parse_mod_decl(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("pub") {
+        let r = r.trim_start();
+        if let Some(after_paren) = r.strip_prefix('(') {
+            let close = after_paren.find(')')?;
+            after_paren[close + 1..].trim_start()
+        } else if trimmed.starts_with("pub ") {
+            r
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    let after_mod = rest.strip_prefix("mod ")?.trim_start();
+    let name = after_mod.strip_suffix(';')?.trim_end();
+    if !name.is_empty() && name.bytes().all(is_ident_char) && !name.as_bytes()[0].is_ascii_digit() {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn parse_path_attr(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    let rest = trimmed.strip_prefix("#[path")?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    first_string_literal(rest)
+}
+
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn join_rel(dir: &str, child: &str) -> String {
+    if dir.is_empty() {
+        child.to_string()
+    } else {
+        format!("{dir}/{child}")
+    }
+}
+
+fn uncompiled_orphan_rs_files(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "uncompiled orphan `.rs` file not reachable via `mod` declarations from its crate root (`src/main.rs` or `crates/*/src/lib.rs`)";
+    let all = source(root);
+    let file_map: std::collections::HashMap<&str, &str> =
+        all.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+
+    // Identify crate roots: `main.rs` / `lib.rs` at the scan root plus every `crates/<name>/src/lib.rs`.
+    let mut entry_roots: Vec<(&str, &str)> = Vec::new();
+    for (path, _) in &all {
+        if path == "main.rs" || path == "lib.rs" {
+            entry_roots.push(("", path.as_str()));
+        } else if path.starts_with("crates/") && path.ends_with("/src/lib.rs") {
+            let prefix = dir_of(path);
+            entry_roots.push((prefix, path.as_str()));
+        }
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    for (_, entry) in &entry_roots {
+        let mut stack: Vec<String> = vec![(*entry).to_string()];
+        while let Some(cur) = stack.pop() {
+            if !reachable.insert(cur.clone()) {
+                continue;
+            }
+            let Some(&text) = file_map.get(cur.as_str()) else {
+                continue;
+            };
+            let is_mod_root = cur == *entry || cur == "mod.rs" || cur.ends_with("/mod.rs");
+            let cur_dir = dir_of(&cur);
+            let stem = cur
+                .rsplit('/')
+                .next()
+                .unwrap_or(&cur)
+                .strip_suffix(".rs")
+                .unwrap_or(&cur);
+            let child_dir = if is_mod_root {
+                cur_dir.to_string()
+            } else {
+                join_rel(cur_dir, stem)
+            };
+
+            let mut pending_path: Option<String> = None;
+            for line in text.lines() {
+                let code = without_comment(line).trim();
+                if let Some(p) = parse_path_attr(code) {
+                    pending_path = Some(p.to_string());
+                    continue;
+                }
+                if let Some(name) = parse_mod_decl(code) {
+                    if let Some(custom) = pending_path.take() {
+                        let cand = join_rel(cur_dir, &custom);
+                        if file_map.contains_key(cand.as_str()) {
+                            stack.push(cand);
+                        }
+                    } else {
+                        let file_cand = join_rel(&child_dir, &format!("{name}.rs"));
+                        let dir_cand = join_rel(&child_dir, &format!("{name}/mod.rs"));
+                        if file_map.contains_key(file_cand.as_str()) {
+                            stack.push(file_cand);
+                        }
+                        if file_map.contains_key(dir_cand.as_str()) {
+                            stack.push(dir_cand);
+                        }
+                    }
+                } else if !code.is_empty() && !code.starts_with("#[") {
+                    pending_path = None;
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for (path, _) in &all {
+        let in_checked_tree = entry_roots.iter().any(|(prefix, _)| {
+            if prefix.is_empty() {
+                !path.starts_with("crates/")
+            } else {
+                path.starts_with(&format!("{prefix}/"))
+            }
+        });
+        if in_checked_tree && !reachable.contains(path) {
+            found.push(Violation::new(path, 1, REASON));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_uncompiled_orphan_rs_files() {
+    assert_eq!(
+        shown(&uncompiled_orphan_rs_files(&src_root())),
+        BTreeSet::new(),
+        "every `.rs` file under src/ and crates/*/src/ must be wired into its crate module tree"
+    );
+}
+
+// ─── rule 19: no dead Dioxus `#[component]` definitions ─────────────────
+//
+// Dioxus 0.7's `#[component]` proc-macro generates `completion_hints` /
+// `#[allow(dead_code)]` scaffolding that hides unused inline-prop components
+// from `rustc`'s `dead_code` lint. Verify every `#[component]` under
+// `src/components/`, `crates/icons/src/`, and `crates/ui/src/` is referenced
+// outside `use` statements and its own signature (accounting for `as Alias`
+// re-exports such as `CodeProfileViewer as CodeUserProfile`).
+
+fn extract_ident_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                return Some(&text[start..i]);
+            }
+            i += 1;
+        }
+        None
+    })
+}
+
+fn dead_components(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "dead `#[component]` with zero usages outside `use` statements and its own signature (Dioxus proc-macro hides these from rustc `dead_code`)";
+    let all = source(root);
+
+    // 1. Single linear scan: record every identifier occurrence outside `use`
+    //    statements as `(file_idx, 1-based line)`, plus `Orig as Alias` imports.
+    let mut refs: std::collections::HashMap<String, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut aliases: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for (file_idx, (_, text)) in all.iter().enumerate() {
+        let masked = mask_strings_and_comments(text);
+        let mut in_use = false;
+        let mut use_buf = String::new();
+        for (line_idx, line) in masked.split('\n').enumerate() {
+            let trimmed = line.trim();
+            let starts_use = !in_use
+                && (trimmed.starts_with("use ")
+                    || trimmed.starts_with("pub use ")
+                    || trimmed.starts_with("pub(crate) use ")
+                    || trimmed.starts_with("pub(super) use "));
+            if starts_use || in_use {
+                use_buf.push(' ');
+                use_buf.push_str(trimmed);
+                if trimmed.contains(';') {
+                    in_use = false;
+                    // Capture `OrigName as AliasName` inside use statements.
+                    let tokens: Vec<&str> = extract_ident_tokens(&use_buf).collect();
+                    for w in tokens.windows(3) {
+                        if w[1] == "as"
+                            && w[0].starts_with(|c: char| c.is_ascii_uppercase())
+                            && w[2].starts_with(|c: char| c.is_ascii_uppercase())
+                        {
+                            aliases
+                                .entry(w[0].to_string())
+                                .or_default()
+                                .push(w[2].to_string());
+                        }
+                    }
+                    use_buf.clear();
+                } else {
+                    in_use = true;
+                }
+                continue;
+            }
+            for tok in extract_ident_tokens(line) {
+                if tok.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    refs.entry(tok.to_string())
+                        .or_default()
+                        .push((file_idx, line_idx + 1));
+                }
+            }
+        }
+    }
+
+    // 2. Collect `#[component]` definitions under components/, crates/icons/src/, crates/ui/src/.
+    let mut found = Vec::new();
+    for (file_idx, (path, text)) in all.iter().enumerate() {
+        let in_scope = path.starts_with("components/")
+            || path.starts_with("crates/icons/src/")
+            || path.starts_with("crates/ui/src/");
+        if !in_scope {
+            continue;
+        }
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let mut i = 0;
+        while i < raw_lines.len() {
+            if in_test[i] {
+                i += 1;
+                continue;
+            }
+            let code = without_comment(raw_lines[i]).trim_start();
+            if !code.starts_with("#[component]") {
+                i += 1;
+                continue;
+            }
+            // Look ahead past doc comments / cfg attributes for `fn Name`.
+            for (j, line) in raw_lines
+                .iter()
+                .enumerate()
+                .take((i + 12).min(raw_lines.len()))
+                .skip(i + 1)
+            {
+                if in_test[j] {
+                    break;
+                }
+                let fn_code = without_comment(line);
+                if let Some(pos) = fn_code.find("fn ") {
+                    let starts_word = pos == 0 || !is_ident_char(fn_code.as_bytes()[pos - 1]);
+                    if !starts_word {
+                        continue;
+                    }
+                    let name: String = fn_code[pos + 3..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                        let def_line = j + 1;
+                        let direct_used = refs.get(&name).is_some_and(|occ| {
+                            occ.iter()
+                                .any(|&(f, ln)| f != file_idx || ln != def_line)
+                        });
+                        let alias_used = !direct_used
+                            && aliases.get(&name).is_some_and(|als| {
+                                als.iter().any(|al| {
+                                    refs.get(al).is_some_and(|occ| !occ.is_empty())
+                                })
+                            });
+                        if !direct_used && !alias_used {
+                            found.push(Violation::new(path, def_line, REASON));
+                        }
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_dead_components() {
+    assert_eq!(
+        shown(&dead_components(&src_root())),
+        BTreeSet::new(),
+        "every `#[component]` under src/components/, crates/icons/src/, and crates/ui/src/ must be referenced"
     );
 }

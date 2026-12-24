@@ -1,20 +1,9 @@
-#![allow(unused_imports)]
 use super::*;
-use crate::error::NostrBlueError;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
-use crate::stores::nostr_client::PublishResult;
-use crate::stores::{auth_store, nostr_client, relay};
-use dioxus::prelude::*;
+use crate::stores::auth_store;
 use dioxus::signals::ReadableExt;
-use dioxus_stores::Store;
-use universal_time::Instant;
-use lru::LruCache;
-use nostr::nips::nip17;
-use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};
+use nostr::prelude::{EventId, PublicKey, Timestamp, UnsignedEvent};
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 /// Maximum number of per-room `last_read` timestamps persisted inside the
 /// encrypted NIP-78 `UserPrefsBlob` (keeps relay `max_content_length` flat).

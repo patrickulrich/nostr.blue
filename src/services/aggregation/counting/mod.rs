@@ -1,6 +1,5 @@
 //! Interaction counting, NIP-45 fallback, zap verification, and local DB folding.
 
-use super::*;
 use nostr::prelude::Kind;
 
 mod attribution;
@@ -13,7 +12,7 @@ mod zap_verify;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use attribution::{verify_live_scruple_tip, ReferencedEvent};
+pub(crate) use attribution::verify_live_scruple_tip;
 pub(super) use attribution::attribute_referenced_events;
 pub use batch::{
     fetch_interaction_counts_batch, fetch_interaction_counts_batch_first_load,
@@ -23,11 +22,8 @@ pub use batch::{
 };
 pub use local_db::fetch_local_db_counts;
 pub use nip45::get_counts_with_count_fallback;
-#[cfg(test)]
-pub(crate) use zap_polls::classify_zap_poll_receipts;
 pub use zap_polls::{
-    fetch_zap_poll_votes, fetch_zap_poll_votes_batch, invalidate_zap_poll_cache,
-    PendingZapPollReceipts, ZapPollVoteReport,
+    fetch_zap_poll_votes, fetch_zap_poll_votes_batch, invalidate_zap_poll_cache, ZapPollVoteReport,
 };
 #[cfg(test)]
 pub use zap_verify::verified_zap_for_coordinate;

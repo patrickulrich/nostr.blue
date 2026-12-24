@@ -17,7 +17,6 @@
 //! through here — they only exist on DISCOVERY-only indexer relays that plain
 //! REQs cannot reach. Use `relay::nip65::fetch_events_from_indexers` (or the
 //! batched profile pipeline in `stores::profiles`) instead.
-use super::eose;
 use super::error::Error;
 use super::fetching::fetch_event_targeted;
 use super::signals::get_client;
@@ -345,7 +344,6 @@ pub async fn fetch_event_by_id(
 }
 
 // Re-export for callers that want the threshold policies next to the facade.
-pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
 
 #[cfg(test)]
 mod tests {

@@ -37,6 +37,7 @@ use crate::stores::user_prefs::{BlobSlot, MAIN_SLOT, MOSTRO_SLOT};
 /// route — waits for the session's load to settle before it falls back to
 /// the legacy record. The post-login pipeline can legitimately take ~45 s
 /// on a cold start (relay connect, NIP-65 fetch, two quorum-EOSE fetches).
+#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub const SETTLE_WAIT: Duration = Duration::from_secs(60);
 
 /// Load every preference for the signed-in account, in order of authority.
@@ -164,6 +165,7 @@ pub async fn retry_failed_legacy_loads() {
 /// The legacy event can only turn acceptance *on*: once the blob says
 /// accepted, the answer is accepted whether or not a standalone event
 /// exists, before or after the legacy read.
+#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub async fn resolve_terms_acceptance(
     cached: bool,
     blob_says_accepted: impl Fn() -> bool,
@@ -227,6 +229,7 @@ impl Drop for SettleOnExit {
 
 /// Wait until a slot's load for this session has settled — it is neither
 /// pending nor loading — or `timeout` elapses. Returns whether it settled.
+#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub async fn wait_for_slot(slot: BlobSlot, timeout: Duration, context: &str) -> bool {
     wait_for_gate(
         move || !matches!(*slot.load_state.peek(), Nip78LoadState::Pending | Nip78LoadState::Loading),

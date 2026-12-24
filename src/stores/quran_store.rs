@@ -2,7 +2,6 @@
 //! Handles Quran reading state, surah caching, and NIP-84 highlights (Kind 9802)
 //!
 //! Uses Al Quran Cloud API for content and Nostr for social highlighting features.
-#![allow(dead_code)]
 pub use crate::services::quran_api::{
     fetch_editions, fetch_surah_list, fetch_surah_multi,
     filter_translations, get_nostr_blue_quran_url,

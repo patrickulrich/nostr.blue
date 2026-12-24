@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 

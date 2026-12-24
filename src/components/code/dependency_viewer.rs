@@ -2,7 +2,6 @@
 //!
 //! Parses and displays dependency information from `Cargo.toml`, `package.json`,
 //! `requirements.txt`, and `go.mod`, with optional on-demand OSV.dev vulnerability auditing.
-#![allow(dead_code)]
 use crate::components::icons;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};

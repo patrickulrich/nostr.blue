@@ -1,9 +1,6 @@
 use super::super::*;
-use super::zap_verify::LNURL_KEY_PRIME_BUDGET;
-use super::{
-    INTERACTION_EVENT_BATCH_SIZE, MAX_RELAY_LIMIT, ZAP_MAX_PAGES, ZAP_MAX_TOTAL, ZAP_PAGE_LIMIT,
-};
-use crate::stores::nostr_client::{fetch_events_from_connected_relays_with_client, get_client};
+use super::MAX_RELAY_LIMIT;
+use crate::stores::nostr_client::get_client;
 use crate::stores::signer::SIGNER_INFO;
 use dioxus::prelude::ReadableExt;
 use std::time::Duration;

@@ -1,12 +1,4 @@
-#![allow(unused_imports)]
-use super::*;
-use crate::stores::nostr_client;
-use crate::stores::publish_queue::{self, types::QueueEventType};
-use mostro_core::prelude::*;
 use nostr::prelude::*;
-use nostr_sdk::prelude::Kind as NostrKind;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Apply a Mostro daemon action to a trade, returning the new status if changed.
 /// This is the shared action→status logic used by both the home page and

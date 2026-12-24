@@ -1,19 +1,10 @@
-#![allow(unused_imports)]
 use super::*;
-use crate::error::NostrBlueError;
-use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
-use crate::stores::nostr_client::PublishResult;
+use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::{auth_store, nostr_client, relay};
-use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use dioxus_stores::Store;
-use universal_time::Instant;
-use lru::LruCache;
-use nostr::nips::nip17;
-use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};
+use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp};
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Classify an event (NIP-04 or NIP-17), unwrap the gift wrap if needed,

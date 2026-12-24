@@ -2,7 +2,6 @@
 //!
 //! Queries both `"<mark>:<target>"` AND bare `"<target>"` `#d` tags (plus optional `#a`)
 //! for cross-client interoperability, deduplicating per author by newest event.
-#![allow(dead_code)]
 
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client;

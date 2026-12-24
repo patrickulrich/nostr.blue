@@ -12,8 +12,6 @@
 //! Submodules:
 //! - `fetch` - Fetching topic posts, subscriptions, votes, discovery
 //! - `publish` - Creating posts, replies, votes, subscriptions
-#![allow(dead_code)]
-#![allow(unused_imports)]
 
 mod fetch;
 mod publish;

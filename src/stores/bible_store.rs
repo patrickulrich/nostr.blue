@@ -3,7 +3,6 @@
 //!
 //! Uses HelloAO Bible API for content and Nostr for social highlighting features.
 //! Highlight logic is delegated to the centralized nip84 module.
-#![allow(dead_code)]
 pub use crate::services::bible_api::{
     fetch_books, fetch_chapter, fetch_complete_translation, fetch_translations,
     get_chapter_api_url, group_by_language, sort_translations_by_priority, verse_to_plain_text,

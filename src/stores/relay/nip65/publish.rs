@@ -1,23 +1,9 @@
-#![allow(unused_imports)]
 use super::super::nip51_lists;
 use super::*;
-#[cfg(feature = "web")]
-use crate::platform::storage;
-use crate::stores::nostr_client;
-use dioxus::prelude::*;
-use dioxus::signals::ReadableExt;
-use futures::StreamExt;
 use nostr_sdk::prelude::{
-    Client, EventBuilder, Filter, FromBech32, Kind, PublicKey, RelayCapabilities, RelayUrl,
-    SubscriptionId, Tag,
+    Client, EventBuilder, Kind, Tag,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
-#[cfg(all(feature = "native", not(feature = "web")))]
-use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Publish relay list (kind 10002) using rust-nostr's EventBuilder
 ///

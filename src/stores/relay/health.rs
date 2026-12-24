@@ -36,6 +36,7 @@
 //! - `start_health_poll()` spawns the periodic background task
 use super::signals::RelayPoolStoreStoreExt;
 use dioxus::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use dioxus_core::spawn_forever;
 use nostr_sdk::prelude::*;
 use nostr_sdk::relay::RelayStatus;

@@ -2,7 +2,6 @@
 //!
 //! Types and utilities for publishing static websites from Blossom assets.
 //! Supports both root sites (kind 15128) and named sites (kind 35128).
-#![allow(dead_code)]
 use nostr_sdk::prelude::*;
 
 pub const KIND_NSITE_ROOT: u16 = 15128;

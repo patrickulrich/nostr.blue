@@ -1,6 +1,5 @@
 //! P2P Store
 //! Handles NIP-69 P2P order events - caching, filtering, and state management
-#![allow(dead_code)]
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::utils::nip69::{parse_p2p_order, Layer, Network, OrderStatus, OrderType, P2POrder};
 use dioxus::prelude::*;

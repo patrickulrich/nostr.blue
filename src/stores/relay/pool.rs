@@ -3,12 +3,11 @@
 //! Functions for adding, removing, and managing relays in the pool.
 //! All functions take `client: &Client` as parameter to avoid circular dependencies.
 use super::signals::RelayPoolStoreStoreExt;
-use super::signals::{RelayInfo, RelaySource, RelayStatus, RELAY_POOL, USER_RELAYS_APPLIED};
+use super::signals::{RelayInfo, RelaySource, RelayStatus, RELAY_POOL};
 use crate::stores::relay::nip65::{DEFAULT_INDEXER_RELAYS, USER_RELAY_METADATA};
 use dioxus::prelude::WritableExt;
 use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::*;
-use std::sync::Arc;
 /// Check if a relay URL is in the blocked list
 pub fn is_relay_blocked(url: &str) -> bool {
     if dioxus::core::Runtime::try_current().is_none() {

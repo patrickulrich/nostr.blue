@@ -2,7 +2,6 @@
 //! `kind 818` merge requests, `kind 10101` preferred wiki authors,
 //! `kind 10102` wiki relays) + NKBIP-06 MIME tags + `#w` backlinks across
 //! `30818` and `30041`.
-#![allow(dead_code)]
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;

@@ -5,7 +5,6 @@
 //! - Public Place Check-Ins & "I Paid With Bitcoin Here" (`kind 1` with `#checkin` / `#spent-sats`)
 //! - Encrypted blobs route strictly to `kind 10013` Private Outbox relays when configured
 //!   and keep a per-account local offline mirror in `platform::storage`.
-#![allow(dead_code)]
 
 use crate::platform::storage;
 use crate::platform::timestamp::now_secs;
@@ -183,6 +182,7 @@ pub async fn add_packing_item(board_a_tag: &str, text: String) -> Result<TripScr
 }
 
 /// Load the user's private Travel Scratch Map Passport (`kind 30078`).
+#[cfg_attr(not(feature = "places"), allow(dead_code))]
 pub async fn load_travel_passport() -> TravelPassport {
     let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
         return TravelPassport::default();
@@ -218,6 +218,7 @@ pub async fn load_travel_passport() -> TravelPassport {
 }
 
 /// Record a visit in the user's encrypted Travel Passport.
+#[cfg_attr(not(feature = "places"), allow(dead_code))]
 pub async fn record_passport_visit(visit: PassportVisit) -> Result<(), String> {
     let mut passport = TRAVEL_PASSPORT.peek().clone();
     passport.visits.retain(|v| v.target != visit.target);
@@ -265,6 +266,7 @@ pub async fn record_passport_visit(visit: PassportVisit) -> Result<(), String> {
 
 /// Publish a public Place Check-In (`kind 1`) with optional Bitcoin Circular Economy `#spent-sats` tag,
 /// and also log the visit into the user's private Travel Passport.
+#[cfg_attr(not(feature = "places"), allow(dead_code))]
 pub async fn publish_place_checkin(
     place_coord: Option<&str>,
     osm_ref: Option<&str>,

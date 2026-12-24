@@ -14,7 +14,6 @@
 //! 5. **Spec-compliant NIP-09 deletion**: emits `a` (for addressable 30000-series), `e`, and `k` tags.
 //! 6. **Subscribable Mute Sets (`30029`/`10026`)** compiled into an O(N) pure-Rust Aho-Corasick index
 //!    with 3-UTF-16-unit floor, 1,000 words/set, and 5,000-word subscribed budget.
-#![allow(dead_code)]
 
 use crate::platform::timer::sleep_ms;
 use crate::platform::timestamp::now_secs;

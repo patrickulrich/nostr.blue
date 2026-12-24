@@ -12,7 +12,6 @@
 //! - Adding relays temporarily and tracking which were newly added
 //! - Ensuring relays are connected before querying
 //! - Cleaning up temporary relays after use
-use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 /// Well-known specialty relay URLs
@@ -870,7 +869,7 @@ async fn try_connect_relay_list_with_caps(
 /// fetches are kicked here so the docs fill asynchronously for later runs.
 pub async fn ensure_search_relays_connected(client: &Client) -> Vec<String> {
     use dioxus::prelude::ReadableExt;
-    use futures::pin_mut;
+    
     use futures::StreamExt;
     let search_relays = {
         let relays = super::nip65::SEARCH_RELAYS.peek().clone();

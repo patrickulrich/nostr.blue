@@ -52,6 +52,7 @@ const RELAY_GATE: Duration = Duration::from_secs(5);
 /// the signals hold the remote blob; `LoadedDefaults` and `Failed` are
 /// deliberately excluded because both can be produced by a fetch that gave
 /// up before the relay holding the blob answered.
+#[cfg_attr(not(any(feature = "mostro", test)), allow(dead_code))]
 pub fn version_watcher_allowed(
     version: u64,
     authenticated: bool,

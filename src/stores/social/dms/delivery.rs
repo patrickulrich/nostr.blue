@@ -1,20 +1,9 @@
-#![allow(unused_imports)]
 use super::*;
-use crate::error::NostrBlueError;
-use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client::PublishResult;
-use crate::stores::{auth_store, nostr_client, relay};
-use dioxus::prelude::*;
+use crate::stores::nostr_client;
 use dioxus::signals::ReadableExt;
-use dioxus_stores::Store;
-use universal_time::Instant;
-use lru::LruCache;
-use nostr::nips::nip17;
-use nostr::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp, UnsignedEvent};
+use nostr::prelude::{EventId, Kind, PublicKey, UnsignedEvent};
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 /// Send an encrypted DM to a recipient (NIP-17 compliant with sender copy)
 /// Returns PublishResult with combined relay statistics from both gift wraps

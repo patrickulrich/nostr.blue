@@ -52,7 +52,6 @@
 //! data ([`migration`] has the order and the reason it matters). Every
 //! save writes the unified blob.
 
-#![allow(dead_code)]
 // Phase 0: foundational infrastructure not yet wired into the app.
 // These items become live in Phase 1 (dual-read migration).
 
@@ -84,6 +83,7 @@ pub const MOSTRO_PREFS_D_TAG: &str = "nostr.blue/p2p";
 /// Maximum number of trades kept in the active Mostro blob.
 /// This is the UI-visible cap on the synced trade history
 /// (`MostroPrefsBlob::bound_trades` bounds with it).
+#[cfg_attr(not(any(feature = "mostro", test)), allow(dead_code))]
 pub const MAX_RECENT_TRADES: usize = 50;
 
 /// Sidebar schema version written into new blobs. Matches

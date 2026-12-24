@@ -1,6 +1,5 @@
 //! Feed subsystem: canonical feed item types, classification, ordering,
 //! bounded list management, and repost hydration.
-#![allow(dead_code)]
 
 pub mod cache;
 pub mod classify;

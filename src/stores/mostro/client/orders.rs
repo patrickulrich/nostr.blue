@@ -1,7 +1,5 @@
-#![allow(unused_imports)]
 use super::*;
 use crate::stores::nostr_client;
-use crate::stores::publish_queue::{self, types::QueueEventType};
 use dioxus::prelude::ReadableExt;
 use mostro_core::prelude::*;
 use nostr::prelude::*;

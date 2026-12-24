@@ -6,7 +6,6 @@ use crate::stores::subscription_manager::{subscribe_target_with_id, SubTarget};
 use crate::stores::signer::SIGNER_INFO;
 use crate::utils::format::safe_slice;
 use dioxus::prelude::{ReadableExt, Signal, WritableExt};
-use futures::StreamExt;
 use std::time::Duration;
 use universal_time::Instant;
 use nostr::prelude::SingleLetterTag;

@@ -2,7 +2,6 @@
 //!
 //! Service layer for NIP-34 (Git stuff), NIP-C0 (Code Snippets), NIP-82 Releases,
 //! NIP-51 Watched Repos, and draft NIP-100 Kanban boards.
-#![allow(dead_code)] // NIP-34 git hosting service API surface
 pub mod activity;
 pub mod bounties;
 pub mod conflict_detection;

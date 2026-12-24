@@ -1,17 +1,10 @@
-#![allow(unused_imports)]
 use super::*;
 use crate::stores::nostr_client;
 use crate::stores::signer::{set_signer_with_pubkey, SignerType};
-use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use nostr::key::{Keys, PublicKey};
-#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-use nostr::nips::nip06::FromMnemonic;
-#[cfg(target_family = "wasm")]
-use nostr_browser_signer::BrowserSigner;
 use nostr::nips::nip19::ToBech32;
 use nostr_connect::client::NostrConnect;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 

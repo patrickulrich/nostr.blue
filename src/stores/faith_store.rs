@@ -12,7 +12,6 @@
 //! 3. **1-click promotion** of a private note to a public NIP-84 (`kind: 9802`)
 //!    highlight (with optional Home feed quote note).
 #![cfg(feature = "scripture")]
-#![allow(dead_code)]
 
 use crate::platform::{storage, timestamp};
 use crate::services::bible_api::{

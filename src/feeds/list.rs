@@ -74,18 +74,13 @@ impl FeedList {
 
     /// The ordered items, newest first.
     #[cfg(test)]
-    pub fn items(&self) -> &[FeedItem] {
+    fn items(&self) -> &[FeedItem] {
         &self.items
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.items.len()
-    }
-
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
     }
 
     /// The gap-proof backward pagination cursor for the current contents

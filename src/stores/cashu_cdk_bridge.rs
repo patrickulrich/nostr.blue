@@ -3,7 +3,6 @@
 //! This module bridges CDK's WalletRepository with Dioxus reactive signals.
 //! It provides synchronization between CDK's internal state and Dioxus GlobalSignals
 //! for UI reactivity.
-#![allow(dead_code)]
 use super::cashu::{
     DleqData, ProofData, ProofState, TokenData, WalletStatus, WalletTokensStoreStoreExt,
     WALLET_STATE, WALLET_STATUS, WALLET_TOKENS,

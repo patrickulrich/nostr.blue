@@ -6,7 +6,6 @@
 //! - Content type (`type`: `text` | `image` | `audio` | `video`)
 //! - Comma-separated float vector (`vector` tag, tolerating optional JSON `[...]` brackets)
 //! - Semantic similarity matching restricted strictly to identical `(model, dimensions)` pairs.
-#![allow(dead_code)]
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;

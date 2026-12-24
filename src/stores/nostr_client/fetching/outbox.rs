@@ -1,7 +1,6 @@
 use super::super::signals::get_client;
 use super::*;
 use crate::stores::relay;
-use nostr_sdk::prelude::*;
 use std::time::Duration;
 
 /// Fetch events using gossip (automatic relay routing)

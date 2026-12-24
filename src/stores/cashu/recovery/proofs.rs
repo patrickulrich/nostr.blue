@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 use super::super::errors::CashuResult;
 use super::super::events::fetch_tokens;
 use super::super::history::fetch_history;
@@ -11,8 +10,8 @@ use super::super::proofs::{
     register_proofs_pending_at_mint, remove_from_pending_at_mint, revert_proofs_to_spendable,
     update_transaction_status,
 };
-use super::super::signals::{try_acquire_mint_lock, MAX_SYNC_INPUT_SIZE, PENDING_MELT_QUOTES, PENDING_MINT_QUOTES};
-use super::super::types::{InFlightMeltRequest, *};
+use super::super::signals::{try_acquire_mint_lock, MAX_SYNC_INPUT_SIZE};
+use super::super::types::*;
 use super::*;
 use crate::platform::timestamp::now_secs;
 use crate::utils::format::safe_slice;

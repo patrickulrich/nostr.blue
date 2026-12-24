@@ -2,7 +2,6 @@
 //!
 //! Clean, approachable star ratings for Recipes, Places, Marketplace Products, Books, and
 //! `/attestations` inspection — zero technical jargon.
-#![allow(dead_code)]
 
 use crate::components::icons::XIcon;
 use crate::components::modal::{DialogTitle, ModalSize};

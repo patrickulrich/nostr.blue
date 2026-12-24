@@ -4,7 +4,6 @@
 //! (`nostr.blue/kitchen-pantry`), and Weekly Meal Plan (`nostr.blue/kitchen-mealplan`)
 //! strictly via `kind 10013` Private Outbox relays when configured, with local
 //! per-account offline mirror in `platform::storage`.
-#![allow(dead_code)]
 
 use crate::platform::storage;
 use crate::platform::timestamp::now_secs;

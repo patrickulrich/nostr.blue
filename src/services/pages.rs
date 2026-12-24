@@ -2,7 +2,6 @@
 //!
 //! Handles publishing, fetching, and deleting NIP-5A static site manifests (nsites).
 //! Uploads files to Blossom and publishes addressable Kind 35128 manifest events.
-#![allow(dead_code)]
 
 use crate::services::git_hosting::git_service::git_service;
 use crate::services::git_hosting::relay_routing::{

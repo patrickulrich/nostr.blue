@@ -1,12 +1,8 @@
-#![allow(unused_imports)]
-use super::*;
-use crate::stores::nostr_client;
 use crate::stores::publish_queue::{self, types::QueueEventType};
 use mostro_core::prelude::*;
 use nostr::prelude::*;
 use nostr_sdk::prelude::Kind as NostrKind;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Safe automatic NIP-13 PoW ceiling so a misconfigured or hostile daemon
 /// cannot hang the browser tab or grind past `mostro`'s 10-second freshness window.

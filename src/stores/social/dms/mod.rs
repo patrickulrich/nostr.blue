@@ -1,12 +1,8 @@
-#![allow(unused_imports)]
-use crate::error::NostrBlueError;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
-use crate::stores::nostr_client::PublishResult;
-use crate::stores::{auth_store, nostr_client, relay};
+use crate::stores::auth_store;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-use universal_time::Instant;
 use nostr::prelude::{Event, EventId, Kind, PublicKey, Timestamp, UnsignedEvent};
 use std::collections::HashMap;
 

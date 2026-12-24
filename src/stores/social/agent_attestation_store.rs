@@ -6,7 +6,6 @@
 //!   A tampered or wrong-account credential is NEVER stored in memory or presented on NIP-42 AUTH.
 //! - [`current_valid_auth_tag_for_signer`] additionally checks temporal/kind conditions at signing time
 //!   and is called by `BlueSigner::sign_event` for `Kind::Authentication` (`22242`).
-#![allow(dead_code)]
 
 use crate::platform::storage;
 use crate::stores::auth_store;

@@ -24,7 +24,6 @@ use std::sync::Arc;
 use crate::stores::signer::BlueSigner;
 use nostr::event::{Event, EventBuilder, Kind, Tag};
 use nostr_sdk::client::Client;
-use nostr::event::FinalizeEvent;
 
 /// Every own relay-list kind handled by the unified loader in
 /// [`crate::stores::relay::nip65`]. All share the codec in this module.
@@ -263,6 +262,7 @@ pub fn fold_newest_per_kind(events: Vec<Event>) -> HashMap<u16, Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::event::FinalizeEvent;
     use nostr::nips::nip44::Version;
 
     fn self_encrypt_nip44(keys: &nostr::key::Keys, json: &str) -> String {

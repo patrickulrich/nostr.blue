@@ -1,7 +1,4 @@
-use super::super::signals::get_client;
 use super::*;
-use crate::stores::relay;
-use nostr_sdk::prelude::*;
 use std::time::Duration;
 
 /// Minimum collection window before an all-empty quorum may break the

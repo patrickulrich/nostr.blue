@@ -1,17 +1,15 @@
 use super::super::*;
 use super::attribution::{
-    apply_count_for_reference, attribute_referenced_events, ScrupleTipAccumulator,
+    apply_count_for_reference, attribute_referenced_events, ReferencedEvent, ScrupleTipAccumulator,
 };
-use super::batch::INTERACTION_UNION_ABS_MAX;
 use super::fetch::enforce_max_total;
 use super::local_db::fold_interaction_events;
 use super::zap_polls::{
     cache_zap_poll_report, classify_zap_poll_receipts, get_cached_zap_poll_report,
-    zap_poll_batch_limits,
 };
 use super::*;
 use crate::services::payments::lnurl;
-use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError};
+use crate::utils::nips::nip57_verify::ZapError;
 use nostr::prelude::{Event, EventId, Kind, Timestamp};
 use std::collections::{HashMap, HashSet};
 

@@ -1,7 +1,6 @@
 //! Code Store
 //! Handles NIP-34 Git repositories, repo states, issues, PRs, releases,
 //! discussions, bounties, reviews, labels, and NIP-C0 code snippets.
-#![allow(dead_code)]
 #[cfg(feature = "web")]
 use crate::services::git_worker::GitWorkerManager;
 use crate::stores::grasp_servers;

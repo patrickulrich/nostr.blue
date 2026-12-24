@@ -19,7 +19,6 @@
 //! # Submodules
 //! - `counting`: Count computation, batch fetching, NIP-45 support, sync
 //! - `streaming`: Real-time interaction streaming via subscriptions
-#![allow(unused_imports)]
 
 mod counting;
 mod streaming;

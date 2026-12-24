@@ -1,6 +1,3 @@
-#![allow(unused_imports)]
-use crate::stores::nostr_client;
-use crate::stores::signer::{set_signer_with_pubkey, SignerType};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use nostr::key::{Keys, PublicKey};
@@ -15,7 +12,7 @@ mod warmup;
 pub use login::*;
 pub use nip46::*;
 pub use session::*;
-pub use warmup::*;
+use warmup::*;
 
 pub(super) const STORAGE_KEY_AUTO_PASSWORD: &str = "nostr_auto_password";
 pub(super) const STORAGE_KEY_GOOGLE_BACKUP_USER: &str = "google_backup_user";

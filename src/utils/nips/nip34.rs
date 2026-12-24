@@ -5,7 +5,6 @@
 //! boards (draft NIP-100), bounties, reviews, labels (NIP-32), and code snippets
 //! on Nostr. Uses `nostr` 0.45's built-in NIP-34 / NIP-C0 / NIP-22 types with
 //! tolerant multi-tag parsing and clean-room interop safeguards.
-#![allow(dead_code)]
 
 use crate::utils::format::format_npub_short;
 use nostr_sdk::prelude::*;

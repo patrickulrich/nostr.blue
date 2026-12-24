@@ -6,8 +6,6 @@
 //! ## Submodules
 //! - `fetch`: All async fetch, subscribe, and query functions
 //! - `publish`: All publish, create, update, delete functions
-#![allow(dead_code)]
-#![allow(unused_imports)]
 mod fetch;
 mod publish;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
@@ -18,19 +16,16 @@ use dioxus::prelude::*;
 pub use fetch::*;
 use lru::LruCache;
 use nostr::event::Event as NostrEvent;
-use nostr::event::FinalizeEvent;
 use nostr_sdk::prelude::*;
 pub use nostrblue_protocol::pinboards::{
     canonicalize_coordinate, coordinate_kind, default_domain_for_content_type,
     derive_moodboard_palette, detect_board_domain, infer_content_type_for_kind,
     is_cyclic_board_pin, is_playable_pin_kind, parse_board_attachments, parse_board_kind_hints,
     parse_pin_geo_hint, preset_for, remove_board_from_addresses, section_label_for_tag,
-    union_board_addresses, BoardAttachment, BoardDomainId, BoardDomainPreset,
-    BoardPresentationMode, PinContentType, PinGeoHint, BOARD_DOMAIN_PRESETS, KIND_PIN,
+    union_board_addresses, BoardAttachment, BoardDomainId, PinContentType, PinGeoHint, BOARD_DOMAIN_PRESETS, KIND_PIN,
     KIND_PINBOARD,
 };
 pub use publish::*;
-use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;

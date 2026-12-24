@@ -2,11 +2,10 @@
 //!
 //! Functions for managing contacts list (NIP-02).
 use crate::stores::replaceable_publish::{ListMutation, Published, publish_verified_replaceable};
-use super::fetching::{fetch_events_aggregated, get_client};
+use super::fetching::fetch_events_aggregated;
 use super::signals::{
-    get_cache_generation, get_contacts_cache, invalidate_contacts_cache, CachedContacts, HAS_SIGNER,
+    get_cache_generation, get_contacts_cache, invalidate_contacts_cache, CachedContacts,
 };
-use super::types::PublishResult;
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::sync::LazyLock;

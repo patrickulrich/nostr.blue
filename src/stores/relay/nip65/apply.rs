@@ -1,21 +1,12 @@
-#![allow(unused_imports)]
 use super::super::nip51_lists;
 use super::*;
-#[cfg(feature = "web")]
-use crate::platform::storage;
 use crate::stores::nostr_client;
-use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use futures::StreamExt;
 use nostr_sdk::prelude::{
-    Client, EventBuilder, Filter, FromBech32, Kind, PublicKey, RelayCapabilities, RelayUrl,
-    SubscriptionId, Tag,
+    Client, Filter, FromBech32, Kind, PublicKey, RelayCapabilities, RelayUrl,
+    SubscriptionId,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-#[cfg(all(feature = "native", not(feature = "web")))]
-use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -821,7 +812,6 @@ pub async fn stop_relay_list_subscription() {
 #[cfg(test)]
 mod defaults_if_unseeded_tests {
     use super::*;
-    use dioxus::prelude::*;
 
     /// The defaults-if-unseeded guard: an empty or failed NIP-51 fetch must
     /// keep a custom list that was seeded from disk (otherwise the mirror

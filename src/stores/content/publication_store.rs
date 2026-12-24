@@ -12,7 +12,6 @@
 //!   true parent pointers, deduplicated progress computation (never >100%), and `revision`
 //!   tracked in `PartialEq` so reactive views update deterministically.
 //! - Reverse `#a` lookup (`fetch_containing_publications`) for standalone `30041` views.
-#![allow(dead_code)]
 
 use crate::stores::nostr_client::publish_options::PublishOptions;
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};

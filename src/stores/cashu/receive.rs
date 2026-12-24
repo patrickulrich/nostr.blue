@@ -416,6 +416,7 @@ pub async fn receive_tokens_with_options(
 /// additional P2PK signing keys (e.g. a Mostro trade secret key to complete a
 /// 2-of-3 Cashu escrow swap alongside the counterparty's or daemon's witness
 /// signature, or post-locktime seller recovery).
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn receive_proofs_with_extra_keys(
     mint_url: &str,
     cdk_proofs: Vec<cdk::nuts::Proof>,

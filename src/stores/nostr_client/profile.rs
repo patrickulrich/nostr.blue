@@ -4,7 +4,6 @@
 use super::types::PublishResult;
 use super::{get_client, HAS_SIGNER};
 use dioxus::prelude::ReadableExt;
-use nostr::types::url::Url;
 use nostr_sdk::prelude::*;
 /// Publish profile metadata (Kind 0) with relay feedback
 ///

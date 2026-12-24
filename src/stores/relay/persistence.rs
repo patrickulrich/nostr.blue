@@ -43,7 +43,6 @@ use super::nip65::{
     SEARCH_RELAYS, TRUSTED_RELAYS, USER_RELAY_METADATA,
 };
 use crate::platform::storage;
-use nostr::event::FinalizeEvent;
 
 // ---------------------------------------------------------------------------
 // Key helpers (per-pubkey namespacing)
@@ -455,7 +454,7 @@ pub fn write_seeded_relay_lists_to_signals(seeded: &SeededRelays) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::event::IntoEventBuilder;
+    use nostr::event::{FinalizeEvent, IntoEventBuilder};
 
     #[test]
     fn test_extract_relay_tag_urls() {

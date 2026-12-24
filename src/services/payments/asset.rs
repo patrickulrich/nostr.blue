@@ -103,10 +103,14 @@ mod tests {
         assert_eq!(format_grains_as_xsl(125_000_000), "1.25");
         assert_eq!(format_grains_as_xsl(1_000_000_000_001), "10,000.00000001");
         assert_eq!(AssetAmount::sats(2100).format_exact(), "2,100 sats");
-        assert_eq!(AssetAmount::grains(50_000).format_exact(), "50,000 grains");
-        assert_eq!(AssetAmount::grains(150_000_000).format_exact(), "1.5 XSL");
+        #[cfg(feature = "scruple")]
+        {
+            assert_eq!(AssetAmount::grains(50_000).format_exact(), "50,000 grains");
+            assert_eq!(AssetAmount::grains(150_000_000).format_exact(), "1.5 XSL");
+        }
     }
 
+    #[cfg(feature = "marketplace")]
     #[test]
     fn asset_currency_detection() {
         assert_eq!(PaymentAsset::from_currency_code("XSL"), PaymentAsset::ScrupleGrains);

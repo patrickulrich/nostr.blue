@@ -1,33 +1,12 @@
-#![allow(unused_imports)]
-use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use crate::components::{ClientInitializing, EditProposalCard, NoteCard, ThreadedComment, VoiceMessageCard};
-use crate::hooks::{use_mute_block_cache, use_relay_subscription};
-use crate::routes::Route;
-use crate::services::aggregation::{
-    fetch_interaction_counts_batch_partitioned, fetch_local_db_counts,
-    invalidate_interaction_counts_batch, merge_counts_batch_into, stream_interaction_counts_since,
-    InteractionCounts, InteractionStreamHandle, StreamDeltaRecorder,
-};
-use crate::stores::back_navigation;
 use crate::stores::nostr_client;
-use crate::stores::nostr_client::fetching::fetch_event_targeted;
-use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::relay;
 use crate::stores::relay::coverage::RelayPurpose;
-use crate::utils::{
-    build_thread_tree, event::is_voice_message, filter_replies_to_descendants,
-    resolve_thread_root_id, ThreadNode,
-};
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::hooks::use_stale_guard::StaleGuard;
 
-use super::loader::*;
-use super::replies::*;
 
 pub(super) const MAX_EPHEMERAL_RELAYS: usize = 5;
 

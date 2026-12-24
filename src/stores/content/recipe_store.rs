@@ -2,7 +2,6 @@
 //! Handles Kind 30023 recipes with `nostrcooking` tag - caching, filtering, and publishing
 //!
 //! Recipe store for Kind 30023 recipe events
-#![allow(dead_code)]
 use dioxus::prelude::*;
 use lru::LruCache;
 use crate::stores::publish_queue::types::QueueEventType;

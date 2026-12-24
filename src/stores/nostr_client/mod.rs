@@ -37,7 +37,6 @@
 //!     // Works correctly
 //! }
 //! ```
-#![allow(unused_imports)]
 use crate::services::admission_policy::NostrBlueAdmissionPolicy;
 use crate::stores::relay;
 use crate::stores::signer::SignerType;
@@ -82,9 +81,10 @@ pub use types::detect_mime_type;
 pub use crate::stores::relay::display::RelayDisplayInfo;
 pub use crate::stores::relay::pool::DEFAULT_RELAYS;
 pub use crate::stores::relay::{
-    wait_for_user_relays, RelayInfo, RelayPoolStoreStoreExt, RELAY_CONNECTED,
-    RELAY_POOL, USER_RELAYS_APPLIED,
+    wait_for_user_relays, RelayInfo, RelayPoolStoreStoreExt, RELAY_CONNECTED, RELAY_POOL,
 };
+#[cfg(feature = "code_hosting")]
+pub use crate::stores::relay::USER_RELAYS_APPLIED;
 pub use nostr_sdk::relay::RelayStatus;
 pub use articles::{
     fetch_articles, fetch_articles_by_author, fetch_event_by_coordinate_with_relays,
@@ -100,81 +100,66 @@ pub use custom_nips::{
     fetch_custom_nip_by_naddr, fetch_custom_nips, fetch_live_spec_event_by_naddr,
     generate_custom_nip_naddr, publish_custom_nip_with_event, search_custom_nips, KIND_CUSTOM_NIP,
 };
-pub use edits::{publish_edit, EditPublishResult};
-pub use error::Error;
 pub use facade::{
-    fetch, fetch_event_by_id, fetch_with_client, parse_event_ref, EventRef, FetchProfile,
-    FetchTarget, LocatedEvent,
+    fetch, fetch_event_by_id, fetch_with_client, FetchProfile, FetchTarget,
 };
 pub use fetching::{
-    connected_read_relay_urls, fetch_custom_nip_events, fetch_event_targeted,
-    fetch_events_aggregated, fetch_events_aggregated_outbox, fetch_events_db_merge,
-    fetch_events_db_merge_from_connected, fetch_events_from_author_coverage_relays_with_client,
-    fetch_events_from_connected_relays,
+    connected_read_relay_urls, fetch_events_aggregated, fetch_events_aggregated_outbox,
+    fetch_events_db_merge, fetch_events_db_merge_from_connected,
+    fetch_events_from_author_coverage_relays_with_client, fetch_events_from_connected_relays,
     fetch_events_from_connected_relays_background,
     fetch_events_from_connected_relays_background_with_client, fetch_events_from_relays,
     fetch_events_quorum, fetch_events_quorum_targeted, fetch_metadata_from_indexers,
-    fetch_metadata_targeted,
-    fetch_newest_with_quorum,
-    fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
-    fetch_profile_events_targeted, fetch_profile_events_targeted_for,
-    fetch_radio_events, fetch_radio_events_multi, fetch_radio_events_targeted_only,
-    fetch_radio_search_events, fetch_nest_events, fetch_topic_events,
-    parse_metadata_content, query_db, query_db_multi, query_db_with_client, query_nest_db_cache,
-    sync_filter_with_relays_deduped, DedupedSyncReport, RelayPageResult,
+    fetch_metadata_targeted, fetch_newest_with_quorum, fetch_page_per_relay,
+    fetch_profile_events_db, fetch_profile_events_from_relays, fetch_profile_events_targeted,
+    fetch_profile_events_targeted_for, fetch_radio_events, fetch_radio_events_multi,
+    fetch_radio_events_targeted_only, fetch_radio_search_events, fetch_nest_events,
+    fetch_topic_events, parse_metadata_content, query_db, query_db_multi, query_db_with_client,
+    sync_filter_with_relays_deduped,
 };
-pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
+#[cfg(feature = "nests")]
+pub use fetching::query_nest_db_cache;
 pub use media::{
-    publish_nip22_comment_tracked, publish_picture_moment,
-    publish_story_with_options, publish_video_with_options, publish_voice_message_reply,
-    publish_voice_message_reply_tracked, publish_voice_message_with_options, PicturePublishParams,
+    publish_nip22_comment_tracked, publish_picture_moment, publish_story_with_options,
+    publish_video_with_options, publish_voice_message_reply, publish_voice_message_with_options,
+    PicturePublishParams,
 };
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
-    is_post_muted, is_post_muted_cached, is_user_blocked, is_user_blocked_cached,
-    mute_post, mute_word, report_post, report_post_with_extra_tags, report_user,
-    set_blossom_servers_provider, unblock_user, unmute_post,
-    unmute_word, MuteListData,
+    is_post_muted, is_post_muted_cached, is_user_blocked, is_user_blocked_cached, mute_post,
+    mute_word, report_post_with_extra_tags, report_user, set_blossom_servers_provider,
+    unblock_user, unmute_post, unmute_word,
 };
+#[cfg(feature = "code_hosting")]
+pub use muting::report_post;
 pub use notes::publish_note_tracked;
 pub use polls::{
-    get_cached_pubkey, publish_poll, publish_poll_tracked, publish_poll_vote,
-    publish_poll_vote_tracked, publish_poll_with_options, publish_zap_poll,
-    publish_zap_poll_tracked, publish_zap_poll_with_options,
+    get_cached_pubkey, publish_poll, publish_poll_vote, publish_poll_with_options,
+    publish_zap_poll, publish_zap_poll_with_options,
 };
-pub use publish_options::{
-    dedupe_p_tags, extract_text_enrichment_tags, normalize_hashtags, promote_event_to_feed,
-    PublishOptions,
-};
-pub use profile::{publish_metadata, publish_metadata_tracked};
+pub use publish_options::{promote_event_to_feed, PublishOptions};
+pub use profile::publish_metadata;
 pub use reactions::{
     publish_reaction, publish_reaction_for_event_tracked, publish_reaction_tracked,
 };
 pub use relay_publishing::{
-    broadcast_presigned_event,
-    publish_vanish_request_scoped, send_presigned_event_confirmed,
-    send_presigned_event_to_relays,
+    broadcast_presigned_event, publish_vanish_request_scoped, send_presigned_event_confirmed,
 };
-pub use reposts::{
-    delete_repost, publish_repost, publish_repost_for_event_tracked, publish_repost_tracked,
-};
+pub use reposts::{delete_repost, publish_repost, publish_repost_for_event_tracked};
 pub use signals::{
-    ensure_mute_list_hydrated, get_client, get_contacts_cache, invalidate_contacts_cache,
-    invalidate_mute_block_cache, set_nostr_client, SharedMuteList, CLIENT_INITIALIZED,
-    CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE,
-    NOSTR_CLIENT,
+    ensure_mute_list_hydrated, get_client, invalidate_contacts_cache, invalidate_mute_block_cache,
+    set_nostr_client, SharedMuteList, CLIENT_INITIALIZED, CONTACTS_VERSION, CURRENT_SIGNER,
+    HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE, NOSTR_CLIENT,
 };
 pub(crate) use signals::mute_list_hydration_ready;
+#[cfg(test)]
+pub(crate) use signals::get_contacts_cache;
 pub use streaming::{
-    stream_events_batched, stream_events_from,
-    stream_events_immediate, stream_events_immediate_with_origin,
-    stream_profile_events_from_relays,
-    stream_video_events_from_connected_relays_batched,
+    stream_events_from, stream_events_immediate, stream_events_immediate_with_origin,
+    stream_profile_events_from_relays, stream_video_events_from_connected_relays_batched,
 };
 pub use types::PublishResult;
-pub use workouts::{publish_workout, publish_workout_tracked};
-pub use compat::{db_contact_profiles, db_contacts_public_keys};
-pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
+pub use workouts::publish_workout;
 /// Cross-platform async sleep helper (Dioxus pattern: compile-time cfg)
 /// Client generation: bumped inside `rebuild_client`'s client-swap critical
 /// section. App-lifetime consumer loops (dispatcher, EOSE tracker, coverage
@@ -344,6 +329,7 @@ pub async fn wait_for_readiness_gate(
 
 /// Bounded wait for a boolean readiness gate (event-driven on `READINESS_NOTIFY`
 /// with `poll_ms` fallback cadence for predicates not tied to readiness signals).
+#[cfg_attr(not(any(feature = "cashu", feature = "mostro", test)), allow(dead_code))]
 pub async fn wait_for_gate(
     mut gate: impl FnMut() -> bool,
     timeout: Duration,
@@ -1362,7 +1348,6 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use futures::FutureExt;
         let client_for_connect = client.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         tokio::spawn(async move {

@@ -38,7 +38,7 @@ test('signed-out / redirects to /welcome with Google & QR nostrconnect sign-in, 
   expect(fatalErrors).toEqual([]);
 });
 
-test('/welcome enforces unified terms, generates 12-word Funds Key, and completes 5-step onboarding', async ({
+test('/welcome enforces unified terms, generates 24-word Funds Key, and completes 6-step onboarding', async ({
   page,
   relay,
   fatalErrors,
@@ -78,9 +78,9 @@ test('/welcome enforces unified terms, generates 12-word Funds Key, and complete
   await expect(page.getByText(/save your new nostr private key/i)).toBeVisible({ timeout: 15_000 });
   await page.getByRole('button', { name: /continue setup/i }).click();
 
-  // Step 3: 12-word Funds Recovery Phrase
+  // Step 3: 24-word Funds Recovery Phrase
   await expect(
-    page.getByRole('heading', { name: /12-word funds recovery phrase/i }),
+    page.getByRole('heading', { name: /24-word funds recovery phrase/i }),
   ).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('welcome-funds-confirm-checkbox').check();
   await page.getByTestId('welcome-funds-continue-btn').click();

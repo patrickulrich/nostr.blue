@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports, unused_variables)]
 
 use crate::stores::cashu::{PendingNostrEvent, SyncState};
 use bitcoin::bip32::DerivationPath;
@@ -15,12 +14,14 @@ use cdk_common::wallet::{
 use cdk_common::wallet::{P2PKSigningKey, WalletSaga};
 use std::collections::HashMap;
 /// Stub type for native targets - cannot be instantiated
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub struct IndexedDbDatabase {
     _private: (),
 }
 unsafe impl Send for IndexedDbDatabase {}
 unsafe impl Sync for IndexedDbDatabase {}
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 impl IndexedDbDatabase {
     fn make_error(msg: String) -> database::Error {
         database::Error::Database(Box::new(std::io::Error::other(msg)))

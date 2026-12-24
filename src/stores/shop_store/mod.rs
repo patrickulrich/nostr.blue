@@ -6,7 +6,6 @@
 //! - `cart` - Shopping cart operations (add, remove, update, totals)
 //! - `filters` - Product filtering, sorting, and Nostr filter builders
 //! - `orders` - Order lifecycle, gift-wrap messaging, DB persistence
-#![allow(unused_imports)]
 
 use dioxus::prelude::*;
 use lru::LruCache;

@@ -982,6 +982,7 @@ pub async fn fetch_event_recap_notes(
 
 /// Fetch upcoming calendar events linked to a venue (`#a` Kind-37515 place
 /// coordinate) or located in its local `#g` geohash cell.
+#[cfg_attr(not(feature = "places"), allow(dead_code))]
 pub async fn fetch_events_for_place(
     place_coordinate: Option<&str>,
     geohash_cell: Option<&str>,

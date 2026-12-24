@@ -1,7 +1,7 @@
 use super::super::*;
 use super::zap_verify::verified_zap_for_recipients;
 use nostr::nips::nip10::Nip10Tag;
-use nostr::prelude::{Event, EventId, Kind, SingleLetterTag};
+use nostr::prelude::{Event, EventId, Kind};
 use std::collections::{HashMap, HashSet};
 
 

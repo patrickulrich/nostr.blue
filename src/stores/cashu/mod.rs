@@ -10,7 +10,6 @@
 //! - Dual persistence: IndexedDB cache + NIP-60 source of truth
 //! - Keyset helpers
 //! - Quote lifecycle management
-#![allow(dead_code)] // Cashu wallet subsystem API surface
 #[cfg(all(test, feature = "cashu_native"))]
 mod database_conformance;
 /// Browser-only sibling of `database_conformance` — runs the same harness

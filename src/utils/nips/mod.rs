@@ -15,6 +15,7 @@ pub mod nip34;
 pub mod nip39;
 pub mod nip57_verify;
 pub mod nip58;
+#[cfg(feature = "code_hosting")]
 pub mod nip5a;
 pub mod nip84;
 pub mod nip89;

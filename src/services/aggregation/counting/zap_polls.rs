@@ -1,10 +1,8 @@
 use super::super::*;
 use super::fetch::{enforce_max_total, fetch_events_for_filter};
-use super::zap_verify::LNURL_KEY_PRIME_BUDGET;
 use super::MAX_RELAY_LIMIT;
-use crate::services::payments::lnurl::{self, LnurlPubkeyLookup};
 use crate::stores::nostr_client::get_client;
-use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
+use crate::utils::nips::nip57_verify::{self, ZapError};
 use std::time::Duration;
 use universal_time::Instant;
 use nostr::prelude::{Event, EventId, Filter, Kind, Timestamp};

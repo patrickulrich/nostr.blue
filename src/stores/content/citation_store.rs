@@ -8,7 +8,6 @@
 //!
 //! Regular kinds `30–33` are immutable events addressed canonically by `nevent1…`
 //! (never fake `d`-tag/`naddr` coordinates).
-#![allow(dead_code)]
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;

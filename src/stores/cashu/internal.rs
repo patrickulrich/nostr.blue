@@ -444,6 +444,7 @@ const LEGACY_REDB_NAME: &str = "wallet.redb";
 /// Where the legacy shared database is set aside to.
 #[cfg(feature = "cashu_native")]
 const LEGACY_REDB_ASIDE_NAME: &str = "wallet_legacy.redb";
+#[cfg(feature = "cashu_native")]
 const LEGACY_REDB_CLAIMED_NAME: &str = "wallet_legacy.claimed";
 
 /// Bring a pre-scoping installation onto per-account wallet files.

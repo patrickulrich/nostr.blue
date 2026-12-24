@@ -100,7 +100,7 @@ mod quorum_termination_mock {
     use nostr::filter::Filter;
     use nostr_sdk::client::Client;
     use nostr_sdk::local_relay::{
-        LocalRelay, LocalRelayBuilder, QueryPolicy, QueryPolicyResult,
+        LocalRelay, QueryPolicy, QueryPolicyResult,
     };
     use std::future::Future;
     use std::pin::Pin;

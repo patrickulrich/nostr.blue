@@ -3,7 +3,6 @@ use super::attribution::{
     apply_count_for_reference, attribute_referenced_events, ScrupleTipAccumulator,
 };
 use super::fetch::resolve_anchor_recipients;
-use super::ALL_COUNT_KINDS;
 use crate::stores::nostr_client::get_client;
 use crate::stores::signer::SIGNER_INFO;
 use dioxus::prelude::ReadableExt;

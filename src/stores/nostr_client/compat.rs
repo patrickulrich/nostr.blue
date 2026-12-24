@@ -7,7 +7,6 @@
 //! These functions reimplement them on top of the 0.45 builder APIs with
 //! identical semantics (see nostr-database 0.44 `ext.rs`).
 
-use std::time::Duration;
 
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Metadata;

@@ -7,7 +7,6 @@
 //! - Non-destructive updates: preserves any un-decryptable ciphertext verbatim
 //! - Standard `my-book-collection` bookshelf directory powering `/publications` Bookshelf lens
 //!   and "Add to Bookshelf" actions.
-#![allow(dead_code)]
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::publication_store::PublicationIndex;

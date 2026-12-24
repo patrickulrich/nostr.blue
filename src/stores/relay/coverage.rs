@@ -20,7 +20,7 @@ use crate::stores::relay::nip65::{
 };
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

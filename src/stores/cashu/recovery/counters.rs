@@ -1,22 +1,7 @@
-#![allow(unused_imports)]
-use super::super::errors::CashuResult;
-use super::super::events::fetch_tokens;
-use super::super::history::fetch_history;
 use super::super::init::is_wallet_initialized;
-use super::super::internal::inject_nip60_proofs_to_cdk;
 use super::super::mint_mgmt::get_mints;
-use super::super::proofs::{
-    cleanup_old_pending_at_mint, get_all_proofs_for_mint, get_pending_transactions,
-    is_proof_pending_at_mint, move_proofs_to_spent, proof_data_to_cdk_proof,
-    register_proofs_pending_at_mint, remove_from_pending_at_mint, revert_proofs_to_spendable,
-    update_transaction_status,
-};
-use super::super::signals::{try_acquire_mint_lock, MAX_SYNC_INPUT_SIZE, PENDING_MELT_QUOTES, PENDING_MINT_QUOTES};
-use super::super::types::{InFlightMeltRequest, *};
-use super::*;
-use crate::platform::timestamp::now_secs;
-use crate::utils::format::safe_slice;
-use cdk::nuts::State;
+use super::super::signals::try_acquire_mint_lock;
+use super::super::types::*;
 use dioxus::prelude::*;
 
 /// Shared NUT-09 deterministic proof restore for a single CDK wallet instance.
