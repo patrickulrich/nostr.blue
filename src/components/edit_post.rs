@@ -6,7 +6,7 @@ use crate::stores::edit_cache;
 use crate::stores::nostr_client::{edits, HAS_SIGNER};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
 use crate::components::Modal;

@@ -354,10 +354,10 @@ fn export_trades_csv(all_daemons: bool) {
         ));
     }
     if let Err(e) = crate::platform::download::save_file("mostro-trades.csv", &csv, "text/csv") {
-        let toast = dioxus_primitives::toast::consume_toast();
+        let toast = nostrblue_ui::toast::consume_toast();
         toast.error(
             "Export failed".to_string(),
-            dioxus_primitives::toast::ToastOptions::new()
+            nostrblue_ui::toast::ToastOptions::new()
                 .description(format!("Could not save CSV: {e}"))
                 .duration(std::time::Duration::from_secs(5)),
         );

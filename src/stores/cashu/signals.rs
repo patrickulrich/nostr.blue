@@ -29,7 +29,8 @@ pub static MINT_OPERATION_LOCK: GlobalSignal<HashSet<String>> = Signal::global(H
 /// Proof-to-EventId mapping for fast lookup of which Nostr event contains each proof
 /// Key: proof secret, Value: event_id of the token event containing this proof
 /// This enables correct deletion events when spending proofs
-pub static PROOF_EVENT_MAP: GlobalSignal<HashMap<String, String>> = Signal::global(HashMap::new);
+pub static PROOF_EVENT_MAP: std::sync::LazyLock<std::sync::RwLock<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 /// Global signal for active transactions (local-only tracking)
 pub static ACTIVE_TRANSACTIONS: GlobalSignal<Vec<ActiveTransaction>> = Signal::global(Vec::new);
 /// Proof secrets that the mint has reported as PENDING state
@@ -38,8 +39,8 @@ pub static ACTIVE_TRANSACTIONS: GlobalSignal<Vec<ActiveTransaction>> = Signal::g
 ///
 /// CDK best practice: Track timestamps for TTL cleanup to prevent stale entries
 /// Key: proof secret, Value: timestamp when registered (seconds since epoch)
-pub static PENDING_BY_MINT_SECRETS: GlobalSignal<HashMap<String, u64>> =
-    Signal::global(HashMap::new);
+pub static PENDING_BY_MINT_SECRETS: std::sync::LazyLock<std::sync::RwLock<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
 /// In-flight melt requests for crash recovery
 ///
 /// Persisted to IndexedDB BEFORE the melt network call to ensure we can
@@ -339,7 +340,10 @@ async fn persist_pending_secrets_impl() {
             return;
         }
     };
-    let secrets = PENDING_BY_MINT_SECRETS.peek().clone();
+    let secrets = PENDING_BY_MINT_SECRETS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Err(e) = localstore.save_pending_mint_secrets(&secrets).await {
         log::warn!("Failed to persist pending secrets: {}", e);
     } else {
@@ -361,7 +365,9 @@ pub async fn load_pending_secrets() {
         Ok(Some(secrets)) => {
             if !secrets.is_empty() {
                 log::info!("Loaded {} pending mint secrets from storage", secrets.len());
-                *PENDING_BY_MINT_SECRETS.write() = secrets;
+                *PENDING_BY_MINT_SECRETS
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = secrets;
             }
         }
         Ok(None) => {
@@ -380,7 +386,9 @@ pub async fn cleanup_expired_pending_secrets() {
     const ONE_HOUR_SECS: u64 = 60 * 60;
     let now = crate::platform::timestamp::now_secs();
     let (before_count, removed_count) = {
-        let mut secrets = PENDING_BY_MINT_SECRETS.write();
+        let mut secrets = PENDING_BY_MINT_SECRETS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let before = secrets.len();
         secrets.retain(|_, timestamp| now.saturating_sub(*timestamp) < ONE_HOUR_SECS);
         let after = secrets.len();
@@ -535,13 +543,19 @@ pub fn reset_wallet_state() {
         crate::stores::cashu_cdk_bridge::WalletBalances::default();
     *TERMS_ACCEPTED.write() = None;
     MINT_OPERATION_LOCK.write().clear();
-    PROOF_EVENT_MAP.write().clear();
+    PROOF_EVENT_MAP
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     // The proof counters of the mints this wallet removed. They belong to the
     // wallet being wiped: left here, a wallet created after the next login
     // that adds one of those mints starts from the previous wallet's counter.
     COUNTER_BACKUPS.write().clear();
     ACTIVE_TRANSACTIONS.write().clear();
-    PENDING_BY_MINT_SECRETS.write().clear();
+    PENDING_BY_MINT_SECRETS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     IN_FLIGHT_MELT_REQUESTS.write().clear();
     IN_FLIGHT_SEND_REQUESTS.write().clear();
     ACTIVE_OPERATIONS.write().clear();

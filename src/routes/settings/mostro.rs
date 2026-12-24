@@ -20,7 +20,7 @@ use crate::stores::mostro::{
 };
 use crate::stores::onboarding;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::*;
 use std::time::Duration;
 

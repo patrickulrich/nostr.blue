@@ -18,7 +18,7 @@ use crate::stores::{
 };
 use crate::utils::format::format_bytes;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 
 #[component]
 pub fn VoiceMessageNew() -> Element {

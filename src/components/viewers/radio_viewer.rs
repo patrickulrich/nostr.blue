@@ -12,7 +12,7 @@ use crate::utils::radio::{
 };
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{
     Event as NostrEvent, EventBuilder, EventId, Filter, Kind, PublicKey, SingleLetterTag, Tag,
 };

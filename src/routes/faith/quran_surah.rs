@@ -26,7 +26,7 @@ use crate::stores::{auth_store, faith_store, nostr_client};
 use crate::utils::nip84;
 use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 

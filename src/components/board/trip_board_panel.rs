@@ -13,7 +13,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::pin_boards_store::{Pin, PinMetadata, Pinboard};
 use crate::stores::trip_companion_store;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::places::{
     export_trip_geojson, export_trip_gpx, export_trip_markdown_reel, haversine_km,
     total_route_distance_km, Point, TripStopExport,

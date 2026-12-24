@@ -9,7 +9,7 @@ use crate::stores::social::{dms, marmot_store};
 use crate::stores::auth_store;
 use crate::utils::nip53::LiveActivityEvent;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 #[component]
 pub(super) fn ShareInviteModal(event: UnifiedEvent, on_close: EventHandler<()>) -> Element {

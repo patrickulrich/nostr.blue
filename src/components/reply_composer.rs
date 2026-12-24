@@ -9,7 +9,7 @@ use crate::utils::mention_extractor::{create_mention_tags, extract_mentioned_pub
 use crate::utils::thread_tree::{invalidate_thread_tree_cache, resolve_thread_root_id};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;

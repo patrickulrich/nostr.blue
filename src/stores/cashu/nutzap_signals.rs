@@ -3,14 +3,21 @@
 //! Global signal definitions for nutzap state management.
 use super::nutzap::{NutzapInfo, PendingNutzap};
 use dioxus::prelude::*;
-use std::collections::HashMap;
+use lru::LruCache;
+use std::num::NonZeroUsize;
+use std::sync::{LazyLock, RwLock};
 /// My own nutzap info (kind:10019 data)
 /// Contains P2PK pubkey, accepted mints, and delivery relays
 pub static MY_NUTZAP_INFO: GlobalSignal<Option<NutzapInfo>> = Signal::global(|| None);
-/// Cache of other users' nutzap info (pubkey -> NutzapInfo)
-/// Used to look up recipient's accepted mints and P2PK pubkey
-pub static NUTZAP_INFO_CACHE: GlobalSignal<HashMap<String, NutzapInfo>> =
-    Signal::global(HashMap::new);
+const MAX_NUTZAP_INFO_CACHE: usize = 1_000;
+/// Bounded LRU cache of other users' nutzap info (pubkey -> NutzapInfo)
+/// Used to look up recipient's accepted mints and P2PK pubkey.
+pub static NUTZAP_INFO_CACHE: LazyLock<RwLock<LruCache<String, NutzapInfo>>> =
+    LazyLock::new(|| {
+        RwLock::new(LruCache::new(
+            NonZeroUsize::new(MAX_NUTZAP_INFO_CACHE).expect("cap > 0"),
+        ))
+    });
 /// Pending nutzaps awaiting redemption
 pub static PENDING_NUTZAPS: GlobalSignal<Vec<PendingNutzap>> = Signal::global(Vec::new);
 /// Load nutzap auto-redeem setting from localStorage (Dioxus pattern - closure runs once on first access)
@@ -28,46 +35,44 @@ pub static NUTZAP_ENABLED: GlobalSignal<bool> = Signal::global(|| false);
 /// and should retain user preference across sessions
 pub fn clear_nutzap_state() {
     *MY_NUTZAP_INFO.write() = None;
-    NUTZAP_INFO_CACHE.write().clear();
+    NUTZAP_INFO_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     PENDING_NUTZAPS.write().clear();
     *NUTZAP_SUBSCRIPTION_ACTIVE.write() = false;
     *NUTZAP_ENABLED.write() = false;
     log::info!("Cleared nutzap state (auto-redeem preference preserved)");
 }
-const MAX_NUTZAP_INFO_CACHE: usize = 1_000;
 
-/// Add a nutzap info to the cache (bounded to [`MAX_NUTZAP_INFO_CACHE`]).
+/// Add a nutzap info to the cache (LRU-bounded to [`MAX_NUTZAP_INFO_CACHE`]).
 pub fn cache_nutzap_info(pubkey: String, info: NutzapInfo) {
-    let mut cache = NUTZAP_INFO_CACHE.write();
-    if cache.len() >= MAX_NUTZAP_INFO_CACHE && !cache.contains_key(&pubkey) {
-        let excess = cache.len() + 1 - MAX_NUTZAP_INFO_CACHE;
-        let keys: Vec<String> = cache.keys().take(excess).cloned().collect();
-        for k in keys {
-            cache.remove(&k);
-        }
-    }
-    cache.insert(pubkey, info);
+    NUTZAP_INFO_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(pubkey, info);
 }
 
 /// Trim the nutzap recipient info cache under memory pressure.
 pub fn trim_nutzap_info_cache(max_entries: usize) {
-    let mut cache = NUTZAP_INFO_CACHE.write();
-    if cache.len() <= max_entries {
-        return;
-    }
+    let mut cache = NUTZAP_INFO_CACHE.write().unwrap_or_else(|e| e.into_inner());
     if max_entries == 0 {
         cache.clear();
         return;
     }
-    let excess = cache.len() - max_entries;
-    let keys: Vec<String> = cache.keys().take(excess).cloned().collect();
-    for k in keys {
-        cache.remove(&k);
+    while cache.len() > max_entries {
+        if cache.pop_lru().is_none() {
+            break;
+        }
     }
 }
 /// Get cached nutzap info for a pubkey
 pub fn get_cached_nutzap_info(pubkey: &str) -> Option<NutzapInfo> {
-    NUTZAP_INFO_CACHE.read().get(pubkey).cloned()
+    NUTZAP_INFO_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(pubkey)
+        .cloned()
 }
 /// Add a pending nutzap
 ///

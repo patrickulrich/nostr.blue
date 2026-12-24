@@ -15,7 +15,7 @@ use crate::stores::profiles::{get_cached_profile_tracked, queue_profile_request}
 use crate::utils::format::format_npub_short;
 use crate::utils::relay::configured_write_relay_urls;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use futures::future::{select, Either};
 use nostr_sdk::prelude::{Coordinate, EventId, PublicKey, RelayUrl, Tag};
 use std::collections::{HashMap, HashSet};

@@ -150,12 +150,15 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     if reserved_stuck.is_empty() {
         return ProofRecoveryResult::default();
     }
-    let pending_secrets = PENDING_BY_MINT_SECRETS.read();
-    let mut safe_to_recover: Vec<_> = reserved_stuck
-        .into_iter()
-        .filter(|p| !pending_secrets.contains_key(&p.secret))
-        .collect();
-    drop(pending_secrets);
+    let mut safe_to_recover: Vec<_> = {
+        let pending_secrets = PENDING_BY_MINT_SECRETS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        reserved_stuck
+            .into_iter()
+            .filter(|p| !pending_secrets.contains_key(&p.secret))
+            .collect()
+    };
     {
         let in_flight = IN_FLIGHT_MELT_REQUESTS.read();
         let in_flight_secrets: std::collections::HashSet<&str> = in_flight

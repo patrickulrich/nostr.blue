@@ -194,7 +194,9 @@ verify_aab() {
     grep -q "automotive_app_desc" <<<"$aab_list" || fail "Play Store AAB missing automotive_app_desc.xml"
     pass "Play Store AAB structure and Android Auto resources present"
 
-    # Inspect binary protobuf AndroidManifest.xml strings directly (works even without bundletool)
+    # Decode AAPT2 protobuf AndroidManifest.xml directly (works even without bundletool)
+    # so ALL forbidden payment URI schemes — including `bitcoin` and `lightning` — are
+    # verified strictly on `<data android:scheme="..."/>` attributes without false positives.
     python3 - "$aab" <<'PY'
 import sys, zipfile
 
@@ -208,17 +210,97 @@ if b"com.nostr.blue.foss" in manifest_bytes:
 if b"com.google.android.gms.car.application" not in manifest_bytes:
     raise SystemExit("Play Store AAB manifest missing com.google.android.gms.car.application")
 
-# Check forbidden crypto URI schemes in protobuf string pool
-for scheme in (b"cashu", b"bitcoin", b"lightning", b"payto", b"scruple", b"scash"):
-    # Protobuf strings are length-prefixed UTF-8; verify exact scheme token isn't declared as a data scheme.
-    # Look for `\n<len><scheme>` or exact standalone string entries matching the scheme.
-    needle = bytes([len(scheme)]) + scheme
-    # Note: "lightning" could appear in a comment (stripped by aapt2) or unrelated label,
-    # so verify with bundletool when available, and check exact length-prefixed entries here.
-    if scheme in (b"cashu", b"payto", b"scruple", b"scash") and needle in manifest_bytes:
-        raise SystemExit(f"Play Store AAB manifest still declares forbidden scheme: {scheme.decode()}")
+# Minimal protobuf wire decoder for AAPT2 `aapt.pb.XmlNode`:
+#   XmlNode:      field 1 = XmlElement (len-delimited)
+#   XmlElement:   field 2 = name (string), field 3 = repeated XmlAttribute, field 4 = repeated XmlNode
+#   XmlAttribute: field 2 = name (string), field 3 = value (string)
+def iter_fields(buf):
+    pos = 0
+    end = len(buf)
+    while pos < end:
+        tag = 0
+        shift = 0
+        while pos < end:
+            b = buf[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val = 0
+            shift = 0
+            while pos < end:
+                b = buf[pos]
+                pos += 1
+                val |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            yield field_num, wire_type, val
+        elif wire_type == 1:
+            yield field_num, wire_type, buf[pos:pos + 8]
+            pos += 8
+        elif wire_type == 2:
+            length = 0
+            shift = 0
+            while pos < end:
+                b = buf[pos]
+                pos += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            yield field_num, wire_type, buf[pos:pos + length]
+            pos += length
+        elif wire_type == 5:
+            yield field_num, wire_type, buf[pos:pos + 4]
+            pos += 4
+        else:
+            break
+
+declared_schemes = set()
+
+def walk_xml_node(buf):
+    for fnum, wtype, val in iter_fields(buf):
+        if fnum == 1 and wtype == 2:
+            walk_xml_element(val)
+
+def walk_xml_element(buf):
+    el_name = ""
+    attrs = []
+    children = []
+    for fnum, wtype, val in iter_fields(buf):
+        if fnum == 2 and wtype == 2:
+            el_name = val.decode("utf-8", errors="ignore")
+        elif fnum == 3 and wtype == 2:
+            attrs.append(val)
+        elif fnum == 4 and wtype == 2:
+            children.append(val)
+    if el_name == "data":
+        for attr_buf in attrs:
+            aname = ""
+            aval = ""
+            for af, aw, av in iter_fields(attr_buf):
+                if af == 2 and aw == 2:
+                    aname = av.decode("utf-8", errors="ignore")
+                elif af == 3 and aw == 2:
+                    aval = av.decode("utf-8", errors="ignore")
+            if aname == "scheme" and aval:
+                declared_schemes.add(aval.lower())
+    for child in children:
+        walk_xml_node(child)
+
+walk_xml_node(manifest_bytes)
+
+forbidden = ("cashu", "bitcoin", "lightning", "payto", "scruple", "scash")
+for scheme in forbidden:
+    if scheme in declared_schemes:
+        raise SystemExit(f"Play Store AAB manifest still declares forbidden <data android:scheme=\"{scheme}\">")
 PY
-    pass "Play Store AAB manifest verified (com.nostr.blue, Android Auto enabled, no cashu/payto/scruple/scash schemes)"
+    pass "Play Store AAB manifest verified (com.nostr.blue, Android Auto enabled, zero forbidden payment schemes)"
 
     # Full bundletool manifest dump if bundletool jar is cached
     local bundletool=""

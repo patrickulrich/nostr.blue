@@ -33,7 +33,7 @@ use crate::utils::validation::is_valid_http_url;
 use chrono::{Datelike, Duration, NaiveDate};
 use dioxus::events::MouseData;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 use nostrblue_protocol::nips::nip52::{
     date_event_exclusive_end_from_inclusive, date_event_inclusive_end, CalendarEventType,

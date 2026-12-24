@@ -1,4 +1,4 @@
-//! Shared accessible feed-type dropdown backed by `dioxus_primitives::dropdown_menu`.
+//! Shared accessible feed-type dropdown backed by `nostrblue_ui::dropdown_menu`.
 //!
 //! Provides keyboard navigation (`Escape`, `ArrowUp`/`ArrowDown`, `Home`/`End`,
 //! `Enter`), ARIA attributes (`aria-expanded`, `aria-haspopup`, `role="listbox"` /
@@ -6,7 +6,7 @@
 //! all Following/Global vertical feeds.
 
 use dioxus::prelude::*;
-use dioxus_primitives::dropdown_menu::{
+use nostrblue_ui::dropdown_menu::{
     DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 };
 

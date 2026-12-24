@@ -25,7 +25,7 @@ use crate::utils::nips::nip101e::{
 };
 use crate::utils::nips::nip19_urls::note_route_id;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::fitness_insights::{
     ActivityMixRow, DistanceGoal, FitnessGoals, FitnessInsights, GoalPaceStatus,
     PersonalRecord, PersonalRecordKind, TrainingEntry, TrainingSource,

@@ -44,7 +44,7 @@ use crate::stores::social::group_store::{
 };
 use crate::utils::{is_valid_http_url, profile_prefetch};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use std::collections::HashSet;
 use std::time::Duration;

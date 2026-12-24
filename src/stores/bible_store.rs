@@ -17,7 +17,7 @@ use crate::utils::nip84::{
 use dioxus::prelude::*;
 use lru::LruCache;
 use nostr_sdk::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 type StdResult<T, E> = std::result::Result<T, E>;
 /// Cache sizes
@@ -42,9 +42,10 @@ pub struct ChapterHighlightStats {
 pub static TRANSLATIONS: GlobalSignal<Vec<Translation>> = GlobalSignal::new(Vec::new);
 /// All translations sorted by priority (favorites, recommended, alphabetical)
 pub static ALL_TRANSLATIONS: GlobalSignal<Vec<Translation>> = GlobalSignal::new(Vec::new);
-/// Translations grouped by language
-pub static GROUPED_TRANSLATIONS: GlobalSignal<BTreeMap<String, Vec<Translation>>> =
-    GlobalSignal::new(BTreeMap::new);
+pub type GroupedTranslations = std::sync::Arc<Vec<(String, Vec<Translation>)>>;
+/// Translations grouped by language (sorted `(language, translations)` slice behind `Arc`)
+pub static GROUPED_TRANSLATIONS: GlobalSignal<GroupedTranslations> =
+    GlobalSignal::new(|| std::sync::Arc::new(Vec::new()));
 /// Currently selected translation
 pub static CURRENT_TRANSLATION: GlobalSignal<String> =
     GlobalSignal::new(|| DEFAULT_TRANSLATION.to_string());
@@ -251,9 +252,10 @@ pub async fn initialize() -> StdResult<(), String> {
         let translations = fetch_translations().await?;
         let favorites = FAVORITE_TRANSLATIONS.read().clone();
         let sorted = sort_translations_by_priority(translations.clone(), &favorites);
-        let grouped = group_by_language(&sorted);
+        let grouped: Vec<(String, Vec<Translation>)> =
+            group_by_language(&sorted).into_iter().collect();
         *ALL_TRANSLATIONS.write() = sorted;
-        *GROUPED_TRANSLATIONS.write() = grouped;
+        *GROUPED_TRANSLATIONS.write() = std::sync::Arc::new(grouped);
         *TRANSLATIONS.write() = translations;
         // A store that cannot be opened is logged and reads as empty: it
         // must not keep the reader from starting.
@@ -798,7 +800,7 @@ pub fn clear_store() {
     *RECENT_POSITIONS.write() = Vec::new();
     *TRANSLATIONS.write() = Vec::new();
     *ALL_TRANSLATIONS.write() = Vec::new();
-    *GROUPED_TRANSLATIONS.write() = BTreeMap::new();
+    *GROUPED_TRANSLATIONS.write() = std::sync::Arc::new(Vec::new());
     *FAVORITE_TRANSLATIONS.write() = Vec::new();
     *DOWNLOADED_TRANSLATIONS.write() = Vec::new();
     *DOWNLOAD_IN_PROGRESS.write() = None;

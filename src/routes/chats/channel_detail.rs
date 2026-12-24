@@ -27,7 +27,7 @@ use crate::stores::social::channel_store::{
 };
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[component]

@@ -21,7 +21,7 @@ use crate::utils::format::{format_sats_with_unit, truncate_pubkey};
 use crate::utils::nip69::{OrderStatus, OrderType, P2POrder};
 use crate::utils::time::format_relative_time;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::types::time::Timestamp;
 use std::time::Duration;
 

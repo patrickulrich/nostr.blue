@@ -15,7 +15,7 @@ use crate::utils::relay::{
     relay_http_url,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip11::{FeeSchedule, Limitation, RelayInformationDocument};
 use nostr::types::RelayUrl;
 use std::time::Duration;

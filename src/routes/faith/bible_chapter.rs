@@ -35,7 +35,7 @@ use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, faith_store, nostr_client};
 use crate::utils::nip84;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 

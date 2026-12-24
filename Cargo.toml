@@ -30,7 +30,6 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false }
 dioxus = { version = "=0.7.10", default-features = false }
 dioxus-core = "=0.7.10"
-dioxus-primitives = { git = "https://github.com/DioxusLabs/components", branch = "v0.7", version = "0.0.1", default-features = false }
 dioxus-stores = "=0.7.10"
 futures = { version = "0.3", default-features = false }
 geohash = "0.13"
@@ -57,7 +56,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 tokio = { version = "1", default-features = false }
-tracing = "0.1"
+tracing = { version = "0.1", features = ["log"] }
 universal-time = { version = "0.3", features = ["std"] }
 url = "2.5"
 urlencoding = "2.1"
@@ -223,13 +222,10 @@ rschess = { workspace = true, optional = true }
 # NOTE: do NOT enable dioxus's "logger" feature here. `dioxus::launch` would
 # auto-install `dioxus-logger` as the global tracing subscriber (tracing-wasm
 # on web), which sets `dispatcher::has_been_set()` and permanently disables
-# tracing's log bridge — every nostr-sdk `tracing::` diagnostic would then
-# bypass the `log` facade (and `platform::logging`'s demotion table) and
+# tracing's built-in `log` bridge — every nostr-sdk `tracing::` diagnostic would
+# then bypass the `log` facade (and `platform::logging`'s demotion table) and
 # print unfiltered to the console. Verified against dioxus-0.7.10 launch.rs:299
 # and tracing-0.1.44 macros.rs `if_log_enabled!`.
-# (dioxus-primitives re-enables the feature transitively via its own default
-# features, which is why platform::logging also pre-installs a forwarding
-# subscriber before launch — see init_tracing_bridge.)
 # NOTE on version pin: `dioxus-cli` 0.7.12 (plus `dioxus-asset-resolver`
 # 0.7.12 in Cargo.lock) are the only crates published for v0.7.12; the
 # `dioxus` / `dioxus-core` / `dioxus-stores` library crates on crates.io max
@@ -342,6 +338,8 @@ web-sys = { workspace = true, optional = true, features = [
     "ReadableStream",
     "ReadableStreamDefaultReader",
     "ErrorEvent",
+    "CloseEvent",
+    "WebSocket",
     "BinaryType",
     # File upload features for Blossom integration
     "HtmlInputElement",
@@ -416,7 +414,7 @@ url = { workspace = true }
 bytes = "1"
 reqwest = { workspace = true }
 bech32 = { workspace = true }
-qrcode = "0.15"
+qrcode = { version = "0.15", default-features = false }
 rqrr = "0.11"
 base64 = { workspace = true }
 hex = { workspace = true }
@@ -433,9 +431,8 @@ rusqlite = { workspace = true, optional = true }
 # future dependency can't silently reintroduce provider ambiguity (#381).
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
 
-# HTML sanitization & UI primitives
+# HTML sanitization
 ammonia = { workspace = true }
-dioxus-primitives = { workspace = true }
 
 geohash = { workspace = true }
 

@@ -16,7 +16,7 @@ use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use url::Url;
 /// LNURL Pay Response
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -423,12 +423,24 @@ pub enum LnurlPubkeyLookup {
     Unknown,
 }
 
+const MAX_LNURL_PUBKEY_CACHE_ENTRIES: usize = 2_048;
+
 static LNURL_PUBKEY_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PublicKey, LnurlNostrPubkeyEntry>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    std::sync::Mutex<lru::LruCache<PublicKey, LnurlNostrPubkeyEntry>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(lru::LruCache::new(
+        std::num::NonZeroUsize::new(MAX_LNURL_PUBKEY_CACHE_ENTRIES).expect("cap > 0"),
+    ))
+});
 /// Recipients with a resolution attempt in flight (deduplicates callers).
 static LNURL_PUBKEY_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<PublicKey>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Clear cached LNURL provider pubkeys on logout/account switch.
+pub fn clear_lnurl_pubkey_cache() {
+    lock(&LNURL_PUBKEY_CACHE).clear();
+    lock(&LNURL_PUBKEY_IN_FLIGHT).clear();
+}
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -458,7 +470,7 @@ fn resolution_due(recipient: &PublicKey) -> bool {
     if lock(&LNURL_PUBKEY_IN_FLIGHT).contains(recipient) {
         return false;
     }
-    match lock(&LNURL_PUBKEY_CACHE).get(recipient) {
+    match lock(&LNURL_PUBKEY_CACHE).peek(recipient) {
         Some(entry) => !entry_is_fresh(entry),
         None => true,
     }
@@ -469,7 +481,7 @@ fn begin_resolution(recipient: &PublicKey) -> bool {
 }
 
 fn finish_resolution(recipient: &PublicKey, state: LnurlPubkeyState) {
-    lock(&LNURL_PUBKEY_CACHE).insert(
+    lock(&LNURL_PUBKEY_CACHE).put(
         *recipient,
         LnurlNostrPubkeyEntry {
             state,
@@ -563,7 +575,7 @@ pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
 /// [`resolve_lnurl_pubkey`].
 #[cfg(test)]
 pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<PublicKey>) {
-    lock(&LNURL_PUBKEY_CACHE).insert(
+    lock(&LNURL_PUBKEY_CACHE).put(
         recipient,
         LnurlNostrPubkeyEntry {
             state: LnurlPubkeyState::Provider(key),
@@ -575,7 +587,7 @@ pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<
 /// Drop a recipient's cache entry. Test-only.
 #[cfg(test)]
 pub(crate) fn forget_lnurl_pubkey_for_tests(recipient: &PublicKey) {
-    lock(&LNURL_PUBKEY_CACHE).remove(recipient);
+    lock(&LNURL_PUBKEY_CACHE).pop(recipient);
 }
 
 /// Bumped whenever a provider key becomes known. Display paths that verify

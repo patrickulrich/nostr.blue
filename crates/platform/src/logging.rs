@@ -1,25 +1,12 @@
-//! Filtered WASM console logger (replaces `wasm_logger`) + tracing→log bridge.
+//! Filtered WASM console logger (replaces `wasm_logger`) + nostr-sdk demotion table.
 //!
 //! **WASM:** byte-identical console formatting to `wasm_logger` 0.2 (level
 //! badge + `file:line` + styled args), plus a demotion table for known-benign
 //! nostr-sdk diagnostics that otherwise flood the console at ERROR level.
-//! SDK records reach the `log` facade with `target()` set to the callsite
+//! SDK records reach the `log` facade automatically via `tracing`'s built-in
+//! `log` feature (`Cargo.toml` keeps `dioxus/logger` OFF so no global tracing
+//! subscriber blocks tracing's log bridge), with `target()` set to the callsite
 //! module path — which is what the table matches on.
-//!
-//! **Load-bearing invariant (why `init_tracing_bridge` exists):** the dioxus
-//! `logger` cargo feature must stay off in OUR manifest, but
-//! `dioxus-primitives` re-enables it transitively via its default features.
-//! Under that feature, `dioxus::launch` (dioxus-0.7.9 launch.rs:299) calls
-//! `dioxus_logger::initialize_default()`, which on wasm32 installs
-//! `tracing_wasm::WASMLayer` as the global tracing subscriber. Once
-//! `dispatcher::has_been_set()` is true, tracing's own log bridge
-//! (`if_log_enabled!` in tracing-0.1.44 macros.rs) stops firing and every
-//! SDK diagnostic prints via tracing-wasm's own console path — unfiltered,
-//! invisible to the demotion table. (This is exactly what happened on the
-//! first deployment of this logger: the table silently matched nothing.)
-//! `init_tracing_bridge` pre-installs a forwarding subscriber, which both
-//! makes dioxus-logger's auto-init a no-op (`has_been_set()` already true)
-//! and routes every tracing event into the `log` facade ourselves.
 //!
 //! | Target | Message | Action |
 //! |---|---|---|
@@ -40,98 +27,13 @@ use wasm_bindgen::JsValue;
 #[cfg(target_arch = "wasm32")]
 use web_sys::console;
 
-/// Install the tracing→log forwarding subscriber. MUST run before
-/// `dioxus::launch` on every target (see module docs). Idempotent and
-/// race-safe: if some other subscriber was already installed we keep it.
-pub fn init_tracing_bridge() {
-    use tracing_subscriber::layer::SubscriberExt;
-    let reg = tracing_subscriber::registry().with(TracingToLog);
-    if tracing::subscriber::set_global_default(reg).is_err() {
-        // Someone installed a subscriber first (tests, embedding app). Leave
-        // theirs active; ours only forwards anyway.
-        log::debug!("tracing->log bridge: subscriber already set, skipping");
-    }
-}
-
-/// Minimal [`tracing_subscriber::Layer`] that forwards events to the `log`
-/// crate with the callsite module path as target — mirroring what tracing's
-/// own (subscriber-gated) log bridge would have done. Spans are no-ops.
-struct TracingToLog;
-
-impl<S> tracing_subscriber::Layer<S> for TracingToLog
-where
-    S: tracing::Subscriber,
-{
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
-        let meta = event.metadata();
-        let Some(level) = log_level(meta.level()) else {
-            return;
-        };
-        // Cheap gate honoring the log facade's max level and logger before
-        // paying for field formatting.
-        if !log::log_enabled!(target: meta.target(), level) {
-            return;
-        }
-        let mut fields = FieldCollector::default();
-        event.record(&mut fields);
-        let message = format!("{}{}", fields.message, fields.rest);
-        // Build the record with the *callsite's* file/line/module (mirroring
-        // tracing's own bridge) so SDK diagnostics keep their informative
-        // origins instead of this forwarding line. The build + log call must
-        // stay in one expression statement: `format_args!` internals are
-        // temporaries that die at the end of a statement.
-        let log_meta = log::Metadata::builder()
-            .level(level)
-            .target(meta.target())
-            .build();
-        log::logger().log(
-            &log::Record::builder()
-                .metadata(log_meta)
-                .file(meta.file())
-                .line(meta.line())
-                .module_path(meta.module_path())
-                .args(format_args!("{message}"))
-                .build(),
-        );
-    }
-}
-
-fn log_level(level: &tracing::Level) -> Option<log::Level> {
-    match *level {
-        tracing::Level::ERROR => Some(log::Level::Error),
-        tracing::Level::WARN => Some(log::Level::Warn),
-        tracing::Level::INFO => Some(log::Level::Info),
-        tracing::Level::DEBUG => Some(log::Level::Debug),
-        tracing::Level::TRACE => Some(log::Level::Trace),
-    }
-}
-
-/// Renders an event's fields as `message field=value …` (same shape tracing's
-/// own log bridge produces, so the demotion table's substring checks match).
-#[derive(Default)]
-struct FieldCollector {
-    message: String,
-    rest: String,
-}
-
-impl tracing::field::Visit for FieldCollector {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}");
-        } else {
-            self.rest.push_str(&format!(" {}={value:?}", field.name()));
-        }
-    }
-}
-
 /// localStorage key overriding the max log level (dev aid).
 #[cfg(target_arch = "wasm32")]
 const LEVEL_OVERRIDE_KEY: &str = "nb_log_level";
 
-/// Install the filtered WASM console logger (plus the tracing bridge).
-/// On non-wasm32 targets (host `cargo check` with the web feature, tests)
-/// only the tracing→log bridge is installed; the log implementation there
-/// is env_logger, set up by the caller.
+/// Install the filtered WASM console logger.
+/// On non-wasm32 targets the log implementation is `env_logger`, set up by the caller;
+/// `tracing` forwards SDK events into `log` via its built-in `log` feature.
 pub fn init() {
     #[cfg(target_arch = "wasm32")]
     {
@@ -142,9 +44,6 @@ pub fn init() {
             Err(e) => console::error_1(&JsValue::from(e.to_string())),
         }
     }
-    // After the log implementation so forwarded events can never race the
-    // facade being empty (log's default max level is Off until set).
-    init_tracing_bridge();
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -307,14 +206,10 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// Pins the load-bearing contract of `init_tracing_bridge`: nostr-sdk
-    /// `tracing::` events must arrive at the `log` facade with the callsite
-    /// module path as `target()` (that's what the demotion table matches on)
-    /// and the message field rendered into the args. Without our forwarding
-    /// subscriber, records only reach the console via dioxus-logger's
-    /// tracing-wasm layer — unfiltered.
+    /// Pins the load-bearing contract that nostr-sdk `tracing::` events arrive
+    /// at the `log` facade with the callsite module path as `target()` (which
+    /// the demotion table matches on) via `tracing`'s built-in `log` feature,
+    /// with no `dioxus-logger` / `tracing-wasm` subscriber hijacking dispatch.
     #[test]
     fn sdk_tracing_events_forward_to_log_facade_with_module_target() {
         use std::sync::Mutex;
@@ -337,7 +232,6 @@ mod tests {
             fn flush(&self) {}
         }
 
-        init_tracing_bridge();
         let _ = log::set_boxed_logger(Box::new(Probe)); // sole installer in this test binary
         log::set_max_level(log::LevelFilter::Info);
 

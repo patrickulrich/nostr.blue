@@ -9,21 +9,21 @@ use dioxus::prelude::*;
 use crate::platform::timestamp::now_secs;
 /// Register proofs in the event map (called when adding new token events)
 pub fn register_proofs_in_event_map(event_id: &str, proofs: &[ProofData]) {
-    let mut map = PROOF_EVENT_MAP.write();
+    let mut map = PROOF_EVENT_MAP.write().unwrap_or_else(|e| e.into_inner());
     for proof in proofs {
         map.insert(proof.secret.clone(), event_id.to_string());
     }
 }
 /// Unregister proofs from the event map (called when proofs are spent)
 pub fn unregister_proofs_from_event_map(proof_secrets: &[String]) {
-    let mut map = PROOF_EVENT_MAP.write();
+    let mut map = PROOF_EVENT_MAP.write().unwrap_or_else(|e| e.into_inner());
     for secret in proof_secrets {
         map.remove(secret);
     }
 }
 /// Get unique event IDs for a list of proof secrets (for building deletion events)
 pub fn get_event_ids_for_proofs(proof_secrets: &[String]) -> Vec<String> {
-    let map = PROOF_EVENT_MAP.read();
+    let map = PROOF_EVENT_MAP.read().unwrap_or_else(|e| e.into_inner());
     let mut event_ids: Vec<String> = proof_secrets
         .iter()
         .filter_map(|secret| map.get(secret).cloned())
@@ -46,11 +46,9 @@ pub fn rebuild_proof_event_map() {
         }
         map
     };
-    *PROOF_EVENT_MAP.write() = new_map;
-    log::debug!(
-        "Rebuilt proof-event map with {} entries",
-        PROOF_EVENT_MAP.read().len()
-    );
+    let count = new_map.len();
+    *PROOF_EVENT_MAP.write().unwrap_or_else(|e| e.into_inner()) = new_map;
+    log::debug!("Rebuilt proof-event map with {} entries", count);
 }
 /// Move proofs to Spent state
 pub fn move_proofs_to_spent(proof_secrets: &[String]) {
@@ -104,7 +102,9 @@ pub fn get_all_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
 pub fn register_proofs_pending_at_mint(proof_secrets: &[String]) {
     let now = now_secs();
     {
-        let mut pending = PENDING_BY_MINT_SECRETS.write();
+        let mut pending = PENDING_BY_MINT_SECRETS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         for secret in proof_secrets {
             pending.insert(secret.clone(), now);
         }
@@ -119,7 +119,9 @@ pub fn register_proofs_pending_at_mint(proof_secrets: &[String]) {
 /// Remove proofs from pending-at-mint state (called when mint state changes to SPENT or UNSPENT)
 pub fn remove_from_pending_at_mint(proof_secrets: &[String]) {
     {
-        let mut pending = PENDING_BY_MINT_SECRETS.write();
+        let mut pending = PENDING_BY_MINT_SECRETS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         for secret in proof_secrets {
             pending.remove(secret);
         }
@@ -132,7 +134,10 @@ pub fn remove_from_pending_at_mint(proof_secrets: &[String]) {
 }
 /// Check if a proof is pending at the mint level
 pub fn is_proof_pending_at_mint(proof_secret: &str) -> bool {
-    PENDING_BY_MINT_SECRETS.read().contains_key(proof_secret)
+    PENDING_BY_MINT_SECRETS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(proof_secret)
 }
 /// Cleanup stale pending-at-mint entries (TTL-based garbage collection)
 ///
@@ -144,10 +149,12 @@ pub fn is_proof_pending_at_mint(proof_secret: &str) -> bool {
 pub fn cleanup_old_pending_at_mint() {
     const MAX_PENDING_AGE_SECS: u64 = 600;
     let now = now_secs();
-    let before_count = PENDING_BY_MINT_SECRETS.read().len();
-    PENDING_BY_MINT_SECRETS
-        .write()
-        .retain(|_secret, timestamp| {
+    let (before_count, after_count) = {
+        let mut pending = PENDING_BY_MINT_SECRETS
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = pending.len();
+        pending.retain(|_secret, timestamp| {
             let age = now.saturating_sub(*timestamp);
             if age > MAX_PENDING_AGE_SECS {
                 log::debug!("Cleaning up stale pending proof (age={}s)", age);
@@ -156,7 +163,8 @@ pub fn cleanup_old_pending_at_mint() {
                 true
             }
         });
-    let after_count = PENDING_BY_MINT_SECRETS.read().len();
+        (before, pending.len())
+    };
     if before_count != after_count {
         log::info!(
             "Cleaned up {} stale pending-at-mint proofs",

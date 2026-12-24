@@ -17,7 +17,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::utils::format::format_npub_short;
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 
 fn fork_error_message(error: &str) -> String {

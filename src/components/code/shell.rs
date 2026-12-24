@@ -33,7 +33,7 @@ use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{GitComment, Repository};
 use crate::utils::nips::nip19_urls::profile_route_id;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::Kind;
 use std::collections::HashSet;
 use std::time::Duration;

@@ -8,7 +8,7 @@ use crate::stores::topic_store::{
 };
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 #[component]
 pub fn TopicDiscover() -> Element {

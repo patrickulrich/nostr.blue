@@ -8,7 +8,7 @@ use crate::stores::faith_store::{self, PrivateHighlight};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip84::Highlight;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::HashSet;
 
 #[component]

@@ -22,7 +22,7 @@ use crate::stores::{auth_store, nostr_client, profiles, shop_store};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{Product, ProductCollection, ProductReview, ShippingOption};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::{FromBech32, PublicKey, ToBech32};
 use std::time::Duration;
 

@@ -7,7 +7,7 @@ use crate::hooks::use_composer_editor::UseComposerEditor;
 use crate::stores::profiles;
 use crate::utils::parsing::content_parser::extract_content_urls;
 use dioxus::prelude::*;
-use dioxus_primitives::dropdown_menu::{
+use nostrblue_ui::dropdown_menu::{
     DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 };
 

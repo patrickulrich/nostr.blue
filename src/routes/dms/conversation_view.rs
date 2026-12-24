@@ -23,7 +23,7 @@ use crate::utils::media::mime_type_from_filename;
 use crate::utils::nip36;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::EventId;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

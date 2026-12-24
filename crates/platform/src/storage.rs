@@ -2,7 +2,258 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 #[cfg(feature = "native")]
-static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod native_store {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, RwLock};
+    use std::time::Duration;
+
+    const WRITE_COALESCE_MS: u64 = 50;
+
+    #[derive(Default)]
+    struct WriterState {
+        dirty_gen: u64,
+        flushed_gen: u64,
+        flush_waiters: usize,
+        shutdown: bool,
+        last_error: Option<String>,
+    }
+
+    pub(super) struct NativeStore {
+        path: PathBuf,
+        data: RwLock<Option<HashMap<String, serde_json::Value>>>,
+        writer_state: Mutex<WriterState>,
+        writer_cv: Condvar,
+        writer_started: Once,
+    }
+
+    impl NativeStore {
+        pub(super) fn new(path: PathBuf) -> Arc<Self> {
+            Arc::new(Self {
+                path,
+                data: RwLock::new(None),
+                writer_state: Mutex::new(WriterState::default()),
+                writer_cv: Condvar::new(),
+                writer_started: Once::new(),
+            })
+        }
+
+        fn ensure_writer_started(self: &Arc<Self>) {
+            self.writer_started.call_once(|| {
+                let engine = Arc::clone(self);
+                let _ = std::thread::Builder::new()
+                    .name("nostrblue-storage-writer".to_string())
+                    .spawn(move || engine.writer_loop());
+            });
+        }
+
+        fn writer_loop(self: Arc<Self>) {
+            loop {
+                let target_gen = {
+                    let mut state = self
+                        .writer_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while state.dirty_gen == state.flushed_gen && !state.shutdown {
+                        state = self
+                            .writer_cv
+                            .wait(state)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    if state.dirty_gen == state.flushed_gen && state.shutdown {
+                        break;
+                    }
+                    // Coalesce rapid bursts unless an explicit flush waiter or shutdown is pending.
+                    if state.flush_waiters == 0 && !state.shutdown {
+                        let (next_state, _) = self
+                            .writer_cv
+                            .wait_timeout_while(
+                                state,
+                                Duration::from_millis(WRITE_COALESCE_MS),
+                                |s| s.flush_waiters == 0 && !s.shutdown,
+                            )
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = next_state;
+                    }
+                    state.dirty_gen
+                };
+
+                let snapshot = {
+                    let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
+                let write_err = if let Some(ref map) = snapshot {
+                    match super::save_store_to(&self.path, map) {
+                        Ok(()) => None,
+                        Err(e) => {
+                            log::warn!("platform::storage background flush failed: {e}");
+                            Some(e)
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let mut state = self
+                    .writer_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if target_gen > state.flushed_gen {
+                    state.flushed_gen = target_gen;
+                }
+                state.last_error = write_err;
+                self.writer_cv.notify_all();
+            }
+        }
+
+        fn mark_dirty(self: &Arc<Self>) {
+            self.ensure_writer_started();
+            let mut state = self
+                .writer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.dirty_gen = state.dirty_gen.saturating_add(1);
+            self.writer_cv.notify_all();
+        }
+
+        fn ensure_loaded_for_write<'a>(
+            &'a self,
+        ) -> Result<std::sync::RwLockWriteGuard<'a, Option<HashMap<String, serde_json::Value>>>, String>
+        {
+            let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let loaded = super::load_store_from(&self.path)?;
+                *guard = Some(loaded);
+            }
+            Ok(guard)
+        }
+
+        pub(super) fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T, String> {
+            {
+                let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(map) = guard.as_ref() {
+                    let value = map
+                        .get(key)
+                        .ok_or_else(|| format!("key not found: {key}"))?;
+                    return serde_json::from_value(value.clone()).map_err(|e| e.to_string());
+                }
+            }
+            // First access: populate in-memory mirror once under write lock.
+            let guard = self.ensure_loaded_for_write()?;
+            let map = guard
+                .as_ref()
+                .ok_or_else(|| format!("key not found: {key}"))?;
+            let value = map
+                .get(key)
+                .ok_or_else(|| format!("key not found: {key}"))?;
+            serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+        }
+
+        pub(super) fn set<T: serde::Serialize + ?Sized>(
+            self: &Arc<Self>,
+            key: &str,
+            value: &T,
+        ) -> Result<(), String> {
+            let json_value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+            {
+                let mut guard = self.ensure_loaded_for_write()?;
+                if let Some(map) = guard.as_mut() {
+                    map.insert(key.to_string(), json_value);
+                }
+            }
+            self.mark_dirty();
+            Ok(())
+        }
+
+        pub(super) fn delete(self: &Arc<Self>, key: &str) -> Result<(), String> {
+            let removed = {
+                let mut guard = self.ensure_loaded_for_write()?;
+                guard.as_mut().and_then(|map| map.remove(key)).is_some()
+            };
+            if removed {
+                self.mark_dirty();
+            }
+            Ok(())
+        }
+
+        pub(super) fn delete_by_prefix(self: &Arc<Self>, prefix: &str) -> Result<(), String> {
+            let changed = {
+                let mut guard = self.ensure_loaded_for_write()?;
+                if let Some(map) = guard.as_mut() {
+                    let before = map.len();
+                    map.retain(|k, _| !k.starts_with(prefix));
+                    map.len() != before
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.mark_dirty();
+            }
+            Ok(())
+        }
+
+        pub(super) fn flush(self: &Arc<Self>) -> Result<(), String> {
+            let mut state = self
+                .writer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let target = state.dirty_gen;
+            if target <= state.flushed_gen {
+                return state.last_error.clone().map_or(Ok(()), Err);
+            }
+            self.ensure_writer_started();
+            state.flush_waiters += 1;
+            self.writer_cv.notify_all();
+            while state.flushed_gen < target {
+                state = self
+                    .writer_cv
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            state.flush_waiters = state.flush_waiters.saturating_sub(1);
+            state.last_error.clone().map_or(Ok(()), Err)
+        }
+
+        #[cfg(test)]
+        pub(super) fn shutdown(self: &Arc<Self>) {
+            let mut state = self
+                .writer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            self.writer_cv.notify_all();
+        }
+    }
+
+    static GLOBAL_STORE: LazyLock<Arc<NativeStore>> =
+        LazyLock::new(|| NativeStore::new(super::storage_path()));
+
+    pub(super) fn global() -> &'static Arc<NativeStore> {
+        &GLOBAL_STORE
+    }
+
+    pub(super) fn load_from(path: &Path) -> Result<HashMap<String, serde_json::Value>, String> {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => serde_json::from_str(&contents).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Flush any queued native storage writes synchronously to disk.
+/// No-op on web targets where `localStorage` commits synchronously.
+pub fn flush() -> Result<(), String> {
+    #[cfg(feature = "native")]
+    {
+        native_store::global().flush()
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        Ok(())
+    }
+}
 
 /// Get a value from persistent key-value storage.
 #[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
@@ -26,11 +277,7 @@ pub fn get<T: DeserializeOwned>(key: &str) -> Result<T, String> {
     }
     #[cfg(feature = "native")]
     {
-        let store = load_store()?;
-        let value = store
-            .get(key)
-            .ok_or_else(|| format!("key not found: {key}"))?;
-        serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+        native_store::global().get(key)
     }
 }
 
@@ -54,11 +301,7 @@ pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
     }
     #[cfg(feature = "native")]
     {
-        let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = load_store()?;
-        let json_value = serde_json::to_value(value).map_err(|e| e.to_string())?;
-        store.insert(key.to_string(), json_value);
-        save_store(&store)
+        native_store::global().set(key, value)
     }
 }
 
@@ -80,10 +323,7 @@ pub fn delete(key: &str) -> Result<(), String> {
     }
     #[cfg(feature = "native")]
     {
-        let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = load_store()?;
-        store.remove(key);
-        save_store(&store)
+        native_store::global().delete(key)
     }
 }
 
@@ -116,14 +356,7 @@ pub fn delete_by_prefix(prefix: &str) -> Result<(), String> {
     }
     #[cfg(feature = "native")]
     {
-        let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut store = load_store()?;
-        let before = store.len();
-        store.retain(|k, _| !k.starts_with(prefix));
-        if store.len() != before {
-            save_store(&store)?;
-        }
-        Ok(())
+        native_store::global().delete_by_prefix(prefix)
     }
 }
 
@@ -202,8 +435,12 @@ pub fn data_dir() -> std::path::PathBuf {
         .get_or_init(|| {
             #[cfg(all(target_os = "android", feature = "mobile_platform"))]
             {
+                #[cfg(feature = "playstore")]
+                const ANDROID_FALLBACK_FILES_DIR: &str = "/data/data/com.nostr.blue/files";
+                #[cfg(not(feature = "playstore"))]
+                const ANDROID_FALLBACK_FILES_DIR: &str = "/data/data/com.nostr.blue.foss/files";
                 get_android_files_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("/data/data/com.nostr.blue/files"))
+                    .unwrap_or_else(|| std::path::PathBuf::from(ANDROID_FALLBACK_FILES_DIR))
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -305,23 +542,15 @@ fn storage_path() -> std::path::PathBuf {
 }
 
 #[cfg(feature = "native")]
-fn load_store() -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
-    let path = storage_path();
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => serde_json::from_str(&contents).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::HashMap::new()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-#[cfg(feature = "native")]
-fn save_store(store: &std::collections::HashMap<String, serde_json::Value>) -> Result<(), String> {
-    save_store_to(&storage_path(), store)
+fn load_store_from(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    native_store::load_from(path)
 }
 
 /// Atomic, owner-only write of the settings store to `path`.
 ///
-/// Temp file + rename, with the temp file created `0o600` by
+/// Temp file + `sync_all` + rename, with the temp file created `0o600` by
 /// [`write_private_file`]: the store holds nsec/ncryptsec, NWC URIs and API
 /// keys, so it must never exist on disk with default permissions — not
 /// even for the write→rename window.
@@ -333,10 +562,8 @@ fn save_store_to(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp_path = path.with_extension("json.tmp");
     let contents = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    write_private_file(&tmp_path, contents.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+    write_private_file(path, contents.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -476,5 +703,30 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
         assert!(parsed.contains_key("nsec"));
         assert_eq!(mode_of(&target) & 0o077, 0, "renamed store must be owner-only");
+    }
+
+    #[test]
+    fn native_store_mirrors_reads_and_coalesces_background_writes() {
+        let dir = TempDir::new("nostr-blue-storage-mirror");
+        let target = dir.path().join("settings.json");
+        let store = native_store::NativeStore::new(target.clone());
+
+        store.set("theme", &"dark").expect("set theme");
+        store.set("count", &42u64).expect("set count");
+        assert_eq!(store.get::<String>("theme").unwrap(), "dark");
+        assert_eq!(store.get::<u64>("count").unwrap(), 42);
+
+        store.flush().expect("flush");
+        let disk_map = load_store_from(&target).expect("load flushed disk");
+        assert_eq!(disk_map.get("theme"), Some(&serde_json::json!("dark")));
+        assert_eq!(disk_map.get("count"), Some(&serde_json::json!(42)));
+        assert_eq!(mode_of(&target) & 0o077, 0, "flushed store must be owner-only");
+
+        store.delete("theme").expect("delete theme");
+        assert!(store.get::<String>("theme").is_err());
+        store.flush().expect("flush delete");
+        let disk_map = load_store_from(&target).expect("load after delete");
+        assert!(!disk_map.contains_key("theme"));
+        store.shutdown();
     }
 }

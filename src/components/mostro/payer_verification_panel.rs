@@ -11,7 +11,7 @@
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, ShieldIcon};
 use crate::stores::mostro::trade_store::{Trade, TradeStatus};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use mostro_core::payer::BuyerMode;
 use nostrblue_mostro::payer::{
     canonicalize_payer_fields, canonicalize_raw_payer, compute_buyer_payment_hash,

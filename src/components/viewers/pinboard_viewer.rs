@@ -40,7 +40,7 @@ use crate::stores::social::wot_store;
 use crate::utils::format::format_npub_short;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::EventId;
 use nostr::nips::nip01::Coordinate;
 use std::collections::HashMap;

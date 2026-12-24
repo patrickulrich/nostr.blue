@@ -696,7 +696,7 @@ async fn fetch_feed_page_per_relay(
     build_filter: impl Fn(&[PublicKey], Option<u64>) -> Filter,
 ) -> Result<PerRelayPage, NostrBlueError> {
     let client = nostr_client::get_client()
-        .ok_or_else(|| NostrBlueError::Other("Client not initialized".to_string()))?;
+        .ok_or(NostrBlueError::ClientNotInitialized)?;
     let mut relay_author_sets: HashMap<RelayUrl, HashSet<PublicKey>> =
         HashMap::with_capacity(per_relay_targets.len());
     let mut primary_targets: Vec<(RelayUrl, Filter)> = Vec::with_capacity(per_relay_targets.len());

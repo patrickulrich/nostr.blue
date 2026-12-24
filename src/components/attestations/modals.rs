@@ -7,7 +7,7 @@ use crate::hooks::use_profile_typeahead::{use_profile_typeahead, TypeaheadOption
 use crate::stores::social::attestation_store;
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event;
 use nostr::key::PublicKey;
 use nostrblue_protocol::attestations::{AssertionRef, AttestationStatus};

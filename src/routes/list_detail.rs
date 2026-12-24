@@ -24,7 +24,7 @@ use crate::stores::social::lists_store::{
 };
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use nostr::nips::nip19::{FromBech32, Nip19};
 use nostrblue_protocol::hidden_words::normalize_muted_word;

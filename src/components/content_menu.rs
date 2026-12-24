@@ -8,7 +8,7 @@ use crate::components::{AddToListModal, ReportModal};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::{FromBech32, Nip19Coordinate, ToBech32};
 use nostrblue_protocol::attestations::AssertionRef;
 use std::time::Duration;

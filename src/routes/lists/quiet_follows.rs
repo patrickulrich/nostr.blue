@@ -15,7 +15,7 @@ use crate::stores::social::lists_store::{
 };
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::list_kinds::NAMED_PEOPLE;
 use std::collections::HashSet;
 use std::time::Duration;

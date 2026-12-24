@@ -21,7 +21,7 @@ use crate::stores::bookmarks::{self, BookmarkSetSummary, BookmarkVisibilityFilte
 use crate::stores::{auth_store, nostr_client, relay};
 use crate::utils::slugify;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::Event;
 use std::collections::HashSet;
 use std::time::Duration;

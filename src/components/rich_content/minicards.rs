@@ -18,8 +18,8 @@ use crate::utils::radio::RadioStation;
 use crate::utils::recipe::RecipeMetadata;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::hover_card::{HoverCard, HoverCardContent, HoverCardTrigger};
-use dioxus_primitives::ContentSide;
+use nostrblue_ui::hover_card::{HoverCard, HoverCardContent, HoverCardTrigger};
+use nostrblue_ui::ContentSide;
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::{Event, Metadata, ToBech32};
 
@@ -144,7 +144,7 @@ pub(super) fn render_wiki_minicard(
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -214,7 +214,7 @@ pub(super) fn render_product_minicard(product: &Product, naddr: &str, _event: &E
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -273,7 +273,7 @@ pub(super) fn render_badge_minicard(badge: &BadgeDefinition, naddr: &str) -> Ele
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -440,7 +440,7 @@ pub(super) fn render_track_minicard(track: &NostrTrack, naddr: &str) -> Element 
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -503,7 +503,7 @@ pub(super) fn render_playlist_minicard(playlist: &NostrPlaylist, naddr: &str) ->
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -693,7 +693,7 @@ pub(super) fn render_recipe_minicard(
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -814,7 +814,7 @@ pub(super) fn render_publication_minicard(pub_index: &PublicationIndex, naddr: &
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -879,7 +879,7 @@ pub(super) fn render_pinboard_minicard(board: &Pinboard, naddr: &str) -> Element
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -934,7 +934,7 @@ pub(super) fn render_collection_minicard(collection: &ProductCollection, naddr: 
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -974,7 +974,7 @@ pub(super) fn render_review_minicard(review: &ProductReview, _naddr: &str) -> El
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1036,7 +1036,7 @@ pub(super) fn render_issue_minicard(issue: &Issue) -> Element {
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1102,7 +1102,7 @@ pub(super) fn render_pr_minicard(pr: &PullRequest) -> Element {
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1211,7 +1211,7 @@ pub(super) fn render_comment_minicard(event: &Event, metadata: Option<&Metadata>
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,
@@ -1266,7 +1266,7 @@ pub(super) fn render_channel_minicard(event: &Event, channel_id: &str) -> Elemen
                     }
                 }
                 div { class: "absolute bottom-1 right-1",
-                    HoverCard { open: Signal::new(None),
+                    HoverCard {
                         HoverCardTrigger { NostrBlueMiniLogo {} }
                         HoverCardContent {
                             side: ContentSide::Top,
@@ -1350,7 +1350,7 @@ pub(super) fn render_citation_minicard(citation: &Citation) -> Element {
                 }
             }
             div { class: "absolute bottom-1 right-1",
-                HoverCard { open: Signal::new(None),
+                HoverCard {
                     HoverCardTrigger { NostrBlueMiniLogo {} }
                     HoverCardContent {
                         side: ContentSide::Top,

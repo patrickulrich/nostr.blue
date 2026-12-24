@@ -25,7 +25,7 @@ use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::events::MouseData;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{Event as NostrEvent, Kind};
 use nostrblue_protocol::nips::nip53::{parse_live_stream, StreamLivenessVerdict};
 use nostrblue_ui::{ActionMenuPanel, ActionMenuTrigger, MENU_ITEM_CLASS};

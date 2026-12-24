@@ -14,7 +14,7 @@ use crate::utils::nips::nip5a::{
     KNOWN_GATEWAYS,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 #[component]
 pub fn RepoPagesPanel(

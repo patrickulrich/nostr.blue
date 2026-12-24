@@ -27,7 +27,7 @@ use crate::stores::{auth_store, profiles, signer};
 use crate::utils::format::format_npub_short;
 use crate::utils::route_for_kind::{content_label_for_kind, route_for_event};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use nostr::nips::nip19::{FromBech32, Nip19};
 use nostrblue_protocol::attestations::{AssertionRef, EffectiveValidity};

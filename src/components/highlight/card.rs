@@ -40,7 +40,7 @@ use crate::utils::{format_relative_time_or, is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::{Event as NostrEvent, IntoEventBuilder};
 use nostr::nips::nip09::EventDeletionRequest;
 use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};

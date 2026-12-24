@@ -17,7 +17,7 @@ use crate::stores::{auth_store, profiles};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::route_for_kind::{content_label_for_kind, route_for_event};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::{Event, EventId};
 use nostrblue_protocol::attestations::{
     self, AssertionRef, AttestationStatus, KIND_ATTESTATION,

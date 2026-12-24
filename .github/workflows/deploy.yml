@@ -178,6 +178,7 @@ jobs:
             libayatana-appindicator3-dev \
             libxdo-dev \
             libasound2-dev \
+            libopus-dev \
             libudev-dev \
             libatk1.0-dev \
             libcairo2-dev \
@@ -190,33 +191,9 @@ jobs:
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
 
       - name: Build AppImage bundle
-        id: build_appimage
-        continue-on-error: true
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
         run: dx bundle --platform desktop --package-types appimage --out-dir dist/linux-release --release --no-default-features --features desktop
-
-      - name: Inspect linuxdeploy cache after bundle
-        if: always()
-        run: |
-          ls -l ~/.cache/tauri || true
-          file ~/.cache/tauri/linuxdeploy-x86_64.AppImage || true
-          ls -l ~/.cache/tauri/linuxdeploy-plugin-gtk.sh ~/.cache/tauri/linuxdeploy-plugin-gstreamer.sh || true
-          head -n 5 ~/.cache/tauri/linuxdeploy-plugin-gtk.sh || true
-          APPIMAGE_EXTRACT_AND_RUN=1 ~/.cache/tauri/linuxdeploy-x86_64.AppImage --list-plugins || true
-          APPDIR="$(find target/dx -type d -name '*.AppDir' | head -n1)"
-          echo "APPDIR=$APPDIR"
-          if [ -n "$APPDIR" ]; then
-            APPIMAGE_EXTRACT_AND_RUN=1 ~/.cache/tauri/linuxdeploy-x86_64.AppImage \
-              --verbosity 1 \
-              --appdir "$APPDIR" \
-              --plugin gtk \
-              --output appimage || true
-          fi
-
-      - name: Fail if AppImage bundle failed
-        if: steps.build_appimage.outcome != 'success'
-        run: exit 1
 
       - name: Stage release asset
         run: |
@@ -499,7 +476,7 @@ jobs:
           fi
 
       - name: Download signed FOSS APK artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: android-release
           path: release-assets

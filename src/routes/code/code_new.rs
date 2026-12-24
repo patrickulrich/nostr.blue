@@ -14,7 +14,7 @@ use crate::stores::auth_store;
 use crate::stores::create_menu_store::CreateAction;
 use crate::utils::nips::nip34::encode_repo_naddr;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::types::url::RelayUrl;
 use nostr_sdk::prelude::{Coordinate, Kind, PublicKey, Tag};
 use std::time::Duration;

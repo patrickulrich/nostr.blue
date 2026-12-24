@@ -18,7 +18,7 @@ use crate::stores::pinned_notes;
 use crate::stores::{auth_store, nostr_client, relay};
 use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 #[cfg(feature = "ai_chat")]
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;

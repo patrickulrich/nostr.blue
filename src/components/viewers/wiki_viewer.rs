@@ -57,7 +57,7 @@ use crate::utils::nips_registry::registry;
 use crate::utils::parsing::asciidoc::detect_content_format_for_event;
 use crate::utils::time::format_relative_time_ex;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::{Coordinate, Filter, Kind, PublicKey};

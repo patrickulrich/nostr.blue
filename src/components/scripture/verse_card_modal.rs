@@ -11,7 +11,7 @@ use crate::components::{
 use crate::platform::download;
 use crate::stores::settings_store::get_canonical_external_origin;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VerseCardTheme {

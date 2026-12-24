@@ -15,7 +15,7 @@ use crate::stores::create_menu_store::CreateAction;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::utils::nips::nip101e::ExerciseType;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 
 fn duration_seconds(h: &str, m: &str, s: &str) -> u64 {
     h.parse::<u64>().unwrap_or(0) * 3600

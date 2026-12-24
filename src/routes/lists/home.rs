@@ -18,7 +18,7 @@ use crate::stores::social::lists_store::{
 };
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::hidden_words::{MuteSetRecord, MAX_TOTAL_SUBSCRIBED_WORDS};
 use nostrblue_protocol::list_kinds::{list_kind_spec, ListCategory, KIND_MUTE_SET, NAMED_PEOPLE};
 use std::time::Duration;

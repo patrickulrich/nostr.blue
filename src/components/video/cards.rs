@@ -33,7 +33,7 @@ use crate::utils::format::{format_relative_time_or, format_sats_compact, truncat
 use crate::utils::nips::nip19_urls::video_route_id;
 use crate::utils::video_kinds::{parse_video_event, PlaybackPreference};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::Event;
 
 /// Skeleton card matching the exact `aspect-video` / `aspect-[9/16]` card geometry.

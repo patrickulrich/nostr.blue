@@ -14,7 +14,7 @@ use crate::stores::social::ratings_store::{
 };
 use crate::utils::format::{format_npub_short, format_relative_time_or};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::ratings::{EntityRatingRecord, RatingMark};
 use std::time::Duration;
 

@@ -21,7 +21,7 @@ use crate::stores::{
 };
 use crate::utils::repost::FeedItem;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 
 #[derive(Clone, PartialEq)]
 pub enum NoteMode {
@@ -161,7 +161,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                     Ok(_) => {
                         toast_api.success(
                             format!("Scheduled for +{delay_mins}m"),
-                            dioxus_primitives::toast::ToastOptions::new()
+                            nostrblue_ui::toast::ToastOptions::new()
                                 .duration(std::time::Duration::from_secs(3)),
                         );
                         content.set(String::new());

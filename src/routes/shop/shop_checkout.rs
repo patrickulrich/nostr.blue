@@ -798,7 +798,12 @@ pub fn ShopCheckout() -> Element {
         });
     });
 
-    let _prices_tick = crate::services::btc_price::BTC_PRICES.read().len();
+    use crate::services::btc_price::RateTableStoreExt;
+    let _prices_tick = crate::services::btc_price::BTC_PRICES
+        .resolve()
+        .data()
+        .read()
+        .len();
     let cart_items = CART_ITEMS.read();
     let total_sats = *CART_TOTAL_SATS.read();
     let total_grains = *CART_TOTAL_GRAINS.read();

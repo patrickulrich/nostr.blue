@@ -34,6 +34,10 @@ impl SpamVerdict {
     }
 }
 
+/// Maximum distinct author pubkeys tracked per normalized-body hash so a
+/// botnet spraying thousands of keys cannot grow a single `HashSet` unboundedly.
+const MAX_AUTHORS_PER_BODY_HASH: usize = DUPLICATE_SPAM_AUTHORS_THRESHOLD * 4;
+
 /// Bounded sliding window tracking normalized note bodies seen from distinct
 /// untrusted pubkeys to catch coordinated copy-paste spam bursts.
 #[derive(Clone, Debug)]
@@ -60,7 +64,7 @@ impl DuplicateSpamWindow {
     }
 
     /// Observe `(author_hex, normalized_body)` and return the count of distinct
-    /// authors seen posting this normalized body.
+    /// authors seen posting this normalized body (capped at [`MAX_AUTHORS_PER_BODY_HASH`]).
     pub fn observe(&mut self, author_hex: &str, normalized_body: &str) -> usize {
         if normalized_body.chars().count() < MIN_DUPLICATE_BODY_CHARS {
             return 1;
@@ -74,7 +78,9 @@ impl DuplicateSpamWindow {
             self.order.push_back(hash);
         }
         let authors = self.seen_authors.entry(hash).or_default();
-        authors.insert(author_hex.to_string());
+        if authors.len() < MAX_AUTHORS_PER_BODY_HASH {
+            authors.insert(author_hex.to_string());
+        }
         authors.len()
     }
 

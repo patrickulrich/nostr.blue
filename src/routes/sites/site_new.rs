@@ -27,7 +27,7 @@ use crate::stores::media::blossom_store::{
 use crate::stores::nsite::{fetch_manifest, register_active_site_manifest};
 use crate::stores::publish_queue::enqueue_builder;
 use crate::stores::publish_queue::types::QueueEventType;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 const SITE_FILE_SPEC: FileSpec = FileSpec {
     accept: "*/*",

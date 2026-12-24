@@ -10,7 +10,7 @@
 //! - Crisp SVG `RefreshIcon` button (refreshes photos + stories in parallel)
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG;
 
 use super::loader::PhotosFeedSource;

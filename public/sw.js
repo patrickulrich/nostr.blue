@@ -6,6 +6,7 @@ const MAX_CACHED_NAV_ENTRIES = 20;
 const ROOT_NETWORK_FIRST = new Set([
   '/disable-create-task.js',
   '/git-worker.js',
+  '/scruple-prover-worker.js',
   '/moq-nest.js',
   '/hls-manager.js',
   '/google-drive.js',
@@ -98,6 +99,50 @@ self.addEventListener('install', (event) => {
   );
 });
 
+// Discover currently active hashed `/assets/*` paths referenced by index.html
+// (plus WASM/JS assets imported by those entry JS bundles) so `activate` can
+// safely prune orphaned ~50 MB WASM revisions from prior deploys.
+async function discoverActiveAssets(cache) {
+  const active = new Set();
+  const assetRegex = /\/assets\/[^"'\s)]+\.(css|js|mjs|wasm)/g;
+  const relWasmRegex = /["'`]\.?\/?([^"'`\s/)]+\.wasm)["'`]/g;
+  try {
+    let htmlResp = await fetch('/index.html', { cache: 'no-cache' }).catch(() => null);
+    if (!htmlResp || !htmlResp.ok) {
+      htmlResp = await cache.match('/index.html');
+    }
+    if (!htmlResp) return active;
+    const html = await htmlResp.text();
+    for (const m of html.match(assetRegex) || []) {
+      active.add(m);
+    }
+    // Scan discovered `/assets/*.js` bundles for sibling `.wasm` / `.js` imports
+    // (Dioxus HTML imports `/assets/<app>-<hash>.js`, which loads `/assets/<app>_bg-<hash>.wasm`).
+    const entryJs = [...active].filter((p) => p.endsWith('.js') || p.endsWith('.mjs'));
+    for (const jsPath of entryJs) {
+      try {
+        let jsResp = await cache.match(jsPath);
+        if (!jsResp) {
+          jsResp = await fetch(jsPath).catch(() => null);
+        }
+        if (!jsResp || !jsResp.ok) continue;
+        const jsText = await jsResp.text();
+        for (const m of jsText.match(assetRegex) || []) {
+          active.add(m);
+        }
+        let relMatch;
+        relWasmRegex.lastIndex = 0;
+        while ((relMatch = relWasmRegex.exec(jsText)) !== null) {
+          active.add('/assets/' + relMatch[1]);
+        }
+      } catch (_) {}
+    }
+  } catch (err) {
+    console.warn('[SW] Active asset discovery skipped:', err);
+  }
+  return active;
+}
+
 // Activate - clean old caches and prune stale hashed assets
 self.addEventListener('activate', (event) => {
   event.waitUntil(
@@ -114,13 +159,25 @@ self.addEventListener('activate', (event) => {
       try {
         const cache = await caches.open(CACHE_NAME);
         const cachedKeys = await cache.keys();
+        const activeAssets = await discoverActiveAssets(cache);
         // Keep navigation cache bounded and prune orphaned /assets/ revisions.
         const navKeys = [];
+        const orphanDeletes = [];
         for (const req of cachedKeys) {
           const p = new URL(req.url).pathname;
-          if (!p.startsWith('/assets/') && !p.startsWith('/icons/') && !p.includes('.')) {
+          if (p.startsWith('/assets/')) {
+            // Only prune `/assets/` when active manifest discovery succeeded,
+            // so offline activation never drops the currently needed WASM bundle.
+            if (activeAssets.size > 0 && !activeAssets.has(p)) {
+              console.log('[SW] Pruning orphaned asset:', p);
+              orphanDeletes.push(cache.delete(req));
+            }
+          } else if (!p.startsWith('/icons/') && !p.includes('.')) {
             navKeys.push(req);
           }
+        }
+        if (orphanDeletes.length > 0) {
+          await Promise.all(orphanDeletes);
         }
         if (navKeys.length > MAX_CACHED_NAV_ENTRIES) {
           await Promise.all(
@@ -210,17 +267,19 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, or root JS
-  // workers and compiled stylesheets), use network-first with cache fallback so
+  // For build artifacts (CSS/JS/WASM in /assets/, /wasm/, /vendor/, /scruple-prover/,
+  // or root JS workers and compiled stylesheets), use network-first with cache fallback so
   // deploys never pair fresh WASM with stale workers/bundles (and local dev is
   // never poisoned across rebuilds).
   const isBuildArtifact =
     ROOT_NETWORK_FIRST.has(pathname) ||
     ((pathname.startsWith('/assets/') ||
       pathname.startsWith('/wasm/') ||
-      pathname.startsWith('/vendor/')) &&
+      pathname.startsWith('/vendor/') ||
+      pathname.startsWith('/scruple-prover/')) &&
       (pathname.endsWith('.css') ||
         pathname.endsWith('.js') ||
+        pathname.endsWith('.mjs') ||
         pathname.endsWith('.wasm')));
   if (isBuildArtifact) {
     event.respondWith(
@@ -385,7 +444,7 @@ self.addEventListener('push', (event) => {
   event.waitUntil(Promise.all([wakeClients, showNotice]));
 });
 
-// Notification click — focus or open the app to the trades page.
+// Notification click — focus or open the app and route to `targetUrl`.
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   // Same-origin paths only: see `resolveNotificationUrl`.
@@ -393,12 +452,28 @@ self.addEventListener('notificationclick', (event) => {
     event.notification.data && event.notification.data.url
   );
   event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+      let fallbackClient = null;
       for (const client of clientList) {
         // Origin comparison, not a substring match on the full client URL.
-        if (isSameOriginUrl(client.url) && 'focus' in client) {
-          return client.focus();
+        if (!isSameOriginUrl(client.url) || !('focus' in client)) continue;
+        try {
+          const parsed = new URL(client.url);
+          if (parsed.pathname + parsed.search + parsed.hash === targetUrl) {
+            return client.focus();
+          }
+        } catch (_) {}
+        if (!fallbackClient) fallbackClient = client;
+      }
+      if (fallbackClient) {
+        await fallbackClient.focus();
+        try {
+          fallbackClient.postMessage({ type: 'notification-navigate', url: targetUrl });
+        } catch (_) {}
+        if (typeof fallbackClient.navigate === 'function') {
+          await fallbackClient.navigate(targetUrl).catch(() => {});
         }
+        return fallbackClient;
       }
       if (clients.openWindow) return clients.openWindow(targetUrl);
     })

@@ -358,110 +358,137 @@ pub fn PersistentMusicPlayer() -> Element {
     }
 
     // Web/Desktop profile-scoped keyboard shortcuts (ignored inside editable inputs).
+    // Push-based `document::eval` loop (zero polling): JS pushes recognized key
+    // commands via `dioxus.send(cmd)` and exits cleanly when `use_drop` sends `"stop"`,
+    // releasing both Web `globalThis.__channels` and Desktop `Slab` entries.
     #[cfg(not(feature = "mobile_platform"))]
     {
-        use_future(move || async move {
-            let _ = document::eval(
-                r#"
-                (function() {
-                    if (window.__nbAudioKeyHook) return;
-                    window.__nbAudioKeyHook = true;
-                    window.__nbAudioKeyQueue = [];
-                    window.addEventListener('keydown', function(e) {
-                        if (e.ctrlKey || e.metaKey || e.altKey) return;
-                        const t = e.target;
-                        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-                        const k = e.key;
-                        let cmd = null;
-                        if (k === ' ') cmd = 'space';
-                        else if (k === 'j' || k === 'J') cmd = 'back';
-                        else if (k === 'l' || k === 'L') cmd = 'fwd';
-                        else if (k === 'ArrowLeft') cmd = e.shiftKey ? 'prev' : 'back';
-                        else if (k === 'ArrowRight') cmd = e.shiftKey ? 'next' : 'fwd';
-                        else if (k === '[') cmd = 'slower';
-                        else if (k === ']') cmd = 'faster';
-                        else if (k === 'm' || k === 'M') cmd = 'mute';
-                        else if (k === 'b' || k === 'B') cmd = 'boost';
-                        if (cmd && window.__nbPlayerActive) {
-                            if (cmd === 'space') e.preventDefault();
-                            window.__nbAudioKeyQueue.push(cmd);
-                        }
-                    }, { passive: false });
-                })();
-                "#,
-            )
-            .await;
+        type KeyEvalSlot = std::rc::Rc<std::cell::RefCell<Option<document::Eval>>>;
+        let key_eval_slot: KeyEvalSlot =
+            use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let key_eval_for_future = key_eval_slot.clone();
+        let key_eval_for_effect = key_eval_slot.clone();
+        let key_eval_for_drop = key_eval_slot;
 
-            loop {
-                crate::platform::timer::sleep_ms(120).await;
-                let active = MUSIC_PLAYER.peek().is_visible && MUSIC_PLAYER.peek().current_track.is_some();
-                let script = if active {
+        use_future(move || {
+            let slot = key_eval_for_future.clone();
+            async move {
+                let eval = document::eval(
                     r#"
-                    window.__nbPlayerActive = true;
-                    if (!window.__nbAudioKeyQueue || window.__nbAudioKeyQueue.length === 0) return [];
-                    const out = window.__nbAudioKeyQueue.slice();
-                    window.__nbAudioKeyQueue.length = 0;
-                    return out;
-                    "#
-                } else {
-                    r#"
-                    window.__nbPlayerActive = false;
-                    if (window.__nbAudioKeyQueue) window.__nbAudioKeyQueue.length = 0;
-                    return [];
-                    "#
-                };
-                if let Ok(val) = document::eval(script).await
-                    && let Some(arr) = val.as_array()
-                {
-                    for item in arr {
-                        let Some(cmd) = item.as_str() else { continue };
-                        let track_opt = MUSIC_PLAYER.peek().current_track.clone();
-                        let Some(track) = track_opt else { continue };
-                        let caps = track.capabilities();
-                        match cmd {
-                            "space" => music_player::toggle_play(),
-                            "back" => {
-                                if caps.supports_skip_buttons {
-                                    music_player::skip_backward(caps.skip_back_secs);
-                                } else if caps.supports_seek {
-                                    music_player::skip_backward(10.0);
-                                }
+                    (async function() {
+                        let active = false;
+                        const handler = function(e) {
+                            if (!active) return;
+                            if (e.ctrlKey || e.metaKey || e.altKey) return;
+                            const t = e.target;
+                            if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+                            const k = e.key;
+                            let cmd = null;
+                            if (k === ' ') cmd = 'space';
+                            else if (k === 'j' || k === 'J') cmd = 'back';
+                            else if (k === 'l' || k === 'L') cmd = 'fwd';
+                            else if (k === 'ArrowLeft') cmd = e.shiftKey ? 'prev' : 'back';
+                            else if (k === 'ArrowRight') cmd = e.shiftKey ? 'next' : 'fwd';
+                            else if (k === '[') cmd = 'slower';
+                            else if (k === ']') cmd = 'faster';
+                            else if (k === 'm' || k === 'M') cmd = 'mute';
+                            else if (k === 'b' || k === 'B') cmd = 'boost';
+                            if (cmd) {
+                                if (cmd === 'space') e.preventDefault();
+                                dioxus.send(cmd);
                             }
-                            "fwd" => {
-                                if caps.supports_skip_buttons {
-                                    music_player::skip_forward(caps.skip_forward_secs);
-                                } else if caps.supports_seek {
-                                    music_player::skip_forward(10.0);
-                                }
+                        };
+                        window.addEventListener('keydown', handler, { passive: false });
+                        try {
+                            while (true) {
+                                const msg = await dioxus.recv();
+                                if (msg === 'stop') break;
+                                active = !!msg;
                             }
-                            "prev" => {
-                                if !MUSIC_PLAYER.peek().active_markers.is_empty() {
-                                    music_player::jump_prev_marker();
-                                } else {
-                                    music_player::previous_track();
-                                }
-                            }
-                            "next" => {
-                                if !MUSIC_PLAYER.peek().active_markers.is_empty() {
-                                    music_player::jump_next_marker();
-                                } else {
-                                    music_player::next_track();
-                                }
-                            }
-                            "slower" if caps.supports_variable_speed => {
-                                let cur = *MUSIC_PLAYER.resolve().playback_speed().peek();
-                                music_player::set_playback_speed((cur - 0.25).clamp(0.5, 3.0));
-                            }
-                            "faster" if caps.supports_variable_speed => {
-                                let cur = *MUSIC_PLAYER.resolve().playback_speed().peek();
-                                music_player::set_playback_speed((cur + 0.25).clamp(0.5, 3.0));
-                            }
-                            "mute" => music_player::toggle_mute(),
-                            "boost" if caps.supports_monetization => music_player::show_zap_dialog(),
-                            _ => {}
+                        } finally {
+                            window.removeEventListener('keydown', handler);
                         }
+                    })();
+                    "#,
+                );
+                let initial_active =
+                    MUSIC_PLAYER.peek().is_visible && MUSIC_PLAYER.peek().current_track.is_some();
+                let _ = eval.send(initial_active);
+                *slot.borrow_mut() = Some(eval);
+
+                loop {
+                    let next_cmd = {
+                        let mut eval_opt = *slot.borrow();
+                        let Some(ref mut handle) = eval_opt else {
+                            break;
+                        };
+                        handle.recv::<String>().await
+                    };
+                    let Ok(cmd) = next_cmd else {
+                        break;
+                    };
+                    let track_opt = MUSIC_PLAYER.peek().current_track.clone();
+                    let Some(track) = track_opt else { continue };
+                    let caps = track.capabilities();
+                    match cmd.as_str() {
+                        "space" => music_player::toggle_play(),
+                        "back" => {
+                            if caps.supports_skip_buttons {
+                                music_player::skip_backward(caps.skip_back_secs);
+                            } else if caps.supports_seek {
+                                music_player::skip_backward(10.0);
+                            }
+                        }
+                        "fwd" => {
+                            if caps.supports_skip_buttons {
+                                music_player::skip_forward(caps.skip_forward_secs);
+                            } else if caps.supports_seek {
+                                music_player::skip_forward(10.0);
+                            }
+                        }
+                        "prev" => {
+                            if !MUSIC_PLAYER.peek().active_markers.is_empty() {
+                                music_player::jump_prev_marker();
+                            } else {
+                                music_player::previous_track();
+                            }
+                        }
+                        "next" => {
+                            if !MUSIC_PLAYER.peek().active_markers.is_empty() {
+                                music_player::jump_next_marker();
+                            } else {
+                                music_player::next_track();
+                            }
+                        }
+                        "slower" if caps.supports_variable_speed => {
+                            let cur = *MUSIC_PLAYER.resolve().playback_speed().peek();
+                            music_player::set_playback_speed((cur - 0.25).clamp(0.5, 3.0));
+                        }
+                        "faster" if caps.supports_variable_speed => {
+                            let cur = *MUSIC_PLAYER.resolve().playback_speed().peek();
+                            music_player::set_playback_speed((cur + 0.25).clamp(0.5, 3.0));
+                        }
+                        "mute" => music_player::toggle_mute(),
+                        "boost" if caps.supports_monetization => music_player::show_zap_dialog(),
+                        _ => {}
                     }
                 }
+            }
+        });
+
+        use_effect(move || {
+            let active = {
+                let s = MUSIC_PLAYER.read();
+                s.is_visible && s.current_track.is_some()
+            };
+            if let Some(eval) = *key_eval_for_effect.borrow() {
+                let _ = eval.send(active);
+            }
+        });
+
+        use_drop(move || {
+            if let Some(eval) = key_eval_for_drop.borrow_mut().take() {
+                let _ = eval.send("stop");
             }
         });
     }

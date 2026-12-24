@@ -64,14 +64,14 @@ impl MostroToast {
     }
 }
 
-/// Emit a slice of `MostroToast` via the dioxus-primitives toast API.
+/// Emit a slice of `MostroToast` via the nostrblue-ui toast API.
 ///
 /// No-op in non-UI contexts (e.g. tests) — `consume_toast` requires a
 /// Dioxus runtime; callers in test contexts should not invoke this.
 pub fn emit_toasts(toasts: &[MostroToast]) {
-    let api = dioxus_primitives::toast::consume_toast();
+    let api = nostrblue_ui::toast::consume_toast();
     for t in toasts {
-        let mut opts = dioxus_primitives::toast::ToastOptions::new();
+        let mut opts = nostrblue_ui::toast::ToastOptions::new();
         if let Some(body) = &t.body {
             opts = opts.description(body.clone());
         }

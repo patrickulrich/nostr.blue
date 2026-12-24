@@ -39,7 +39,7 @@ use crate::utils::nips::nip19::ParsedNaddr;
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, Filter, Kind, PublicKey, Tag};
 use nostrblue_protocol::nips::nip53::{
     parse_live_stream, LiveParticipantRole, ParsedLiveStream, KIND_LIVE_RAID,

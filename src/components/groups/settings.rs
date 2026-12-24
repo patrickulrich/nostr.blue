@@ -21,7 +21,7 @@ use crate::stores::social::group_store::{
 };
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::{Keys, PublicKey};
 use std::time::Duration;
 

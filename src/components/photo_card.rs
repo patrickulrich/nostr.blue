@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{Event, ToBech32};
 use nostrblue_protocol::nip68::{clamped_aspect, PhotoPost, KIND_PICTURE};
 use nostrblue_ui::action_menu::MENU_ITEM_CLASS;

@@ -29,7 +29,7 @@ use crate::utils::format::format_npub_short;
 use crate::utils::time::format_relative_time;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::ratings::RatingMark;
 use nostrblue_protocol::recipes::allergens::{detect_allergens, find_swaps_for_ingredients};
 use nostrblue_protocol::recipes::cookbook_export::render_recipe_markdown;

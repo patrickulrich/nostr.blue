@@ -11,7 +11,7 @@
 //! - "With people" (`p`-tag) picker for public moments
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use nostrblue_protocol::media_strip::extract_jpeg_exif_gps;
 

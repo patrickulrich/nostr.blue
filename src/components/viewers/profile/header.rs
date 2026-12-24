@@ -28,7 +28,7 @@ use crate::utils::format::{format_npub_short, format_relative_time_or};
 use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::ToBech32;
 use nostr::types::Timestamp;
 use std::collections::HashMap;

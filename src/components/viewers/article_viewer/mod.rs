@@ -42,7 +42,7 @@ use crate::utils::nip84::{self, Highlight, HighlightColor};
 use crate::utils::{nip36, truncate_pubkey};
 use author_footer::ArticleAuthorFooter;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use display_modal::{
     article_measure_class, article_prose_classes, article_prose_style, article_surface_class,
     ArticleDisplayModal,

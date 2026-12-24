@@ -9,5 +9,4 @@ license = "MIT"
 
 [dependencies]
 dioxus = { workspace = true, features = ["lib"] }
-dioxus-primitives = { workspace = true }
 nostrblue-icons = { path = "../icons" }

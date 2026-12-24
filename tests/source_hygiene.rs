@@ -913,6 +913,20 @@ fn every_rule_fails_on_its_fixture() {
         "only the ungated payment URI fixture is flagged: {payment_uris:?}"
     );
 
+    let global_maps = shown(&maps_in_global_signals(&root));
+    flagged("GlobalSignal<HashMap>", &global_maps, "other/global_signal_map.rs:2");
+    flagged("GlobalSignal<BTreeMap>", &global_maps, "other/global_signal_map.rs:3");
+    flagged("GlobalSignal<LruCache>", &global_maps, "other/global_signal_map.rs:4");
+    let paths: BTreeSet<&str> = global_maps
+        .iter()
+        .map(|v| v.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/global_signal_map.rs"]),
+        "only the GlobalSignal map fixture is flagged: {global_maps:?}"
+    );
+
     let composer_routes = shown(&composer_shell_routes_missing_from_is_composer(&root));
     flagged("unregistered ComposerShell route", &composer_routes, "routes/unregistered_new.rs:2");
     let paths: BTreeSet<&str> = composer_routes
@@ -2344,5 +2358,59 @@ fn no_dead_components() {
         shown(&dead_components(&src_root())),
         BTreeSet::new(),
         "every `#[component]` under src/components/, crates/icons/src/, and crates/ui/src/ must be referenced"
+    );
+}
+
+// ─── rule 17: no HashMap/BTreeMap/LruCache inside GlobalSignal ──────────
+//
+// Storing a map directly inside a `GlobalSignal` triggers O(N) reactive fan-out
+// on every key insertion/update and defeats per-key subscriptions. Use
+// `GlobalEntityStore<K, V>` for per-key reactive maps, `GlobalStore<T>` or
+// `GlobalSignal<Arc<Vec<...>>>` for whole-table UI state, or
+// `LazyLock<RwLock<...>>` for non-reactive internal caches.
+
+fn maps_in_global_signals(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "map/LRU inside GlobalSignal: use GlobalEntityStore, GlobalStore, GlobalSignal<Arc<Vec<...>>>, or LazyLock<RwLock<...>>";
+    let mut found = Vec::new();
+    for (path, text) in source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (idx, line) in raw_lines.iter().enumerate() {
+            if in_test[idx] {
+                continue;
+            }
+            let code = without_comment(line);
+            if !code.contains("GlobalSignal<") {
+                continue;
+            }
+            // Look across the declaration line plus up to 2 continuation lines
+            // for multiline `GlobalSignal<\n    HashMap<...>,\n>` declarations.
+            let mut window = code.to_string();
+            for next_line in raw_lines.iter().skip(idx + 1).take(2) {
+                window.push(' ');
+                window.push_str(without_comment(next_line));
+            }
+            if let Some(after) = window.split_once("GlobalSignal<").map(|(_, rest)| rest) {
+                let type_slice = after.split('=').next().unwrap_or(after);
+                if type_slice.contains("HashMap<")
+                    || type_slice.contains("BTreeMap<")
+                    || type_slice.contains("LruCache<")
+                {
+                    found.push(Violation::new(&path, idx + 1, REASON));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_map_in_global_signal() {
+    assert_eq!(
+        shown(&maps_in_global_signals(&src_root())),
+        BTreeSet::new(),
+        "GlobalSignal must not wrap HashMap, BTreeMap, or LruCache directly"
     );
 }

@@ -16,7 +16,7 @@ use crate::feeds::definition::FeedDefinition;
 use crate::hooks::UserList;
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use editor::CustomFeedEditor;
 use helpers::{
     content_types_summary, duplicate_custom_feed, move_custom_feed, slugify_feed_id,

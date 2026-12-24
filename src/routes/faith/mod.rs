@@ -54,7 +54,7 @@ use crate::stores::settings_store::{
 use crate::utils::format::safe_slice;
 use crate::utils::nip84::{self, Highlight};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]

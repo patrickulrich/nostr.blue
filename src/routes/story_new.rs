@@ -10,7 +10,7 @@
 //! - Optional `alt` accessibility description
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 use crate::components::icons::{
     CameraIcon, EyeOffIcon, GlobeIcon, LockIcon, PlusIcon, StarFilledIcon, TrashIcon, UploadIcon,

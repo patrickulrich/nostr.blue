@@ -12,8 +12,15 @@
 #![cfg_attr(not(any(feature = "mostro", feature = "marketplace", feature = "cashu")), allow(dead_code))]
 use crate::platform::http::http_client;
 use dioxus::prelude::*;
+use dioxus_stores::GlobalStore;
 use serde::Deserialize;
 use std::collections::HashMap;
+
+#[derive(Clone, Debug, Default, PartialEq, Store)]
+pub struct RateTable {
+    pub data: HashMap<String, f64>,
+}
+
 /// CoinGecko simple price response
 /// Returns: { "bitcoin": { "usd": 12345.67, "eur": 11234.56, ... } }
 #[derive(Debug, Clone, Deserialize)]
@@ -21,7 +28,7 @@ pub struct CoinGeckoResponse {
     pub bitcoin: HashMap<String, f64>,
 }
 /// Cached BTC prices by currency (USD, EUR, GBP, etc.)
-pub static BTC_PRICES: GlobalSignal<HashMap<String, f64>> = Signal::global(HashMap::new);
+pub static BTC_PRICES: GlobalStore<RateTable> = Global::new(RateTable::default);
 /// Last fetch timestamp (unix seconds) for the CoinGecko/HTTP source.
 pub static PRICE_LAST_FETCH: GlobalSignal<u64> = Signal::global(|| 0);
 
@@ -35,7 +42,7 @@ pub static MOSTRO_RATES_EVENT_CREATED_AT: GlobalSignal<u64> = Signal::global(|| 
 /// C1: currencies most recently ingested from the Mostro daemon's kind
 /// 30078 event. Lets `get_btc_price` prefer the daemon's quote over
 /// broad-market rates.
-pub static MOSTRO_RATES: GlobalSignal<HashMap<String, f64>> = Signal::global(HashMap::new);
+pub static MOSTRO_RATES: GlobalStore<RateTable> = Global::new(RateTable::default);
 
 /// 15-minute freshness window for Mostro rates (daemon publishes every ~5m).
 const MOSTRO_RATES_FRESH_SECS: u64 = 15 * 60;
@@ -64,7 +71,8 @@ pub async fn fetch_btc_prices() -> Result<(), String> {
         .json()
         .await
         .map_err(|e| format!("Failed to parse prices: {}", e))?;
-    let mut prices = BTC_PRICES.write();
+    let mut data_store = BTC_PRICES.resolve().data();
+    let mut prices = data_store.write();
     for (currency, price) in data.bitcoin {
         prices.insert(currency.to_uppercase(), price);
     }
@@ -82,7 +90,7 @@ pub async fn fetch_btc_prices() -> Result<(), String> {
 pub fn ingest_mostro_rates(content: &str) -> Result<usize, String> {
     let rates = parse_mostro_rates(content)?;
     let count = rates.len();
-    *MOSTRO_RATES.write() = rates;
+    *MOSTRO_RATES.resolve().data().write() = rates;
     *MOSTRO_RATES_FETCHED_AT.write() = crate::platform::timestamp::now_secs();
     log::debug!("Ingested {count} Mostro rates from kind 30078 event");
     Ok(count)
@@ -127,7 +135,7 @@ pub fn mostro_rates_are_fresh() -> bool {
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub fn clear_mostro_rates() {
     if dioxus::prelude::dioxus_core::Runtime::try_current().is_some() {
-        MOSTRO_RATES.write().clear();
+        MOSTRO_RATES.resolve().data().write().clear();
         *MOSTRO_RATES_FETCHED_AT.write() = 0;
         *MOSTRO_RATES_EVENT_CREATED_AT.write() = 0;
     }
@@ -206,15 +214,20 @@ pub(crate) fn resolve_btc_price_cascade(
 /// fresh `MOSTRO_RATES` → `YADIO_RATES` → `BTC_PRICES` → `None`.
 pub fn get_btc_price(currency: &str) -> Option<f64> {
     let mostro_map = if mostro_rates_are_fresh() {
-        Some(MOSTRO_RATES.read().clone())
+        Some(MOSTRO_RATES.resolve().data().read().clone())
     } else {
         None
     };
     #[cfg(feature = "mostro")]
-    let yadio_map = crate::services::payments::yadio::YADIO_RATES.read().clone();
+    let yadio_map = crate::services::payments::yadio::YADIO_RATES
+        .resolve()
+        .data()
+        .read()
+        .clone();
     #[cfg(not(feature = "mostro"))]
     let yadio_map: HashMap<String, f64> = HashMap::new();
-    let cg_map = BTC_PRICES.read();
+    let cg_store = BTC_PRICES.resolve().data();
+    let cg_map = cg_store.read();
     resolve_btc_price_cascade(currency, mostro_map.as_ref(), &yadio_map, &cg_map)
 }
 /// Convert fiat amount to satoshis using cached BTC price

@@ -57,7 +57,7 @@ use crate::utils::video_kinds::{
 };
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{Coordinate, Event, EventId};
 use nostrblue_protocol::close_friends::CLOSE_FRIENDS_D_TAG;
 use std::collections::HashSet;
@@ -618,10 +618,11 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
     let tap_guard = use_stale_guard();
 
     // Long-press (`200ms`) Immersive Peek Mode.
+    let on_long_press = use_callback(move |_| {
+        peek_mode.set(true);
+    });
     let (mut lp_start, mut lp_move, mut lp_end, mut lp_cancel) = use_long_press(
-        Callback::new(move |_| {
-            peek_mode.set(true);
-        }),
+        on_long_press,
         200,
     );
 

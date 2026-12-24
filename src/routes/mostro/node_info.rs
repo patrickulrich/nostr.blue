@@ -23,7 +23,7 @@ use crate::stores::mostro::{
 use crate::stores::profiles;
 use crate::utils::format::{format_sats_with_separator, truncate_pubkey};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[component]

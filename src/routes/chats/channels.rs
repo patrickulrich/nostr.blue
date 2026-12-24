@@ -29,7 +29,7 @@ use crate::stores::social::wot_store;
 use crate::stores::profiles;
 use crate::utils::{is_valid_http_url, profile_prefetch, truncate_pubkey};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;

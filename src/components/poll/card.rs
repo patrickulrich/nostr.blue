@@ -22,7 +22,7 @@ use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::Nip19Event;
 use nostr::nips::nip88::{Nip88Tag, Poll, PollResponse, PollType};
 use nostr::prelude::{Event as NostrEvent, EventId, ToBech32};

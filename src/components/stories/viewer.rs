@@ -9,7 +9,7 @@
 //! - Other stories: quick emoji reactions, NIP-17 DM reply, and Zap modal (public only)
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::{EventBuilder, EventId, Kind, Tag};
 use nostr::key::PublicKey;
 use nostr::nips::nip19::{Nip19Event, ToBech32};
@@ -117,14 +117,18 @@ pub fn StoryViewer(
 
     let _ = *STORIES_TICK.read();
 
-    let groups_nav = groups.clone();
-    let groups_next_creator = groups.clone();
-    let groups_prev_creator = groups.clone();
+    let mut groups_sig = use_signal(|| groups.clone());
+    if *groups_sig.peek() != groups {
+        groups_sig.set(groups.clone());
+    }
     let groups_timer = groups.clone();
     let groups_reset = groups.clone();
-    let groups_back = groups.clone();
 
-    let forward: EventHandler<()> = EventHandler::new(move |(): ()| {
+    let forward: EventHandler<()> = use_callback(move |(): ()| {
+        let groups_nav = groups_sig.peek();
+        if groups_nav.is_empty() {
+            return;
+        }
         let g = (*group_idx.read()).min(groups_nav.len() - 1);
         let s = (*story_idx.read()).min(groups_nav[g].stories.len().saturating_sub(1));
         if s + 1 < groups_nav[g].stories.len() {
@@ -140,7 +144,11 @@ pub fn StoryViewer(
         }
     });
 
-    let back: EventHandler<()> = EventHandler::new(move |(): ()| {
+    let back: EventHandler<()> = use_callback(move |(): ()| {
+        let groups_back = groups_sig.peek();
+        if groups_back.is_empty() {
+            return;
+        }
         let g = (*group_idx.read()).min(groups_back.len() - 1);
         let s = (*story_idx.read()).min(groups_back[g].stories.len().saturating_sub(1));
         if s > 0 {
@@ -155,7 +163,11 @@ pub fn StoryViewer(
         }
     });
 
-    let next_creator: EventHandler<()> = EventHandler::new(move |(): ()| {
+    let next_creator: EventHandler<()> = use_callback(move |(): ()| {
+        let groups_next_creator = groups_sig.peek();
+        if groups_next_creator.is_empty() {
+            return;
+        }
         let g = (*group_idx.read()).min(groups_next_creator.len() - 1);
         if g + 1 < groups_next_creator.len() {
             receipts::flush(Some(&groups_next_creator[g].author));
@@ -168,7 +180,11 @@ pub fn StoryViewer(
         }
     });
 
-    let prev_creator: EventHandler<()> = EventHandler::new(move |(): ()| {
+    let prev_creator: EventHandler<()> = use_callback(move |(): ()| {
+        let groups_prev_creator = groups_sig.peek();
+        if groups_prev_creator.is_empty() {
+            return;
+        }
         let g = (*group_idx.read()).min(groups_prev_creator.len() - 1);
         if g > 0 {
             receipts::flush(Some(&groups_prev_creator[g].author));
@@ -338,7 +354,7 @@ pub fn StoryViewer(
         });
     }));
 
-    let on_hashtag: EventHandler<String> = EventHandler::new(move |tag: String| {
+    let on_hashtag: EventHandler<String> = use_callback(move |tag: String| {
         receipts::flush(None);
         on_close.call(());
         navigator().push(Route::Hashtag { tag });
@@ -384,7 +400,7 @@ pub fn StoryViewer(
     let forward_for_edge = forward;
     let back_for_edge = back;
     let forward_for_ended = forward;
-    let on_reveal: EventHandler<bool> = EventHandler::new(move |value: bool| revealed.set(value));
+    let on_reveal: EventHandler<bool> = use_callback(move |value: bool| revealed.set(value));
 
     let media_element = rsx! {
         if let Some(enc) = story.media.encryption.clone() {
@@ -452,17 +468,18 @@ pub fn StoryViewer(
     let story_kind_num = if is_video { KIND_SHORT_VIDEO } else { KIND_PICTURE };
 
     // Send quick DM reply referencing the story
-    let story_id_dm = story_id_cur.clone();
-    let story_author_dm = story_author_cur.clone();
-    let send_story_reply = Callback::new(move |_: ()| {
+    let mut reply_target = use_signal(|| (story_id_cur.clone(), story_author_cur.clone(), is_private));
+    let cur_reply_target = (story_id_cur.clone(), story_author_cur.clone(), is_private);
+    if *reply_target.peek() != cur_reply_target {
+        reply_target.set(cur_reply_target);
+    }
+    let send_story_reply = use_callback(move |_: ()| {
         let text = reply_draft.read().trim().to_string();
-        if text.is_empty() || *sending_reply.peek() || !has_signer {
+        if text.is_empty() || *sending_reply.peek() || !*HAS_SIGNER.peek() {
             return;
         }
         sending_reply.set(true);
-        let sid = story_id_dm.clone();
-        let author = story_author_dm.clone();
-        let priv_story = is_private;
+        let (sid, author, priv_story) = reply_target.peek().clone();
         spawn(async move {
             let body = if !priv_story
                 && let (Ok(eid), Ok(pk)) = (EventId::from_hex(&sid), PublicKey::parse(&author))

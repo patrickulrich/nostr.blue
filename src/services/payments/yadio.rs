@@ -1,5 +1,7 @@
 use crate::platform::http::http_client;
+use crate::services::payments::btc_price::{RateTable, RateTableStoreExt};
 use dioxus::prelude::*;
+use dioxus_stores::GlobalStore;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -11,7 +13,7 @@ struct YadioResponse {
     btc: HashMap<String, Option<f64>>,
 }
 
-pub static YADIO_RATES: GlobalSignal<HashMap<String, f64>> = Signal::global(HashMap::new);
+pub static YADIO_RATES: GlobalStore<RateTable> = Global::new(RateTable::default);
 pub static YADIO_LAST_FETCH: GlobalSignal<u64> = Signal::global(|| 0);
 
 pub async fn fetch_yadio_rates() -> Result<(), String> {
@@ -29,7 +31,8 @@ pub async fn fetch_yadio_rates() -> Result<(), String> {
         .json()
         .await
         .map_err(|e| format!("Yadio parse error: {e}"))?;
-    let mut rates = YADIO_RATES.write();
+    let mut store = YADIO_RATES.resolve().data();
+    let mut rates = store.write();
     rates.clear();
     for (currency, maybe_rate) in data.btc {
         if let Some(rate) = maybe_rate
@@ -45,7 +48,8 @@ pub async fn fetch_yadio_rates() -> Result<(), String> {
 }
 
 pub fn is_currency_supported(code: &str) -> bool {
-    let rates = YADIO_RATES.read();
+    let store = YADIO_RATES.resolve().data();
+    let rates = store.read();
     rates.contains_key(&code.to_uppercase())
 }
 

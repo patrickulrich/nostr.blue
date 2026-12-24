@@ -22,7 +22,7 @@ use crate::stores::mostro::chat_log::ChatMsg;
 use crate::stores::mostro::trade_store::{Trade, TradeStatus};
 use crate::stores::mostro::{self, MOSTRO_NODE_CONFIG};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Props, Clone, PartialEq)]

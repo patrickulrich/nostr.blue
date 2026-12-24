@@ -21,7 +21,7 @@ use crate::stores::mostro::{
     parse_node_pubkey, unwrap_mostro_response,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use mostro_core::order::{Kind as MostroKind, SmallOrder, Status as MostroStatus};
 use nostr::prelude::*;
 use std::time::Duration;
@@ -171,9 +171,12 @@ pub fn MostroCreateOrder() -> Element {
     });
 
     let suggestions: Vec<String> = {
+        use crate::services::btc_price::RateTableStoreExt;
         let query = fiat_code.read().to_uppercase();
-        let prices = btc_price::BTC_PRICES.read();
-        let yadio = yadio::YADIO_RATES.read();
+        let prices_store = btc_price::BTC_PRICES.resolve().data();
+        let prices = prices_store.read();
+        let yadio_store = yadio::YADIO_RATES.resolve().data();
+        let yadio = yadio_store.read();
         let mut set = std::collections::BTreeSet::new();
         set.insert("XSL".to_string());
         for k in prices.keys() {
@@ -315,7 +318,11 @@ pub fn MostroCreateOrder() -> Element {
         }
         let has_market_quote = btc_price::get_btc_price(&fc).is_some()
             || yadio::is_currency_supported(&fc);
-        if sats == 0 && !has_market_quote && !yadio::YADIO_RATES.read().is_empty() {
+        let yadio_has_rates = {
+            use crate::services::btc_price::RateTableStoreExt;
+            !yadio::YADIO_RATES.resolve().data().read().is_empty()
+        };
+        if sats == 0 && !has_market_quote && yadio_has_rates {
             error.set(Some(format!(
                 "No market price feed available for {fc}. Enter a fixed sats amount (> 0) instead."
             )));

@@ -15,7 +15,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::publish_queue;
 use crate::utils::podcast;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 use nostr_sdk::prelude::Tag;
 
 fn infer_audio_mime(url: &str) -> String {

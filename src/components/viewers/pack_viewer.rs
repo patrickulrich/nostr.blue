@@ -8,7 +8,7 @@ use crate::components::CopyButton;
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 
 use crate::components::{ClientInitializing, NoteCard};

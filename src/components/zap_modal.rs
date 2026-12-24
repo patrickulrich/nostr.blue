@@ -11,7 +11,7 @@ use crate::stores::{nwc_store, settings_store, signer};
 use crate::utils::nips::dip03::{self, ZapVisibility};
 use dioxus::hooks::use_reactive;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
+use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
 use nostr::prelude::{EventId, PublicKey, RelayUrl, Tag};
 use std::time::Duration;
 #[cfg(any(feature = "cashu", feature = "scruple"))]

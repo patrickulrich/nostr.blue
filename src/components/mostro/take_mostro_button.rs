@@ -8,7 +8,7 @@ use crate::stores::mostro::{self, MostroNodeConfig, TakeRequest};
 use crate::utils::format::format_sats_with_unit;
 use crate::utils::nip69::{FiatAmount, OrderType, P2POrder};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[component]

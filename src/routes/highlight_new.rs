@@ -18,7 +18,7 @@ use crate::utils::nip84::{self, HighlightColor, HighlightSource, RichHighlightPa
 use crate::utils::nips::nip19_urls::note_route_id_with_kind;
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 use nostr::nips::nip19::{FromBech32, Nip19};
 use nostr_sdk::prelude::{EventId, PublicKey};
 

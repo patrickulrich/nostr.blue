@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::games::{GameListing, GamePlayTarget, GAME_GENRES};
 use nostrblue_protocol::nsite::parse_address_param;
 

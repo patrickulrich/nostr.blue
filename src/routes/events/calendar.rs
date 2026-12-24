@@ -40,7 +40,7 @@ use crate::utils::ics;
 use chrono::{Datelike, Duration, Months, NaiveDate};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{HashMap, HashSet};
 
 const ICS_FILE_SPEC: FileSpec = FileSpec {

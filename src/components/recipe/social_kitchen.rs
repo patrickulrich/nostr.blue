@@ -20,7 +20,7 @@ use crate::stores::recipe_store::{self, CachedRecipe};
 use crate::utils::format::{format_npub_short, format_relative_time_or};
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip01::Coordinate;
 use nostrblue_protocol::recipes::cookbook_export::{

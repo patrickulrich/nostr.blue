@@ -7,7 +7,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use cdk::nuts::CurrencyUnit;
 use dioxus::prelude::*;
 use dioxus_core::spawn_forever;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::str::FromStr;
 use std::time::Duration;
 /// State machine for token claim operations

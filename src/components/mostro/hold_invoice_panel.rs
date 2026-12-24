@@ -14,7 +14,7 @@ use crate::services::payments::coordinator::{
     self, AvailableRailOption, CoordinatorPayOutcome, PaymentTarget, RailReadiness,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_protocol::wallet_keys::rail_ids;
 use std::time::Duration;
 

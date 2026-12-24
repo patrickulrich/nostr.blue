@@ -33,7 +33,7 @@ use crate::utils::validation::is_valid_http_url;
 use details::{LinkedPlaceInfo, LocationAndAboutSection};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use discussion::{BottomTab, EventDiscussionTabs};
 use modals::{
     fetch_parent_space_url, AddToCalendarModal, CancelOrDeleteModal, OrganizerUpdateModal,

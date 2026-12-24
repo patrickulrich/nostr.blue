@@ -20,7 +20,7 @@ use crate::stores::{auth_store, nostr_client, profiles, shop_store};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::{EventBuilder, Kind, Tag, ToBech32};
 use nostrblue_protocol::nip52::KIND_CALENDAR_RSVP;
 use nostrblue_protocol::nip99_commerce::{

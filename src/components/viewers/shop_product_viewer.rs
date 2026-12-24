@@ -30,7 +30,7 @@ use crate::stores::{auth_store, nostr_client, profiles, shop_store};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{Product, ProductReview, ShippingOption};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::{Event as NostrEvent, EventBuilder, Filter, Kind, SingleLetterTag, Tag};
 use std::time::Duration;
 

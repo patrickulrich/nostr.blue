@@ -7,7 +7,7 @@ use crate::stores::music_player::{
     self, ActivePlayerSheet, MusicPlayerStateStoreExt, MUSIC_PLAYER,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 use super::format_time;

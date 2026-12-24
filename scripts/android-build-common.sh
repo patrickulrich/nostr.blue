@@ -931,8 +931,30 @@ echo "OpenSSL prebuilt: $OPENSSL_PREBUILT"
 
 # Always (re)copy from the chosen prebuilt so a stale 4 KB copy left by the
 # dx CLI never survives into the APK, and gate on 16 KB alignment.
-elf_load_alignment() {
-    readelf -lW "$1" 2>/dev/null | awk '/^  LOAD/ { print $NF }' | sort -u | head -n1
+verify_elf_load_alignment() {
+    local lib="$1"
+    local alignments
+    alignments="$(readelf -lW "$lib" 2>/dev/null | awk '/^  LOAD/ { print $NF }')"
+    if [ -z "$alignments" ]; then
+        echo "none"
+        return 1
+    fi
+    local align
+    for align in $alignments; do
+        # Parse hex (`0x...`) or decimal numerically; Play requires every LOAD
+        # segment to be aligned to at least 16 KiB (0x4000 == 16384), including
+        # valid larger alignments such as 0x10000 (64 KiB).
+        if ! [[ "$align" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]]; then
+            echo "$align"
+            return 1
+        fi
+        local align_num=$(( align ))
+        if [ "$align_num" -lt 16384 ]; then
+            echo "$align"
+            return 1
+        fi
+    done
+    return 0
 }
 JNILIBS="$DX_ANDROID/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$JNILIBS"
@@ -940,16 +962,15 @@ cp "$OPENSSL_PREBUILT/libssl.so" "$JNILIBS/"
 cp "$OPENSSL_PREBUILT/libcrypto.so" "$JNILIBS/"
 echo "Copied OpenSSL libs to jniLibs"
 # Gate every native lib on 16 KB ELF LOAD alignment (Play requirement for
-# targetSdk 35+; the official check is LOAD align >= 2**14) and on the
+# targetSdk 35+; the official check is every LOAD align >= 2**14) and on the
 # GNU_RELRO security flag. OpenSSL comes from the vendored prebuilt; the
 # Rust lib gets its alignment from the CARGO_TARGET_..._RUSTFLAGS exported
 # in build_dx_android — without them NDK r27- (CI) links at 4 KB while
 # NDK r28+ (local) defaults to 16 KB.
 for jni_lib in "$JNILIBS"/*.so; do
-    lib_align="$(elf_load_alignment "$jni_lib")"
-    if [ "$lib_align" != "0x4000" ]; then
-        echo "ERROR: $(basename "$jni_lib") is not 16 KB-aligned ($lib_align)." >&2
-        echo "  Play requires 16 KB page-size support for targetSdk 35+." >&2
+    if ! bad_align="$(verify_elf_load_alignment "$jni_lib")"; then
+        echo "ERROR: $(basename "$jni_lib") has a LOAD segment below 16 KB alignment ($bad_align)." >&2
+        echo "  Play requires 16 KB page-size support (every LOAD align >= 0x4000) for targetSdk 35+." >&2
         echo "  OpenSSL: rebuild the vendored prebuilt (android/prebuilt/openssl/README.md)." >&2
         echo "  Rust: build via this script — it exports the 16 KB link flags" >&2
         echo "  (-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384, required" >&2

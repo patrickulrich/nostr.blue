@@ -11,7 +11,7 @@ use crate::stores::social::group_store::{
     USER_GROUP_RELAYS,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 

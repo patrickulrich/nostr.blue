@@ -78,7 +78,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "macros", "time"] }
 tracing = { workspace = true }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 zeroize = { workspace = true }
 
 # Web-only dependencies

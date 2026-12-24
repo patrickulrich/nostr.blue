@@ -68,18 +68,17 @@ pub fn MostroDeepLinkHandler() -> Element {
     #[cfg(not(feature = "web"))]
     use_future(move || async move {
         loop {
-            crate::platform::timer::sleep(std::time::Duration::from_secs(2)).await;
             if let Ok(Some(url)) =
                 crate::platform::storage::get::<Option<String>>("mostro_pending_deeplink")
             {
                 let _ = crate::platform::storage::delete("mostro_pending_deeplink");
                 process_mostro_url(&url).await;
             }
+            crate::stores::mostro::deeplink::wait_for_native_deeplink_signal().await;
         }
     });
 
     // Phase 11.3: navigate when a pending deep link is set.
-    let _pending = crate::stores::mostro::deeplink::PENDING_DEEP_LINK();
     use_effect(move || {
         if let Some(naddr) = crate::stores::mostro::deeplink::take_pending_deep_link() {
             if let Some(router) =
@@ -89,6 +88,13 @@ pub fn MostroDeepLinkHandler() -> Element {
             } else {
                 log::warn!("MostroDeepLinkHandler: router unavailable for deep-link navigation");
             }
+        }
+    });
+
+    let on_close_prompt = use_callback(move |()| {
+        if !*switching.read() {
+            switch_error.set(None);
+            crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
         }
     });
 
@@ -103,12 +109,7 @@ pub fn MostroDeepLinkHandler() -> Element {
     rsx! {
         Modal {
             open,
-            on_close: Some(EventHandler::new(move |_| {
-                if !*switching.read() {
-                    switch_error.set(None);
-                    crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
-                }
-            })),
+            on_close: Some(on_close_prompt),
             class: "relative w-full max-w-md p-6 space-y-4".to_string(),
             DialogTitle { class: "text-lg font-bold",
                 "Switch Mostro Escrow Daemon?"

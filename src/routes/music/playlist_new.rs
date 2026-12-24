@@ -10,7 +10,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::nostr_music;
 use crate::utils::slugify;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 
 #[component]
 pub fn MusicPlaylistNew() -> Element {

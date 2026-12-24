@@ -125,6 +125,7 @@ fn memory_put(cache_key: String, site_key: &str, bytes: Vec<u8>) {
 mod disk {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]
     struct DiskIndexEntry {
@@ -138,7 +139,15 @@ mod disk {
         entries: HashMap<String, DiskIndexEntry>,
     }
 
-    static INDEX_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    #[derive(Default)]
+    struct DiskIndexCache {
+        by_partition: HashMap<String, DiskIndex>,
+        dirty_partitions: HashSet<String>,
+    }
+
+    static INDEX_CACHE: LazyLock<Mutex<DiskIndexCache>> =
+        LazyLock::new(|| Mutex::new(DiskIndexCache::default()));
+    static FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
     fn partition_dir(account_partition: &str) -> PathBuf {
         crate::platform::storage::cache_dir()
@@ -155,21 +164,82 @@ mod disk {
         partition_dir(account_partition).join("index.json")
     }
 
-    fn read_index(account_partition: &str) -> DiskIndex {
+    fn read_index_from_disk(account_partition: &str) -> DiskIndex {
         std::fs::read_to_string(index_path(account_partition))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
-    fn write_index(account_partition: &str, idx: &DiskIndex) {
+    fn write_index_to_disk(account_partition: &str, idx: &DiskIndex) {
         let dir = partition_dir(account_partition);
         let _ = std::fs::create_dir_all(&dir);
-        let tmp = dir.join("index.json.tmp");
+        let tmp = dir.join(format!(
+            "index.{}.{}.tmp",
+            std::process::id(),
+            crate::platform::timestamp::now_millis()
+        ));
         if let Ok(json) = serde_json::to_string(idx)
             && std::fs::write(&tmp, json).is_ok()
         {
             let _ = std::fs::rename(&tmp, index_path(account_partition));
+        }
+    }
+
+    fn ensure_partition_loaded<'a>(
+        cache: &'a mut DiskIndexCache,
+        account_partition: &str,
+    ) -> &'a mut DiskIndex {
+        if !cache.by_partition.contains_key(account_partition) {
+            let loaded = read_index_from_disk(account_partition);
+            cache
+                .by_partition
+                .insert(account_partition.to_string(), loaded);
+        }
+        cache
+            .by_partition
+            .get_mut(account_partition)
+            .expect("partition just inserted")
+    }
+
+    fn flush_dirty_indexes_blocking() {
+        let snapshots: Vec<(String, DiskIndex)> = {
+            let Ok(mut cache) = INDEX_CACHE.lock() else {
+                return;
+            };
+            let dirty: Vec<String> = cache.dirty_partitions.drain().collect();
+            dirty
+                .into_iter()
+                .filter_map(|p| cache.by_partition.get(&p).cloned().map(|idx| (p, idx)))
+                .collect()
+        };
+        for (partition, idx) in snapshots {
+            write_index_to_disk(&partition, &idx);
+        }
+    }
+
+    /// Schedule a debounced off-UI-thread flush of dirty nsite blob indexes.
+    fn schedule_debounced_index_flush() {
+        if FLUSH_SCHEDULED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                FLUSH_SCHEDULED.store(false, Ordering::Release);
+                let _ = tokio::task::spawn_blocking(flush_dirty_indexes_blocking).await;
+                // If another mutation arrived while flushing, flush again.
+                let has_more = INDEX_CACHE
+                    .lock()
+                    .map(|c| !c.dirty_partitions.is_empty())
+                    .unwrap_or(false);
+                if has_more {
+                    schedule_debounced_index_flush();
+                }
+            });
+        } else {
+            FLUSH_SCHEDULED.store(false, Ordering::Release);
+            flush_dirty_indexes_blocking();
         }
     }
 
@@ -183,11 +253,16 @@ mod disk {
             let _ = std::fs::remove_file(&path);
             return None;
         }
-        if let Ok(_g) = INDEX_LOCK.lock() {
-            let mut idx = read_index(account_partition);
-            if let Some(entry) = idx.entries.get_mut(sha256) {
-                entry.last_access = crate::platform::timestamp::now_secs();
-                write_index(account_partition, &idx);
+        if let Ok(mut cache) = INDEX_CACHE.lock() {
+            let now = crate::platform::timestamp::now_secs();
+            let idx = ensure_partition_loaded(&mut cache, account_partition);
+            if let Some(entry) = idx.entries.get_mut(sha256)
+                && now.saturating_sub(entry.last_access) >= 60
+            {
+                entry.last_access = now;
+                cache.dirty_partitions.insert(account_partition.to_string());
+                drop(cache);
+                schedule_debounced_index_flush();
             }
         }
         Some(bytes)
@@ -210,7 +285,8 @@ mod disk {
         let final_path = bdir.join(sha256);
         if !final_path.exists() {
             let tmp_path = bdir.join(format!(
-                "{sha256}.{}.tmp",
+                "{sha256}.{}.{}.tmp",
+                std::process::id(),
                 crate::platform::timestamp::now_millis()
             ));
             if std::fs::write(&tmp_path, bytes).is_ok() {
@@ -218,8 +294,8 @@ mod disk {
             }
         }
 
-        if let Ok(_g) = INDEX_LOCK.lock() {
-            let mut idx = read_index(account_partition);
+        let evicted_paths: Vec<PathBuf> = if let Ok(mut cache) = INDEX_CACHE.lock() {
+            let idx = ensure_partition_loaded(&mut cache, account_partition);
             let now = crate::platform::timestamp::now_secs();
             let entry = idx
                 .entries
@@ -238,6 +314,7 @@ mod disk {
             // Enforce LRU byte budget
             let budget = max_cache_bytes.max(16 * 1024 * 1024);
             let mut total: u64 = idx.entries.values().map(|e| e.size).sum();
+            let mut removed = Vec::new();
             if total > budget {
                 let mut by_age: Vec<(String, u64, u64)> = idx
                     .entries
@@ -251,16 +328,28 @@ mod disk {
                         break;
                     }
                     idx.entries.remove(&old_sha);
-                    let _ = std::fs::remove_file(bdir.join(&old_sha));
+                    removed.push(bdir.join(&old_sha));
                     total = total.saturating_sub(sz);
                 }
             }
-            write_index(account_partition, &idx);
+            cache.dirty_partitions.insert(account_partition.to_string());
+            removed
+        } else {
+            Vec::new()
+        };
+
+        for path in evicted_paths {
+            let _ = std::fs::remove_file(path);
         }
+        schedule_debounced_index_flush();
     }
 
     pub fn stats(account_partition: &str) -> NsiteCacheStats {
-        let idx = read_index(account_partition);
+        let idx = if let Ok(mut cache) = INDEX_CACHE.lock() {
+            ensure_partition_loaded(&mut cache, account_partition).clone()
+        } else {
+            DiskIndex::default()
+        };
         let mut per_site: HashMap<String, u64> = HashMap::new();
         let mut total_bytes = 0u64;
         for entry in idx.entries.values() {
@@ -278,29 +367,112 @@ mod disk {
     }
 
     pub fn evict_site(account_partition: &str, site_key: &str) {
-        if let Ok(_g) = INDEX_LOCK.lock() {
-            let mut idx = read_index(account_partition);
-            let bdir = blobs_dir(account_partition);
-            let mut to_remove = Vec::new();
+        let bdir = blobs_dir(account_partition);
+        let to_remove: Vec<PathBuf> = if let Ok(mut cache) = INDEX_CACHE.lock() {
+            let idx = ensure_partition_loaded(&mut cache, account_partition);
+            let mut removed = Vec::new();
             for (sha, entry) in idx.entries.iter_mut() {
                 entry.sites.retain(|s| s != site_key);
                 if entry.sites.is_empty() {
-                    to_remove.push(sha.clone());
+                    removed.push(sha.clone());
                 }
             }
-            for sha in to_remove {
-                idx.entries.remove(&sha);
-                let _ = std::fs::remove_file(bdir.join(&sha));
+            for sha in &removed {
+                idx.entries.remove(sha);
             }
-            write_index(account_partition, &idx);
+            cache.dirty_partitions.insert(account_partition.to_string());
+            removed.into_iter().map(|sha| bdir.join(sha)).collect()
+        } else {
+            Vec::new()
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                for path in to_remove {
+                    let _ = std::fs::remove_file(path);
+                }
+            });
+        } else {
+            for path in to_remove {
+                let _ = std::fs::remove_file(path);
+            }
         }
+        schedule_debounced_index_flush();
     }
 
     pub fn clear_all(account_partition: &str) {
-        if let Ok(_g) = INDEX_LOCK.lock() {
-            let _ = std::fs::remove_dir_all(partition_dir(account_partition));
+        let dir = partition_dir(account_partition);
+        if let Ok(mut cache) = INDEX_CACHE.lock() {
+            cache
+                .by_partition
+                .insert(account_partition.to_string(), DiskIndex::default());
+            cache.dirty_partitions.remove(account_partition);
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(dir);
+            });
+        } else {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
+}
+
+/// Async lookup that offloads native disk I/O + SHA-256 verification to a blocking thread.
+pub async fn get_cached_verified_blob_async(
+    account_partition: &str,
+    sha256: &str,
+) -> Option<Vec<u8>> {
+    let sha = sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&sha) {
+        return None;
+    }
+    let key = format!("{account_partition}:{sha}");
+    if let Some(bytes) = memory_get(&key, &sha) {
+        return Some(bytes);
+    }
+    #[cfg(feature = "native")]
+    {
+        let part = account_partition.to_string();
+        let sha_clone = sha.clone();
+        if let Ok(Some(bytes)) =
+            tokio::task::spawn_blocking(move || disk::get(&part, &sha_clone)).await
+        {
+            memory_put(key, "", bytes.clone());
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Async store that offloads native disk blob writes to a blocking thread.
+pub async fn put_verified_blob_async(
+    account_partition: &str,
+    site_key: &str,
+    sha256: &str,
+    bytes: Vec<u8>,
+    max_cache_bytes: u64,
+) -> Result<(), String> {
+    let sha = sha256.trim().to_ascii_lowercase();
+    if !verify_bytes_sha256(&bytes, &sha) {
+        return Err("SHA-256 verification failed".to_string());
+    }
+    #[cfg(feature = "native")]
+    {
+        let part = account_partition.to_string();
+        let site = site_key.to_string();
+        let sha_clone = sha.clone();
+        let disk_bytes = bytes.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            disk::put(&part, &site, &sha_clone, &disk_bytes, max_cache_bytes);
+        })
+        .await;
+    }
+    #[cfg(not(feature = "native"))]
+    let _ = max_cache_bytes;
+
+    let key = format!("{account_partition}:{sha}");
+    memory_put(key, site_key, bytes);
+    Ok(())
 }
 
 /// Read a verified blob from memory (and disk on native) without hitting the network.
@@ -319,28 +491,6 @@ pub fn get_cached_verified_blob(account_partition: &str, sha256: &str) -> Option
         return Some(bytes);
     }
     None
-}
-
-/// Store an already-verified blob into the partitioned cache.
-pub fn put_verified_blob(
-    account_partition: &str,
-    site_key: &str,
-    sha256: &str,
-    bytes: Vec<u8>,
-    max_cache_bytes: u64,
-) -> Result<(), String> {
-    let sha = sha256.trim().to_ascii_lowercase();
-    if !verify_bytes_sha256(&bytes, &sha) {
-        return Err("SHA-256 verification failed".to_string());
-    }
-    #[cfg(feature = "native")]
-    disk::put(account_partition, site_key, &sha, &bytes, max_cache_bytes);
-    #[cfg(not(feature = "native"))]
-    let _ = max_cache_bytes;
-
-    let key = format!("{account_partition}:{sha}");
-    memory_put(key, site_key, bytes);
-    Ok(())
 }
 
 /// Fetch a blob for an nsite, verify its SHA-256 digest strictly, cache it, and
@@ -365,7 +515,7 @@ pub async fn fetch_and_verify_blob(
         return Err("Invalid blob SHA-256".to_string());
     }
 
-    if let Some(cached) = get_cached_verified_blob(account_partition, &sha) {
+    if let Some(cached) = get_cached_verified_blob_async(account_partition, &sha).await {
         return Ok(cached);
     }
 
@@ -428,13 +578,14 @@ pub async fn fetch_and_verify_blob(
     let http = crate::platform::http::http_client_cloned()?;
     for url in candidates {
         if let Ok(bytes) = fetch_single_verified(&http, &url, &sha).await {
-            let _ = put_verified_blob(
+            let _ = put_verified_blob_async(
                 account_partition,
                 &manifest.site_key(),
                 &sha,
                 bytes.clone(),
                 max_cache_bytes,
-            );
+            )
+            .await;
             return Ok(bytes);
         }
     }
@@ -456,13 +607,14 @@ pub async fn fetch_and_verify_blob(
                     continue;
                 }
                 if let Ok(bytes) = fetch_single_verified(&http, &url, &sha).await {
-                    let _ = put_verified_blob(
+                    let _ = put_verified_blob_async(
                         account_partition,
                         &manifest.site_key(),
                         &sha,
                         bytes.clone(),
                         max_cache_bytes,
-                    );
+                    )
+                    .await;
                     return Ok(bytes);
                 }
             }

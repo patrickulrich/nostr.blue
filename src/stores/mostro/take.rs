@@ -184,11 +184,22 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     let has_any_price_quote =
         crate::services::btc_price::get_btc_price(&req.order.currency).is_some();
     if !is_fixed_price && !daemon_accepts_currency && !has_any_price_quote {
-        if crate::services::payments::yadio::YADIO_RATES().is_empty() {
+        use crate::services::btc_price::RateTableStoreExt;
+        use dioxus::prelude::ReadableExt;
+        if crate::services::payments::yadio::YADIO_RATES
+            .resolve()
+            .data()
+            .read()
+            .is_empty()
+        {
             let _ = crate::services::payments::yadio::fetch_yadio_rates().await;
         }
         if !crate::services::payments::yadio::is_currency_supported(&req.order.currency)
-            && !crate::services::payments::yadio::YADIO_RATES().is_empty()
+            && !crate::services::payments::yadio::YADIO_RATES
+                .resolve()
+                .data()
+                .read()
+                .is_empty()
             && crate::services::btc_price::get_btc_price(&req.order.currency).is_none()
         {
             return Err(format!(

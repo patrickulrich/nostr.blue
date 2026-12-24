@@ -21,7 +21,7 @@ use crate::stores::{auth_store, nostr_client, relay, webbookmarks};
 use crate::utils::url_metadata::fetch_url_metadata;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::Event;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;

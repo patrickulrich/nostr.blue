@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use nostrblue_protocol::close_friends::MAX_CLOSE_FRIENDS;
 use nostrblue_ui::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalSize};

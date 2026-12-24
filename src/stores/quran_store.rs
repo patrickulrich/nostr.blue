@@ -17,7 +17,7 @@ use crate::utils::nip84::{
 };
 use dioxus::prelude::*;
 use lru::LruCache;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 type StdResult<T, E> = std::result::Result<T, E>;
@@ -34,8 +34,9 @@ pub static SURAH_LIST: GlobalSignal<Vec<SurahRef>> = GlobalSignal::new(Vec::new)
 pub static ALL_EDITIONS: GlobalSignal<Vec<Edition>> = GlobalSignal::new(Vec::new);
 pub static TRANSLATION_EDITIONS: GlobalSignal<Vec<Edition>> = GlobalSignal::new(Vec::new);
 pub static AUDIO_EDITIONS: GlobalSignal<Vec<Edition>> = GlobalSignal::new(Vec::new);
-pub static GROUPED_EDITIONS: GlobalSignal<BTreeMap<String, Vec<Edition>>> =
-    GlobalSignal::new(BTreeMap::new);
+pub type GroupedEditions = std::sync::Arc<Vec<(String, Vec<Edition>)>>;
+pub static GROUPED_EDITIONS: GlobalSignal<GroupedEditions> =
+    GlobalSignal::new(|| std::sync::Arc::new(Vec::new()));
 pub static CURRENT_TRANSLATION: GlobalSignal<String> =
     GlobalSignal::new(|| DEFAULT_TRANSLATION_EDITION.to_string());
 pub static SURAH_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, CachedSurah>>> =
@@ -194,10 +195,11 @@ pub async fn initialize() -> StdResult<(), String> {
         let translations = filter_translations(&all);
         let favorites = FAVORITE_EDITIONS.read().clone();
         let sorted = sort_editions_by_priority(translations.clone(), &favorites);
-        let grouped = group_editions_by_language(&sorted);
+        let grouped: Vec<(String, Vec<Edition>)> =
+            group_editions_by_language(&sorted).into_iter().collect();
         *ALL_EDITIONS.write() = all;
         *TRANSLATION_EDITIONS.write() = sorted;
-        *GROUPED_EDITIONS.write() = grouped;
+        *GROUPED_EDITIONS.write() = std::sync::Arc::new(grouped);
         *AUDIO_EDITIONS.write() = audio;
         // A store that cannot be opened is logged and reads as empty: it
         // must not keep the reader from starting.
@@ -674,7 +676,7 @@ pub fn clear_store() {
     *ALL_EDITIONS.write() = Vec::new();
     *TRANSLATION_EDITIONS.write() = Vec::new();
     *AUDIO_EDITIONS.write() = Vec::new();
-    *GROUPED_EDITIONS.write() = BTreeMap::new();
+    *GROUPED_EDITIONS.write() = std::sync::Arc::new(Vec::new());
     *FAVORITE_EDITIONS.write() = Vec::new();
     *DOWNLOADED_EDITIONS.write() = Vec::new();
     *DOWNLOAD_IN_PROGRESS.write() = None;

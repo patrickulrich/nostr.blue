@@ -23,7 +23,7 @@ use crate::{
     utils::{format::format_npub_short, nips::nip19::parse_pubkey, validation::is_valid_http_url},
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{ToastOptions, consume_toast};
+use nostrblue_ui::toast::{ToastOptions, consume_toast};
 use nostr_sdk::prelude::{EventBuilder, Filter, Kind, SingleLetterTag, Tag};
 use nostrblue_protocol::{
     attestations::AssertionRef,

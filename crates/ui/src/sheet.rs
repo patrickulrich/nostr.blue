@@ -6,11 +6,11 @@
 //! request is for the top one only, and focus goes back to the element that
 //! had it when the sheet was shown.
 
-use crate::overlay::{use_focus_return, use_overlay, OverlayShown};
-use dioxus::prelude::*;
-use dioxus_primitives::dialog::{
+use crate::dialog::{
     self, DialogDescriptionProps, DialogRootProps, DialogTitleProps,
 };
+use crate::overlay::{use_focus_return, use_overlay, OverlayShown};
+use dioxus::prelude::*;
 
 /// The `z-index` of the sheet opened first — where `.sheet-root` sits, above
 /// everything on the page but toasts.
@@ -47,7 +47,7 @@ pub fn Sheet(props: DialogRootProps) -> Element {
     // the overlay on top takes that, once per showing. A sheet answers by
     // setting `open` to `false` itself, and closing the dialog returns focus
     // outside its panel, which the primitive reads as another request.
-    let take_or_pass = Callback::new(move |next: bool| {
+    let take_or_pass = use_callback(move |next: bool| {
         if next || overlay.take_close_request() {
             on_open_change.call(next);
             if !next && open.cloned() != Some(false) {

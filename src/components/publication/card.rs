@@ -17,7 +17,7 @@ use crate::utils::format::format_npub_short;
 use crate::utils::nip36::get_content_warning;
 use crate::utils::time::format_relative_time_ex;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 /// Publication card for grid feed display.

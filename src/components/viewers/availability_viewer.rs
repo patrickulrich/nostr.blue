@@ -16,7 +16,7 @@ use crate::stores::{auth_store, profiles};
 use crate::utils::calendar_time;
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::BTreeMap;
 
 #[component]

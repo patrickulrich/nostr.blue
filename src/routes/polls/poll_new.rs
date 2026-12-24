@@ -21,7 +21,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::utils::generate_option_id;
 use crate::utils::nips::zap_poll::ZapPollBuildParams;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::consume_toast;
+use nostrblue_ui::toast::consume_toast;
 use nostr::nips::nip88::{PollOption, PollType};
 
 #[component]

@@ -21,7 +21,7 @@ use crate::stores::mostro::client::ensure_node_relays_connected;
 use crate::stores::mostro::trade_store::{PayoutProofRecord, Trade, TradeRole, TradeStatus};
 use crate::stores::mostro::{self, parse_node_pubkey};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use mostro_core::chat::SharedKey;
 use nostr::prelude::*;
 use std::time::Duration;

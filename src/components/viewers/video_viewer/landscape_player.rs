@@ -55,7 +55,7 @@ use crate::utils::video_kinds::{
     format_video_duration, parse_video_event, PlaybackPreference, VideoCreditTarget,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::Event;
 use nostrblue_ui::{ActionMenuPanel, ActionMenuTrigger, MENU_ITEM_CLASS};
 use std::rc::Rc;

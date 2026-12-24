@@ -19,7 +19,7 @@ use crate::stores::{auth_store, bible_store, nostr_client, quran_store};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip84::{Highlight, HighlightColor};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

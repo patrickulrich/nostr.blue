@@ -21,7 +21,7 @@ use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::stories as story_wire;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;

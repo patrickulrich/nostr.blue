@@ -2,7 +2,7 @@ use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, XCircleIcon};
 use crate::services::nip05::{self, Nip05Status};
 use crate::utils::format::format_nip05_display;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Props, Clone, PartialEq)]

@@ -52,3 +52,20 @@ pub fn set_pending_daemon_switch_prompt(prompt: PendingDaemonSwitchPrompt) {
 pub fn clear_pending_daemon_switch_prompt() {
     *PENDING_DAEMON_SWITCH_PROMPT.write() = None;
 }
+
+#[cfg(not(feature = "web"))]
+static NATIVE_DEEPLINK_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Wake the native Mostro deep-link handler after writing `"mostro_pending_deeplink"`.
+#[cfg(not(feature = "web"))]
+#[allow(dead_code)]
+pub fn notify_native_deeplink() {
+    NATIVE_DEEPLINK_NOTIFY.notify_waiters();
+}
+
+/// Suspend until a native Mostro deep-link wake signal arrives (replaces 2s disk polling).
+#[cfg(not(feature = "web"))]
+pub async fn wait_for_native_deeplink_signal() {
+    NATIVE_DEEPLINK_NOTIFY.notified().await;
+}

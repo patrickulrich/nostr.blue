@@ -19,11 +19,28 @@ pub use crate::android_jni::{clear_pending_exception, find_app_class, get_jvm};
 
 static ANDROID_BACK_REQUESTS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static ANDROID_BACK_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 /// Monotonic counter incremented each time Android delivers a hardware/gesture
 /// back-button press through `MainActivity.handleAndroidBackPressed`.
 pub fn android_back_request_count() -> u64 {
     ANDROID_BACK_REQUESTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Suspend asynchronously until an Android back-button press advances the
+/// monotonic counter past `last_seen` (zero idle polling).
+pub async fn wait_for_android_back_request(last_seen: u64) -> u64 {
+    loop {
+        // Register waiter BEFORE checking the atomic counter so a concurrent
+        // JNI wake cannot be missed.
+        let notified = ANDROID_BACK_NOTIFY.notified();
+        let current = android_back_request_count();
+        if current > last_seen {
+            return current;
+        }
+        notified.await;
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -33,6 +50,7 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPresse
     _class: jni::objects::JClass,
 ) {
     ANDROID_BACK_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ANDROID_BACK_NOTIFY.notify_waiters();
 }
 
 /// Pure: what one `pollFileResult` answer means for the pick loop.

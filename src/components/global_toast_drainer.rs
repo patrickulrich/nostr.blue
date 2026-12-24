@@ -9,7 +9,7 @@ use crate::stores::ui::notices::{self, NoticeLevel, UserNotice};
 use crate::stores::mostro;
 use crate::stores::publish_queue;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
+use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
 use std::time::Duration;
 
 /// How long a background notice stays up.

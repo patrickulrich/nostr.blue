@@ -15,7 +15,7 @@ use crate::stores::social::ots_store::{
 use crate::utils::format::format_npub_short;
 use crate::utils::route_for_kind::{content_label_for_kind, route_for_event};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::{Event, EventId};
 use nostr::filter::Filter;
 use nostr::nips::nip01::Coordinate;

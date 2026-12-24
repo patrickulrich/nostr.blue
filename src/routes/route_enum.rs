@@ -1308,6 +1308,245 @@ impl Route {
         };
         (root != *self).then_some(root)
     }
+
+    /// Whether this route renders its own mobile header (suppressing the
+    /// default shell top bar on narrow viewports). Dynamic runtime flags
+    /// (`ADDRESS_FULL_VIEWPORT_MODE`, `ADDRESS_CUSTOM_HEADER_ACTIVE`,
+    /// `VIDEO_CUSTOM_HEADER_ACTIVE`) are layered on top by `layout.rs`.
+    pub fn has_custom_mobile_header(&self) -> bool {
+        if self.is_composer() || matches!(self.section(), Section::Settings | Section::Relays) {
+            return true;
+        }
+        if let Route::AddressViewer { address } = self {
+            let lower = address.to_ascii_lowercase();
+            if lower.starts_with("npub1") || lower.starts_with("nprofile1") {
+                return true;
+            }
+        }
+        #[cfg(feature = "weather")]
+        if matches!(self, Route::WeatherHome {} | Route::WeatherDetail { .. }) {
+            return true;
+        }
+        #[cfg(feature = "ai_chat")]
+        if matches!(self, Route::AIChat {}) {
+            return true;
+        }
+        #[cfg(feature = "nests")]
+        if matches!(
+            self,
+            Route::NestsHome {} | Route::NestServers {} | Route::NestDetail { .. }
+        ) {
+            return true;
+        }
+        #[cfg(feature = "marketplace")]
+        if matches!(
+            self,
+            Route::ShopHome {}
+                | Route::ShopMerchants {}
+                | Route::ShopStorefront { .. }
+                | Route::ShopCollections {}
+                | Route::ShopEvents {}
+                | Route::ShopEventDetail { .. }
+                | Route::ShopLegacy {}
+                | Route::ShopLegacyStall { .. }
+                | Route::ShopSearch { .. }
+                | Route::ShopMerchant {}
+                | Route::ShopOrders {}
+                | Route::ShopMerchantOrders {}
+                | Route::ShopProductDetail { .. }
+                | Route::ShopCollection { .. }
+                | Route::ShopCart {}
+        ) {
+            return true;
+        }
+        #[cfg(feature = "code_hosting")]
+        if matches!(
+            self,
+            Route::CodeHome {}
+                | Route::CodeExplore {}
+                | Route::CodeRepositories {}
+                | Route::CodeSnippets {}
+                | Route::CodeGlobalIssues {}
+                | Route::CodeGlobalPulls {}
+                | Route::CodeStars {}
+                | Route::CodeBounties {}
+                | Route::CodePages {}
+                | Route::CodeNotifications {}
+                | Route::CodeSettings {}
+                | Route::CodeSearch { .. }
+                | Route::CodeNew {}
+                | Route::CodeImport {}
+                | Route::CodeSnippetNew {}
+                | Route::CodeIssueNew { .. }
+                | Route::CodePullNew { .. }
+                | Route::CodeDiscussionNew { .. }
+                | Route::CodeRepo { .. }
+                | Route::CodeRepoTree { .. }
+                | Route::CodeRepoBlob { .. }
+                | Route::CodeRepoCommits { .. }
+                | Route::CodeRepoCommit { .. }
+                | Route::CodeRepoCompare { .. }
+                | Route::CodeRepoBlame { .. }
+                | Route::CodeRepoIssues { .. }
+                | Route::CodeRepoPulls { .. }
+                | Route::CodeRepoProjects { .. }
+                | Route::CodeRepoDiscussions { .. }
+                | Route::CodeRepoReleases { .. }
+                | Route::CodeRepoInsights { .. }
+                | Route::CodeRepoArchitecture { .. }
+                | Route::CodeRepoPages { .. }
+                | Route::CodeRepoSettings { .. }
+                | Route::CodeRepoUpload { .. }
+                | Route::CodeRepoNewFile { .. }
+                | Route::CodeRepoEditFile { .. }
+                | Route::CodeIssueDetail { .. }
+                | Route::CodePullDetail { .. }
+                | Route::CodeDiscussionDetail { .. }
+                | Route::CodeSnippetDetail { .. }
+                | Route::CodeUserProfile { .. }
+        ) {
+            return true;
+        }
+        #[cfg(feature = "places")]
+        if matches!(
+            self,
+            Route::PlacesHome {} | Route::OsmPlace { .. } | Route::PlaceGuide { .. }
+        ) {
+            return true;
+        }
+        #[cfg(feature = "chess")]
+        if matches!(self, Route::ChessHome {} | Route::ChessGameDetail { .. }) {
+            return true;
+        }
+        #[cfg(feature = "mostro")]
+        if matches!(
+            self,
+            Route::MostroHome {}
+                | Route::MostroMyTrades {}
+                | Route::MostroNodeInfo {}
+                | Route::MostroNotifications {}
+                | Route::MostroOrderDetail { .. }
+                | Route::MostroTradeDetail { .. }
+                | Route::MostroCreateOrder {}
+                | Route::MostroAdminDisputes {}
+                | Route::MostroAdminDisputeDetail { .. }
+                | Route::MostroAdminSolvers {}
+                | Route::SettingsMostro {}
+        ) {
+            return true;
+        }
+        #[cfg(feature = "cashu")]
+        if matches!(self, Route::CashuWallet {}) {
+            return true;
+        }
+        #[cfg(feature = "scruple")]
+        if matches!(self, Route::ScrupleWallet { .. }) {
+            return true;
+        }
+        #[cfg(feature = "scripture")]
+        if matches!(
+            self,
+            Route::FaithHome { .. }
+                | Route::FaithBibleChapter { .. }
+                | Route::FaithBibleSearch {}
+                | Route::FaithQuranSurah { .. }
+                | Route::FaithQuranSearch {}
+        ) {
+            return true;
+        }
+        #[cfg(feature = "podcasts")]
+        if matches!(self, Route::PodcastHome {} | Route::PodcastTrending {}) {
+            return true;
+        }
+
+        matches!(
+            self,
+            Route::Home { .. }
+                | Route::Notifications {}
+                | Route::PublishQueue {}
+                | Route::Photos {}
+                | Route::Videos {}
+                | Route::VideosVerts {}
+                | Route::VideosLive {}
+                | Route::Bookmarks {}
+                | Route::DMs {}
+                | Route::Search { .. }
+                | Route::Hashtag { .. }
+                | Route::Trending { .. }
+                | Route::Highlights { .. }
+                | Route::Chats {}
+                | Route::ChatDetail { .. }
+                | Route::Groups {}
+                | Route::GroupDetail { .. }
+                | Route::Workouts {}
+                | Route::WebBookmarks {}
+                | Route::Polls {}
+                | Route::VoiceMessages {}
+                | Route::BadgesHome {}
+                | Route::Explore { .. }
+                | Route::DVM {}
+                | Route::NipsHome {}
+                | Route::NipDetail { .. }
+                | Route::WikiHome {}
+                | Route::WikiDetail { .. }
+                | Route::WikiSlug { .. }
+                | Route::WikiAuthor { .. }
+                | Route::PublicationsHome {}
+                | Route::PublicationDetail { .. }
+                | Route::PublicationSearch { .. }
+                | Route::CitationsHome {}
+                | Route::CitationDetail { .. }
+                | Route::Communities {}
+                | Route::CommunityPage { .. }
+                | Route::CommunityPostDetail { .. }
+                | Route::PinBoardsHome {}
+                | Route::UserPins {}
+                | Route::PinBoardDetail { .. }
+                | Route::RecipesHome {}
+                | Route::RecipeKitchen {}
+                | Route::RecipeCookMode { .. }
+                | Route::RecipeChef { .. }
+                | Route::RecipeDetail { .. }
+                | Route::RecipesByTag { .. }
+                | Route::RecipesAll {}
+                | Route::Articles {}
+                | Route::Events {}
+                | Route::Calendar {}
+                | Route::MusicHome {}
+                | Route::MusicAlbums {}
+                | Route::MusicArtists {}
+                | Route::MusicLeaderboard {}
+                | Route::RadioHome {}
+                | Route::TopicsHome {}
+                | Route::TopicFeed { .. }
+                | Route::TopicPostDetail { .. }
+                | Route::TopicsPopular {}
+                | Route::TopicsBrowse {}
+                | Route::TopicDiscover {}
+                | Route::TopicSearch {}
+                | Route::Lists {}
+                | Route::ListsQuietFollows {}
+                | Route::ListDetail { .. }
+                | Route::Attestations { .. }
+                | Route::BlossomPage {}
+                | Route::SitesHome {}
+                | Route::SiteBrowser { .. }
+                | Route::SiteNew {}
+                | Route::GamesHub {}
+                | Route::GameDetail { .. }
+                | Route::GameSubmit {}
+                | Route::PacksHome {}
+                | Route::ZapGoalsHome {}
+                | Route::Maps { .. }
+                | Route::MapAlias { .. }
+                | Route::About {}
+                | Route::AboutDonate {}
+                | Route::Terms {}
+                | Route::Privacy {}
+                | Route::Cookies {}
+                | Route::Csae {}
+        )
+    }
 }
 
 
@@ -1517,5 +1756,27 @@ mod tests {
         ] {
             assert!(root.fallback_route().is_none(), "{root:?}");
         }
+    }
+
+    #[test]
+    fn custom_mobile_header_covers_map_alias_composers_and_profiles() {
+        assert!(Route::Maps {
+            query: super::MapQuery::default(),
+        }
+        .has_custom_mobile_header());
+        assert!(Route::MapAlias {
+            query: super::MapQuery::default(),
+        }
+        .has_custom_mobile_header());
+        assert!(Route::AddressViewer {
+            address: "npub1example".to_string(),
+        }
+        .has_custom_mobile_header());
+        assert!(!Route::AddressViewer {
+            address: "nevent1example".to_string(),
+        }
+        .has_custom_mobile_header());
+        assert!(Route::NoteNew { quote: None }.has_custom_mobile_header());
+        assert!(Route::SettingsRelays {}.has_custom_mobile_header());
     }
 }

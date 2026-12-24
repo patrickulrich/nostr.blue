@@ -20,7 +20,7 @@ use crate::stores::mostro::{
     solver_dms,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use mostro_core::chat::SharedKey;
 use mostro_core::prelude;
 use nostr::prelude::*;

@@ -29,7 +29,7 @@ use crate::utils::video_kinds::{
     format_video_duration, is_vertical_video, parse_video_event, PlaybackPreference,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::Event;
 use nostrblue_protocol::media_placeholder::media_placeholder_data_url;
 

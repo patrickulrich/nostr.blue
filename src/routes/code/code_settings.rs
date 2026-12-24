@@ -17,7 +17,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::nwc_store::{self, ConnectionStatus};
 use crate::stores::auth_store;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 /// Code Settings page component.

@@ -323,7 +323,13 @@ jobs:
         run: |
           cargo clippy -p nostrblue-protocol --all-features --all-targets -- -D warnings
           cargo clippy -p nostrblue-platform --no-default-features --features desktop --all-targets -- -D warnings
-          cargo clippy -p nostrblue-services-api --no-default-features --features desktop --all-targets -- -D warnings
+          cargo clippy -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places --all-targets -- -D warnings
+          cargo clippy -p nostrblue-mostro --all-targets -- -D warnings
+          cargo clippy -p nostrblue-nests-audio --features native --all-targets -- -D warnings
+          cargo clippy -p nostrblue-marmot --all-targets -- -D warnings
+          cargo clippy -p nostrblue-chess --all-targets -- -D warnings
+          cargo clippy -p nostrblue-ui --all-targets -- -D warnings
+          cargo clippy -p nostrblue-weather --no-default-features --features desktop --all-targets -- -D warnings
           cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 
       - name: Clippy wasm
@@ -334,8 +340,14 @@ jobs:
           # Run fast workspace library crate test suites first.
           cargo test -p nostrblue-protocol --all-features
           cargo test -p nostrblue-platform --no-default-features --features desktop
-          cargo test -p nostrblue-services-api --no-default-features --features desktop
+          cargo test -p nostrblue-services-api --no-default-features --features desktop,code_hosting,places
           cargo test -p nostrblue-scruple --features native-prover
+          cargo test -p nostrblue-mostro
+          cargo test -p nostrblue-nests-audio --features native
+          cargo test -p nostrblue-marmot
+          cargo test -p nostrblue-chess
+          cargo test -p nostrblue-ui
+          cargo test -p nostrblue-weather --no-default-features --features desktop
           # A fully-parallel `cargo test` runs the crate's big rustc units
           # (lib rlib + lib test binary) side by side: the SUMMED resident
           # peak is ~21.4 GB (measured; single-process peak ~15.3 GB),
@@ -349,17 +361,17 @@ jobs:
 
       # tests/sdk45_semantics.rs is gated `feature = "web", not(target_arch
       # = "wasm32")`: the wasm32 test job excludes it by target, and the
-      # desktop test run above excludes it by feature. Run the web-feature
-      # graph on the native host so the file is actually exercised in CI
-      # (maintainers run host `cargo test` locally per AGENTS.md).
-      - name: Test (web feature on native host — runs tests/sdk45_semantics.rs)
+      # desktop test run above excludes it by feature. Run the lean-core
+      # web-feature graph on the native host (matching scripts/precommit.sh)
+      # so both lean-core web and sdk45_semantics are exercised in CI.
+      - name: Test (lean-core web feature on native host — runs tests/sdk45_semantics.rs)
         run: |
           # Same recipe as the desktop Cargo test step above: parallel
           # dep build, serialized test binaries, no overlapping
           # nostrblue compiles.
-          cargo build --features web
-          CARGO_BUILD_JOBS=1 cargo test --features web --no-run
-          cargo test --features web
+          cargo build --no-default-features --features web
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features web --no-run
+          cargo test --no-default-features --features web
 
       # The FOSS / Zapstore Android APK builds with `mobile` (full feature
       # parity including Cashu + Mostro, ZERO Play Services). Keep it compiling

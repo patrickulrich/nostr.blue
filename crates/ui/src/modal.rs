@@ -26,11 +26,11 @@
 //! A dialog whose content has neither a `title` nor a `DialogTitle` needs a
 //! `label`: a dialog without a name is announced as nothing.
 
+use crate::dialog::{DialogContent, DialogRoot};
 use crate::overlay::{use_focus_return, use_overlay, OverlayShown};
 use dioxus::prelude::*;
-use dioxus_primitives::dialog::{DialogContent, DialogRoot};
 
-pub use dioxus_primitives::dialog::{DialogDescription, DialogTitle};
+pub use crate::dialog::{DialogDescription, DialogTitle};
 
 /// The `z-index` of the modal opened first — where the old `Modal` sat.
 const BASE_Z_INDEX: usize = 50;
@@ -162,12 +162,13 @@ pub fn Modal(props: ModalProps) -> Element {
         .clone()
         .or_else(|| props.label.clone())
         .unwrap_or_else(|| "Dialog".to_string());
-    let close = move |_| {
+    let close = use_callback(move |()| {
         if dismissible
-            && let Some(on_close) = on_close {
-                on_close.call(());
-            }
-    };
+            && let Some(on_close) = on_close
+        {
+            on_close.call(());
+        }
+    });
 
     rsx! {
         DialogRoot {
@@ -181,7 +182,7 @@ pub fn Modal(props: ModalProps) -> Element {
                 aria_label: name,
                 OverlayShown { overlay }
                 if let Some(title) = props.title.clone() {
-                    ModalHeader { title, on_close: EventHandler::new(close) }
+                    ModalHeader { title, on_close: close }
                 }
                 {props.children}
             }

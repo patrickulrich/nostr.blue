@@ -147,284 +147,36 @@ pub fn Layout() -> Element {
         },
     ));
     #[cfg(feature = "mobile_platform")]
-    let _android_back_poller = use_future(move || async move {
-        let mut last_seen = 0;
+    let _android_back_listener = use_future(move || async move {
+        let mut last_seen = back_navigation::platform_android_back_request_count();
         loop {
-            let latest = back_navigation::platform_android_back_request_count();
-            if latest > last_seen {
-                last_seen = latest;
-                android_back_nonce.set(latest);
-            }
-            crate::platform::timer::sleep_ms(50).await;
+            let latest = back_navigation::wait_for_platform_android_back_request(last_seen).await;
+            last_seen = latest;
+            android_back_nonce.set(latest);
         }
     });
     #[cfg(feature = "mobile_platform")]
     let route_for_android_back = current_route.clone();
     #[cfg(feature = "mobile_platform")]
-    use_effect(use_reactive(&*android_back_nonce.read(), move |nonce| {
+    use_effect(move || {
+        let nonce = *android_back_nonce.read();
         if nonce == 0 {
             return;
         }
 
-        if *last_handled_android_back_nonce.read() == nonce {
+        if *last_handled_android_back_nonce.peek() == nonce {
             return;
         }
 
         last_handled_android_back_nonce.set(nonce);
         handle_android_back(navigator, &route_for_android_back);
-    }));
+    });
     let section = current_route.section();
-    let is_profile_address_route = matches!(
-        &current_route,
-        Route::AddressViewer { address }
-            if address.to_ascii_lowercase().starts_with("npub1")
-                || address.to_ascii_lowercase().starts_with("nprofile1")
-    );
-    #[cfg(feature = "weather")]
-    let is_weather_custom_header = matches!(current_route, Route::WeatherHome {} | Route::WeatherDetail { .. });
-    #[cfg(not(feature = "weather"))]
-    let is_weather_custom_header = false;
-    #[cfg(feature = "ai_chat")]
-    let is_ai_chat_custom_header = matches!(current_route, Route::AIChat {});
-    #[cfg(not(feature = "ai_chat"))]
-    let is_ai_chat_custom_header = false;
-    #[cfg(feature = "nests")]
-    let is_nests_custom_header = matches!(
-        current_route,
-        Route::NestsHome {} | Route::NestServers {} | Route::NestDetail { .. }
-    );
-    #[cfg(not(feature = "nests"))]
-    let is_nests_custom_header = false;
-    #[cfg(feature = "marketplace")]
-    let is_shop_custom_header = matches!(
-        current_route,
-        Route::ShopHome {}
-            | Route::ShopMerchants {}
-            | Route::ShopStorefront { .. }
-            | Route::ShopCollections {}
-            | Route::ShopEvents {}
-            | Route::ShopEventDetail { .. }
-            | Route::ShopLegacy {}
-            | Route::ShopLegacyStall { .. }
-            | Route::ShopSearch { .. }
-            | Route::ShopMerchant {}
-            | Route::ShopOrders {}
-            | Route::ShopMerchantOrders {}
-            | Route::ShopProductDetail { .. }
-            | Route::ShopCollection { .. }
-            | Route::ShopCart {}
-    );
-    #[cfg(not(feature = "marketplace"))]
-    let is_shop_custom_header = false;
-    #[cfg(feature = "code_hosting")]
-    let is_code_custom_header = matches!(
-        current_route,
-        Route::CodeHome {}
-            | Route::CodeExplore {}
-            | Route::CodeRepositories {}
-            | Route::CodeSnippets {}
-            | Route::CodeGlobalIssues {}
-            | Route::CodeGlobalPulls {}
-            | Route::CodeStars {}
-            | Route::CodeBounties {}
-            | Route::CodePages {}
-            | Route::CodeNotifications {}
-            | Route::CodeSettings {}
-            | Route::CodeSearch { .. }
-            | Route::CodeNew {}
-            | Route::CodeImport {}
-            | Route::CodeSnippetNew {}
-            | Route::CodeIssueNew { .. }
-            | Route::CodePullNew { .. }
-            | Route::CodeDiscussionNew { .. }
-            | Route::CodeRepo { .. }
-            | Route::CodeRepoTree { .. }
-            | Route::CodeRepoBlob { .. }
-            | Route::CodeRepoCommits { .. }
-            | Route::CodeRepoCommit { .. }
-            | Route::CodeRepoCompare { .. }
-            | Route::CodeRepoBlame { .. }
-            | Route::CodeRepoIssues { .. }
-            | Route::CodeRepoPulls { .. }
-            | Route::CodeRepoProjects { .. }
-            | Route::CodeRepoDiscussions { .. }
-            | Route::CodeRepoReleases { .. }
-            | Route::CodeRepoInsights { .. }
-            | Route::CodeRepoArchitecture { .. }
-            | Route::CodeRepoPages { .. }
-            | Route::CodeRepoSettings { .. }
-            | Route::CodeRepoUpload { .. }
-            | Route::CodeRepoNewFile { .. }
-            | Route::CodeRepoEditFile { .. }
-            | Route::CodeIssueDetail { .. }
-            | Route::CodePullDetail { .. }
-            | Route::CodeDiscussionDetail { .. }
-            | Route::CodeSnippetDetail { .. }
-            | Route::CodeUserProfile { .. }
-    );
-    #[cfg(not(feature = "code_hosting"))]
-    let is_code_custom_header = false;
-    #[cfg(feature = "places")]
-    let is_places_custom_header = matches!(
-        current_route,
-        Route::PlacesHome {} | Route::OsmPlace { .. } | Route::PlaceGuide { .. }
-    );
-    #[cfg(not(feature = "places"))]
-    let is_places_custom_header = false;
-    #[cfg(feature = "chess")]
-    let is_chess_custom_header = matches!(
-        current_route,
-        Route::ChessHome {} | Route::ChessGameDetail { .. }
-    );
-    #[cfg(not(feature = "chess"))]
-    let is_chess_custom_header = false;
-    #[cfg(feature = "mostro")]
-    let is_mostro_custom_header = matches!(
-        current_route,
-        Route::MostroHome {}
-            | Route::MostroMyTrades {}
-            | Route::MostroNodeInfo {}
-            | Route::MostroNotifications {}
-            | Route::MostroOrderDetail { .. }
-            | Route::MostroTradeDetail { .. }
-            | Route::MostroCreateOrder {}
-            | Route::MostroAdminDisputes {}
-            | Route::MostroAdminDisputeDetail { .. }
-            | Route::MostroAdminSolvers {}
-            | Route::SettingsMostro {}
-    );
-    #[cfg(not(feature = "mostro"))]
-    let is_mostro_custom_header = false;
-    #[cfg(feature = "cashu")]
-    let is_cashu_custom_header = matches!(current_route, Route::CashuWallet {});
-    #[cfg(not(feature = "cashu"))]
-    let is_cashu_custom_header = false;
-    #[cfg(feature = "scruple")]
-    let is_scruple_custom_header = matches!(current_route, Route::ScrupleWallet { .. });
-    #[cfg(not(feature = "scruple"))]
-    let is_scruple_custom_header = false;
-    #[cfg(feature = "scripture")]
-    let is_faith_custom_header = matches!(
-        current_route,
-        Route::FaithHome { .. }
-            | Route::FaithBibleChapter { .. }
-            | Route::FaithBibleSearch {}
-            | Route::FaithQuranSurah { .. }
-            | Route::FaithQuranSearch {}
-    );
-    #[cfg(not(feature = "scripture"))]
-    let is_faith_custom_header = false;
-    #[cfg(feature = "podcasts")]
-    let is_podcast_custom_header = matches!(
-        current_route,
-        Route::PodcastHome {} | Route::PodcastTrending {}
-    );
-    #[cfg(not(feature = "podcasts"))]
-    let is_podcast_custom_header = false;
     let is_address_full_viewport_page = matches!(current_route, Route::AddressViewer { .. })
         && *crate::stores::ui::back_navigation::ADDRESS_FULL_VIEWPORT_MODE.read();
     let is_address_custom_header_page = matches!(current_route, Route::AddressViewer { .. })
         && *crate::stores::ui::back_navigation::ADDRESS_CUSTOM_HEADER_ACTIVE.read();
-    let has_custom_mobile_header = matches!(
-        current_route,
-        Route::Home { .. }
-            | Route::Notifications {}
-            | Route::PublishQueue {}
-            | Route::Photos {}
-            | Route::Videos {}
-            | Route::VideosVerts {}
-            | Route::VideosLive {}
-            | Route::Bookmarks {}
-            | Route::DMs {}
-            | Route::Search { .. }
-            | Route::Hashtag { .. }
-            | Route::Trending { .. }
-            | Route::Highlights { .. }
-            | Route::Chats {}
-            | Route::ChatDetail { .. }
-            | Route::Groups {}
-            | Route::GroupDetail { .. }
-            | Route::Workouts {}
-            | Route::WebBookmarks {}
-            | Route::Polls {}
-            | Route::VoiceMessages {}
-            | Route::BadgesHome {}
-            | Route::Explore { .. }
-            | Route::DVM {}
-            | Route::NipsHome {}
-            | Route::NipDetail { .. }
-            | Route::WikiHome {}
-            | Route::WikiDetail { .. }
-            | Route::WikiSlug { .. }
-            | Route::WikiAuthor { .. }
-            | Route::PublicationsHome {}
-            | Route::PublicationDetail { .. }
-            | Route::PublicationSearch { .. }
-            | Route::CitationsHome {}
-            | Route::CitationDetail { .. }
-            | Route::Communities {}
-            | Route::CommunityPage { .. }
-            | Route::CommunityPostDetail { .. }
-            | Route::PinBoardsHome {}
-            | Route::UserPins {}
-            | Route::PinBoardDetail { .. }
-            | Route::RecipesHome {}
-            | Route::RecipeKitchen {}
-            | Route::RecipeCookMode { .. }
-            | Route::RecipeChef { .. }
-            | Route::RecipeDetail { .. }
-            | Route::RecipesByTag { .. }
-            | Route::RecipesAll {}
-            | Route::Articles {}
-            | Route::Events {}
-            | Route::Calendar {}
-            | Route::MusicHome {}
-            | Route::MusicAlbums {}
-            | Route::MusicArtists {}
-            | Route::MusicLeaderboard {}
-            | Route::RadioHome {}
-            | Route::TopicsHome {}
-            | Route::TopicFeed { .. }
-            | Route::TopicPostDetail { .. }
-            | Route::TopicsPopular {}
-            | Route::TopicsBrowse {}
-            | Route::TopicDiscover {}
-            | Route::TopicSearch {}
-            | Route::Lists {}
-            | Route::ListsQuietFollows {}
-            | Route::ListDetail { .. }
-            | Route::Attestations { .. }
-            | Route::BlossomPage {}
-            | Route::SitesHome {}
-            | Route::SiteBrowser { .. }
-            | Route::SiteNew {}
-            | Route::GamesHub {}
-            | Route::GameDetail { .. }
-            | Route::GameSubmit {}
-            | Route::PacksHome {}
-            | Route::ZapGoalsHome {}
-            | Route::Maps { .. }
-            | Route::About {}
-            | Route::AboutDonate {}
-            | Route::Terms {}
-            | Route::Privacy {}
-            | Route::Cookies {}
-            | Route::Csae {}
-    ) || current_route.is_composer()
-        || matches!(section, Section::Settings | Section::Relays)
-        || is_cashu_custom_header
-        || is_scruple_custom_header
-        || is_faith_custom_header
-        || is_podcast_custom_header
-        || is_weather_custom_header
-        || is_ai_chat_custom_header
-        || is_nests_custom_header
-        || is_shop_custom_header
-        || is_code_custom_header
-        || is_places_custom_header
-        || is_chess_custom_header
-        || is_mostro_custom_header
-        || is_profile_address_route
+    let has_custom_mobile_header = current_route.has_custom_mobile_header()
         || is_address_full_viewport_page
         || is_address_custom_header_page
         || *crate::stores::ui::back_navigation::VIDEO_CUSTOM_HEADER_ACTIVE.read();
@@ -679,7 +431,7 @@ pub fn Layout() -> Element {
                                     "About"
                                 }
                                 div { class: "w-full mt-1",
-                                    "2025 nostr.blue - {env!(\"CARGO_PKG_VERSION\")}"
+                                    "nostr.blue · v{env!(\"CARGO_PKG_VERSION\")}"
                                 }
                             }
                         }

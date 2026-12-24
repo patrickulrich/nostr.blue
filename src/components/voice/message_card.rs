@@ -21,7 +21,7 @@ use dioxus::events::{MediaData, MouseData};
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::Nip19Event;
 use nostr_sdk::prelude::{Event as NostrEvent, Kind, ToBech32};
 use std::sync::Arc;

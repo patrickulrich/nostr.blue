@@ -72,7 +72,8 @@ pub(super) fn CameraLayer(
                 }
                 let count = cameras.len();
                 store::merge_cameras(cameras);
-                if store::CAMERAS.peek().len() >= count {
+                use crate::stores::deflock_store::CamerasStoreExt;
+                if store::CAMERAS.resolve().data().peek().len() >= count {
                     for b in cache.get_all_bboxes().await.unwrap_or_default() {
                         store::record_bbox(BoundingBox {
                             south: b.south,

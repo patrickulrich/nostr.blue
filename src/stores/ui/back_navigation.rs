@@ -112,6 +112,11 @@ pub struct ActiveNoteBackContext {
 pub static ACTIVE_NOTE_BACK_CONTEXT: GlobalSignal<ActiveNoteBackContext> =
     Signal::global(ActiveNoteBackContext::default);
 
+#[cfg(feature = "mobile_platform")]
+pub async fn wait_for_platform_android_back_request(last_seen: u64) -> u64 {
+    crate::platform::mobile::wait_for_android_back_request(last_seen).await
+}
+
 #[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
 pub fn platform_android_back_request_count() -> u64 {
     #[cfg(feature = "mobile_platform")]

@@ -19,7 +19,8 @@ pub fn PriceDisplay(
     #[props(default = false)] from_prefix: bool,
 ) -> Element {
     // Subscribe to live BTC_PRICES & display_currency so conversion updates reactively.
-    let _prices_tick = btc_price::BTC_PRICES.read().len();
+    use crate::services::btc_price::RateTableStoreExt;
+    let _prices_tick = btc_price::BTC_PRICES.resolve().data().read().len();
     let display_currency = settings_store::SETTINGS
         .read()
         .payments

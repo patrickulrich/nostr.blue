@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event;
 use nostrblue_protocol::nip68::PhotoPost;
 use nostrblue_ui::{Sheet, SheetContent, SheetSide};

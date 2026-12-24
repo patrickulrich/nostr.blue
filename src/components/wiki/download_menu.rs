@@ -9,7 +9,7 @@ use crate::platform::download;
 use crate::stores::wiki_store::CachedWikiPage;
 use crate::utils::parsing::asciidoc::{detect_content_format_for_event, ContentFormat};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 fn build_markdown_export(title: &str, content: &str, format: ContentFormat) -> String {

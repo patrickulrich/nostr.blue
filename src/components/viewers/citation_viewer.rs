@@ -35,7 +35,7 @@ use crate::utils::nips::nip19::parse_event_id;
 use crate::utils::nkbip03::{Citation, CitationStyle, CitationType};
 use crate::utils::time::format_relative_time_ex;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

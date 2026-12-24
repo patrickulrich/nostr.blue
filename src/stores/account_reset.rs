@@ -341,6 +341,7 @@ fn reset_caches() {
     crate::stores::ui::search_results_cache::invalidate_all();
     crate::stores::calendar_store::clear_caches();
     crate::stores::profiles::clear_cache();
+    crate::services::payments::lnurl::clear_lnurl_pubkey_cache();
     crate::feeds::repost_hydration::clear_hydration_exhaustion_all();
     crate::components::viewers::profile_viewer::clear_repost_originals();
     #[cfg(feature = "code_hosting")]
@@ -559,7 +560,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/calendar_store/mod.rs", "MY_RSVP_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/cashu/nutzap_signals.rs", "MY_NUTZAP_INFO", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_ENABLED", "stores/cashu/nutzap_signals.rs"),
-    ("stores/cashu/nutzap_signals.rs", "NUTZAP_INFO_CACHE", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_SUBSCRIPTION_ACTIVE", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "PENDING_NUTZAPS", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/signals.rs", "ACTIVE_OPERATIONS", "stores/cashu/signals.rs"),
@@ -570,11 +570,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/cashu/signals.rs", "MELT_PROGRESS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "MINT_OPERATION_LOCK", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PAYMENT_REQUEST_PROGRESS", "stores/cashu/signals.rs"),
-    ("stores/cashu/signals.rs", "PENDING_BY_MINT_SECRETS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PENDING_MELT_QUOTES", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PENDING_MINT_QUOTES", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "PENDING_NOSTR_EVENTS", "stores/cashu/signals.rs"),
-    ("stores/cashu/signals.rs", "PROOF_EVENT_MAP", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SEED_RECOVERY_IN_PROGRESS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SEED_RECOVERY_STATUS", "stores/cashu/signals.rs"),
     ("stores/cashu/signals.rs", "SHARED_LOCALSTORE", "stores/cashu/signals.rs"),
@@ -872,7 +870,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("services/payments/lnurl.rs", "LNURL_PUBKEY_VERSION"),
     ("services/payments/yadio.rs", "YADIO_LAST_FETCH"),
     ("services/payments/yadio.rs", "YADIO_RATES"),
-    ("stores/audio/music_player.rs", "MUSIC_PLAYER"),
+    ("stores/audio/music_player/mod.rs", "MUSIC_PLAYER"),
     ("stores/social/live_store.rs", "LIVE_MINI_PLAYER"),
     ("stores/social/live_store.rs", "LIVE_NOW_BY_HOST"),
     ("stores/social/live_store.rs", "STREAM_LIVENESS"),
@@ -1961,9 +1959,10 @@ mod tests {
         cashu::MINT_OPERATION_LOCK.with_mut(|locks| {
             locks.insert("https://mint.example".to_string());
         });
-        cashu::PROOF_EVENT_MAP.with_mut(|map| {
-            map.insert("proof-secret".to_string(), "event-id".to_string());
-        });
+        cashu::PROOF_EVENT_MAP
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("proof-secret".to_string(), "event-id".to_string());
         *cashu::NUTZAP_ENABLED.write() = true;
         *cashu::NUTZAP_SUBSCRIPTION_ACTIVE.write() = true;
         // The wallet's own record: the proof counters it kept for its mints,
@@ -2033,7 +2032,10 @@ mod tests {
             && cashu::SEED_RECOVERY_STATUS.peek().is_none()
             && cashu::TERMS_ACCEPTED.peek().is_none()
             && cashu::MINT_OPERATION_LOCK.peek().is_empty()
-            && cashu::PROOF_EVENT_MAP.peek().is_empty()
+            && cashu::PROOF_EVENT_MAP
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
             && !*cashu::NUTZAP_ENABLED.peek()
             && !*cashu::NUTZAP_SUBSCRIPTION_ACTIVE.peek()
             && cashu::COUNTER_BACKUPS.peek().is_empty()

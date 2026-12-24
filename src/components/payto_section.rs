@@ -18,7 +18,7 @@ use crate::utils::nips::nipa3::{
     label_for, render_kind_for, short_address, uri_for, PayToTarget, RenderKind,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
+use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
 use std::time::Duration;
 use crate::components::qr_code::is_encodable;
 use crate::components::QrCodeSvg;

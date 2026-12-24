@@ -64,7 +64,12 @@ impl CameraFilters {
     }
 }
 
-pub static CAMERAS: GlobalSignal<HashMap<u64, AlprCamera>> = Signal::global(HashMap::new);
+#[derive(Clone, Debug, Default, PartialEq, Store)]
+pub struct Cameras {
+    pub data: HashMap<u64, AlprCamera>,
+}
+
+pub static CAMERAS: dioxus_stores::GlobalStore<Cameras> = Global::new(Cameras::default);
 pub static VIEWPORT: GlobalSignal<Option<nostrblue_protocol::places::Point>> =
     Signal::global(|| None);
 pub static FILTERS: GlobalSignal<CameraFilters> = Signal::global(CameraFilters::default);
@@ -112,7 +117,8 @@ pub fn record_bbox(bbox: BoundingBox) {
 
 pub fn merge_cameras(new_cameras: Vec<AlprCamera>) {
     let viewport = *VIEWPORT.peek();
-    let mut cameras = CAMERAS.write();
+    let mut store = CAMERAS.resolve().data();
+    let mut cameras = store.write();
     for cam in new_cameras {
         cameras.insert(cam.osm_id, cam);
     }
@@ -159,7 +165,8 @@ fn trim_cameras_map(
 pub fn trim_deflock_caches(max_cameras: usize) {
     let viewport = *VIEWPORT.peek();
     {
-        let mut cameras = CAMERAS.write();
+        let mut store = CAMERAS.resolve().data();
+        let mut cameras = store.write();
         if cameras.len() > max_cameras {
             FETCHED_BBOXES.write().clear();
         }
@@ -171,7 +178,8 @@ pub fn trim_deflock_caches(max_cameras: usize) {
 }
 
 pub fn get_unique_operators() -> Vec<String> {
-    let cameras = CAMERAS.read();
+    let store = CAMERAS.resolve().data();
+    let cameras = store.read();
     let mut ops: HashSet<String> = HashSet::new();
     for cam in cameras.values() {
         if let Some(op) = &cam.operator {
@@ -184,7 +192,8 @@ pub fn get_unique_operators() -> Vec<String> {
 }
 
 pub fn get_filtered_cameras() -> Vec<AlprCamera> {
-    let cameras = CAMERAS.read();
+    let store = CAMERAS.resolve().data();
+    let cameras = store.read();
     let filters = FILTERS.read();
     cameras
         .values()

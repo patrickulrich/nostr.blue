@@ -16,7 +16,7 @@ use crate::stores::{profiles, shop_store};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::Product;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::prelude::ToBech32;
 use std::time::Duration;
 

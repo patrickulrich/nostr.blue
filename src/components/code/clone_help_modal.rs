@@ -3,7 +3,7 @@
 //! Shows tabbed clone instructions for SSH, HTTP(S), and Nostr protocols.
 use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;

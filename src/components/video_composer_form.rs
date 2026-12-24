@@ -27,7 +27,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::utils::video_kinds::format_video_duration;
 use base64::Engine as _;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use serde::Deserialize;
 
 const COMPOSER_VIDEO_ID: &str = "video-composer-preview";

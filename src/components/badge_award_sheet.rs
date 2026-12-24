@@ -12,7 +12,7 @@ use crate::utils::nip58::{self, BadgeDefinition};
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::PublicKey;
 use std::time::Duration;
 

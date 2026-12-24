@@ -9,7 +9,7 @@ use crate::stores::mostro::{
 };
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostrblue_mostro::health::HealthStatus;
 use std::time::Duration;
 

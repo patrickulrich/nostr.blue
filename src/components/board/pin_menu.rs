@@ -11,7 +11,7 @@ use crate::stores::pin_boards_store::{
     delete_pin, remove_pin_from_board, BoardDomainId, Pin, PinContentType, PinGeoHint, PinReference,
 };
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 

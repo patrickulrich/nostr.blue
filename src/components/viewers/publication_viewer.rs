@@ -51,7 +51,7 @@ use crate::utils::nip84::{self, Highlight, HighlightColor};
 use crate::utils::nkbip08::extract_book_wikilinks;
 use crate::utils::time::format_relative_time_ex;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::Coordinate;
 use std::collections::{HashMap, HashSet};
@@ -367,7 +367,7 @@ pub fn PublicationViewer(naddr: String) -> Element {
         tree.read().as_ref()?.sections.get(&sel).cloned()
     });
 
-    let handle_section_select = move |address: String| {
+    let on_section_select = use_callback(move |address: String| {
         let maybe_parent = tree
             .peek()
             .as_ref()
@@ -381,9 +381,9 @@ pub fn PublicationViewer(naddr: String) -> Element {
         headings.set(Vec::new());
         selected_section.set(Some(address));
         show_mobile_toc.set(false);
-    };
+    });
 
-    let handle_toc_back = move |_| {
+    let on_toc_back = use_callback(move |()| {
         let cur_parent = current_toc_parent.peek().clone();
         if let Some(parent) = cur_parent {
             let grand = tree
@@ -392,7 +392,24 @@ pub fn PublicationViewer(naddr: String) -> Element {
                 .and_then(|t| t.parent_section_of(&parent.a_tag));
             current_toc_parent.set(grand);
         }
-    };
+    });
+
+    let on_sections_resolved = use_callback(move |resolved: Vec<PublicationSection>| {
+        let mut guard_tree = tree.write();
+        if let Some(ref mut t) = *guard_tree {
+            for s in resolved {
+                t.resolve_section(s);
+            }
+        }
+    });
+
+    let on_citations_loaded = use_callback(move |meta: CitationMetadata| {
+        citation_count.set(meta.count);
+    });
+
+    let on_headings_ready = use_callback(move |h: Vec<ArticleHeading>| {
+        headings.set(h);
+    });
 
     let nav_sections = use_memo(move || {
         let sel = selected_section.read().clone();
@@ -734,16 +751,9 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                     tree: pub_tree.clone(),
                                     selected: sel_addr.clone(),
                                     current_parent: current_toc_parent.read().clone(),
-                                    on_select: EventHandler::new(handle_section_select),
-                                    on_back: EventHandler::new(handle_toc_back),
-                                    on_sections_resolved: Some(EventHandler::new(move |resolved: Vec<PublicationSection>| {
-                                        let mut guard_tree = tree.write();
-                                        if let Some(ref mut t) = *guard_tree {
-                                            for s in resolved {
-                                                t.resolve_section(s);
-                                            }
-                                        }
-                                    })),
+                                    on_select: on_section_select,
+                                    on_back: on_toc_back,
+                                    on_sections_resolved: Some(on_sections_resolved),
                                 }
                             }
 
@@ -759,7 +769,7 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                         PublicationTocHorizontal {
                                             tree: pub_tree.clone(),
                                             selected: sel_addr.clone(),
-                                            on_select: EventHandler::new(handle_section_select),
+                                            on_select: on_section_select,
                                         }
                                     }
                                 }
@@ -830,15 +840,8 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                             prose_class: Some(prose_cls.clone()),
                                                             prose_style: Some(prose_style.clone()),
                                                             highlights: inline_highlight_spans.clone(),
-                                                            on_child_select: Some(EventHandler::new(handle_section_select)),
-                                                            on_children_loaded: Some(EventHandler::new(move |loaded: Vec<PublicationSection>| {
-                                                                let mut guard_tree = tree.write();
-                                                                if let Some(ref mut t) = *guard_tree {
-                                                                    for s in loaded {
-                                                                        t.resolve_section(s);
-                                                                    }
-                                                                }
-                                                            })),
+                                                            on_child_select: Some(on_section_select),
+                                                            on_children_loaded: Some(on_sections_resolved),
                                                         }
                                                     }
                                                 } else {
@@ -959,27 +962,16 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                     prose_class: Some(prose_cls.clone()),
                                                     prose_style: Some(prose_style.clone()),
                                                     highlights: inline_highlight_spans.clone(),
-                                                    on_citations_loaded: Some(EventHandler::new(move |meta: CitationMetadata| {
-                                                        citation_count.set(meta.count);
-                                                    })),
-                                                    on_headings_ready: Some(EventHandler::new(move |h: Vec<ArticleHeading>| {
-                                                        headings.set(h);
-                                                    })),
-                                                    on_child_select: Some(EventHandler::new(handle_section_select)),
-                                                    on_children_loaded: Some(EventHandler::new(move |loaded: Vec<PublicationSection>| {
-                                                        let mut guard_tree = tree.write();
-                                                        if let Some(ref mut t) = *guard_tree {
-                                                            for s in loaded {
-                                                                t.resolve_section(s);
-                                                            }
-                                                        }
-                                                    })),
+                                                    on_citations_loaded: Some(on_citations_loaded),
+                                                    on_headings_ready: Some(on_headings_ready),
+                                                    on_child_select: Some(on_section_select),
+                                                    on_children_loaded: Some(on_sections_resolved),
                                                 }
 
                                                 SectionNavigation {
                                                     prev_section: prev,
                                                     next_section: next,
-                                                    on_navigate: EventHandler::new(handle_section_select),
+                                                    on_navigate: on_section_select,
                                                 }
                                             }
                                         }
@@ -1140,16 +1132,9 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                             tree: pub_tree.clone(),
                                             selected: sel_addr.clone(),
                                             current_parent: current_toc_parent.read().clone(),
-                                            on_select: EventHandler::new(handle_section_select),
-                                            on_back: EventHandler::new(handle_toc_back),
-                                            on_sections_resolved: Some(EventHandler::new(move |resolved: Vec<PublicationSection>| {
-                                                let mut guard_tree = tree.write();
-                                                if let Some(ref mut t) = *guard_tree {
-                                                    for s in resolved {
-                                                        t.resolve_section(s);
-                                                    }
-                                                }
-                                            })),
+                                            on_select: on_section_select,
+                                            on_back: on_toc_back,
+                                            on_sections_resolved: Some(on_sections_resolved),
                                         }
                                     }
                                 }

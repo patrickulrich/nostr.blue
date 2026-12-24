@@ -10,7 +10,7 @@ use crate::platform::download;
 use crate::stores::publication_store::{PublicationIndex, PublicationTree};
 use crate::utils::parsing::asciidoc_markdown::asciidoc_to_markdown;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
 fn sanitize_filename(raw: &str) -> String {

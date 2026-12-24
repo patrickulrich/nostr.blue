@@ -17,7 +17,7 @@ use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::time;
 use crate::utils::{is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::HashMap;
 use std::time::Duration;
 

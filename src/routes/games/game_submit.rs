@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{EventBuilder, Kind};
 use nostrblue_protocol::games::{
     build_game_listing_event_parts, GAME_GENRES, KIND_GAME_LISTING,

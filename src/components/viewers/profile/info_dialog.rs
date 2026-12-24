@@ -5,7 +5,7 @@ use crate::platform::clipboard::copy_to_clipboard;
 use crate::stores::dms;
 use crate::stores::ui::settings_store::get_canonical_external_origin;
 use dioxus::prelude::*;
-use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
+use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
 use nostr::nips::nip19::ToBech32;
 
 #[component]
