@@ -375,6 +375,7 @@ pub fn parse_book_wikilinks(input: &str) -> Vec<BookReference> {
 }
 
 /// Parse a single `book::` wikilink macro (returns the first reference if multi-book).
+#[cfg(test)]
 pub fn parse_book_wikilink(input: &str) -> Option<BookReference> {
     parse_book_wikilinks(input).into_iter().next()
 }

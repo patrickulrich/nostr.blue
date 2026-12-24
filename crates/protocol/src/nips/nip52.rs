@@ -41,12 +41,6 @@ impl CalendarEventType {
             _ => None,
         }
     }
-    pub fn as_kind(&self) -> u16 {
-        match self {
-            CalendarEventType::DateBased => KIND_DATE_CALENDAR_EVENT,
-            CalendarEventType::TimeBased => KIND_TIME_CALENDAR_EVENT,
-        }
-    }
 }
 /// RSVP status values
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]

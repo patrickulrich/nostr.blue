@@ -6,9 +6,7 @@ use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Optio
 use regex::Regex;
 
 use crate::article_meta::strip_leading_matching_title;
-use crate::parsing::nostr_entities::{
-    BARE_BECH32_PATTERN, NOSTR_URI_PATTERN, clean_url_trailing_punctuation,
-};
+use crate::parsing::nostr_entities::clean_url_trailing_punctuation;
 
 /// Bare http(s) URLs in text nodes, to turn into links at the event level.
 static BARE_URL: LazyLock<Regex> = LazyLock::new(|| {
@@ -942,21 +940,6 @@ fn autolink_events<'a>(
         }
         out
     })
-}
-
-pub fn extract_nostr_uris(content: &str) -> (String, Vec<String>) {
-    let mut uris = Vec::new();
-    let result = NOSTR_URI_PATTERN.replace_all(content, |caps: &regex::Captures| {
-        let idx = uris.len();
-        uris.push(caps[0].to_string());
-        format!("%%NOSTR_BLUE_EMBED_{}%%", idx)
-    });
-    let result = BARE_BECH32_PATTERN.replace_all(&result, |caps: &regex::Captures| {
-        let idx = uris.len();
-        uris.push(caps[0].to_string());
-        format!("%%NOSTR_BLUE_EMBED_{}%%", idx)
-    });
-    (result.to_string(), uris)
 }
 
 /// Convert mermaid code blocks from `<pre><code class="language-mermaid">...</code></pre>`

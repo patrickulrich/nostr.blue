@@ -23,15 +23,8 @@ pub const KIND_WORKOUT: u16 = 1301;
 pub const KIND_EXERCISE_TEMPLATE: u16 = 33401;
 
 /// Known `source` tag values
-pub const SOURCE_GPS: &str = "gps";
+#[cfg(test)]
 pub const SOURCE_MANUAL: &str = "manual";
-pub const SOURCE_HEALTH_CONNECT: &str = "health_connect";
-
-/// Strength-form `set_type` values on per-set `exercise` tags
-pub const SET_TYPE_WARMUP: &str = "warmup";
-pub const SET_TYPE_NORMAL: &str = "normal";
-pub const SET_TYPE_DROP: &str = "drop";
-pub const SET_TYPE_FAILURE: &str = "failure";
 
 pub const METERS_PER_MILE: f64 = 1609.344;
 pub const METERS_PER_FOOT: f64 = 0.3048;
@@ -152,6 +145,7 @@ impl Distance {
         }
     }
 
+    #[cfg(test)]
     pub fn to_kilometers(&self) -> f64 {
         self.to_meters() / 1000.0
     }
@@ -359,6 +353,7 @@ impl ExerciseGroup {
     }
 
     /// Largest positive per-set weight.
+    #[cfg(test)]
     pub fn top_weight_kg(&self) -> Option<f64> {
         self.sets
             .iter()
@@ -447,6 +442,7 @@ pub struct WorkoutRecord {
 }
 
 impl WorkoutRecord {
+    #[cfg(test)]
     pub fn is_workout_event(event: &Event) -> bool {
         event.kind == Kind::from(KIND_WORKOUT)
     }
@@ -484,6 +480,7 @@ impl WorkoutRecord {
 
     /// Kind-33401/33402 address coordinates referenced by this workout
     /// (per-set templates + the workout template), with relay hints.
+    #[cfg(test)]
     pub fn template_hints(&self) -> Vec<(String, Option<String>)> {
         let mut hints: Vec<(String, Option<String>)> = self
             .exercise_sets
@@ -646,6 +643,7 @@ pub struct ExerciseTemplate {
     pub difficulty: Option<String>,
 }
 
+#[cfg(test)]
 impl ExerciseTemplate {
     pub fn is_template_event(event: &Event) -> bool {
         event.kind == Kind::from(KIND_EXERCISE_TEMPLATE)

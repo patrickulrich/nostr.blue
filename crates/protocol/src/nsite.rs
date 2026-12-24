@@ -27,16 +27,6 @@ pub const KIND_NAPPLET_NAMED: u16 = 35129;
 /// NIP-5D: Immutable versioned interactive napplet manifest.
 pub const KIND_NAPPLET_VERSIONED: u16 = 5129;
 
-/// All 6 NIP-5A + NIP-5D manifest kinds.
-pub const ALL_SITE_KINDS: &[u16] = &[
-    KIND_NSITE_ROOT,
-    KIND_NSITE_NAMED,
-    KIND_NSITE_VERSIONED,
-    KIND_NAPPLET_ROOT,
-    KIND_NAPPLET_NAMED,
-    KIND_NAPPLET_VERSIONED,
-];
-
 /// Discoverable replaceable/addressable site & napplet kinds.
 pub const DISCOVERABLE_SITE_KINDS: &[u16] = &[
     KIND_NSITE_ROOT,

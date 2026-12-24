@@ -56,15 +56,7 @@ pub fn precipitation_scale() -> ColorScale {
     vec![(0.0, (100, 180, 220)), (20.0, (30, 80, 180))]
 }
 
-pub fn cloud_cover_scale() -> ColorScale {
-    vec![
-        (0.0, (146, 130, 70)),
-        (50.0, (180, 175, 140)),
-        (100.0, (213, 213, 205)),
-    ]
-}
-
-pub fn color_at(scale: &ColorScale, value: f64) -> String {
+pub(crate) fn color_at(scale: &ColorScale, value: f64) -> String {
     if scale.is_empty() {
         return "#888888".to_string();
     }

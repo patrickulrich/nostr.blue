@@ -1,6 +1,7 @@
 //! Pure civil calendar and YYYY-MM-DD date helpers (no app store dependencies).
 
-use chrono::{Datelike, Local, NaiveDate, Utc};
+#[cfg(test)]
+use chrono::{Datelike, NaiveDate};
 
 /// Check if a year is a leap year
 pub fn is_leap_year(year: i32) -> bool {
@@ -25,15 +26,6 @@ pub fn days_in_month(year: i32, month: i32) -> i32 {
 }
 
 
-/// Get today's date as YYYY-MM-DD string
-pub fn get_today() -> String {
-    Local::now().format("%Y-%m-%d").to_string()
-}
-
-/// Get today's UTC date as YYYY-MM-DD string.
-pub fn get_today_utc() -> String {
-    Utc::now().format("%Y-%m-%d").to_string()
-}
 /// Get month number (1-12) from a date string in YYYY-MM-DD format
 pub fn get_month_from_date(date: &str) -> u32 {
     date.split('-')
@@ -97,6 +89,7 @@ pub fn get_day_number(date: &str) -> String {
 /// before the first day of the month containing the given date.
 ///
 /// Returns Vec of date strings in YYYY-MM-DD format.
+#[cfg(test)]
 pub fn get_month_dates(date: &str) -> Vec<String> {
     let parts: Vec<&str> = date.split('-').collect();
     if parts.len() < 2 {

@@ -132,11 +132,6 @@ impl NextStep {
         self.is_user_action()
     }
 
-    /// Whether this step represents a soft post-completion action (rating).
-    pub fn is_optional_followup(&self) -> bool {
-        matches!(self, NextStep::RateCounterparty)
-    }
-
     /// Semantic tone for UI styling.
     pub fn tone(&self) -> NextStepTone {
         match self {

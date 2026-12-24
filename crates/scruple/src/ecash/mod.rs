@@ -15,6 +15,5 @@ pub use state::{
     PendingMeltRecord, PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord,
 };
 pub use token::{
-    compute_note_commitment_and_nullifier, decode_token_offline, verify_note_context_binding,
-    DecodedLock, DecodedScrupleNote, DecodedScrupleToken,
+    decode_token_offline, DecodedLock, DecodedScrupleNote, DecodedScrupleToken,
 };

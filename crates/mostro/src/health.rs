@@ -131,11 +131,6 @@ impl DaemonHealth {
         false
     }
 
-    /// True if any check is failing/warning or overall status is degraded/down.
-    pub fn has_warning(&self, now_secs: i64) -> bool {
-        self.status != HealthStatus::Ok || self.maintenance_mode || self.is_expired(now_secs)
-    }
-
     /// Names of subsystems currently in `Warn` or `Fail` state.
     pub fn unhealthy_checks(&self) -> Vec<&HealthCheck> {
         self.checks

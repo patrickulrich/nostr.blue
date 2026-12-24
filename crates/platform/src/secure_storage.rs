@@ -191,22 +191,6 @@ pub async fn delete_secret_async(key: &str) -> Result<(), String> {
     }
 }
 
-/// Async wrapper around [`get_or_migrate`] that offloads blocking I/O on native targets.
-pub async fn get_or_migrate_async(key: &str) -> Option<String> {
-    #[cfg(feature = "native")]
-    {
-        let key = key.to_string();
-        tokio::task::spawn_blocking(move || get_or_migrate(&key))
-            .await
-            .ok()
-            .flatten()
-    }
-    #[cfg(not(feature = "native"))]
-    {
-        get_or_migrate(key)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Web encrypted vault lifecycle & optional user passphrase/PIN lock
 // ---------------------------------------------------------------------------
@@ -297,19 +281,6 @@ pub async fn disable_web_vault_passphrase(current: &str) -> Result<(), String> {
     #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     {
         let _ = current;
-        Err("Web vault passphrase lock is only available on web builds".to_string())
-    }
-}
-
-/// Lock the passphrase/PIN-protected Web vault immediately, zeroizing all
-/// cached secrets and dropping the derived `CryptoKey` from memory.
-pub fn lock_web_vault_now() -> Result<(), String> {
-    #[cfg(all(feature = "web", target_arch = "wasm32"))]
-    {
-        web_vault::lock_now()
-    }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-    {
         Err("Web vault passphrase lock is only available on web builds".to_string())
     }
 }
@@ -1700,21 +1671,6 @@ mod web_vault {
             schedule_flush();
         }
         Ok(())
-    }
-
-    pub fn lock_now() -> Result<(), String> {
-        STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if st.mode != VaultMode::Passphrase {
-                return Err("Enable passphrase/PIN lock first".to_string());
-            }
-            st.epoch = st.epoch.wrapping_add(1);
-            st.secrets.clear();
-            st.active_key = None;
-            st.locked = true;
-            st.flush_dirty = false;
-            Ok(())
-        })
     }
 
     pub async fn lock_now_async() -> Result<(), String> {

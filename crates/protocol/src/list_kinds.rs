@@ -7,7 +7,6 @@
 // ── Replaceable singleton lists (10000–19999) ────────────────────────────
 pub const KIND_MUTE_LIST: u16 = 10000;
 pub const KIND_PINNED_NOTES: u16 = 10001;
-pub const KIND_RELAY_LIST: u16 = 10002;
 pub const KIND_BOOKMARKS: u16 = 10003;
 pub const KIND_COMMUNITIES: u16 = 10004;
 pub const KIND_PUBLIC_CHATS: u16 = 10005;
@@ -26,7 +25,6 @@ pub const KIND_GOOD_WIKI_RELAYS: u16 = 10102;
 
 // ── Addressable named sets (30000–39999) ─────────────────────────────────
 pub const NAMED_PEOPLE: u16 = 30000;
-pub const KIND_GENERIC_LIST: u16 = 30001;
 pub const NAMED_RELAYS: u16 = 30002;
 pub const NAMED_BOOKMARKS: u16 = 30003;
 pub const NAMED_CURATIONS: u16 = 30004;
@@ -38,15 +36,6 @@ pub const KIND_EMOJI_SET: u16 = 30030;
 pub const KIND_RELEASE_ARTIFACT_SET: u16 = 30063;
 pub const KIND_STEALTH_PRIVATE_LIST: u16 = 30078;
 pub const KIND_APP_CURATION: u16 = 30267;
-
-/// Parameterized replaceable NIP-51 set kinds (30000-series) surfaced in pickers
-pub const LIST_KINDS: &[u16] = &[
-    NAMED_PEOPLE,
-    NAMED_RELAYS,
-    NAMED_BOOKMARKS,
-    NAMED_CURATIONS,
-    INTEREST_SET,
-];
 
 /// All NIP-51 list & set kinds surfaced in the user's lists/feed pickers
 pub const ALL_LIST_KINDS: &[u16] = &[
@@ -457,6 +446,7 @@ pub fn get_list_type_name(kind: u16) -> &'static str {
 }
 
 /// Legacy text glyph helper retained for backward compatibility; new UI should render SVG icons.
+#[cfg(test)]
 pub fn get_list_icon(kind: u16) -> &'static str {
     match kind {
         INTEREST_LIST | INTEREST_SET => "🏷️",

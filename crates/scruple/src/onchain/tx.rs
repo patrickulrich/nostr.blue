@@ -2,7 +2,9 @@
 //! reorg-safe sighash, consensus-equivalent single-sig/multisig verification,
 //! and Ownership-Proven FSS-RBF (`TxBump`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use scruple_cash_core::{
     address_hash_from_pubkey, blake3_domain, check_signature_hints_fast, is_supported_addr_version,
@@ -400,11 +402,6 @@ impl Transaction {
         blake3_domain(b"scruple-txid-v1", enc.as_slice())
     }
 
-    pub fn wtxid(&self) -> Hash32 {
-        let bytes = self.to_bytes();
-        blake3_domain(b"scruple-wtxid-v1", &bytes)
-    }
-
     pub fn sighash(&self, spent_utxos: &[Utxo]) -> Result<Hash32, String> {
         if self.inputs.len() != spent_utxos.len() {
             return Err(format!(
@@ -422,6 +419,7 @@ impl Transaction {
         Ok(blake3_domain(b"scruple-sighash-v1", enc.as_slice()))
     }
 
+    #[cfg(test)]
     pub fn verify_consensus_signatures(&self, spent_utxos: &[Utxo]) -> Result<(), String> {
         let raw_len = self.to_bytes().len();
         if raw_len > MAX_TX_SIZE {

@@ -136,13 +136,6 @@ pub fn meters_to_display(m: f64, unit: DistanceUnit) -> String {
     }
 }
 
-pub fn format_temperature(celsius: f64, unit: TemperatureUnit) -> String {
-    match unit {
-        TemperatureUnit::Celsius => format!("{:.0}\u{00B0}C", celsius),
-        TemperatureUnit::Fahrenheit => format!("{:.0}\u{00B0}F", celsius_to_fahrenheit(celsius)),
-    }
-}
-
 pub fn format_temperature_brief(celsius: f64, unit: TemperatureUnit) -> String {
     match unit {
         TemperatureUnit::Celsius => format!("{:.0}\u{00B0}", celsius),
@@ -156,14 +149,6 @@ pub fn format_wind_speed(ms: f64, unit: WindSpeedUnit) -> String {
         WindSpeedUnit::Kmh => format!("{:.0} km/h", ms_to_kmh(ms)),
         WindSpeedUnit::Mph => format!("{:.0} mph", ms_to_mph(ms)),
         WindSpeedUnit::Knots => format!("{:.0} kn", ms_to_knots(ms)),
-    }
-}
-
-pub fn format_pressure(hpa: f64, unit: PressureUnit) -> String {
-    match unit {
-        PressureUnit::Hpa => format!("{:.0} hPa", hpa),
-        PressureUnit::Mmhg => format!("{:.0} mmHg", hpa_to_mmhg(hpa)),
-        PressureUnit::Inhg => format!("{:.2} inHg", hpa_to_inhg(hpa)),
     }
 }
 
@@ -359,21 +344,6 @@ pub fn humidity_description(h: i32) -> &'static str {
     }
 }
 
-pub fn pressure_trend(hourly_pressure: &[f64]) -> &'static str {
-    if hourly_pressure.len() < 3 {
-        return "";
-    }
-    let recent = &hourly_pressure[hourly_pressure.len() - 3..];
-    let diff = recent[2] - recent[0];
-    if diff > 0.5 {
-        "\u{2191} Rising"
-    } else if diff < -0.5 {
-        "\u{2193} Falling"
-    } else {
-        "\u{2192} Steady"
-    }
-}
-
 pub fn moon_phase_name(phase: f64) -> &'static str {
     let normalized = phase.rem_euclid(360.0);
     if !(22.5..337.5).contains(&normalized) {
@@ -392,27 +362,6 @@ pub fn moon_phase_name(phase: f64) -> &'static str {
         "Last Quarter"
     } else {
         "Waning Crescent"
-    }
-}
-
-pub fn moon_emoji(phase: f64) -> &'static str {
-    let normalized = phase.rem_euclid(360.0);
-    if !(22.5..337.5).contains(&normalized) {
-        "\u{1F311}"
-    } else if normalized < 67.5 {
-        "\u{1F312}"
-    } else if normalized < 112.5 {
-        "\u{1F313}"
-    } else if normalized < 157.5 {
-        "\u{1F314}"
-    } else if normalized < 202.5 {
-        "\u{1F315}"
-    } else if normalized < 247.5 {
-        "\u{1F316}"
-    } else if normalized < 292.5 {
-        "\u{1F317}"
-    } else {
-        "\u{1F318}"
     }
 }
 

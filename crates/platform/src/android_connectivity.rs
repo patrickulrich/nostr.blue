@@ -52,10 +52,6 @@ pub fn subscribe_connectivity() -> watch::Receiver<AndroidNetworkState> {
     NETWORK_WATCH.1.clone()
 }
 
-pub fn is_app_in_foreground() -> bool {
-    *FOREGROUND_WATCH.1.borrow()
-}
-
 pub fn subscribe_foreground() -> watch::Receiver<bool> {
     FOREGROUND_WATCH.1.clone()
 }

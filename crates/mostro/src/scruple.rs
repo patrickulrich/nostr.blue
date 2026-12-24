@@ -21,20 +21,11 @@ pub const SCRUPLE_SYMBOL: &str = "℈";
 /// Number of grains in 1 XSL (`10^8`).
 pub const GRAINS_PER_XSL: u64 = 100_000_000;
 
-/// Target block interval on Scruple L1 (5 minutes).
-pub const SCRUPLE_BLOCK_TIME_SECS: u64 = 300;
-
-/// Scruple protocol dust floor in grains.
-pub const SCRUPLE_DUST_FLOOR_GRAINS: u64 = 5_000;
-
 /// Default public CORS-enabled Scruple Electrum JSON-RPC 2.0 endpoint.
 pub const DEFAULT_SCRUPLE_ELECTRUM_URL: &str = "https://electrum.scruple.money/";
 
 /// Default public Scruple block explorer base URL.
 pub const DEFAULT_SCRUPLE_EXPLORER_URL: &str = "https://explorer.scruple.money";
-
-/// Default recommended confirmation target (~10 minutes on 5-minute blocks).
-pub const DEFAULT_SCRUPLE_REQUIRED_CONFS: u32 = 2;
 
 /// Scruple payment method quick-pick presets for Mostro orders.
 pub const SCRUPLE_PAYMENT_METHODS: &[&str] = &[
@@ -100,13 +91,6 @@ impl ScrupleAddressKind {
         match self {
             Self::SingleKeyV1 => Fe32::P,
             Self::MultisigV2 => Fe32::Z,
-        }
-    }
-
-    pub fn version_number(self) -> u8 {
-        match self {
-            Self::SingleKeyV1 => 1,
-            Self::MultisigV2 => 2,
         }
     }
 
@@ -212,6 +196,7 @@ impl ScrupleAddress {
     }
 
     /// Encode a 32-byte `addr_hash` into a canonical BIP-350 Bech32m Scruple address.
+    #[cfg(test)]
     pub fn from_hash_bytes(
         network: ScrupleNetwork,
         kind: ScrupleAddressKind,

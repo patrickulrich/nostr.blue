@@ -404,6 +404,7 @@ pub async fn fetch_chapter_audio_timings(
 
 /// Given chapter verse start times (index `i` = verse `i + 1`) and the audio
 /// player's current playback position in seconds, return the active 1-based verse.
+#[cfg(test)]
 pub fn active_verse_for_time(timings: &[f64], current_time_secs: f64) -> Option<u32> {
     if timings.is_empty() || current_time_secs < 0.0 {
         return None;

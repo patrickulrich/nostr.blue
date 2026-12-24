@@ -36,7 +36,7 @@ use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 /// Base URL of the Brainstorm Open Ranking Engine HTTP API.
-pub const DEFAULT_API_BASE: &str = "https://api.brainstorm.world";
+const DEFAULT_API_BASE: &str = "https://api.brainstorm.world";
 
 /// Primary NIP-50 Web-of-Trust search relay URL.
 pub const DEFAULT_SEARCH_RELAY: &str = "wss://search.brainstorm.world";

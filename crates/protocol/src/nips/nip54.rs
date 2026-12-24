@@ -586,13 +586,6 @@ pub fn build_wiki_naddr(pubkey: &str, identifier: &str) -> Option<String> {
     build_naddr(KIND_WIKI_ARTICLE, pubkey, identifier)
 }
 
-/// Build a filter for wiki articles
-pub fn wiki_articles_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_WIKI_ARTICLE))
-        .limit(limit)
-}
-
 /// Build a filter for backlinks (articles or publication sections linking to a target via `w` tag)
 pub fn wiki_backlinks_filter(identifier: &str, limit: usize) -> Filter {
     let normalized = normalize_wiki_dtag(identifier);

@@ -313,18 +313,12 @@ impl ParsedVideo {
         }
     }
 
-    /// Aspect ratio (`width / height`) if valid dimensions were declared.
-    pub fn aspect_ratio(&self) -> Option<f64> {
-        self.dimensions
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .map(|(w, h)| f64::from(w) / f64::from(h))
-    }
-
     /// Whether the video should expand to `object-cover` inside a 9:16 portrait stage.
     ///
     /// Portrait clips (`height > width`, or vertical kind with unknown dims) cover the
     /// viewport; square (`1:1`) and landscape clips use `object-contain` so footage is
     /// never awkwardly cropped.
+    #[cfg(test)]
     pub fn should_cover_portrait_stage(&self) -> bool {
         match self.dimensions {
             Some((w, h)) if w > 0 && h > 0 => h > w,
@@ -340,40 +334,6 @@ impl ParsedVideo {
     /// Whether the video carries any direct or resolvable caption track.
     pub fn has_captions(&self) -> bool {
         !self.captions.direct.is_empty() || !self.captions.pending.is_empty()
-    }
-}
-
-/// Compact legacy summary retained for backward compatibility with existing callers.
-///
-/// Backed by [`parse_video_event`] so every caller automatically benefits from
-/// multi-`imeta` track selection, top-level tag fallbacks, and formatted durations.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct VideoEventMeta {
-    pub url: Option<String>,
-    /// The static poster/thumbnail URL.
-    pub thumbnail: Option<String>,
-    pub title: Option<String>,
-    /// Formatted duration timecode (e.g. `"0:06"`, `"2:14"`).
-    pub duration: Option<String>,
-    /// Dimensions string (`"WxH"`).
-    pub dimensions: Option<String>,
-}
-
-/// Read a video event's compact [`VideoEventMeta`] using multi-`imeta` selection.
-pub fn video_event_meta(event: &Event) -> VideoEventMeta {
-    let pref = if is_vertical_video(event.kind.as_u16()) {
-        PlaybackPreference::ShortLoop
-    } else {
-        PlaybackPreference::Adaptive
-    };
-    let parsed = parse_video_event(event, pref);
-    let dimensions = parsed.dimensions_label();
-    VideoEventMeta {
-        url: parsed.primary_url,
-        thumbnail: parsed.thumbnail,
-        title: parsed.title,
-        duration: parsed.formatted_duration,
-        dimensions,
     }
 }
 
@@ -1487,11 +1447,6 @@ pub fn dedupe_video_events(events: Vec<Event>) -> Vec<Event> {
     }
 
     result.into_iter().flatten().collect()
-}
-
-/// Backward-compatible alias for [`dedupe_video_events`].
-pub fn dedupe_videos_by_url(events: Vec<Event>) -> Vec<Event> {
-    dedupe_video_events(events)
 }
 
 /// Single-step wheel/trackpad gesture pager for full-screen vertical feeds.

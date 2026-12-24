@@ -428,7 +428,7 @@ impl PlaceReview {
 /// Prefix for NIP-44 self-encrypted Trip Packing & Budget Scratchpads (`kind 30078`).
 /// The suffix is the first 16 hex chars of `SHA256(board_a_tag)` so relays cannot
 /// correlate a private scratchpad with the public Trip Board it accompanies.
-pub const TRIP_SCRATCHPAD_D_PREFIX: &str = "nostr.blue/trip-notes/";
+const TRIP_SCRATCHPAD_D_PREFIX: &str = "nostr.blue/trip-notes/";
 
 /// `d` tag for the user's NIP-44 self-encrypted Travel Scratch Map Passport (`kind 30078`).
 pub const TRAVEL_PASSPORT_D_TAG: &str = "nostr.blue/travel-passport";
@@ -478,6 +478,7 @@ pub fn total_route_distance_km(stops: &[Point]) -> f64 {
 }
 
 /// Evaluate whether a place is open at `now_secs + offset_hours` (powers the "Open At..." time slider).
+#[cfg(test)]
 pub fn is_place_open_at_offset(rule: &str, now_secs: u64, offset_hours: i64) -> Option<bool> {
     let target_secs = (now_secs as i64).saturating_add(offset_hours.saturating_mul(3600));
     let dt = chrono::DateTime::from_timestamp(target_secs, 0)?.naive_utc();

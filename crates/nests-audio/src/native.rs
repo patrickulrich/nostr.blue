@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::{AudioDeviceInfo, ConnectionState};
+use super::AudioDeviceInfo;
 
 const SAMPLE_RATE: u32 = 48000;
 const OPUS_FRAME_SIZE: usize = 960;
@@ -640,9 +640,6 @@ enum NativeCmd {
     StartPublishing {
         reply: oneshot::Sender<Result<(), String>>,
     },
-    StopPublishing {
-        reply: oneshot::Sender<Result<(), String>>,
-    },
     SetMuted {
         muted: bool,
         reply: oneshot::Sender<Result<(), String>>,
@@ -665,8 +662,6 @@ enum NativeCmd {
 }
 
 struct SharedState {
-    connection: ConnectionState,
-    tracks: Vec<String>,
     last_mic_level: Arc<AtomicU32>,
     participant_levels: Arc<StdMutex<HashMap<String, f32>>>,
     participant_volumes: Arc<StdMutex<HashMap<String, Arc<AtomicU32>>>>,
@@ -693,8 +688,6 @@ impl NativeBridge {
         let announced_participants = Arc::new(StdMutex::new(HashSet::new()));
         let last_frame_ms = Arc::new(StdMutex::new(HashMap::new()));
         let shared = Arc::new(StdMutex::new(SharedState {
-            connection: ConnectionState::Disconnected,
-            tracks: Vec::new(),
             last_mic_level: mic_level.clone(),
             participant_levels: participant_levels.clone(),
             participant_volumes: participant_volumes.clone(),
@@ -703,7 +696,6 @@ impl NativeBridge {
             announced_participants: announced_participants.clone(),
             last_frame_ms: last_frame_ms.clone(),
         }));
-        let shared_clone = shared.clone();
         let is_muted = Arc::new(AtomicBool::new(true));
         let is_muted_clone = is_muted.clone();
         let encoding_shutdown = Arc::new(AtomicBool::new(false));
@@ -729,7 +721,6 @@ impl NativeBridge {
             rt.block_on(async move {
                 let mut engine = Engine {
                     cmd_rx,
-                    shared: shared_clone,
                     moq_session: None,
                     origin: None,
                     broadcast: None,
@@ -764,7 +755,6 @@ impl NativeBridge {
         jwt: &str,
         my_pubkey: &str,
     ) -> Result<(), String> {
-        self.set_state(ConnectionState::Connecting);
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(NativeCmd::Connect {
@@ -776,7 +766,6 @@ impl NativeBridge {
             })
             .map_err(|e| e.to_string())?;
         rx.await.map_err(|e| e.to_string())??;
-        self.set_state(ConnectionState::Connected);
         Ok(())
     }
 
@@ -784,14 +773,6 @@ impl NativeBridge {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(NativeCmd::StartPublishing { reply: tx })
-            .map_err(|e| e.to_string())?;
-        rx.await.map_err(|e| e.to_string())?
-    }
-
-    pub async fn stop_publishing(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(NativeCmd::StopPublishing { reply: tx })
             .map_err(|e| e.to_string())?;
         rx.await.map_err(|e| e.to_string())?
     }
@@ -813,10 +794,6 @@ impl NativeBridge {
             })
             .map_err(|e| e.to_string())?;
         rx.await.map_err(|e| e.to_string())??;
-        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.tracks.contains(&pubkey.to_string()) {
-            s.tracks.push(pubkey.to_string());
-        }
         Ok(())
     }
 
@@ -829,8 +806,6 @@ impl NativeBridge {
             })
             .map_err(|e| e.to_string())?;
         rx.await.map_err(|e| e.to_string())??;
-        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.tracks.retain(|t| t != pubkey);
         Ok(())
     }
 
@@ -840,16 +815,7 @@ impl NativeBridge {
             .send(NativeCmd::Disconnect { reply: tx })
             .map_err(|e| e.to_string())?;
         rx.await.map_err(|e| e.to_string())??;
-        self.set_state(ConnectionState::Disconnected);
         Ok(())
-    }
-
-    pub fn connection_state(&self) -> ConnectionState {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).connection.clone()
-    }
-
-    pub fn participant_tracks(&self) -> Vec<String> {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).tracks.clone()
     }
 
     /// Read the most recent mic level (0.0–1.0). Phase 1.5 energy-gated
@@ -931,16 +897,6 @@ impl NativeBridge {
         announced.iter().cloned().collect()
     }
 
-    /// Return the last decoded frame timestamp (Unix ms) for one remote speaker.
-    pub fn get_last_frame_ms(&self, pubkey: &str) -> f64 {
-        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let map = shared
-            .last_frame_ms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.get(pubkey).copied().unwrap_or(0.0)
-    }
-
     /// Return all remote speakers' last decoded frame timestamps (Unix ms).
     pub fn get_all_last_frame_ms(&self) -> HashMap<String, f64> {
         let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -949,10 +905,6 @@ impl NativeBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.clone()
-    }
-
-    fn set_state(&self, state: ConnectionState) {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).connection = state;
     }
 }
 
@@ -964,7 +916,6 @@ impl Default for NativeBridge {
 
 struct Engine {
     cmd_rx: mpsc::UnboundedReceiver<NativeCmd>,
-    shared: Arc<StdMutex<SharedState>>,
     moq_session: Option<moq_lite::Session>,
     origin: Option<moq_lite::OriginProducer>,
     broadcast: Option<moq_lite::BroadcastProducer>,
@@ -1027,12 +978,6 @@ impl Engine {
             NativeCmd::StartPublishing { reply } => {
                 self.publishing_armed = true;
                 let _ = reply.send(self.do_start_publishing());
-            }
-            NativeCmd::StopPublishing { reply } => {
-                self.publishing_armed = false;
-                self.encoding_shutdown.store(true, Ordering::Relaxed);
-                self.input_stream = None;
-                let _ = reply.send(Ok(()));
             }
             NativeCmd::SetMuted { muted, reply } => {
                 self.is_muted.store(muted, Ordering::Relaxed);
@@ -1613,9 +1558,6 @@ impl Engine {
         }
         self.moq_session = None;
         self.origin = None;
-        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        s.connection = ConnectionState::Disconnected;
-        s.tracks.clear();
     }
 }
 

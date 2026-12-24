@@ -22,19 +22,6 @@ pub const KIND_AUCTION: u16 = 30020;
 pub const KIND_AUCTION_BID: u16 = 1021;
 pub const KIND_AUCTION_BID_STATUS: u16 = 1022;
 
-/// Check whether an event kind belongs to NIP-15.
-pub const fn is_nip15_kind(kind: u16) -> bool {
-    matches!(
-        kind,
-        KIND_STALL
-            | KIND_PRODUCT
-            | KIND_MARKETPLACE
-            | KIND_AUCTION
-            | KIND_AUCTION_BID
-            | KIND_AUCTION_BID_STATUS
-    )
-}
-
 /// A shipping zone declared on a NIP-15 stall (kind 30017).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Nip15ShippingZone {

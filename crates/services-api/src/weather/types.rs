@@ -340,24 +340,6 @@ impl WmoCode {
             Self::Thunderstorm => WeatherCategory::Thunder,
         }
     }
-
-    pub fn gradient_classes(&self, is_day: bool) -> &'static str {
-        match (self.category(), is_day) {
-            (WeatherCategory::Clear, true) => "from-blue-400 to-sky-200",
-            (WeatherCategory::Clear, false) => "from-indigo-900 to-blue-900",
-            (WeatherCategory::Cloudy, true) => "from-gray-400 to-gray-300",
-            (WeatherCategory::Cloudy, false) => "from-gray-700 to-gray-600",
-            (WeatherCategory::Fog, true) => "from-gray-300 to-gray-200",
-            (WeatherCategory::Fog, false) => "from-gray-600 to-gray-500",
-            (WeatherCategory::Rain, true) => "from-gray-500 to-blue-600",
-            (WeatherCategory::Rain, false) => "from-gray-700 to-blue-900",
-            (WeatherCategory::FreezingRain, _) => "from-gray-400 to-blue-300",
-            (WeatherCategory::Snow, true) => "from-gray-200 to-blue-100",
-            (WeatherCategory::Snow, false) => "from-gray-500 to-blue-800",
-            (WeatherCategory::Thunder, _) => "from-gray-600 to-yellow-700",
-            (WeatherCategory::Thunderstorm, _) => "from-gray-800 to-purple-900",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

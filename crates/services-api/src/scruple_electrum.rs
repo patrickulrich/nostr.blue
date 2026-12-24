@@ -87,21 +87,6 @@ pub struct ScrupleHealth {
     pub mempool_txs: u64,
 }
 
-/// `server.features` response from `scruple-electrum`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScrupleServerFeatures {
-    #[serde(default)]
-    pub network: String,
-    #[serde(default)]
-    pub genesis_hash: String,
-    #[serde(default)]
-    pub dust_floor: Option<u64>,
-    #[serde(default)]
-    pub min_relay_fee_per_byte: Option<u64>,
-    #[serde(default)]
-    pub server_version: Option<String>,
-}
-
 /// Single output inside verbose `blockchain.transaction.get [txid, true]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrupleTxOutput {
@@ -283,12 +268,6 @@ pub async fn get_health(base_url: &str) -> Result<ScrupleHealth, String> {
         return Err(format!("Scruple Electrum /health failed (HTTP {status})."));
     }
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid /health JSON: {e}"))
-}
-
-/// Call `server.features` over JSON-RPC 2.0.
-pub async fn get_server_features(base_url: &str) -> Result<ScrupleServerFeatures, String> {
-    let result = rpc_call(base_url, "server.features", json!([])).await?;
-    serde_json::from_value(result).map_err(|e| format!("Invalid server.features response: {e}"))
 }
 
 /// Call `blockchain.transaction.get [txid, true]`.

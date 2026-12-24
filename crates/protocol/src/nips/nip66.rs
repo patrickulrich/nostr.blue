@@ -1,7 +1,6 @@
 use nostr::prelude::*;
 
 pub const KIND_RELAY_DISCOVERY: u16 = 30166;
-pub const KIND_RELAY_MONITOR: u16 = 10166;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelayDiscoveryData {
@@ -19,14 +18,6 @@ pub struct RelayDiscoveryData {
     pub nip11_json: Option<String>,
     pub monitor_pubkey: PublicKey,
     pub created_at: Timestamp,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RelayMonitorAnnouncement {
-    pub pubkey: PublicKey,
-    pub frequency: Option<u64>,
-    pub checks: Vec<String>,
-    pub geohashes: Vec<String>,
 }
 
 fn parse_negated(value: &str) -> (String, bool) {
@@ -141,36 +132,6 @@ pub fn parse_relay_discovery(event: &Event) -> Option<RelayDiscoveryData> {
     })
 }
 
-pub fn parse_monitor_announcement(event: &Event) -> RelayMonitorAnnouncement {
-    let frequency = event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "frequency")
-        .and_then(|t| t.content())
-        .and_then(|v| v.parse::<u64>().ok());
-
-    let checks: Vec<String> = event
-        .tags
-        .iter()
-        .filter(|t| t.single_letter_tag() == Some(SingleLetterTag::LOWERCASE_C))
-        .filter_map(|t| t.content().map(|s| s.to_string()))
-        .collect();
-
-    let geohashes: Vec<String> = event
-        .tags
-        .iter()
-        .filter(|t| t.single_letter_tag() == Some(SingleLetterTag::LOWERCASE_G))
-        .filter_map(|t| t.content().map(|s| s.to_string()))
-        .collect();
-
-    RelayMonitorAnnouncement {
-        pubkey: event.pubkey,
-        frequency,
-        checks,
-        geohashes,
-    }
-}
-
 pub fn discovery_filter(limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_RELAY_DISCOVERY))
@@ -182,12 +143,6 @@ pub fn discovery_filter_for_relay(relay_url: &str) -> Filter {
         .kind(Kind::Custom(KIND_RELAY_DISCOVERY))
         .identifier(relay_url)
         .limit(10)
-}
-
-pub fn monitor_announcement_filter() -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_RELAY_MONITOR))
-        .limit(200)
 }
 
 pub fn aggregate_discoveries(discoveries: &[RelayDiscoveryData]) -> Vec<RelayDiscoveryData> {

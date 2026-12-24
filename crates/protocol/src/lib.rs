@@ -71,7 +71,7 @@ pub use error::log_fetch_error;
 pub use format::{
     format_bytes, format_sats_compact, html_escape, safe_slice, truncate_pubkey,
 };
-pub use list_kinds::{get_item_count, get_list_icon, get_list_type_name};
+pub use list_kinds::{get_item_count, get_list_type_name};
 pub use path_validation::is_safe_path;
 pub use validation::{css_safe_url, is_valid_http_url};
 

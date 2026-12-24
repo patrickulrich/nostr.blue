@@ -2,7 +2,9 @@
 //!
 //! This module provides functions to create and parse NIP-78 events
 //! for syncing notification read status across devices.
-use nostr::prelude::{Event, EventBuilder, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, Kind};
+#[cfg(test)]
+use nostr::prelude::{EventBuilder, Tag, Timestamp};
 /// NIP-78 kind for arbitrary custom app data
 const APP_DATA_KIND: u16 = 30078;
 /// D tag identifier for notification checked_at timestamp
@@ -17,6 +19,7 @@ const NOTIFICATION_CHECKED_AT_D_TAG: &str = "notifications_checked_at";
 ///
 /// # Returns
 /// EventBuilder that can be published to relays
+#[cfg(test)]
 pub fn create_checked_at_event(timestamp: i64) -> EventBuilder {
     let content = format!(
         "Notification read status as of {}. This event syncs when you last checked notifications across devices.",

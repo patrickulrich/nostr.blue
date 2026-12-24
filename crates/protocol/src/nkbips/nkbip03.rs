@@ -499,11 +499,6 @@ fn citation_type_badge_html(citation_type: &CitationType) -> &'static str {
     }
 }
 
-/// Render citation markup to HTML (basic version without resolved data).
-pub fn render_citations(content: &str, _citations: &[Citation]) -> String {
-    render_citations_with_data(content, &HashMap::new())
-}
-
 /// Render citation markup to HTML with resolved citation data.
 ///
 /// Emits safe in-app `/<identifier>` hrefs (instead of `nostr:` URLs stripped by HTML sanitizers),
@@ -621,11 +616,6 @@ pub fn render_citations_with_data(
         .to_string()
 }
 
-/// Generate footnotes HTML section (basic version).
-pub fn generate_footnotes_html(citations: &[CitationReference]) -> String {
-    generate_footnotes_html_with_data(citations, &HashMap::new())
-}
-
 /// Generate footnotes HTML section with resolved citation data
 pub fn generate_footnotes_html_with_data(
     citations: &[CitationReference],
@@ -670,6 +660,7 @@ pub fn generate_footnotes_html_with_data(
 }
 
 /// Generate endnotes / References HTML section (basic version).
+#[cfg(test)]
 pub fn generate_endnotes_html(citations: &[CitationReference]) -> String {
     generate_endnotes_html_with_data(citations, &HashMap::new())
 }
@@ -905,26 +896,6 @@ fn parse_citation_base(event: &Event) -> CitationBase {
         summary: tag_value(event, "summary"),
         created_at: event.created_at.as_secs(),
     }
-}
-
-/// Build a single filter for all citation events by an author.
-pub fn citations_filter(author: &PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kinds(vec![
-            Kind::Custom(KIND_INTERNAL_REF),
-            Kind::Custom(KIND_EXTERNAL_WEB),
-            Kind::Custom(KIND_HARDCOPY),
-            Kind::Custom(KIND_PROMPT),
-        ])
-        .author(*author)
-        .limit(limit)
-}
-
-/// Build a filter for a specific citation type.
-pub fn citation_type_filter(citation_type: CitationType, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(citation_type.kind()))
-        .limit(limit)
 }
 
 /// Get tag with optional second value (e.g., `c`: coordinate + relay hint, `published_in`: journal + volume)

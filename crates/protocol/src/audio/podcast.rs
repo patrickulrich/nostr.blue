@@ -36,9 +36,6 @@ pub const KIND_F4_PODCAST_META: u16 = 10154;
 pub const KIND_F4_EPISODE: u16 = 54;
 /// NIP-F4 authored podcasts list (replaceable, kind 10164)
 pub const KIND_F4_AUTHORED: u16 = 10164;
-/// NIP-F4 favorite podcasts (NIP-51, replaceable, kind 10054)
-/// (Subscriptions stay on kind 30003; this const documents the spec kind.)
-pub const KIND_F4_FAVORITES: u16 = 10054;
 /// A podcast author/contributor (NIP-F4 `p` tag in kind 10154)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PodcastAuthor {
@@ -669,6 +666,7 @@ pub fn is_any_podcast_metadata(event: &Event) -> bool {
 }
 
 /// Whether an event is a podcast episode (legacy 30054 or NIP-F4 54).
+#[cfg(test)]
 pub fn is_any_episode(event: &Event) -> bool {
     match event.kind.as_u16() {
         KIND_F4_EPISODE => {
@@ -753,6 +751,7 @@ pub fn build_f4_episode_event(
 }
 
 /// Build a NIP-F4 authored-podcasts event (kind 10164) listing podcast pubkeys.
+#[cfg(test)]
 pub fn build_f4_authored_event(podcast_pubkeys: Vec<String>) -> EventBuilder {
     let tags: Vec<Tag> = podcast_pubkeys
         .into_iter()

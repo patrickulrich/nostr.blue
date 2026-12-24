@@ -53,10 +53,6 @@ pub fn game_moves_subscription_filter_since(game_id: &EventId, since: Timestamp)
         .since(since)
 }
 
-pub fn game_moves_subscription_filter(game_id: &EventId) -> Filter {
-    game_moves_subscription_filter_since(game_id, Timestamp::now())
-}
-
 pub fn active_game_filters(game_ids: &[EventId]) -> Vec<Filter> {
     if game_ids.is_empty() {
         return vec![];

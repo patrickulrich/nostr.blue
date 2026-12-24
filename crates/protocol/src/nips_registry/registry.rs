@@ -130,6 +130,7 @@ pub struct NkbipCatalogEntry {
 }
 
 /// Authoritative pubkey (hex) of Silberengel, maintainer of the NKBIP series.
+#[cfg(test)]
 pub const NKBIP_MAINTAINER_PUBKEY: &str =
     "fd208ee8c8f283780a9552896e4823cc9dc6bfd442063889577106940fd927c1";
 

@@ -25,9 +25,7 @@ const PRESENCE_LIVE_THRESHOLD_SECS: u64 = 600;
 /// arrives (ecosystem convention).
 const ROOM_STALE_THRESHOLD_SECS: u64 = 600;
 /// Live streaming event (NIP-53 addressable broadcast)
-pub const KIND_LIVE_STREAM: u16 = 30311;
-/// Live chat message attached to a NIP-53 activity
-pub const KIND_LIVE_CHAT: u16 = 1311;
+pub(crate) const KIND_LIVE_STREAM: u16 = 30311;
 /// Live stream raid event redirecting viewers from one stream to another
 pub const KIND_LIVE_RAID: u16 = 1312;
 /// Live stream clip event referencing a clip recording from a stream
@@ -559,21 +557,10 @@ impl LiveActivityEvent {
         }
     }
 }
+#[cfg(test)]
 use nostr::nips::nip53::LiveEvent;
 use secp256k1::schnorr::Signature;
 use std::str::FromStr;
-/// Extracted host information with verification status
-#[derive(Clone, Debug)]
-pub struct ParsedLiveHost {
-    /// Host's public key (hex string)
-    pub public_key: String,
-    /// Relay URL hint for the host
-    pub relay_url: Option<String>,
-    /// Proof signature (hex string) - used during verification, stored for display/debugging
-    pub proof: Option<String>,
-    /// Whether the proof signature is valid per NIP-53
-    pub is_verified: bool,
-}
 /// Role of a participant tagged on a NIP-53 live streaming event (`p` tag 4th element).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LiveParticipantRole {
@@ -1208,6 +1195,7 @@ pub fn live_stream_rank_tier(
 /// Parse a NIP-53 Kind 30311 live streaming event into a LiveEvent struct.
 /// Legacy compatibility wrapper — prefer [`parse_live_stream`] which is lenient
 /// against uppercase hashtags and bare `p` tags.
+#[cfg(test)]
 pub fn parse_nip53_live_event(event: &Event) -> Option<LiveEvent> {
     match LiveEvent::try_from(event.tags.clone().to_vec()) {
         Ok(le) => Some(le),
@@ -1216,60 +1204,6 @@ pub fn parse_nip53_live_event(event: &Event) -> Option<LiveEvent> {
             None
         }
     }
-}
-/// Extract host from live event with case-insensitive fallback.
-///
-/// The nostr-sdk LiveEventMarker parser is case-sensitive and only matches "Host".
-/// Many streaming services use lowercase "host", so we need a fallback.
-///
-/// This function:
-/// 1. Tries the SDK-parsed host first (case-sensitive "Host")
-/// 2. Falls back to manual case-insensitive p tag parsing
-/// 3. Verifies the proof signature if provided
-pub fn extract_live_event_host(event: &Event, live_event: &LiveEvent) -> Option<ParsedLiveHost> {
-    if let Some(host) = &live_event.host {
-        let is_verified = verify_host_proof(event, &host.public_key, host.proof.as_ref());
-        return Some(ParsedLiveHost {
-            public_key: host.public_key.to_string(),
-            relay_url: host.relay_url.as_ref().map(|u| u.to_string()),
-            proof: host.proof.as_ref().map(|s| s.to_string()),
-            is_verified,
-        });
-    }
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) != Some("p") {
-            continue;
-        }
-        if let Some(marker) = tag_vec.get(3)
-            && marker.to_lowercase() == "host" {
-                let pubkey_str = match tag_vec.get(1) {
-                    Some(pk) => pk,
-                    None => continue,
-                };
-                let relay_url = tag_vec
-                    .get(2)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                let proof_str = tag_vec
-                    .get(4)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                let parsed_pubkey = match PublicKey::parse(pubkey_str) {
-                    Ok(pk) => pk,
-                    Err(_) => continue,
-                };
-                let proof_sig = proof_str.as_ref().and_then(|p| Signature::from_str(p).ok());
-                let is_verified = verify_host_proof(event, &parsed_pubkey, proof_sig.as_ref());
-                return Some(ParsedLiveHost {
-                    public_key: parsed_pubkey.to_string(),
-                    relay_url,
-                    proof: proof_str,
-                    is_verified,
-                });
-            }
-    }
-    None
 }
 /// Verify host proof per NIP-53.
 ///

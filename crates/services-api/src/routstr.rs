@@ -396,14 +396,6 @@ pub fn parse_balance_history(value: &Value) -> Vec<RoutstrHistoryEntry> {
         .collect()
 }
 
-pub async fn create_lightning_invoice(
-    amount_sats: u64,
-    purpose: &str,
-    api_key: Option<&str>,
-) -> Result<RoutstrLightningInvoice, String> {
-    create_lightning_invoice_with_base(None, amount_sats, purpose, api_key).await
-}
-
 pub async fn create_lightning_invoice_with_base(
     base_url: Option<&str>,
     amount_sats: u64,
@@ -429,12 +421,6 @@ pub async fn create_lightning_invoice_with_base(
         payment_hash: string_field(&value, &["payment_hash"]),
         raw_json: pretty_json(&value),
     })
-}
-
-pub async fn get_lightning_invoice_status(
-    invoice_id: &str,
-) -> Result<RoutstrInvoiceStatus, String> {
-    get_lightning_invoice_status_with_base(None, invoice_id).await
 }
 
 pub async fn get_lightning_invoice_status_with_base(
@@ -479,13 +465,6 @@ fn parse_invoice_status(value: &Value) -> RoutstrInvoiceStatus {
     }
 }
 
-pub async fn topup_with_cashu(
-    api_key: &str,
-    cashu_token: &str,
-) -> Result<RoutstrTopupResult, String> {
-    topup_with_cashu_with_base(None, api_key, cashu_token).await
-}
-
 pub async fn topup_with_cashu_with_base(
     base_url: Option<&str>,
     api_key: &str,
@@ -501,10 +480,6 @@ pub async fn topup_with_cashu_with_base(
         msats: number_field(&value, &["msats"]).map(|n| n as u64),
         raw_json: pretty_json(&value),
     })
-}
-
-pub async fn create_key_from_cashu(cashu_token: &str) -> Result<String, String> {
-    create_key_from_cashu_with_base(None, cashu_token).await
 }
 
 pub async fn create_key_from_cashu_with_base(

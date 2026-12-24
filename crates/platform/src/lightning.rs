@@ -40,12 +40,6 @@ pub async fn open_lightning_invoice(invoice: &str) -> Result<(), String> {
     }
 }
 
-/// Whether launching external OS payment URI handlers (`lightning:`, `bitcoin:`,
-/// `cashu:`, `payto:`) is enabled in the current build.
-pub const fn external_payment_uris_enabled() -> bool {
-    cfg!(feature = "external_payment_uris")
-}
-
 /// Whether the page has a WebLN provider — a wallet extension such as Alby —
 /// so that an invoice can be paid without leaving the page.
 pub fn webln_available() -> bool {

@@ -4,9 +4,6 @@ pub const KIND_CHESS_PGN: u16 = 64;
 pub const JESTER_START_POSITION_HASH: &str =
     "b1791d7fc9ae3d38966568c257ffb3a02cbf8394cdb4805bc70f64fc3c0b6879";
 
-pub const FEN_START_POSITION: &str =
-    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-
 pub const CHESS_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
@@ -14,9 +11,7 @@ pub const CHESS_RELAYS: &[&str] = &[
     "wss://offchain.pub",
 ];
 
-pub const FETCH_TIMEOUT_SECS: u64 = 10;
 pub const CHALLENGE_WINDOW_SECS: u64 = 86_400;
-pub const GAME_EVENT_WINDOW_SECS: u64 = 604_800;
 
 pub const JESTER_ID_PREFIX: &str = "jester";
 
@@ -27,13 +22,6 @@ pub fn jester_private_start_ref(opponent_hex: &str) -> String {
     let combined = format!("{}{}", hash1_hex, JESTER_START_POSITION_HASH);
     let hash2 = Sha256::digest(combined.as_bytes());
     hex::encode(hash2)
-}
-
-pub fn game_id_to_jester_id(event_id_hex: &str) -> Option<String> {
-    use bech32::{Bech32m, Hrp};
-    let bytes = hex::decode(event_id_hex).ok()?;
-    let hrp = Hrp::parse(JESTER_ID_PREFIX).ok()?;
-    bech32::encode::<Bech32m>(hrp, &bytes).ok()
 }
 
 pub fn jester_id_to_game_id(jester_id: &str) -> Option<String> {

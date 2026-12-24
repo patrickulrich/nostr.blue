@@ -13,9 +13,6 @@ use std::collections::HashMap;
 /// NIP-7D Thread Root (`kind 11`).
 pub const KIND_NIP7D_THREAD: u16 = 11;
 
-/// NIP-22 Comment / Topic Post & Reply (`kind 1111`).
-pub const KIND_TOPIC_COMMENT: u16 = 1111;
-
 /// Default recommended NIP-13 PoW difficulty when posting anonymously.
 pub const DEFAULT_ANON_POW_BITS: u8 = 12;
 

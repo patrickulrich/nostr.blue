@@ -43,6 +43,7 @@ pub struct HiddenWordMatch {
 
 impl HiddenWordMatch {
     /// Human-readable disclosure banner text for hidden posts.
+    #[cfg(test)]
     pub fn disclosure_label(&self) -> String {
         if self.is_personal {
             "Contains muted word".to_string()

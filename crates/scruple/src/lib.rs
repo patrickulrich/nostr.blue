@@ -19,7 +19,7 @@
 //! and FOSS Android.
 
 pub mod bridge;
-pub mod crypto_envelope;
+pub(crate) mod crypto_envelope;
 pub mod ecash;
 pub mod error;
 pub mod onchain;

@@ -80,7 +80,7 @@ pub use format::{
 #[cfg(feature = "cashu")]
 pub use format::{format_sats_with_separator, shorten_url};
 #[allow(unused_imports)]
-pub use list_kinds::{get_item_count, get_list_icon, get_list_type_name};
+pub use list_kinds::{get_item_count, get_list_type_name};
 #[cfg(feature = "code_hosting")]
 pub use path_validation::is_safe_path;
 pub use repost::{process_events_to_feed_items, FeedItem};

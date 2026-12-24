@@ -250,6 +250,7 @@ pub fn merge_kind_10040_tags(
 }
 
 /// Build kind `10040` tags from [`TrustedProvider`] entries.
+#[cfg(test)]
 pub fn build_trusted_provider_tags(providers: &[TrustedProvider]) -> Vec<Tag> {
     providers
         .iter()
@@ -316,6 +317,7 @@ pub fn parse_user_assertion(event: &Event) -> Option<UserAssertion> {
 }
 
 /// Parse a kind `30383` Event Trusted Assertion event.
+#[cfg(test)]
 pub fn parse_event_assertion(event: &Event) -> Option<EventAssertion> {
     if event.kind.as_u16() != KIND_EVENT_ASSERTION {
         return None;
@@ -356,6 +358,7 @@ pub fn parse_event_assertion(event: &Event) -> Option<EventAssertion> {
 }
 
 /// Parse a kind `30384` Address Trusted Assertion event (`d` = `kind:pubkey:d`).
+#[cfg(test)]
 pub fn parse_address_assertion(event: &Event) -> Option<AddressAssertion> {
     if event.kind.as_u16() != KIND_ADDRESS_ASSERTION {
         return None;

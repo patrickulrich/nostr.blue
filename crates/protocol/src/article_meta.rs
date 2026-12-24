@@ -279,26 +279,6 @@ pub fn get_coordinate(event: &Event) -> Option<String> {
     ))
 }
 
-/// Convert coordinate to `naddr` (NIP-19 format) with optional relay hints.
-pub fn coordinate_to_naddr(
-    kind: u16,
-    pubkey: &str,
-    identifier: &str,
-    relays: Vec<String>,
-) -> Result<String, String> {
-    use nostr::prelude::*;
-    use nostr::types::url::RelayUrl;
-    let pk = PublicKey::from_hex(pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let coord = Coordinate::new(Kind::from(kind), pk).identifier(identifier);
-    let relay_urls: Result<Vec<RelayUrl>, _> =
-        relays.into_iter().map(|r| RelayUrl::parse(&r)).collect();
-    let relay_urls = relay_urls.map_err(|e| format!("Invalid relay URL: {}", e))?;
-    let nip19_coord = Nip19Coordinate::new(coord, relay_urls);
-    nip19_coord
-        .to_bech32()
-        .map_err(|e| format!("Failed to encode naddr: {}", e))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

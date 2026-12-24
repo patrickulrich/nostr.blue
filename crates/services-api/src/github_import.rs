@@ -365,60 +365,6 @@ pub async fn fetch_repo_from_url(repo_url: &str) -> Result<GitHubRepo, String> {
     }
     Err("Unsupported or invalid repository URL. Enter a GitHub, GitLab, or Codeberg URL.".to_string())
 }
-/// Fetch user's repositories
-pub async fn fetch_user_repos(username: &str, limit: usize) -> Result<Vec<GitHubRepo>, String> {
-    if !is_safe_github_segment(username) {
-        return Err("Invalid GitHub username".to_string());
-    }
-    let url = format!(
-        "https://api.github.com/users/{}/repos?sort=updated&per_page={}",
-        urlencoding::encode(username),
-        limit,
-    );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))
-}
-/// Search GitHub repositories
-pub async fn search_repos(query: &str, limit: usize) -> Result<Vec<GitHubRepo>, String> {
-    let url = format!(
-        "https://api.github.com/search/repositories?q={}&per_page={}",
-        urlencoding::encode(query),
-        limit,
-    );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    #[derive(Deserialize)]
-    struct SearchResponse {
-        items: Vec<GitHubRepo>,
-    }
-    let search: SearchResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
-    Ok(search.items)
-}
 /// GitHub commit info
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct GitHubCommit {
@@ -437,37 +383,6 @@ pub struct GitHubCommitAuthor {
     pub name: String,
     pub email: String,
     pub date: String,
-}
-/// Fetch recent commits
-pub async fn fetch_commits(
-    owner: &str,
-    repo: &str,
-    limit: usize,
-) -> Result<Vec<GitHubCommit>, String> {
-    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
-        return Err("Invalid GitHub repository owner or name".to_string());
-    }
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/commits?per_page={}",
-        urlencoding::encode(owner),
-        urlencoding::encode(repo),
-        limit,
-    );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))
 }
 /// Fetch recent commits for a specific file path
 pub async fn fetch_file_commits(
@@ -503,37 +418,6 @@ pub async fn fetch_file_commits(
         .json()
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))
-}
-/// Fetch branches
-pub async fn fetch_branches(owner: &str, repo: &str) -> Result<Vec<String>, String> {
-    if !is_safe_github_segment(owner) || !is_safe_github_segment(repo) {
-        return Err("Invalid GitHub repository owner or name".to_string());
-    }
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/branches",
-        urlencoding::encode(owner),
-        urlencoding::encode(repo),
-    );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    #[derive(Deserialize)]
-    struct Branch {
-        name: String,
-    }
-    let branches: Vec<Branch> = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
-    Ok(branches.into_iter().map(|b| b.name).collect())
 }
 #[cfg(test)]
 mod tests {

@@ -117,7 +117,7 @@ mod tests {
             is_current_gps: true,
         };
         let (merged, idx) = location_store::merge_synced_locations(
-            &[local_gps.clone()],
+            std::slice::from_ref(&local_gps),
             0,
             vec![bogus_remote_gps, remote_city.clone()],
             Some("tokyo_35.68".to_string()),

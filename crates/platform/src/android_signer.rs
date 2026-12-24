@@ -291,48 +291,6 @@ impl Nip55Signer {
         }
     }
 
-    /// Launch the get_public_key intent for a specific signer package so an
-    /// already-connected signer can refresh permissions in place.
-    pub fn launch_get_public_key_for_package(signer_package: &str) -> Result<bool, String> {
-        let result = call_static_string_with_arg("launchGetPublicKeyForPackage", signer_package)
-            .unwrap_or_else(|| "error:JNI call failed".to_string());
-
-        match result.as_str() {
-            "launched" => {
-                log::info!(
-                    "NIP-55: package-scoped get_public_key Intent launched for {}",
-                    signer_package
-                );
-                Ok(true)
-            }
-            "already_in_flight" => {
-                log::info!("NIP-55: Intent already in flight for {}", signer_package);
-                Ok(false)
-            }
-            "no_instance" => {
-                log::error!("NIP-55: no Activity instance available");
-                Err("No Activity instance available".to_string())
-            }
-            other if other.starts_with("error:") => {
-                let msg = other.strip_prefix("error:").unwrap_or(other);
-                log::error!(
-                    "NIP-55: launchGetPublicKeyForPackage error for {}: {}",
-                    signer_package,
-                    msg
-                );
-                Err(msg.to_string())
-            }
-            other => {
-                log::error!(
-                    "NIP-55: unexpected launchGetPublicKeyForPackage result for {}: {}",
-                    signer_package,
-                    other
-                );
-                Err(format!("Unexpected result: {}", other))
-            }
-        }
-    }
-
     /// Poll for the result of a previously launched get_public_key Intent.
     pub fn poll_intent_result() -> IntentPollResult {
         // Check if Intent is still in flight
@@ -1089,11 +1047,6 @@ fn call_static_string_variants(method: &str, string_args: &[&str]) -> Option<Str
 /// Call a static method on MainActivity that takes Context and returns String?.
 fn call_static_string(method_name: &str) -> Option<String> {
     call_static_string_variants(method_name, &[])
-}
-
-/// Call a static method on MainActivity that takes Context and String and returns String?.
-fn call_static_string_with_arg(method_name: &str, arg: &str) -> Option<String> {
-    call_static_string_variants(method_name, &[arg])
 }
 
 /// Call a ContentResolver method that takes (Context, String signerPackage) and returns String?.

@@ -167,6 +167,7 @@ pub fn extract_video_upload_metadata_script(element_id: &str, seek_secs: Option<
 /// A `document::eval` script that draws the current frame of the video
 /// element `element_id` to a canvas and returns it as a JPEG data URL —
 /// `null` when there is no such element or it has no frame yet.
+#[cfg(test)]
 pub fn video_poster_frame_script(element_id: &str) -> String {
     let element_id = crate::editor_dom::js_string_literal(element_id);
     format!(

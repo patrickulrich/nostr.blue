@@ -76,19 +76,6 @@ pub async fn send(
     })
 }
 
-/// [`send`], for an answer that succeeded: its body.
-pub async fn send_ok(
-    service: &str,
-    method: Method,
-    url: &str,
-    headers: &[(String, String)],
-    body: Option<&Value>,
-) -> Result<Value, String> {
-    send(service, method, url, headers, body)
-        .await?
-        .into_value(service)
-}
-
 /// What an error says about a body it will not repeat.
 pub fn redacted_body(body_len: usize) -> String {
     format!("Response body redacted ({body_len}) bytes.")

@@ -30,6 +30,7 @@ pub const GRAINS_PER_XSL: u64 = 100_000_000;
 pub const SCRUPLE_L1_DUST_GRAINS: u64 = 5_000;
 
 /// Default public Scruple mainnet federation gateway URL.
+#[cfg(test)]
 pub const DEFAULT_SCRUPLE_FEDERATION_URL: &str = "https://mint.scruple.money";
 /// Default public Scruple mainnet Electrum HTTP JSON-RPC endpoint URL.
 pub const DEFAULT_SCRUPLE_ELECTRUM_URL: &str = "https://electrum.scruple.money";
@@ -71,11 +72,13 @@ pub fn format_grains_exact(grains: u64) -> String {
 
 /// Format an integer grain amount as decimal XSL without floating-point rounding
 /// (e.g. `100_000_000` -> `"1 XSL"`, `125_000_000` -> `"1.25 XSL"`, `5_000` -> `"0.00005 XSL"`).
+#[cfg(test)]
 pub fn format_xsl_from_grains(grains: u64) -> String {
     format!("{} XSL", format_xsl_number(grains))
 }
 
 /// Format an integer grain amount with the `℈` Scruple symbol prefix (e.g. `"℈1.25"`).
+#[cfg(test)]
 pub fn format_xsl_compact(grains: u64) -> String {
     format!("℈{}", format_xsl_number(grains))
 }

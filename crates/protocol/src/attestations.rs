@@ -104,10 +104,6 @@ impl EffectiveValidity {
             Self::Unknown => "Unknown",
         }
     }
-
-    pub fn is_currently_valid(self) -> bool {
-        matches!(self, Self::Valid)
-    }
 }
 
 /// Reference to the attested target event (regular `e` tag vs addressable/replaceable `a` tag).
@@ -136,14 +132,6 @@ impl AssertionRef {
     pub fn value(&self) -> &str {
         match self {
             Self::EventId(v) | Self::Address(v) => v,
-        }
-    }
-
-    /// Extract the target event kind if this is an `a` coordinate (`kind:pubkey:d`).
-    pub fn address_kind(&self) -> Option<u16> {
-        match self {
-            Self::Address(coord) => coord.split(':').next()?.parse::<u16>().ok(),
-            Self::EventId(_) => None,
         }
     }
 
@@ -427,18 +415,6 @@ fn parse_subject_t_tag(event: &Event) -> Option<String> {
 
 pub fn is_trusted_list_kind(kind: u16) -> bool {
     (KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&kind)
-}
-
-pub fn is_attestation_ecosystem_kind(kind: u16) -> bool {
-    matches!(
-        kind,
-        KIND_ATTESTATION
-            | KIND_ATTESTATION_REQUEST
-            | KIND_ATTESTOR_RECOMMENDATION
-            | KIND_TRUSTED_ATTESTORS_LEGACY
-            | KIND_ATTESTOR_PROFICIENCY
-            | KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX
-    )
 }
 
 // ─── Parsers ─────────────────────────────────────────────────────────────────
@@ -976,36 +952,6 @@ pub fn build_trusted_attestors_builder(assertion_kind: u16, attestor_pubkeys: &[
         }
     }
     EventBuilder::new(Kind::Custom(KIND_TRUSTED_LIST_MIN), "").tags(tags)
-}
-
-/// Build a kind-`10040` Trusted Lists Service Provider delegation tag:
-/// `["30392:k:<assertion_kind>", "<provider_pubkey_hex>", "<relay_hint>"]`
-/// (or bare `["30392", "<provider_pubkey_hex>", "<relay_hint>"]` when `assertion_kind` is `None`).
-pub fn build_trusted_provider_delegation_tag(
-    list_kind: u16,
-    assertion_kind: Option<u16>,
-    provider_pubkey_hex: &str,
-    relay_hint: Option<&str>,
-) -> Result<Tag, String> {
-    if !is_trusted_list_kind(list_kind) {
-        return Err(format!(
-            "list_kind must be within {KIND_TRUSTED_LIST_MIN}..={KIND_TRUSTED_LIST_MAX}"
-        ));
-    }
-    let pk = PublicKey::parse(provider_pubkey_hex.trim())
-        .map_err(|e| format!("Invalid provider pubkey: {e}"))?;
-    let selector = match assertion_kind {
-        Some(k) => format!("{list_kind}:{TL_TAG_KIND_PREFIX}{k}"),
-        None => list_kind.to_string(),
-    };
-    let mut vals = vec![pk.to_hex()];
-    if let Some(hint) = relay_hint
-        .map(str::trim)
-        .filter(|r| r.starts_with("wss://") || r.starts_with("ws://"))
-    {
-        vals.push(hint.to_string());
-    }
-    Ok(Tag::custom(selector, vals))
 }
 
 // ─── Assertion Event Summarizer ──────────────────────────────────────────────

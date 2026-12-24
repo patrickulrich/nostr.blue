@@ -3,7 +3,7 @@
 //! `nostrblue-protocol` and `nostrblue-platform`).
 
 pub mod bible_api;
-pub mod bible_datasets;
+pub(crate) mod bible_datasets;
 pub mod brainstorm;
 pub mod cloud_backup;
 pub mod geocoding;
@@ -11,7 +11,7 @@ pub mod geocoding;
 pub mod git_native;
 pub mod git_types;
 pub mod github_import;
-pub mod http_json;
+pub(crate) mod http_json;
 pub mod mcp_client;
 pub mod mempool;
 pub mod milestones;

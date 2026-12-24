@@ -46,6 +46,7 @@ impl PayoutVerificationStatus {
 
     /// Returns `true` when the preimage matches the payment hash even if the
     /// claimed amount differs from the invoice amount.
+    #[cfg(test)]
     pub fn is_hash_verified(&self) -> bool {
         matches!(self, PayoutVerificationStatus::Verified { .. })
     }

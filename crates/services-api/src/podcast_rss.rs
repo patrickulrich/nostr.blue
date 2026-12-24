@@ -546,21 +546,6 @@ pub async fn fetch_chapters(url: &str) -> Result<ChaptersFile, String> {
         .await
         .map_err(|e| format!("Failed to parse chapters: {}", e))
 }
-/// Fetch transcript content (direct request, may have CORS issues)
-/// Note: For browser use, prefer podcast_index::fetch_transcript_proxied
-pub async fn fetch_transcript(transcript: &TranscriptRef) -> Result<String, String> {
-    let validated = validate_media_download_url(&transcript.url, true)
-        .map_err(|e| format!("Blocked unsafe transcript URL: {e}"))?;
-    let client = redirect_following_http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let response = send_with_timeout(client.get(validated.as_str()), "fetch transcript").await?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    read_response_text_bounded(response, MAX_CHAPTERS_OR_TRANSCRIPT_BYTES)
-        .await
-        .map_err(|e| format!("Failed to read transcript: {}", e))
-}
 fn upgrade_to_https(url: String) -> String {
     if url.starts_with("http://") {
         url.replacen("http://", "https://", 1)

@@ -1,9 +1,11 @@
 //! Zero-network offline `scashA...` (`TokenV1`) decoding, commitment/nullifier
 //! computation, P2PK/HTLC lock inspection, and SIP-0002 §3.7 context-binding verification.
 
+#[cfg(test)]
+use scruple_cash_core::{compute_context_secret, Hash32};
 use scruple_cash_core::{
-    compute_commitment, compute_context_secret, compute_note_id, compute_nullifier, Hash32,
-    LockDescriptor, TokenV1, BEARER_LOCK_HASH,
+    compute_commitment, compute_note_id, compute_nullifier, LockDescriptor, TokenV1,
+    BEARER_LOCK_HASH,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,24 +65,6 @@ pub fn strip_token_uri_prefix(raw: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("ecash:"))
         .or_else(|| trimmed.strip_prefix("scash:"))
         .unwrap_or(trimmed)
-}
-
-/// Compute `(commitment, nullifier, lock_hash)` for a note locally with zero network I/O.
-pub fn compute_note_commitment_and_nullifier(
-    fed_id: &Hash32,
-    tree_id: u32,
-    amount_grains: u64,
-    secret: &Hash32,
-    lock_desc: Option<&[u8]>,
-) -> ScrupleResult<(Hash32, Hash32, Hash32)> {
-    let lock_hash = match lock_desc {
-        Some(raw) => LockDescriptor::from_bytes(raw)?.lock_hash(),
-        None => BEARER_LOCK_HASH,
-    };
-    let note_id = compute_note_id(secret);
-    let cm = compute_commitment(fed_id, tree_id, amount_grains, &lock_hash, &note_id)?;
-    let nf = compute_nullifier(fed_id, tree_id, &cm, secret);
-    Ok((cm, nf, lock_hash))
 }
 
 /// Strictly decode and inspect a `scashA...` token offline (verifying prefix,
@@ -147,6 +131,7 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
 
 /// Verify SIP-0002 §3.7 context-bound attribution for note `note_index`:
 /// `BLAKE3("scruple-ecash-context-v1" || context_hash || u32_le(note_index) || salt) == secret`.
+#[cfg(test)]
 pub fn verify_note_context_binding(
     context_hash: &Hash32,
     note_index: u32,

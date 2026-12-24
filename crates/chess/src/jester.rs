@@ -62,6 +62,7 @@ impl JesterContent {
         }
     }
 
+    #[cfg(test)]
     pub fn new_end(fen: &str, san: &str, history: &[String], result: &str, termination: &str) -> Self {
         let mut content = Self::new_move(fen, san, history);
         content.result = Some(result.to_string());

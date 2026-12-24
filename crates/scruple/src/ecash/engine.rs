@@ -200,10 +200,6 @@ where
 
     /// 83-byte deterministic SQIsign Level 1 public key (`166` lowercase hex chars)
     /// advertised in `kind:10022` `["pubkey", "..."]` for P2PK Nostr tips.
-    pub fn user_lock_pubkey(&self) -> [u8; PK_LEN] {
-        self.user_lock_pk
-    }
-
     pub fn user_lock_pubkey_hex(&self) -> String {
         hex::encode(self.user_lock_pk)
     }

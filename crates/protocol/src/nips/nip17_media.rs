@@ -99,6 +99,7 @@ pub fn parse_nip17_file_attachment(content: &str, tags: &Tags) -> Option<Nip17Fi
 }
 
 /// Build the NIP-17 kind-15 metadata tags for an uploaded encrypted attachment.
+#[cfg(test)]
 pub fn build_nip17_file_tags(
     file_type: &str,
     encrypted: &EncryptedNip17File,

@@ -2,7 +2,7 @@
 //!
 //! Uses reqwest for cross-platform HTTP (works on web, desktop, and mobile).
 pub use crate::bible_datasets::{
-    active_verse_for_time, active_verse_for_time_with_numbers, date_parts_from_unix_secs,
+    active_verse_for_time_with_numbers, date_parts_from_unix_secs,
     days_since_epoch, fetch_audio_timings_by_link, fetch_chapter_audio_timings,
     fetch_chapter_entities, fetch_entity_detail, fetch_history_globe_chapter,
     fetch_interlinear_chapter, fetch_lexicon_entry, fetch_theographic_chapter,
@@ -144,6 +144,7 @@ impl AudioTimingsSource {
         }
     }
 
+    #[cfg(test)]
     pub fn as_inline(&self) -> Option<&[f64]> {
         match self {
             Self::Inline(verses) => Some(verses.as_slice()),
@@ -529,23 +530,6 @@ pub fn format_verse_reference(
 ) -> String {
     format!("{} {}:{} ({})", book_name, chapter, verse, translation)
 }
-/// Get the display reference for multiple verses (e.g., "John 3:16-18 (BSB)")
-pub fn format_verse_range_reference(
-    book_name: &str,
-    chapter: u32,
-    start_verse: u32,
-    end_verse: u32,
-    translation: &str,
-) -> String {
-    if start_verse == end_verse {
-        format_verse_reference(book_name, chapter, start_verse, translation)
-    } else {
-        format!(
-            "{} {}:{}-{} ({})",
-            book_name, chapter, start_verse, end_verse, translation,
-        )
-    }
-}
 
 /// Get the display reference for an arbitrary verse selection.
 pub fn format_selected_verses_reference(
@@ -601,20 +585,6 @@ impl VerseContent {
             _ => None,
         }
     }
-    /// Check if this content is Words of Jesus
-    pub fn is_words_of_jesus(&self) -> bool {
-        match self {
-            VerseContent::Formatted(f) => f.words_of_jesus.unwrap_or(false),
-            _ => false,
-        }
-    }
-    /// Get poem indent level (if any)
-    pub fn poem_level(&self) -> Option<u8> {
-        match self {
-            VerseContent::Formatted(f) => f.poem,
-            _ => None,
-        }
-    }
 }
 impl ChapterContent {
     /// Get verse number if this is a verse
@@ -634,10 +604,6 @@ impl ChapterContent {
     /// Check if this is a verse
     pub fn is_verse(&self) -> bool {
         matches!(self, ChapterContent::Verse { .. })
-    }
-    /// Check if this is a heading
-    pub fn is_heading(&self) -> bool {
-        matches!(self, ChapterContent::Heading { .. })
     }
     /// Get heading text if this is a heading
     pub fn heading_text(&self) -> Option<String> {

@@ -125,13 +125,6 @@ pub struct WavlakePlaylist {
 pub struct WavlakeLnurlResponse {
     pub lnurl: String,
 }
-/// Error response from Wavlake API
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WavlakeErrorResponse {
-    pub code: u32,
-    pub success: bool,
-    pub error: String,
-}
 /// Wavlake API client
 pub struct WavlakeAPI {
     base_url: String,

@@ -17,8 +17,6 @@ use std::collections::{HashMap, HashSet};
 
 /// NKBIP-04 Directory event kind (addressable)
 pub const KIND_DIRECTORY: u16 = 30045;
-/// Standard well-known root directory `d` tag
-pub const DIR_ROOT: &str = "root";
 /// Standard well-known bookshelf directory `d` tag (NKBIP-01 / NKBIP-04)
 pub const DIR_BOOK_COLLECTION: &str = "my-book-collection";
 /// Maximum recursive traversal depth for nested directories
@@ -212,6 +210,7 @@ impl Directory {
     }
 
     /// Return all child kind `30040` publication coordinates in order.
+    #[cfg(test)]
     pub fn publication_coordinates(&self) -> Vec<&str> {
         self.entries
             .iter()
