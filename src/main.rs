@@ -10,7 +10,6 @@ use stores::shop_store;
 use stores::mostro;
 
 mod components;
-mod context;
 mod error;
 mod feeds;
 mod hooks;

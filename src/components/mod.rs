@@ -124,7 +124,6 @@ pub mod mobile_search_slideout;
 pub mod nests;
 pub mod nip05_badge;
 pub mod nip_card;
-pub mod note;
 pub mod supported_spec_card;
 pub mod note_card;
 #[cfg(feature = "scripture")]
@@ -142,8 +141,6 @@ pub mod pack_card;
 pub use pack_card::{PackCard, PackCardSkeleton};
 pub mod wot;
 pub use wot::{WotAuthorCue, WotTogglePill};
-#[cfg(feature = "scripture")]
-pub mod offline_download_indicator;
 pub mod offline_banner;
 pub use offline_banner::OfflineBanner;
 pub mod relay_auth_banner;
@@ -194,13 +191,10 @@ pub mod stories;
 // The stories rail renders above the photos feed.
 pub use stories::StoriesRail;
 pub mod threaded_comment;
-#[allow(dead_code)]
-pub mod text_with_links;
 #[cfg(feature = "cashu")]
 pub mod token_list;
 #[cfg(feature = "cashu")]
 pub mod transaction_history;
-pub mod trending_notes;
 #[cfg(feature = "scripture")]
 pub mod quran_edition_picker_modal;
 #[cfg(feature = "scripture")]
@@ -367,7 +361,7 @@ pub use citation::{CitationPickerModal, CitationSelection};
 #[allow(unused_imports)]
 pub use code::{
     BranchSelector, CodeFileTree, CodeFileViewer, CodeFileViewerSkeleton, CodeIssueRow,
-    CodePullRow, CodeReactions, CodeRepoCard, CodeSnippetCard, CodeStatusBadge, FilePathBreadcrumb,
+    CodePullRow, CodeRepoCard, CodeSnippetCard, CodeStatusBadge, FilePathBreadcrumb,
     FileTreeSkeleton, LabelPicker, PRReviewSection,
 };
 pub use external_content_card::ExternalContentList;
@@ -427,7 +421,7 @@ pub use groups::{GroupCard, GroupCardSkeleton, GroupExplore};
 
 pub mod list;
 #[allow(unused_imports)]
-pub use list::{AddToListModal, AddToPeopleListModal, CreateListModal, PeopleListMembersModal};
+pub use list::{AddToListModal, AddToPeopleListModal, CreateListModal};
 
 pub mod music;
 pub use music::{

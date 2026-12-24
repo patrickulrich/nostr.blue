@@ -46,7 +46,6 @@ src/
 ├── services/             # Domain services (admission_policy, aggregation, ai_chat, ai_tools, git_hosting, nip05, search, sync, ...)
 ├── hooks/                # Custom Dioxus hooks (use_paginated_feed, use_stale_guard, use_relay_subscription, use_nostr_resource, use_new_feed_items, use_comment_thread, ...)
 ├── utils/                # Helpers + SDK-coupled NIP implementations (re-exports nostrblue-protocol)
-├── context/app_context.rs# AppContext facade + app_context!() macro
 └── js/git-worker.js      # Isomorphic-git web worker source (built by esbuild)
 
 android/
@@ -148,12 +147,11 @@ All blocking dialogs and non-modal click-catchers live in `crates/ui/` (re-expor
 
 Every route belongs to exactly one `Section` in `Route::section()` (`src/routes/route_enum.rs`) with no wildcard catch-all. `is_wide_layout()`, `fallback_route()`, `NavLink` active highlighting, and the global `+` context-aware keystone all derive from `Route::section()`. Pure redirects (`/:address`) live in `src/routes/redirects.rs`.
 
-### Reactive State & `AppContext`
+### Reactive State
 
 - **Local**: `use_signal(|| value)`
 - **Global scalar / small struct**: `GlobalSignal<T>` or `GlobalStore<T>` (`#[derive(Store)]`, e.g., `SETTINGS`, `RELAY_POOL`, `PUBLISH_QUEUE`) for fine-grained field lenses.
 - **Global entity maps (O(1) per-key)**: **NEVER** put a `HashMap`, `BTreeMap`, or `LruCache` inside a `GlobalSignal` (every write broadcasts to all mounted cards). Use `GlobalEntityStore<K, V>` (`stores/entity_store.rs`, e.g., `PROFILE_REGISTRY`, `ATTESTATIONS_BY_TARGET`, `EDIT_REGISTRY`, `event_cache::NOTES`) for reactive lookups and `LazyLock<Mutex<LruCache<K, V>>>` for non-reactive caches.
-- **`AppContext`** (`src/context/app_context.rs`): Quick facade over auth, signer, client, profiles, bookmarks, and theme via `app_context!()`.
 
 ### Hooks (`use_stale_guard`, `use_paginated_feed`)
 

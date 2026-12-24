@@ -15,7 +15,6 @@ play_services = ["nostrblue-platform/play_services"]
 web = [
     "nostrblue-platform/web",
     "dep:wasm-bindgen",
-    "dep:wasm-bindgen-futures",
 ]
 desktop = [
     "nostrblue-platform/desktop",
@@ -64,7 +63,6 @@ zeroize = { workspace = true }
 
 # Web-only dependencies (cloud_backup/web.rs)
 wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
 
 # Native-only dependencies (scripture_offline SQLite + git_native libgit2)
 rusqlite = { workspace = true, optional = true }

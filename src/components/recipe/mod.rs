@@ -2,7 +2,6 @@
 //!
 //! This module contains components for recipes, cookbooks,
 //! recipe discovery, and recipe editing.
-pub mod add_to_cookbook_modal;
 pub mod card;
 pub mod cookbook_card;
 pub mod create_cookbook_modal;

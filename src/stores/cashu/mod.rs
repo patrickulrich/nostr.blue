@@ -8,19 +8,9 @@
 //! - P2PK support with DLEQ verification
 //! - Offline event queue with retry
 //! - Dual persistence: IndexedDB cache + NIP-60 source of truth
-//! - Keyset migration and rotation detection
+//! - Keyset helpers
 //! - Quote lifecycle management
-//! - Adaptive proof pagination
-//! - Fee estimation including P2PK overhead
-//! - Dust consolidation
 #![allow(dead_code)] // Cashu wallet subsystem API surface
-pub mod address;
-pub mod auth;
-pub mod auth_cache;
-pub mod cache;
-pub mod capabilities;
-pub mod denomination;
-pub mod dust;
 #[cfg(all(test, feature = "cashu_native"))]
 mod database_conformance;
 /// Browser-only sibling of `database_conformance` — runs the same harness
@@ -33,10 +23,8 @@ mod database_conformance;
     not(feature = "native")
 ))]
 mod database_conformance_wasm;
-pub mod enriched_history;
 pub mod errors;
 pub mod events;
-pub mod fees;
 pub mod history;
 pub mod idb;
 pub mod init;
@@ -51,11 +39,9 @@ pub mod nutzap;
 pub mod onchain;
 pub mod nutzap_signals;
 pub mod offline_receive;
-pub mod pagination;
 pub mod payment_request;
 pub mod proof_recovery;
 pub mod proofs;
-pub mod quotes;
 pub mod receive;
 pub mod recovery;
 /// Dual-read union of app-level pending tracking and cdk's native
@@ -63,9 +49,7 @@ pub mod recovery;
 pub mod recovery_union;
 pub mod send;
 pub mod signals;
-pub mod spending_conditions;
 pub mod swap;
-pub mod token;
 pub mod transfer;
 pub mod types;
 pub mod ws;
@@ -75,56 +59,8 @@ pub use self::ws::{
     ProofState as MintProofState, ProofStateNotification,
 };
 #[allow(unused_imports)]
-pub use auth::{
-    add_auth_header, add_auth_header_for, blind_auth_token_count, check_operation_auth,
-    clear_mint_auth_state, discover_mint_auth, ensure_auth_available, get_auth_for_endpoint,
-    get_blind_auth_for_request, get_mint_auth_state, has_blind_auth_tokens, is_auth_required_error,
-    is_protected_mint, mint_requires_auth, parse_auth_from_mint_info, set_mint_auth_state,
-    AuthProof, AuthRequired, AuthToken, BlindAuthSettings, BlindAuthToken, ClearAuthSettings,
-    HttpMethod, MintAuthState, ProtectedEndpoint, RoutePath, MINT_AUTH_STATES,
-};
-#[allow(unused_imports)]
-pub use auth_cache::{
-    cache_tokens, cached_token_count, cleanup_auth_cache, clear_mint_tokens, get_auth_cache_stats,
-    get_cached_token, has_cached_tokens, needs_token_replenishment, AuthCacheStats, BlindAuthCache,
-    CachedAuthToken,
-};
-#[allow(unused_imports)]
-pub use capabilities::{
-    check_melt_limits, check_mint_limits, check_operation_supported, get_mint_capabilities,
-    supports_mpp, supports_p2pk, supports_restore, MintCapabilities, Nut, OperationKind,
-};
-#[allow(unused_imports)]
-pub use denomination::{
-    estimate_proof_count, DenominationStrategy, OperationType as DenomOperationType,
-    CONSOLIDATION_THRESHOLD,
-};
-#[allow(unused_imports)]
-pub use dust::{
-    consolidate_all_dust, consolidate_dust, find_dust_proofs, get_all_dust_stats, get_dust_stats,
-    get_total_dust_stats, should_consolidate_dust, DustConsolidationResult, DustStats,
-    DEFAULT_DUST_THRESHOLD,
-};
-#[allow(unused_imports)]
-pub use enriched_history::{
-    create_lightning_receive_history, create_lightning_send_history, create_p2pk_send_history,
-    create_swap_history, enrich_history_item, Direction as HistoryDirection, EnrichedHistoryItem,
-    KeysetInfo, SwapDetails, SwapReason, TransactionType as HistoryTransactionType,
-};
-#[allow(unused_imports)]
 pub use events::enqueue_cashu_event;
-#[allow(unused_imports)]
-pub use fees::{
-    calculate_proof_fee, compare_mint_fees, estimate_htlc_fee, estimate_multisig_fee,
-    estimate_p2pk_receive_fee, estimate_p2pk_send_fee, estimate_simple_send_fee, estimate_swap_fee,
-    find_cheapest_mint, get_mint_fee_ppk, FeeEstimate, MintFeeSummary, P2pkComplexity,
-};
 pub use init::{accept_terms, check_terms_accepted, create_wallet, init_wallet};
-#[allow(unused_imports)]
-pub use keyset::{
-    get_active_keyset_ids, get_migration_recommendation, migrate_inactive_proofs, refresh_keysets,
-    should_migrate, KeysetMigrationResult, KeysetRefreshResult,
-};
 #[allow(unused_imports)]
 pub use lightning::create_history_event_with_type;
 #[allow(unused_imports)]
@@ -159,11 +95,6 @@ pub use nutzap_signals::{
     update_pending_nutzap_status, MY_NUTZAP_INFO, NUTZAP_AUTO_REDEEM, NUTZAP_ENABLED,
     NUTZAP_INFO_CACHE, NUTZAP_SUBSCRIPTION_ACTIVE, PENDING_NUTZAPS,
 };
-#[allow(unused_imports)]
-pub use pagination::{
-    batch_proofs, batch_proofs_adaptive, batch_proofs_for_mint, fetch_mint_limits, get_batch_size,
-    get_optimal_batch_size, MintLimits, ProofPaginator,
-};
 pub use payment_request::{
     cancel_payment_request, create_payment_request, parse_payment_request, pay_payment_request,
     wait_for_nostr_payment, PAYMENT_CANCELLED_MSG,
@@ -175,12 +106,6 @@ pub use proof_recovery::{
 };
 #[allow(unused_imports)]
 pub use proofs::cdk_proof_to_proof_data;
-#[allow(unused_imports)]
-pub use quotes::{
-    check_quote_validity, cleanup_all_expired_quotes, cleanup_expired_melt_quotes,
-    cleanup_expired_mint_quotes, find_melt_quote, find_mint_quote, format_expiry, get_quote_stats,
-    is_quote_expired, QuoteStats, QuoteValidity,
-};
 #[allow(unused_imports)]
 pub use receive::{
     preview_token, receive_tokens, receive_tokens_with_options, P2PKLockInfo, ReceiveTokensOptions, TokenPreview,
@@ -195,12 +120,7 @@ pub use send::{estimate_send_fee, get_wallet_pubkey, send_tokens, send_tokens_p2
 pub use send::{extract_y_values_from_token, watch_sent_token_claims};
 pub use signals::*;
 #[allow(unused_imports)]
-pub use spending_conditions::{
-    build_sig_all_message_for_melt, build_sig_all_message_for_swap, create_multisig_sig_all,
-    create_p2pk_sig_all, sign_sig_all_message, ExtendedConditions, SigFlag,
-};
-#[allow(unused_imports)]
-pub use swap::{execute_swap, swap_optimize_denominations, swap_refresh, SwapOptions, SwapResult};
+pub use swap::{execute_swap, swap_refresh, SwapOptions, SwapResult};
 pub use transfer::{estimate_transfer_fees, transfer_between_mints};
 pub use types::*;
 pub(crate) mod internal;

@@ -6618,7 +6618,6 @@ dependencies = [
  "sqlite-wasm-vfs",
  "thiserror 2.0.20",
  "tokio",
- "tracing",
  "universal-time",
  "url",
  "urlencoding",
@@ -6792,14 +6791,12 @@ version = "0.8.24"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "bip39",
  "blake3",
  "chacha20poly1305 0.10.1",
  "fips204",
  "getrandom 0.2.17",
  "hex",
  "rand 0.8.8",
- "rand_chacha 0.3.1",
  "scruple-cash-core",
  "scruple-cash-zk",
  "serde",
@@ -6838,7 +6835,6 @@ dependencies = [
  "urlencoding",
  "uuid",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "zeroize",
 ]
 

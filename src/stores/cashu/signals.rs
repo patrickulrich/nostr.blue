@@ -569,8 +569,6 @@ pub fn reset_wallet_state() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     super::ws::close_all_connections();
-    super::auth::clear_all_mint_auth_states();
-    super::auth_cache::clear_all_tokens();
     {
         let store = PENDING_MINT_QUOTES.resolve();
         let mut data = store.data();
@@ -583,6 +581,23 @@ pub fn reset_wallet_state() {
     }
     super::nutzap_signals::clear_nutzap_state();
     log::info!("Reset all wallet state");
+}
+
+/// Remove a specific melt quote by ID from the pending melt quotes signal
+pub fn remove_melt_quote(quote_id: &str) {
+    let mut data = PENDING_MELT_QUOTES.resolve().data();
+    data.write().retain(|q| q.quote_id != quote_id);
+}
+
+/// Find a pending mint quote by ID
+pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
+    PENDING_MINT_QUOTES
+        .resolve()
+        .data()
+        .read()
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .cloned()
 }
 
 #[cfg(test)]

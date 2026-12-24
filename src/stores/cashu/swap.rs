@@ -28,7 +28,6 @@
 //! any proofs that exist in CDK but not in WALLET_TOKENS.
 //!
 //! Currently marked as dead_code - functions not yet wired to UI.
-use super::denomination::DenominationStrategy;
 use super::events::update_token_event_id;
 use super::internal::get_or_create_wallet;
 use super::proofs::{
@@ -51,8 +50,6 @@ use nostr::prelude::EventId;
 pub struct SwapOptions {
     /// Target amount (None = swap all)
     pub amount: Option<u64>,
-    /// Denomination strategy
-    pub denomination: DenominationStrategy,
     /// Spending conditions for output proofs
     pub conditions: Option<SpendingConditions>,
     /// Include fee in output (true = fee taken from input)
@@ -69,11 +66,6 @@ impl SwapOptions {
             amount: Some(amount),
             ..Default::default()
         }
-    }
-    /// Set denomination strategy
-    pub fn with_denomination(mut self, strategy: DenominationStrategy) -> Self {
-        self.denomination = strategy;
-        self
     }
     /// Set spending conditions
     pub fn with_conditions(mut self, conditions: SpendingConditions) -> Self {
@@ -141,7 +133,7 @@ pub async fn execute_swap(
         .collect::<Result<Vec<_>, _>>()?;
     let wallet = get_or_create_wallet(mint_url).await?;
     let amount = options.amount.map(cdk::Amount::from);
-    let split_target = options.denomination.to_split_target();
+    let split_target = cdk::amount::SplitTarget::default();
     let pre_secrets: std::collections::HashSet<String> = if amount.is_none() {
         wallet
             .get_unspent_proofs()
@@ -299,7 +291,7 @@ pub async fn execute_swap_with_nip60(
         pre_swap_ys.len()
     );
     let amount = options.amount.map(cdk::Amount::from);
-    let split_target = options.denomination.to_split_target();
+    let split_target = cdk::amount::SplitTarget::default();
     let swap_result = wallet
         .swap(
             amount,
@@ -618,20 +610,6 @@ async fn publish_deletion_events(
     }
     Ok(())
 }
-/// Swap all proofs for a mint to optimize denominations
-///
-/// Uses full NIP-60 state management - updates WALLET_TOKENS and publishes to Nostr.
-pub async fn swap_optimize_denominations(
-    mint_url: &str,
-    strategy: DenominationStrategy,
-) -> Result<SwapResult, String> {
-    let all_proofs = get_proofs_for_mint(mint_url)?;
-    if all_proofs.is_empty() {
-        return Err("No proofs found for this mint".to_string());
-    }
-    let options = SwapOptions::all().with_denomination(strategy);
-    execute_swap_with_nip60(mint_url, all_proofs, options).await
-}
 /// Swap proofs to add spending conditions (P2PK lock)
 ///
 /// Uses full NIP-60 state management - updates WALLET_TOKENS and publishes to Nostr.
@@ -668,7 +646,7 @@ pub async fn swap_refresh(mint_url: &str) -> Result<SwapResult, String> {
     if all_proofs.is_empty() {
         return Err("No proofs found for this mint".to_string());
     }
-    let options = SwapOptions::all().with_denomination(DenominationStrategy::PowerOfTwo);
+    let options = SwapOptions::all();
     execute_swap_with_nip60(mint_url, all_proofs, options).await
 }
 /// Get all proofs for a mint from local storage
@@ -704,11 +682,8 @@ mod tests {
     use super::*;
     #[test]
     fn test_swap_options() {
-        let opts = SwapOptions::amount(100)
-            .with_denomination(DenominationStrategy::Large)
-            .with_include_fee(true);
+        let opts = SwapOptions::amount(100).with_include_fee(true);
         assert_eq!(opts.amount, Some(100));
-        assert_eq!(opts.denomination, DenominationStrategy::Large);
         assert!(opts.include_fee);
     }
 }

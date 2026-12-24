@@ -237,10 +237,6 @@ rschess = { workspace = true, optional = true }
 # from `dx check` exits 0 and is expected until Dioxus publishes matching
 # library crates.
 dioxus = { workspace = true, features = ["router", "launch", "lib"] }
-# tracing → `log` facade forwarding is initialized in `nostrblue-platform::logging`
-# before `dioxus::launch` so `dioxus-logger`'s auto-init (pulled transitively by
-# `dioxus-primitives`) is a no-op and SDK diagnostics flow through our filtered log facade.
-tracing = { workspace = true }
 dioxus-stores = { workspace = true }
 
 # Nostr protocol
@@ -394,11 +390,6 @@ web-sys = { workspace = true, optional = true, features = [
     "BlobPropertyBag",
     # Object URL for efficient blob previews (avoids base64 memory overhead)
     "Url",
-    # AbortController for cancellable HTTP requests
-    "AbortController",
-    "AbortSignal",
-    "ReadableStream",
-    "ReadableStreamDefaultReader",
     "Location",
     # Lazy Web Worker STARK prover for SIP-0002 Scruple eCash
     "Worker",

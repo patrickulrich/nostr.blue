@@ -17,14 +17,12 @@ native-prover = ["dep:scruple-cash-zk"]
 [dependencies]
 async-trait = "0.1"
 base64 = { workspace = true }
-bip39 = { workspace = true }
 blake3 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
 getrandom = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
-rand_chacha = "0.3"
 scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23" }
 scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23", optional = true }
 serde = { workspace = true }

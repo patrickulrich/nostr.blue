@@ -937,6 +937,7 @@ pub async fn delete_bookmark_set(event: &Event) -> Result<(), String> {
 }
 
 /// Get the total number of bookmarks
+#[cfg(test)]
 pub fn get_bookmarks_count() -> usize {
     BOOKMARKED_EVENTS.resolve().data().peek().len()
 }

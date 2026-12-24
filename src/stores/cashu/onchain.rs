@@ -328,7 +328,7 @@ pub async fn withdraw_onchain(
         // guard inside `melt_tokens`: the lightning flow legitimately
         // retries the SAME quote id (mint-lock contention, top-up after
         // insufficient funds) and must keep its signal entry.
-        super::quotes::remove_melt_quote(&selected.id);
+        super::signals::remove_melt_quote(&selected.id);
     }
     melt_result
 }

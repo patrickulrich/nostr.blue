@@ -1263,3 +1263,159 @@ mod stage_s2_tests {
     }
 }
 
+#[cfg(test)]
+mod nut07_pairing_tests {
+    use super::*;
+
+    /// A well-formed v1 keyset id exactly as CDK renders it (16 chars).
+    const TEST_KEYSET_ID: &str = "009a1f293253e41e";
+    /// A valid secp256k1 point (33-byte compressed, hex).
+    const TEST_C_POINT: &str = "0203eaee4db749b0fc7c49870d082024b2c31d889f9bc3b32473d4f1dfa3625788";
+
+    fn proof_data(id: &str, secret: &str, amount: u64) -> ProofData {
+        ProofData {
+            id: id.to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: TEST_C_POINT.to_string(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state: ProofState::Unspent,
+            transaction_id: None,
+            state_set_at: None,
+        }
+    }
+
+    fn cdk_proof(secret: &str, amount: u64) -> cdk::nuts::Proof {
+        use std::str::FromStr;
+        cdk::nuts::Proof::new(
+            cdk::Amount::from(amount),
+            cdk::nuts::Id::from_str(TEST_KEYSET_ID).unwrap(),
+            cdk::secret::Secret::from_str(secret).unwrap(),
+            cdk::nuts::PublicKey::from_hex(TEST_C_POINT).unwrap(),
+        )
+    }
+
+    fn state_of(proof: &cdk::nuts::Proof, state: State) -> cdk::nuts::ProofState {
+        cdk::nuts::ProofState {
+            y: proof.y().unwrap(),
+            state,
+            witness: None,
+        }
+    }
+
+    #[test]
+    fn convert_batch_keeps_slots_aligned_when_a_proof_is_malformed() {
+        let batch = [
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data("not-a-keyset-id", "beta", 2),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        assert_eq!(converted.len(), 3, "one slot per proof — nothing dropped");
+        assert!(converted[0].is_some());
+        assert!(
+            converted[1].is_none(),
+            "malformed proof must be None in its own slot"
+        );
+        assert!(converted[2].is_some());
+    }
+
+    #[test]
+    fn align_states_by_y_matches_on_y_not_on_position() {
+        let batch = [
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data("not-a-keyset-id", "beta", 2),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        let alpha = cdk_proof("alpha", 1);
+        let gamma = cdk_proof("gamma", 4);
+        let response = [
+            state_of(&gamma, State::Spent),
+            state_of(&alpha, State::Unspent),
+        ];
+        let states = align_states_by_y(&converted, &response);
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0], Some(State::Unspent), "alpha gets alpha's state");
+        assert_eq!(states[1], None, "unconverted proof has no state");
+        assert_eq!(states[2], Some(State::Spent), "gamma gets gamma's state");
+
+        let partial = align_states_by_y(&converted, &[state_of(&gamma, State::Pending)]);
+        assert_eq!(partial[0], None);
+        assert_eq!(partial[2], Some(State::Pending));
+    }
+
+    #[test]
+    fn pair_proofs_with_states_never_lends_a_neighbours_state() {
+        let batch = [
+            proof_data("not-a-keyset-id", "beta", 2),
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        let response = [
+            state_of(&cdk_proof("alpha", 1), State::Spent),
+            state_of(&cdk_proof("gamma", 4), State::Unspent),
+        ];
+        let states = align_states_by_y(&converted, &response);
+        let pairs = pair_proofs_with_states(&batch, &converted, &states);
+        assert_eq!(
+            pairs.len(),
+            2,
+            "the malformed proof is skipped, not mislabelled"
+        );
+        assert_eq!(pairs[0].0.secret, "alpha");
+        assert_eq!(pairs[0].1, State::Spent);
+        assert_eq!(pairs[1].0.secret, "gamma");
+        assert_eq!(pairs[1].1, State::Unspent);
+        assert!(pairs.iter().all(|(p, _)| p.secret != "beta"));
+    }
+
+    #[test]
+    fn pair_proofs_with_states_drops_a_position_missing_either_side() {
+        let batch = [
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data(TEST_KEYSET_ID, "beta", 2),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        assert!(converted.iter().all(Option::is_some));
+        let response = [
+            state_of(&cdk_proof("alpha", 1), State::PendingSpent),
+            state_of(&cdk_proof("gamma", 4), State::Reserved),
+        ];
+        let states = align_states_by_y(&converted, &response);
+        let pairs = pair_proofs_with_states(&batch, &converted, &states);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(
+            (pairs[0].0.secret.as_str(), pairs[0].1),
+            ("alpha", State::PendingSpent)
+        );
+        assert_eq!(
+            (pairs[1].0.secret.as_str(), pairs[1].1),
+            ("gamma", State::Reserved)
+        );
+        let short = pair_proofs_with_states(&batch, &converted, &states[..1]);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].0.secret, "alpha");
+    }
+
+    #[test]
+    fn select_unrecorded_proofs_returns_only_unknown_secrets_and_their_sum() {
+        use std::collections::HashSet;
+        let held = [cdk_proof("s1", 1), cdk_proof("s2", 2), cdk_proof("s3", 4)];
+        let known: HashSet<String> = ["s2"].iter().map(|s| s.to_string()).collect();
+        let (unrecorded, amount) = select_unrecorded_proofs(&held, &known);
+        let secrets: Vec<String> = unrecorded.iter().map(|p| p.secret.to_string()).collect();
+        assert_eq!(secrets, vec!["s1".to_string(), "s3".to_string()]);
+        assert_eq!(amount, 5);
+
+        let all_known: HashSet<String> = ["s1", "s2", "s3"].iter().map(|s| s.to_string()).collect();
+        let (none, zero) = select_unrecorded_proofs(&held, &all_known);
+        assert!(none.is_empty());
+        assert_eq!(zero, 0);
+    }
+}
+

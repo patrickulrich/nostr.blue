@@ -503,8 +503,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/calendar_store/mod.rs", "EXTERNAL_ICS_EVENTS_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "LIVE_EVENT_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "MY_RSVP_REGISTRY", "stores/calendar_store/mod.rs"),
-    ("stores/cashu/auth.rs", "MINT_AUTH_STATES", "stores/cashu/auth.rs"),
-    ("stores/cashu/auth_cache.rs", "BLIND_AUTH_CACHE", "stores/cashu/auth_cache.rs"),
     ("stores/cashu/nutzap_signals.rs", "MY_NUTZAP_INFO", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_ENABLED", "stores/cashu/nutzap_signals.rs"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_INFO_CACHE", "stores/cashu/nutzap_signals.rs"),
@@ -832,8 +830,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/faith_store.rs", "VOTD_CATEGORIES"),
     ("stores/faith_store.rs", "VOTD_DATASET"),
     ("stores/calendar_store/mod.rs", "LOADING_EVENTS"),
-    ("stores/cashu/cache.rs", "MINT_CACHE"),
-    ("stores/cashu/cache.rs", "RESPONSE_CACHE"),
     ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM"),
     ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
     ("stores/content/citation_store.rs", "LOADING_CITATIONS"),
@@ -2019,18 +2015,6 @@ mod tests {
                 stored_at: 1,
             },
         );
-        cashu::auth::set_mint_auth_state(
-            "https://mint.example",
-            cashu::auth::MintAuthState {
-                clear_token: Some("jwt-seed".to_string()),
-                ..Default::default()
-            },
-        );
-        cashu::auth_cache::BLIND_AUTH_CACHE.write().add_tokens(
-            "https://mint.example",
-            Vec::new(),
-            None,
-        );
         let wait_keys = Keys::generate();
         cashu::signals::PENDING_PAYMENT_REQUESTS
             .lock()
@@ -2065,7 +2049,6 @@ mod tests {
             && cashu::PENDING_MINT_QUOTES.resolve().data().peek().is_empty()
             && cashu::PENDING_MELT_QUOTES.resolve().data().peek().is_empty()
             && cashu::offline_receive::PENDING_OFFLINE_TOKENS.peek().is_empty()
-            && cashu::auth::MINT_AUTH_STATES.peek().is_empty()
             && cashu::signals::PENDING_PAYMENT_REQUESTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

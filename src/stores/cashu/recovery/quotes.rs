@@ -80,7 +80,7 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
             // network call* — deterministically re-failing exactly the case
             // this fallback exists for.
             let method = payment_method_for_unstored_quote(
-                super::super::quotes::find_mint_quote(quote_id).as_ref(),
+                super::super::signals::find_mint_quote(quote_id).as_ref(),
             );
             log::debug!(
                 "Quote {} not found locally ({}); trying NUT-20 key search as {}",
@@ -1082,5 +1082,53 @@ pub fn start_quote_processor() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unknown_quote_gates_the_key_search_fallback() {
+        // The one recoverable case: no local quote row.
+        assert!(is_unknown_quote_error(&cdk::error::Error::UnknownQuote));
+        // Everything else must propagate — including PaymentMethodRequired,
+        // which is what cdk answers when the fallback is entered with the
+        // wrong arguments (unstored quote + no payment method).
+        assert!(!is_unknown_quote_error(&cdk::error::Error::PaymentMethodRequired));
+        assert!(!is_unknown_quote_error(&cdk::error::Error::InvalidInvoice));
+        assert!(!is_unknown_quote_error(&cdk::error::Error::Timeout));
+    }
+
+    #[test]
+    fn payment_method_defaults_to_bolt11_and_derives_onchain_from_address() {
+        // Untracked quote (restored wallet, empty signal) → BOLT11 default.
+        assert_eq!(
+            payment_method_for_unstored_quote(None),
+            cdk::nuts::PaymentMethod::BOLT11
+        );
+        // Tracked lightning topup: `invoice` holds the BOLT11 request.
+        let topup = MintQuoteInfo {
+            quote_id: "topup".to_string(),
+            invoice: "lnbcrt100u1p test not an address but starts lnbc".to_string(),
+            amount: 100,
+            expiry: Some(0),
+            mint_url: "https://mint.example.com".to_string(),
+        };
+        assert_eq!(
+            payment_method_for_unstored_quote(Some(&topup)),
+            cdk::nuts::PaymentMethod::BOLT11
+        );
+        // Tracked NUT-30 deposit: `invoice` holds the BTC address
+        // (see onchain::create_onchain_deposit_quote).
+        let deposit = MintQuoteInfo {
+            invoice: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(),
+            ..topup
+        };
+        assert_eq!(
+            payment_method_for_unstored_quote(Some(&deposit)),
+            cdk::nuts::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Onchain)
+        );
+    }
 }
 
