@@ -487,18 +487,6 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a * norm_b)
 }
 
-/// Calculate Euclidean distance between two vectors.
-pub fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() {
-        return f32::MAX;
-    }
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).powi(2))
-        .sum::<f32>()
-        .sqrt()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,13 +525,5 @@ mod tests {
         let b = vec![0.0, 1.0];
         let similarity = cosine_similarity(&a, &b);
         assert!(similarity.abs() < 0.0001);
-    }
-
-    #[test]
-    fn test_euclidean_distance_known() {
-        let a = vec![0.0, 0.0];
-        let b = vec![3.0, 4.0];
-        let distance = euclidean_distance(&a, &b);
-        assert!((distance - 5.0).abs() < 0.0001);
     }
 }

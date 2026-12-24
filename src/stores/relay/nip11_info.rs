@@ -439,36 +439,6 @@ pub async fn fetch_relay_signing_pubkey(relay_url: &str) -> Option<nostr::key::P
     pk
 }
 
-/// Resolve `relay_url`'s NIP-11 `pubkey`, fetching and caching the NIP-11
-/// document once on cache miss. Returns `None` if the relay does not advertise
-/// a pubkey or NIP-11 is unreachable (e.g. missing CORS headers on web).
-#[allow(dead_code)]
-pub async fn fetch_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
-    let normalized = normalize_known_relay_url(relay_url);
-    if let Some(pk) = cached_relay_pubkey(&normalized) {
-        return Some(pk);
-    }
-    let already_known_or_failed = {
-        let cache = NIP11_INFO.peek();
-        let now = now_secs_safe();
-        cache.docs.contains_key(&normalized)
-            || cache.failed.get(&normalized).is_some_and(|f| {
-                f.last_failed_at > 0 && now.saturating_sub(f.last_failed_at) < NEGATIVE_TTL_SECS
-            })
-    };
-    if already_known_or_failed {
-        return None;
-    }
-    let outcome = fetch_one(&normalized).await;
-    let pk = outcome
-        .as_ref()
-        .ok()
-        .and_then(|info| info.pubkey.as_deref())
-        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
-    record_outcome(normalized, outcome);
-    pk
-}
-
 /// Record a fetch outcome: success inserts into the cache; failure bumps the
 /// negative cache. Always releases the in-flight claim.
 fn record_outcome(url: String, outcome: Result<Nip11RowInfo, String>) {

@@ -1,4 +1,4 @@
-use super::commands::{NoteData, ProfileData};
+use super::commands::NoteData;
 use super::worker::send_request;
 use super::commands::NdbRequest;
 
@@ -17,9 +17,9 @@ pub async fn get_note_data_by_id(id: [u8; 32]) -> Result<Option<NoteData>, Strin
     reply_rx.await.map_err(|e| e.to_string())?
 }
 
-pub async fn get_profile(pubkey: [u8; 32]) -> Result<Option<ProfileData>, String> {
+pub async fn has_profile(pubkey: [u8; 32]) -> Result<bool, String> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    send_request(NdbRequest::GetProfile { pubkey, reply: reply_tx })?;
+    send_request(NdbRequest::HasProfile { pubkey, reply: reply_tx })?;
     reply_rx.await.map_err(|e| e.to_string())?
 }
 

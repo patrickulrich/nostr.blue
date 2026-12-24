@@ -179,56 +179,6 @@ pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
     .await
 }
 
-#[cfg(not(feature = "native_audio"))]
-pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
-    let pid = match serde_json::to_string(publisher_id) {
-        Ok(p) => p,
-        Err(e) => return ConnectionState::Error(e.to_string()),
-    };
-    let result = document::eval(&format!(
-        "return window.nestAudioManager ? window.nestAudioManager.getConnectionState({pid}) : 'disconnected';"
-    ))
-    .await;
-    match result {
-        Ok(val) => match val.as_str() {
-            Some("connecting") => ConnectionState::Connecting,
-            Some("authenticating") => ConnectionState::Authenticating,
-            Some("connected") => ConnectionState::Connected,
-            Some("publishing") => ConnectionState::Publishing,
-            Some(s) if s.starts_with("error") => {
-                ConnectionState::Error(s.to_string())
-            }
-            _ => ConnectionState::Disconnected,
-        },
-        Err(e) => ConnectionState::Error(e.to_string()),
-    }
-}
-
-#[cfg(not(feature = "native_audio"))]
-pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
-    let pid = match serde_json::to_string(publisher_id) {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!("Failed to serialize publisher_id: {}", e);
-            return Vec::new();
-        }
-    };
-    let result = document::eval(&format!(
-        "return JSON.stringify(window.nestAudioManager ? window.nestAudioManager.getParticipantTracks({pid}) : []);"
-    ))
-    .await;
-    match result {
-        Ok(val) => val
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default(),
-        Err(e) => {
-            log::warn!("Failed to get participant tracks: {}", e);
-            Vec::new()
-        }
-    }
-}
-
 pub async fn authenticate_with_nest(
     auth_url: &str,
     namespace: &str,
@@ -355,21 +305,6 @@ pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
-}
-
-#[cfg(feature = "native_audio")]
-pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
-    // Read-only poll: never creates a bridge (creating one spawns an engine).
-    native::bridge_or_none(publisher_id)
-        .map(|bridge| bridge.connection_state())
-        .unwrap_or(ConnectionState::Disconnected)
-}
-
-#[cfg(feature = "native_audio")]
-pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
-    native::bridge_or_none(publisher_id)
-        .map(|bridge| bridge.participant_tracks())
-        .unwrap_or_default()
 }
 
 /// Read the local microphone peak level (0.0–1.0) for Phase 1.5 speaking
@@ -566,31 +501,6 @@ pub async fn js_set_input_device(
         bridge.set_input_device(device_id).await?;
     }
     Ok(())
-}
-
-#[cfg(not(feature = "native_audio"))]
-pub async fn js_get_last_frame_ms(publisher_id: &str, participant_pubkey: &str) -> f64 {
-    let (Ok(pid), Ok(ppk)) = (
-        serde_json::to_string(publisher_id),
-        serde_json::to_string(participant_pubkey),
-    ) else {
-        return 0.0;
-    };
-    let result = document::eval(&format!(
-        "return window.nestAudioManager && window.nestAudioManager.getLastFrameMs ? window.nestAudioManager.getLastFrameMs({pid}, {ppk}) : 0;"
-    ))
-    .await;
-    match result {
-        Ok(val) => val.as_f64().unwrap_or(0.0),
-        Err(_) => 0.0,
-    }
-}
-
-#[cfg(feature = "native_audio")]
-pub async fn js_get_last_frame_ms(publisher_id: &str, participant_pubkey: &str) -> f64 {
-    native::bridge_or_none(publisher_id)
-        .map(|bridge| bridge.get_last_frame_ms(participant_pubkey))
-        .unwrap_or(0.0)
 }
 
 #[cfg(not(feature = "native_audio"))]

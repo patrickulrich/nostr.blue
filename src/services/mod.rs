@@ -18,8 +18,10 @@ pub use payments::lnurl;
 pub use payments::mempool;
 
 pub use nostrblue_services_api::{
-    brainstorm, geocoding, git_types, openlibrary, profile_stats, social_graph, wavlake,
+    brainstorm, geocoding, openlibrary, profile_stats, social_graph, wavlake,
 };
+#[cfg(feature = "code_hosting")]
+pub use nostrblue_services_api::git_types;
 #[cfg(feature = "scripture")]
 pub use nostrblue_services_api::{bible_api, quran_api, scripture_offline};
 #[cfg(feature = "ai_chat")]

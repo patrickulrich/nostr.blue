@@ -1,4 +1,4 @@
-use super::commands::{NdbEvent, NdbRequest, NoteData, ProfileData};
+use super::commands::{NdbEvent, NdbRequest, NoteData};
 use crate::stores::ndb::get_ndb;
 use nostrdb::Transaction;
 use std::collections::HashMap;
@@ -221,8 +221,8 @@ fn handle_request(
         NdbRequest::GetNoteDataById { id, reply } => {
             let _ = reply.send(get_note_data_by_id_sync(&id));
         }
-        NdbRequest::GetProfile { pubkey, reply } => {
-            let _ = reply.send(get_profile_sync(&pubkey));
+        NdbRequest::HasProfile { pubkey, reply } => {
+            let _ = reply.send(has_profile_sync(&pubkey));
         }
         NdbRequest::Subscribe {
             key,
@@ -255,27 +255,12 @@ fn get_note_data_by_id_sync(id: &[u8; 32]) -> Result<Option<NoteData>, String> {
     result
 }
 
-fn get_profile_sync(pubkey: &[u8; 32]) -> Result<Option<ProfileData>, String> {
+fn has_profile_sync(pubkey: &[u8; 32]) -> Result<bool, String> {
     let ndb = get_ndb().ok_or("NDB not initialized")?;
     let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
-    match ndb.get_profile_by_pubkey(&txn, pubkey) {
-        Ok(record) => {
-            let profile = record.record().profile();
-            let data = ProfileData {
-                name: profile.and_then(|p| p.name().map(|s| s.to_string())),
-                display_name: profile.and_then(|p| p.display_name().map(|s| s.to_string())),
-                about: profile.and_then(|p| p.about().map(|s| s.to_string())),
-                picture: profile.and_then(|p| p.picture().map(|s| s.to_string())),
-                banner: profile.and_then(|p| p.banner().map(|s| s.to_string())),
-                nip05: profile.and_then(|p| p.nip05().map(|s| s.to_string())),
-                website: profile.and_then(|p| p.website().map(|s| s.to_string())),
-                lud16: profile.and_then(|p| p.lud16().map(|s| s.to_string())),
-            };
-            drop(txn);
-            Ok(Some(data))
-        }
-        Err(_) => Ok(None),
-    }
+    let exists = ndb.get_profile_by_pubkey(&txn, pubkey).is_ok();
+    drop(txn);
+    Ok(exists)
 }
 
 fn subscribe_sync(

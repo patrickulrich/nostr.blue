@@ -95,7 +95,7 @@ pub struct UserRelayEntry {
 }
 
 impl UserRelayEntry {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn from_unmarked_urls(urls: Vec<String>) -> Self {
         let mut normalized = Vec::with_capacity(urls.len());
         for url in urls {
@@ -843,7 +843,7 @@ fn record_user_relay_entry(pubkey: &str, entry: UserRelayEntry) {
 }
 
 /// Record unmarked relay URLs for a pubkey (e.g. from nprofile hints).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn record_user_relays(pubkey: &str, relay_urls: &[String]) {
     if relay_urls.is_empty() {
         return;

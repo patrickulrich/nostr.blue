@@ -318,13 +318,6 @@ impl CountsCache {
         }
     }
 
-    /// Cache multiple counts at once
-    #[allow(dead_code)]
-    pub(crate) fn insert_batch(&mut self, counts_map: HashMap<String, InteractionCounts>) {
-        let session_gen = crate::stores::auth_store::session_generation();
-        self.insert_batch_for_session(counts_map, session_gen);
-    }
-
     /// Invalidate (remove) cached counts for an event
     ///
     /// Useful when user publishes a new interaction (like, repost, etc.)

@@ -43,7 +43,7 @@ impl<T> FeedPage<T> {
     }
 
     /// A page of a feed that ends at its first empty page.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn until_empty(items: Vec<T>, after: impl Fn(&T) -> u64) -> Self {
         Self::ending_at(items, after, None)
     }

@@ -1,6 +1,8 @@
 use crate::error::NostrBlueError;
+#[cfg(test)]
+use crate::feeds::classify::classify_events;
 use crate::feeds::classify::{
-    classify_event_dynamic, classify_events, classify_events_dynamic, DynamicFeedRules, FeedRules,
+    classify_event_dynamic, classify_events_dynamic, DynamicFeedRules, FeedRules,
 };
 use crate::feeds::definition::HomeContentTypes;
 use crate::hooks::UserList;
@@ -78,7 +80,7 @@ pub struct FeedPage {
 
 impl FeedPage {
     /// Classify `events` under `rules`, recording the raw floor first.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn from_events(events: Vec<nostr::event::Event>, rules: FeedRules) -> Self {
         let raw_floor = events.iter().map(|e| e.created_at.as_secs()).min();
         Self {
@@ -229,7 +231,7 @@ pub fn merge_paginated_feed_items_ordered(
     (list.into_items(), unique_items, existing_mutated, next_cursor)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn merge_paginated_feed_items(
     current: Vec<FeedItem>,
     fetched_page: Vec<FeedItem>,

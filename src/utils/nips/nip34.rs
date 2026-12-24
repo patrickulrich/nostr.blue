@@ -522,24 +522,6 @@ impl Repository {
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
     }
-    /// All forge/clone candidate URLs (`source` first, then `clone`, then `web`).
-    pub fn upstream_candidate_urls(&self) -> Vec<&str> {
-        let mut out = Vec::new();
-        if let Some(ref s) = self.source {
-            out.push(s.as_str());
-        }
-        for c in &self.clone {
-            out.push(c.as_str());
-        }
-        for w in &self.web {
-            out.push(w.as_str());
-        }
-        out
-    }
-    /// Format author identity as short bech32 `npub1...` (never raw hex).
-    pub fn pubkey_display(&self) -> String {
-        format_npub_short(&self.pubkey)
-    }
     /// Extract GRASP server domains appearing in both `clone` and `relays` tags,
     /// filtering out centralized non-CORS forges and private/local hosts.
     pub fn extract_grasp_domains(&self) -> Vec<String> {
@@ -1143,19 +1125,6 @@ impl Discussion {
             comment_count: 0,
         })
     }
-    /// Get display title (subject or truncated content)
-    pub fn display_title(&self) -> String {
-        if let Some(subject) = self.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-            subject.to_string()
-        } else {
-            let first_line = self.content.lines().next().unwrap_or("Untitled Discussion");
-            if first_line.chars().count() > 80 {
-                format!("{}...", first_line.chars().take(77).collect::<String>())
-            } else {
-                first_line.to_string()
-            }
-        }
-    }
     /// Format author identity as short bech32 `npub1...`.
     pub fn pubkey_display(&self) -> String {
         format_npub_short(&self.pubkey)
@@ -1330,14 +1299,6 @@ impl Release {
             created_at: event.created_at.as_secs(),
         })
     }
-    /// Get display name (title or tag_name)
-    pub fn display_name(&self) -> &str {
-        self.title.as_deref().unwrap_or(&self.tag_name)
-    }
-    /// Format author identity as short bech32 `npub1...`.
-    pub fn pubkey_display(&self) -> String {
-        format_npub_short(&self.pubkey)
-    }
 }
 
 /// Bounty status for Kind 9806 events
@@ -1358,15 +1319,6 @@ impl BountyStatus {
             "paid" | "released" => Self::Paid,
             "cancelled" | "canceled" => Self::Cancelled,
             _ => Self::Pending,
-        }
-    }
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Claimed => "claimed",
-            Self::Paying => "paying",
-            Self::Paid => "paid",
-            Self::Cancelled => "cancelled",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -1498,11 +1450,6 @@ impl Bounty {
             created_at: event.created_at.as_secs(),
             claimer,
         })
-    }
-
-    /// Format bounty creator identity as short bech32 `npub1...`.
-    pub fn pubkey_display(&self) -> String {
-        format_npub_short(&self.pubkey)
     }
 }
 
@@ -2129,10 +2076,6 @@ impl DisplaySnippet {
             created_at: event.created_at.as_secs(),
         })
     }
-    /// Format author identity as short bech32 `npub1...`.
-    pub fn pubkey_display(&self) -> String {
-        format_npub_short(&self.pubkey)
-    }
     /// Get display language (language or inferred from extension)
     pub fn display_language(&self) -> Option<&str> {
         if let Some(lang) = &self.language {
@@ -2170,14 +2113,6 @@ impl DisplaySnippet {
         }
         None
     }
-    /// Get display name (name or "Untitled")
-    pub fn display_name(&self) -> &str {
-        self.name.as_deref().unwrap_or("Untitled")
-    }
-    /// Get line count
-    pub fn line_count(&self) -> usize {
-        self.code.lines().count()
-    }
 }
 
 /// Encode a repository coordinate to naddr bech32
@@ -2201,23 +2136,6 @@ pub fn decode_repo_naddr(naddr: &str) -> Result<(Coordinate, Vec<RelayUrl>), Nip
 pub fn decode_naddr(naddr: &str) -> Result<Coordinate, Nip34Error> {
     let (coordinate, _) = decode_repo_naddr(naddr)?;
     Ok(coordinate)
-}
-/// Encode an event to nevent bech32 (for issues, PRs, snippets)
-pub fn encode_nevent(
-    event_id: EventId,
-    author: Option<PublicKey>,
-    kind: Option<Kind>,
-    relay_hints: &[RelayUrl],
-) -> Result<String, Nip34Error> {
-    use nostr::nips::nip19::{Nip19Event, ToBech32};
-    let mut nevent = Nip19Event::new(event_id).relays(relay_hints.to_vec());
-    if let Some(pk) = author {
-        nevent = nevent.author(pk);
-    }
-    if let Some(k) = kind {
-        nevent = nevent.kind(k);
-    }
-    nevent.to_bech32()
 }
 /// Decode a nevent bech32 to event info
 #[allow(clippy::type_complexity)]
@@ -2280,7 +2198,10 @@ mod tests {
         let ev = EventBuilder::new(Kind::TextNote, "hi").finalize(&keys).unwrap();
         let hex = ev.id.to_hex();
         let note1 = ev.id.to_bech32().unwrap();
-        let nevent1 = encode_nevent(ev.id, Some(keys.public_key()), Some(Kind::GitIssue), &[])
+        let nevent1 = nostr::nips::nip19::Nip19Event::new(ev.id)
+            .author(keys.public_key())
+            .kind(Kind::GitIssue)
+            .to_bech32()
             .unwrap();
         assert_eq!(decode_event_id(&hex).unwrap(), ev.id);
         assert_eq!(decode_event_id(&note1).unwrap(), ev.id);
@@ -2318,7 +2239,6 @@ mod tests {
         assert!(!repo.public_read);
         assert!(repo.deleted);
         assert_eq!(repo.zap_splits.len(), 1);
-        assert!(repo.pubkey_display().starts_with("npub1"));
     }
 
     #[test]

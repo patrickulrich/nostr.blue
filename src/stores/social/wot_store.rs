@@ -100,7 +100,7 @@ impl TrustVerdict {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_outside(&self) -> bool {
         self.is_known() == Some(false)
     }

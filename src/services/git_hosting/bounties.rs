@@ -6,7 +6,6 @@ use crate::services::git_hosting::relay_routing::{
     fetch_code_events_fresh, fetch_code_events_with_db_merge, publish_code_event,
     repo_relays_for_coordinate,
 };
-use crate::stores::code_store::{cache_bounty_events, set_cached_bounties};
 use crate::stores::nostr_client::FetchProfile;
 use crate::stores::nwc_store;
 use crate::stores::publish_queue::types::QueueEventType;
@@ -24,7 +23,6 @@ pub async fn fetch_bounties_for_issue(issue_event_id: &str) -> Result<Vec<Bounty
         .await
         .map_err(|e| format!("Failed to fetch bounties: {e}"))?;
     let folded = fold_bounty_events(&events);
-    set_cached_bounties(issue_event_id, folded.clone());
     Ok(folded)
 }
 
@@ -55,7 +53,6 @@ async fn fetch_fresh_bounties_for_issue(
         .await
         .map_err(|e| format!("Failed to verify bounty state from relays: {e}"))?;
     let folded = fold_bounty_events(&events);
-    set_cached_bounties(&issue_event_id.to_hex(), folded.clone());
     Ok(folded)
 }
 
@@ -86,7 +83,6 @@ pub async fn publish_bounty(
         Vec::new()
     };
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
-    cache_bounty_events(std::slice::from_ref(&event));
     Ok(event.id)
 }
 
@@ -135,7 +131,6 @@ async fn update_bounty_status_with_claimer(
         Vec::new()
     };
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
-    cache_bounty_events(std::slice::from_ref(&event));
     Ok(event.id)
 }
 

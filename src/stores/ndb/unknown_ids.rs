@@ -155,6 +155,7 @@ impl UnknownIds {
     }
 
     /// Queue one event for the next drain.
+    #[cfg(test)]
     pub fn queue_event(&self, event: Event) {
         self.lock().event_queue.push(event);
     }
@@ -449,7 +450,7 @@ fn mark_updated(core: &mut Core) {
 /// The production resolver: nostrdb already holds this kind 0 / note.
 async fn ndb_is_known(id: UnknownId) -> bool {
     match id {
-        UnknownId::Pubkey(pubkey) => matches!(queries::get_profile(pubkey).await, Ok(Some(_))),
+        UnknownId::Pubkey(pubkey) => matches!(queries::has_profile(pubkey).await, Ok(true)),
         UnknownId::NoteId(note_id) => {
             matches!(queries::get_note_data_by_id(note_id).await, Ok(Some(_)))
         }
@@ -457,13 +458,6 @@ async fn ndb_is_known(id: UnknownId) -> bool {
 }
 
 pub static UNKNOWN_IDS: LazyLock<Mutex<UnknownIds>> = LazyLock::new(|| Mutex::new(UnknownIds::new()));
-
-pub fn queue_event(event: Event) {
-    UNKNOWN_IDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .queue_event(event);
-}
 
 /// Queue many events under one lock acquisition (see `cache_events_batch`
 /// for why the notification dispatcher batches during backfill floods).

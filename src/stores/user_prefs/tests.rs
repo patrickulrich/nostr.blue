@@ -222,9 +222,5 @@ fn d_tag_constants_are_stable() {
         crate::stores::user_prefs::MOSTRO_PREFS_D_TAG,
         "nostr.blue/p2p"
     );
-    assert_eq!(
-        crate::stores::user_prefs::TRADES_ARCHIVE_D_TAG,
-        "nostr.blue/p2p/trades-archive"
-    );
     assert_eq!(MAX_RECENT_TRADES, 50);
 }

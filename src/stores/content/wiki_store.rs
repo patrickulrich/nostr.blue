@@ -13,9 +13,7 @@ use crate::utils::nip54::{
     wikilinks_to_tags, WikiArticle, WikiMergeRequest, WikiRedirect, WikiVersionRank,
     KIND_MERGE_REQUEST, KIND_WIKI_ARTICLE, KIND_WIKI_REDIRECT,
 };
-use crate::utils::nkbip06::{
-    build_mime_filter_tag, extract_mime_from_event, NostrMimeType, CATEGORY_ARTICLE, USE_WIKI,
-};
+use crate::utils::nkbip06::{build_mime_filter_tag, CATEGORY_ARTICLE, USE_WIKI};
 use crate::utils::parsing::asciidoc::{detect_content_format_for_event, ContentFormat};
 use dioxus::prelude::*;
 use lru::LruCache;
@@ -46,8 +44,6 @@ pub struct CachedWikiPage {
     pub a_tag: String,
     pub forward_links: Vec<String>,
     pub backward_links: Vec<String>,
-    /// NKBIP-06 MIME type information
-    pub mime_type: Option<NostrMimeType>,
     /// Relay URLs where this event was observed (for provenance pills)
     pub seen_on: Vec<String>,
 }
@@ -398,7 +394,6 @@ pub fn parse_wiki_page_event(event: &NostrEvent) -> Option<CachedWikiPage> {
             forward_links.push(t);
         }
     }
-    let mime_type = extract_mime_from_event(event);
     Some(CachedWikiPage {
         event: event.clone(),
         article,
@@ -406,7 +401,6 @@ pub fn parse_wiki_page_event(event: &NostrEvent) -> Option<CachedWikiPage> {
         a_tag,
         forward_links,
         backward_links: vec![],
-        mime_type,
         seen_on: Vec::new(),
     })
 }

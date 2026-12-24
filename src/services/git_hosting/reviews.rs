@@ -7,7 +7,7 @@ use crate::services::git_hosting::relay_routing::{
     fetch_code_events_multi, publish_code_event, repo_relays_for_coordinate,
     repo_relays_for_naddr,
 };
-use crate::stores::code_store::{cache_persisted_review_events, get_cached_pr};
+use crate::stores::code_store::get_cached_pr;
 use crate::stores::nostr_client::FetchProfile;
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::utils::nip34::{PersistedReview, ReviewState, REVIEW_LABEL_NAMESPACE};
@@ -37,7 +37,6 @@ pub async fn fetch_pr_reviews(pr_event_id_hex: &str) -> Result<Vec<PersistedRevi
     .await
     .map_err(|e| format!("Failed to fetch reviews: {e}"))?;
 
-    cache_persisted_review_events(&events);
     let mut reviews: Vec<PersistedReview> = events
         .iter()
         .filter_map(PersistedReview::from_event)
@@ -95,6 +94,5 @@ pub async fn publish_pr_review(
     }
 
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
-    cache_persisted_review_events(std::slice::from_ref(&event));
     Ok(event.id)
 }

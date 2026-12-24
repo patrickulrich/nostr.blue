@@ -110,6 +110,7 @@ pub fn track_unsubscribe(publisher_id: &str, participant_pubkey: &str) {
 /// Set / clear the declined-publish flag. When true, `recycle_as_speaker` will
 /// refuse and fall back to listener mode. Cleared by Phase 1.4's use_effect
 /// when the host re-promotes the user.
+#[cfg(test)]
 pub fn set_declined_publish(publisher_id: &str, value: bool) {
     with_state(publisher_id, |s| {
         s.declined_publish.store(value, Ordering::Relaxed);
@@ -119,6 +120,7 @@ pub fn set_declined_publish(publisher_id: &str, value: bool) {
 /// Snapshot of whether the user is currently in speaker mode (per the last
 /// successful join). The cliff detector and JWT refresh use this to decide
 /// whether to recycle as listener or speaker.
+#[cfg(test)]
 pub fn is_speaker(publisher_id: &str) -> bool {
     with_state(publisher_id, |s| s.desired == DesiredState::Speaker)
 }

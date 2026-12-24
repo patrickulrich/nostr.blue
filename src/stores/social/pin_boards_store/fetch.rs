@@ -482,8 +482,6 @@ pub async fn fetch_pinboard_reactions(
         .map(|event| BoardReaction {
             event_id: event.id.to_hex(),
             pubkey: event.pubkey.to_hex(),
-            content: event.content.clone(),
-            created_at: event.created_at.as_secs(),
         })
         .collect();
     Ok(reactions)

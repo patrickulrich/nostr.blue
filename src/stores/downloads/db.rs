@@ -433,35 +433,6 @@ pub async fn delete_position(track_id: &str) -> Result<(), String> {
     .await
 }
 
-#[allow(dead_code)]
-pub async fn get_show_settings(show_key: &str) -> Result<Option<ShowSettings>, String> {
-    let show_key = show_key.to_string();
-    with_db(move |conn| {
-        conn.query_row(
-            "SELECT show_key, playback_speed, skip_intro_secs, skip_outro_secs, \
-             auto_download, auto_queue, keep_episodes FROM show_settings WHERE show_key = ?1",
-            rusqlite::params![show_key],
-            |row| {
-                Ok(ShowSettings {
-                    show_key: row.get(0)?,
-                    playback_speed: row.get(1)?,
-                    skip_intro_secs: row.get::<_, i64>(2)?.max(0) as u32,
-                    skip_outro_secs: row.get::<_, i64>(3)?.max(0) as u32,
-                    auto_download: row.get::<_, i64>(4)? != 0,
-                    auto_queue: row.get::<_, i64>(5)? != 0,
-                    keep_episodes: row.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
-                })
-            },
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other.to_string()),
-        })
-    })
-    .await
-}
-
 pub async fn get_all_show_settings() -> Result<Vec<ShowSettings>, String> {
     with_db(|conn| {
         let mut stmt = conn
@@ -484,30 +455,6 @@ pub async fn get_all_show_settings() -> Result<Vec<ShowSettings>, String> {
             })
             .map_err(|e| e.to_string())?;
         Ok(rows.filter_map(|r| r.ok()).collect())
-    })
-    .await
-}
-
-#[allow(dead_code)]
-pub async fn upsert_show_settings(settings: &ShowSettings) -> Result<(), String> {
-    let settings = settings.clone();
-    with_db(move |conn| {
-        conn.execute(
-            "INSERT OR REPLACE INTO show_settings \
-             (show_key, playback_speed, skip_intro_secs, skip_outro_secs, auto_download, auto_queue, keep_episodes) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
-                settings.show_key,
-                settings.playback_speed,
-                settings.skip_intro_secs as i64,
-                settings.skip_outro_secs as i64,
-                settings.auto_download as i64,
-                settings.auto_queue as i64,
-                settings.keep_episodes.map(|v| v as i64),
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
     })
     .await
 }

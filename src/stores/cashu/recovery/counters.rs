@@ -125,8 +125,6 @@ pub async fn recover_from_seed() -> Result<RecoverySummary, String> {
 
     if wallets_by_mint.is_empty() {
         return Ok(RecoverySummary {
-            total_recovered: 0,
-            mints_checked: 0,
             message: "No mints configured".to_string(),
         });
     }
@@ -206,19 +204,11 @@ pub async fn recover_from_seed() -> Result<RecoverySummary, String> {
         )
     };
     log::info!("Seed recovery complete: {}", message);
-    Ok(RecoverySummary {
-        total_recovered,
-        mints_checked,
-        message,
-    })
+    Ok(RecoverySummary { message })
 }
 /// Summary of seed recovery operation
 #[derive(Debug, Clone)]
 pub struct RecoverySummary {
-    /// Total amount recovered in sats
-    pub total_recovered: u64,
-    /// Number of mints checked
-    pub mints_checked: usize,
     /// Human-readable summary message
     pub message: String,
 }

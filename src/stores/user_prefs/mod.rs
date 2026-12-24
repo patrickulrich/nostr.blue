@@ -81,11 +81,9 @@ pub use crate::stores::ui::sidebar_store::Nip78LoadState;
 pub const PREFS_D_TAG: &str = "nostr.blue/prefs";
 /// d-tag for the Mostro unified preference blob.
 pub const MOSTRO_PREFS_D_TAG: &str = "nostr.blue/p2p";
-/// d-tag for archival trade spillover (overflow beyond the bounded 50).
-pub const TRADES_ARCHIVE_D_TAG: &str = "nostr.blue/p2p/trades-archive";
-/// Maximum number of trades kept in the active Mostro blob. Older trades
-/// spill to [`TRADES_ARCHIVE_D_TAG`]. This is the UI-visible cap on the
-/// synced trade history (`MostroPrefsBlob::bound_trades` bounds with it).
+/// Maximum number of trades kept in the active Mostro blob.
+/// This is the UI-visible cap on the synced trade history
+/// (`MostroPrefsBlob::bound_trades` bounds with it).
 pub const MAX_RECENT_TRADES: usize = 50;
 
 /// Sidebar schema version written into new blobs. Matches
@@ -140,11 +138,6 @@ static MOSTRO_SUBSCRIPTION: GlobalSignal<
 /// wait for `!auth_restoring()` before concluding "no signer" and falling
 /// back to logged-out behaviour during the boot window.
 pub static AUTH_RESTORING: GlobalSignal<bool> = Signal::global(|| true);
-
-/// Whether the boot-time session restore is still running.
-pub fn auth_restoring() -> bool {
-    *AUTH_RESTORING.peek()
-}
 
 // ─── Slot descriptor + blob trait ───────────────────────────────────────
 

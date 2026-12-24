@@ -1333,7 +1333,7 @@ pub(crate) fn build_rich_highlight_tags(params: &RichHighlightParams<'_>) -> Res
 }
 
 /// Build basic NIP-84 tags (backwards-compatible helper).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn build_highlight_tags(
     source: &HighlightSource,
     context: Option<&str>,

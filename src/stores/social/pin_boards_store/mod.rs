@@ -260,8 +260,6 @@ pub struct PinMetadata {
 pub struct BoardReaction {
     pub event_id: String,
     pub pubkey: String,
-    pub content: String,
-    pub created_at: u64,
 }
 /// Represents a zap receipt
 #[derive(Clone, Debug)]

@@ -41,7 +41,7 @@ static COALESCER_RESUME_NOTIFY: LazyLock<tokio::sync::Notify> =
 
 /// Returns `true` when non-essential screen coalescers are paused because the
 /// app has remained hidden past [`BACKGROUND_PAUSE_GRACE_MS`].
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn screen_coalescers_paused() -> bool {
     SCREEN_COALESCERS_PAUSED.load(Ordering::Acquire)
 }
@@ -222,12 +222,6 @@ pub static COORD_REF_FINDER: LazyLock<RefCountedCoalescer<CoordinateKey>> =
 
 static COORD_REF_HINTS: LazyLock<Mutex<HashMap<CoordinateKey, Vec<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Acquire a referenced event ID for coalesced lookup into `event_cache::NOTES`.
-#[allow(dead_code)]
-pub fn acquire_event_ref(event_id: EventId) {
-    EVENT_REF_FINDER.acquire(event_id);
-}
 
 /// Acquire a referenced event ID with optional author and relay hints from
 /// `nevent1` or NIP-10/NIP-18 tags.
@@ -1132,12 +1126,6 @@ impl RelayCursors {
             relays.retain(|url, _| connected.contains(url));
             !relays.is_empty()
         });
-    }
-
-    /// Remove all cursors for a single holder.
-    #[allow(dead_code)]
-    pub fn clear_holder(&mut self, holder_id: &str) {
-        self.holders.remove(holder_id);
     }
 
     /// Clear every holder's cursors.

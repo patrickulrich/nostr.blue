@@ -146,15 +146,6 @@ impl Default for EventFilterState {
     }
 }
 
-impl EventFilterState {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-
 /// Multi-field case-insensitive text matching for client-side event filtering.
 pub fn event_matches_search_term(event: &UnifiedEvent, term_lower: &str) -> bool {
     if term_lower.is_empty() {

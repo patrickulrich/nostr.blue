@@ -6,8 +6,8 @@
 use crate::services::git_worker::GitWorkerManager;
 use crate::stores::grasp_servers;
 use crate::utils::nip34::{
-    Bounty, BountyStatus, Discussion, DisplaySnippet, Issue, IssueStatus, LabelOverlay,
-    PersistedReview, PullRequest, PullRequestUpdate, Release, RepoState, Repository,
+    Discussion, DisplaySnippet, Issue, IssueStatus, LabelOverlay, PullRequest, PullRequestUpdate,
+    Release, RepoState, Repository,
 };
 use dioxus::prelude::*;
 use lru::LruCache;
@@ -23,8 +23,6 @@ const PR_CACHE_SIZE: usize = 200;
 const SNIPPET_CACHE_SIZE: usize = 200;
 const DISCUSSION_CACHE_SIZE: usize = 200;
 const RELEASE_CACHE_SIZE: usize = 100;
-const BOUNTY_CACHE_SIZE: usize = 200;
-const REVIEW_CACHE_SIZE: usize = 200;
 
 /// Repository cache (keyed by coordinate string "30617:pubkey:d-tag")
 pub static CODE_REPOS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, Repository>>> =
@@ -72,22 +70,6 @@ pub static CODE_RELEASES_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<St
             NonZeroUsize::new(RELEASE_CACHE_SIZE).unwrap(),
         ))
     });
-/// Bounty cache (keyed by issue_event_id, stores folded Vec<Bounty>)
-pub static CODE_BOUNTIES_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<LruCache<String, Vec<Bounty>>>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(LruCache::new(
-        NonZeroUsize::new(BOUNTY_CACHE_SIZE).unwrap(),
-    ))
-});
-/// Persisted review cache (keyed by pr_event_id, stores Vec<PersistedReview>)
-pub static CODE_REVIEWS_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<LruCache<String, Vec<PersistedReview>>>,
-> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(LruCache::new(
-        NonZeroUsize::new(REVIEW_CACHE_SIZE).unwrap(),
-    ))
-});
 /// Starred repository coordinates
 pub static STARRED_REPOS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
 
@@ -649,151 +631,6 @@ pub fn remove_cached_release(event_id: &str) {
         .pop(event_id);
 }
 
-/// Get cached bounties for an issue by issue event ID
-pub fn get_cached_bounties(issue_event_id: &str) -> Option<Vec<Bounty>> {
-    CODE_BOUNTIES_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .peek(issue_event_id)
-        .cloned()
-}
-
-/// Replace the cached canonical folded bounties for an issue.
-pub fn set_cached_bounties(issue_event_id: &str, bounties: Vec<Bounty>) {
-    CODE_BOUNTIES_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(issue_event_id.to_string(), bounties);
-}
-
-fn dedup_by_event_id<T>(items: &mut Vec<T>, key: impl Fn(&T) -> &str) {
-    let mut seen = HashSet::with_capacity(items.len());
-    items.retain(|item| seen.insert(key(item).to_string()));
-}
-
-/// Merge a bounty update into an existing list of bounties in place, preserving
-/// insertion order of distinct root bounties while applying monotonic status
-/// updates (so status-update events fold cleanly instead of creating duplicates).
-fn merge_bounty_preserving_order(list: &mut Vec<Bounty>, incoming: Bounty) {
-    // Check if incoming already matches an exact event_id or folds onto an existing root bounty
-    if let Some(pos) = list.iter().position(|b| {
-        b.event_id == incoming.event_id
-            || b.root_event_id == incoming.root_event_id
-            || b.event_id == incoming.root_event_id
-            || b.root_event_id == incoming.event_id
-    }) {
-        let existing = &mut list[pos];
-        if existing.event_id == incoming.event_id {
-            return;
-        }
-        // Preserve root creator & amount when folding status transitions
-        if incoming.event_id == existing.root_event_id {
-            // Incoming is the root creation event arriving after an update
-            let mut root = incoming;
-            let upd = existing.clone();
-            apply_bounty_transition(&mut root, upd);
-            *existing = root;
-        } else {
-            apply_bounty_transition(existing, incoming);
-        }
-        return;
-    }
-    list.push(incoming);
-}
-
-fn apply_bounty_transition(state: &mut Bounty, ev: Bounty) {
-    let repo_owner_hex = state
-        .repository_coord
-        .as_deref()
-        .and_then(|c| c.split(':').nth(1).map(|pk| pk.to_ascii_lowercase()));
-    let is_creator_or_owner = ev.pubkey.eq_ignore_ascii_case(&state.pubkey)
-        || repo_owner_hex
-            .as_deref()
-            .is_some_and(|owner| ev.pubkey.eq_ignore_ascii_case(owner));
-
-    match ev.status {
-        BountyStatus::Pending => {}
-        BountyStatus::Claimed => {
-            if state.status == BountyStatus::Pending {
-                state.status = BountyStatus::Claimed;
-                state.claimer = ev.claimer.or_else(|| Some(ev.pubkey.clone()));
-                state.event_id = ev.event_id;
-                state.created_at = ev.created_at;
-            }
-        }
-        BountyStatus::Paying => {
-            if is_creator_or_owner && state.status != BountyStatus::Paid {
-                state.status = BountyStatus::Paying;
-                if ev.claimer.is_some() {
-                    state.claimer = ev.claimer;
-                }
-                state.event_id = ev.event_id;
-                state.created_at = ev.created_at;
-            }
-        }
-        BountyStatus::Paid => {
-            if is_creator_or_owner {
-                state.status = BountyStatus::Paid;
-                if ev.claimer.is_some() {
-                    state.claimer = ev.claimer;
-                }
-                state.event_id = ev.event_id;
-                state.created_at = ev.created_at;
-            }
-        }
-        BountyStatus::Cancelled => {
-            if is_creator_or_owner && state.status != BountyStatus::Paid {
-                state.status = BountyStatus::Cancelled;
-                state.event_id = ev.event_id;
-                state.created_at = ev.created_at;
-            }
-        }
-    }
-}
-
-/// Parse and cache bounties from events (grouped by issue_event_id, folding
-/// status-update chains onto their root bounty while preserving order).
-pub fn cache_bounty_events(events: &[NostrEvent]) {
-    let mut grouped: HashMap<String, Vec<Bounty>> = HashMap::new();
-    for event in events {
-        if let Some(bounty) = Bounty::from_event(event) {
-            grouped
-                .entry(bounty.issue_event_id.clone())
-                .or_default()
-                .push(bounty);
-        }
-    }
-    let mut cache = CODE_BOUNTIES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for (issue_id, new_bounties) in grouped {
-        let mut merged = cache.peek(&issue_id).cloned().unwrap_or_default();
-        for b in new_bounties {
-            merge_bounty_preserving_order(&mut merged, b);
-        }
-        dedup_by_event_id(&mut merged, |b| &b.event_id);
-        cache.put(issue_id, merged);
-    }
-}
-
-/// Parse and cache persisted reviews from events (grouped by pr_event_id)
-pub fn cache_persisted_review_events(events: &[NostrEvent]) {
-    let mut grouped: HashMap<String, Vec<PersistedReview>> = HashMap::new();
-    for event in events {
-        if let Some(review) = PersistedReview::from_event(event) {
-            grouped
-                .entry(review.pr_event_id.clone())
-                .or_default()
-                .push(review);
-        }
-    }
-    let mut cache = CODE_REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for (pr_id, new_reviews) in grouped {
-        let mut merged = cache.peek(&pr_id).cloned().unwrap_or_default();
-        merged.extend(new_reviews);
-        dedup_by_event_id(&mut merged, |r| &r.event_id);
-        cache.put(pr_id, merged);
-    }
-}
-
 /// Check if a repo is starred
 pub fn is_repo_starred(coordinate: &str) -> bool {
     let key = normalize_repo_coord(coordinate);
@@ -906,92 +743,7 @@ pub fn clear_caches() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    CODE_BOUNTIES_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    CODE_REVIEWS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
     STARRED_REPOS.write().clear();
     WATCHED_REPOS.write().clear();
     *CODE_PREFS.write() = CodePrefsData::default();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn with_runtime(f: impl FnOnce()) {
-        let vdom = VirtualDom::new(|| rsx! { div {} });
-        let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(ScopeId::ROOT, f);
-    }
-
-    fn make_bounty(keys: &Keys, issue_id: EventId, amount: u64, created_at: u64) -> NostrEvent {
-        EventBuilder::new(Kind::Custom(Bounty::KIND), format!("bounty-{amount}"))
-            .tags([
-                Tag::event(issue_id),
-                Tag::custom("amount", [amount.to_string()]),
-            ])
-            .custom_created_at(Timestamp::from(created_at))
-            .finalize(keys)
-            .unwrap()
-    }
-
-    fn make_review(keys: &Keys, pr_id: EventId, body: &str, created_at: u64) -> NostrEvent {
-        EventBuilder::new(Kind::Custom(PersistedReview::KIND), body)
-            .tags([Tag::event(pr_id), Tag::custom("state", ["commented"])])
-            .custom_created_at(Timestamp::from(created_at))
-            .finalize(keys)
-            .unwrap()
-    }
-
-    /// C1: caching `[A, B]` then `[C, A]` deduplicates non-adjacent `A` while
-    /// preserving order `[A, B, C]` for both bounties and persisted reviews.
-    #[test]
-    fn c1_non_adjacent_duplicates_are_removed_preserving_order() {
-        with_runtime(|| {
-            let keys = Keys::generate();
-            let unique_issue = EventBuilder::new(Kind::TextNote, "unique-issue-c1")
-                .finalize(&keys)
-                .unwrap()
-                .id;
-            let b_a = make_bounty(&keys, unique_issue, 100, 10);
-            let b_b = make_bounty(&keys, unique_issue, 200, 20);
-            let b_c = make_bounty(&keys, unique_issue, 300, 30);
-
-            cache_bounty_events(&[b_a.clone(), b_b.clone()]);
-            cache_bounty_events(&[b_c.clone(), b_a.clone()]);
-
-            let cached = get_cached_bounties(&unique_issue.to_hex()).unwrap();
-            let ids: Vec<String> = cached.into_iter().map(|b| b.event_id).collect();
-            assert_eq!(ids, vec![b_a.id.to_hex(), b_b.id.to_hex(), b_c.id.to_hex()]);
-
-            let unique_pr = EventBuilder::new(Kind::TextNote, "unique-pr-c1")
-                .finalize(&keys)
-                .unwrap()
-                .id;
-            let r_a = make_review(&keys, unique_pr, "rev-a", 10);
-            let r_b = make_review(&keys, unique_pr, "rev-b", 20);
-            let r_c = make_review(&keys, unique_pr, "rev-c", 30);
-
-            cache_persisted_review_events(&[r_a.clone(), r_b.clone()]);
-            cache_persisted_review_events(&[r_c.clone(), r_a.clone()]);
-
-            let cached_reviews = CODE_REVIEWS_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .peek(&unique_pr.to_hex())
-                .cloned()
-                .unwrap();
-            let review_ids: Vec<String> = cached_reviews.into_iter().map(|r| r.event_id).collect();
-            assert_eq!(
-                review_ids,
-                vec![r_a.id.to_hex(), r_b.id.to_hex(), r_c.id.to_hex()]
-            );
-        });
-    }
 }

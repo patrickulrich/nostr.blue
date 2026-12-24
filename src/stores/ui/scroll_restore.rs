@@ -120,12 +120,6 @@ pub async fn clear_popstate_flag() {
     let _ = document::eval("window.__nostrBlueWasPopstate = false").await;
 }
 
-#[allow(dead_code)]
-pub async fn get_scroll_y() -> f64 {
-    let result = document::eval("return window.scrollY").await;
-    result.ok().and_then(|v| v.as_f64()).unwrap_or(0.0)
-}
-
 pub async fn set_scroll_y(y: f64) {
     let _ = document::eval(&format!("window.scrollTo(0, {})", y as i64)).await;
 }

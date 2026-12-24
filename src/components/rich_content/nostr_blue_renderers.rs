@@ -952,7 +952,6 @@ fn render_wiki_card(event: &Event, identifier: &str) -> Element {
             a_tag,
             forward_links: article.forward_links.clone(),
             backward_links: vec![],
-            mime_type: article.mime_type.clone(),
             seen_on: vec![],
         };
         rsx! {

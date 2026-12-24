@@ -48,7 +48,7 @@ pub(crate) fn stream_feed_key(event: &Event) -> (PublicKey, String) {
 }
 
 /// Convert a Following live-streams loader result into `(FeedPage, following_hidden)`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn finalize_following_live_page(
     until: Option<u64>,
     events: Vec<Event>,

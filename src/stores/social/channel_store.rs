@@ -10,7 +10,6 @@
 //! NIP-51 Event Kind:
 //! - 10005: Public Chats (`Kind::PublicChats` — user's joined channels list)
 
-use crate::platform::timestamp::now_secs;
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client::{fetch_events_db_merge, get_client, HAS_SIGNER};
 use crate::stores::publish_queue::types::QueueEventType;
@@ -368,11 +367,6 @@ pub fn channel_messages_realtime_filter_since(channel_id: EventId, since: Timest
         .event(channel_id)
         .since(since)
         .limit(0)
-}
-
-#[allow(dead_code)]
-pub fn channel_messages_realtime_filter(channel_id: EventId) -> Filter {
-    channel_messages_realtime_filter_since(channel_id, Timestamp::from(now_secs()))
 }
 
 pub fn channel_creation_by_id_filter(event_id: EventId) -> Filter {

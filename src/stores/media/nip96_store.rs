@@ -51,17 +51,13 @@ pub struct Nip94EventData {
     pub tags: Vec<Vec<String>>,
 }
 /// Extracted file metadata from NIP-94 tags
-#[cfg_attr(not(feature = "web"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub struct UploadedFileMetadata {
     pub url: String,
     pub original_hash: Option<String>,
     pub transformed_hash: Option<String>,
-    pub mime_type: Option<String>,
-    pub size: Option<usize>,
     pub dimensions: Option<(u32, u32)>,
-    pub blurhash: Option<String>,
-    pub thumbnail: Option<String>,
 }
 impl UploadedFileMetadata {
     /// Parse metadata from NIP-94 event tags
@@ -76,16 +72,12 @@ impl UploadedFileMetadata {
                 "url" => metadata.url = tag[1].clone(),
                 "ox" => metadata.original_hash = Some(tag[1].clone()),
                 "x" => metadata.transformed_hash = Some(tag[1].clone()),
-                "m" => metadata.mime_type = Some(tag[1].clone()),
-                "size" => metadata.size = tag[1].parse().ok(),
                 "dim" => {
                     if let Some((w, h)) = tag[1].split_once('x')
                         && let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
                             metadata.dimensions = Some((width, height));
                         }
                 }
-                "blurhash" => metadata.blurhash = Some(tag[1].clone()),
-                "thumb" => metadata.thumbnail = Some(tag[1].clone()),
                 _ => {}
             }
         }
@@ -309,11 +301,7 @@ mod response_hash_tests {
             url: String::new(),
             original_hash: original.map(str::to_string),
             transformed_hash: transformed.map(str::to_string),
-            mime_type: None,
-            size: None,
             dimensions: None,
-            blurhash: None,
-            thumbnail: None,
         }
     }
 

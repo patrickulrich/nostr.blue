@@ -73,14 +73,17 @@ impl FeedList {
     }
 
     /// The ordered items, newest first.
+    #[cfg(test)]
     pub fn items(&self) -> &[FeedItem] {
         &self.items
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -222,6 +225,7 @@ impl FeedList {
     }
 
     /// Oldest item's sort timestamp (the pre-trim pagination `until`).
+    #[cfg(test)]
     pub fn oldest_timestamp(&self) -> Option<u64> {
         self.items.last().map(|item| item.sort_timestamp().as_secs())
     }

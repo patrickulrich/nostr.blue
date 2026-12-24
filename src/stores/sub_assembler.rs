@@ -123,7 +123,7 @@ fn apply_learned_limit(relay_url: &RelayUrl, mut filter: Filter) -> Filter {
 /// Mark `authors` as having been backfilled on `(holder_id, relay_url)` so
 /// subsequent re-assemblies fold them into the relay's cursored steady-state
 /// filter.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn mark_authors_backfilled(
     holder_id: &str,
     relay_url: &RelayUrl,
@@ -138,7 +138,7 @@ pub fn mark_authors_backfilled(
 }
 
 /// Mark `#e` event IDs as having been backfilled on `(holder_id, relay_url)`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn mark_events_backfilled(
     holder_id: &str,
     relay_url: &RelayUrl,

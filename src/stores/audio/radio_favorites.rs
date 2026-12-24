@@ -593,57 +593,6 @@ pub fn set_active_list(coordinate: &str) {
     }
 }
 
-/// Create a new named Kind 30078 radio favorites list and make it active.
-#[allow(dead_code)]
-pub async fn create_list(name: &str) -> Result<RadioFavoritesList, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("List name cannot be empty".to_string());
-    }
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Err("Sign in to create a favorites list".to_string());
-    }
-    let _guard = toggle_lock().lock().await;
-    let pubkey = nostr_client::get_cached_pubkey()?;
-    if let Some(client) = nostr_client::get_client() {
-        let _ = crate::stores::relay::ensure_radio_relay_connected(&client).await;
-    }
-    let publish_targets = crate::stores::relay::radio_publish_target_relays();
-    let d_tag = uuid::Uuid::new_v4().to_string();
-    let empty: HashSet<String> = HashSet::new();
-    let content = serde_json::json!({ "name": trimmed }).to_string();
-    let builder = EventBuilder::new(Kind::from(30078), content)
-        .tags(build_list_tags(&d_tag, trimmed, &empty));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {e}"))?;
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
-        "1".to_string(),
-    );
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
-        Some(publish_targets),
-        metadata,
-    )
-    .await?;
-    let coord = format!("30078:{pubkey}:{d_tag}");
-    let created = RadioFavoritesList {
-        coordinate: coord.clone(),
-        d_tag,
-        name: trimmed.to_string(),
-        created_at: crate::platform::timestamp::now_secs(),
-        stations: empty,
-    };
-    let mut state = RADIO_FAVORITES.write();
-    state.lists.insert(0, created.clone());
-    state.list_coordinate = Some(coord);
-    state.status = RadioFavoritesStatus::Loaded;
-    Ok(created)
-}
-
 /// Reset state (logout). Also drops the session radio list cache so a
 /// different account never sees the previous user's pages.
 pub fn reset() {
