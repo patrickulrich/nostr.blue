@@ -127,7 +127,9 @@ fn parse_direction_single(value: &str) -> Option<f64> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(deg) = trimmed.parse::<f64>() {
+    if let Ok(deg) = trimmed.parse::<f64>()
+        && deg.is_finite()
+    {
         return Some(deg);
     }
     cardinal_to_degrees(trimmed)
@@ -230,26 +232,49 @@ async fn query_endpoint<'a>(
     query: &'a str,
 ) -> Result<(Vec<AlprCamera>, &'a str), String> {
     let url = format!("{}?data={}", endpoint, urlencoding::encode(query));
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "nostr.blue/deflock")
-        .send()
-        .await
-        .map_err(|e| format!("fetch error: {e}"))?;
+    let resp = crate::platform::http::send_with_timeout(
+        client
+            .get(&url)
+            .header("User-Agent", "nostr.blue/deflock"),
+        "Overpass ALPR query",
+    )
+    .await
+    .map_err(|e| format!("fetch error: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("status {}", resp.status()));
     }
-    let data = resp
-        .json::<OverpassResponse>()
+    let body = crate::platform::http::read_response_text_bounded(resp, 8 * 1024 * 1024)
         .await
-        .map_err(|e| format!("parse error: {e}"))?;
+        .map_err(|e| format!("read error: {e}"))?;
+    let data: OverpassResponse =
+        serde_json::from_str(&body).map_err(|e| format!("parse error: {e}"))?;
     Ok((
-        data.elements.into_iter().map(parse_element).collect(),
+        data.elements
+            .into_iter()
+            .filter(|e| {
+                e.lat.is_finite()
+                    && e.lon.is_finite()
+                    && (-90.0..=90.0).contains(&e.lat)
+                    && (-180.0..=180.0).contains(&e.lon)
+            })
+            .map(parse_element)
+            .collect(),
         endpoint,
     ))
 }
 
 pub async fn fetch_cameras_in_bbox(bbox: BoundingBox) -> Result<Vec<AlprCamera>, String> {
+    if !bbox.south.is_finite()
+        || !bbox.west.is_finite()
+        || !bbox.north.is_finite()
+        || !bbox.east.is_finite()
+        || !(-90.0..=90.0).contains(&bbox.south)
+        || !(-90.0..=90.0).contains(&bbox.north)
+        || !(-180.0..=180.0).contains(&bbox.west)
+        || !(-180.0..=180.0).contains(&bbox.east)
+    {
+        return Err("Invalid bounding box coordinates".to_string());
+    }
     let query = format!(
         r#"[out:json][timeout:25];
 node["man_made"="surveillance"]["surveillance:type"="ALPR"]({south},{west},{north},{east});

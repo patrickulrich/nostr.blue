@@ -635,9 +635,14 @@ pub fn parse_calendar_rsvp(event: &Event) -> Result<CalendarRsvp, String> {
     let status = tag_value(event, "status")
         .and_then(|s| RsvpStatus::from_str(&s))
         .ok_or("Missing or invalid 'status' tag")?;
-    let free_busy = tag_value(event, "fb")
-        .and_then(|s| FreeBusy::from_str(&s))
-        .unwrap_or_else(|| FreeBusy::from_rsvp_status(status));
+    // NIP-52: `fb` MUST be ignored when status is `declined`.
+    let free_busy = if status == RsvpStatus::Declined {
+        FreeBusy::Free
+    } else {
+        tag_value(event, "fb")
+            .and_then(|s| FreeBusy::from_str(&s))
+            .unwrap_or_else(|| FreeBusy::from_rsvp_status(status))
+    };
     let (event_coordinate, relay_hint) = event
         .tags
         .iter()

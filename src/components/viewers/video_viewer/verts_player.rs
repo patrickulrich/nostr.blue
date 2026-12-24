@@ -392,7 +392,9 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         events.set(cur);
                         let oldest = events.peek().last().map(|e| e.created_at.as_secs());
                         oldest_timestamp.set(oldest);
-                        // Switch future pagination cursor to Discover once Up-Next is exhausted.
+                        // Switch future pagination cursor to Discover once Up-Next is loaded
+                        // so infinite vertical scrolling continues beyond batch 1.
+                        source.set(VertsSessionSource::Discover);
                     } else {
                         has_more.set(false);
                     }
@@ -545,6 +547,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                 return;
             }
             liking.set(true);
+            let token = interaction_guard.current();
             interaction.with_mut(|s| {
                 s.user_liked = true;
                 s.likes = s.likes.saturating_add(1);
@@ -555,10 +558,12 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                         .await
                 {
                     log::warn!("Failed to like short: {e}");
-                    interaction.with_mut(|s| {
-                        s.user_liked = false;
-                        s.likes = s.likes.saturating_sub(1);
-                    });
+                    if !interaction_guard.is_stale(token) {
+                        interaction.with_mut(|s| {
+                            s.user_liked = false;
+                            s.likes = s.likes.saturating_sub(1);
+                        });
+                    }
                     toast.error(e, ToastOptions::new());
                 }
                 liking.set(false);
@@ -580,6 +585,7 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
                 return;
             }
             reposting.set(true);
+            let token = interaction_guard.current();
             interaction.with_mut(|s| {
                 s.user_reposted = true;
                 s.reposts = s.reposts.saturating_add(1);
@@ -587,14 +593,18 @@ pub(crate) fn VertsPlayer(props: VertsPlayerProps) -> Element {
             spawn(async move {
                 match nostr_client::publish_repost_for_event_tracked(&ev, None).await {
                     Ok(res) => {
-                        interaction.with_mut(|s| s.user_repost_id = Some(res.event_id));
+                        if !interaction_guard.is_stale(token) {
+                            interaction.with_mut(|s| s.user_repost_id = Some(res.event_id));
+                        }
                         toast.success("Reposted short".to_string(), ToastOptions::new());
                     }
                     Err(e) => {
-                        interaction.with_mut(|s| {
-                            s.user_reposted = false;
-                            s.reposts = s.reposts.saturating_sub(1);
-                        });
+                        if !interaction_guard.is_stale(token) {
+                            interaction.with_mut(|s| {
+                                s.user_reposted = false;
+                                s.reposts = s.reposts.saturating_sub(1);
+                            });
+                        }
                         toast.error(e, ToastOptions::new());
                     }
                 }

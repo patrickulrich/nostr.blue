@@ -87,10 +87,11 @@ pub async fn fetch_pinboards(limit: usize) -> std::result::Result<Vec<Pinboard>,
                 "Discover: Events from {} unique authors",
                 unique_authors.len()
             );
-            let boards: Vec<Pinboard> = events
-                .iter()
-                .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
-                .collect();
+            let boards = dedup_pinboards(
+                events
+                    .iter()
+                    .filter_map(|e| parse_pinboard_event(e, current_user.as_deref())),
+            );
             cache_pinboards(&boards);
             log::info!("Discover: Parsed {} pinboards successfully", boards.len());
             Ok(boards)
@@ -102,6 +103,54 @@ pub async fn fetch_pinboards(limit: usize) -> std::result::Result<Vec<Pinboard>,
     }
 }
 
+/// Deduplicate addressable `kind 30067` pinboards by `a_tag`, keeping newest `(created_at, Reverse(event_id))`.
+fn dedup_pinboards(boards: impl IntoIterator<Item = Pinboard>) -> Vec<Pinboard> {
+    let mut by_addr: std::collections::HashMap<String, Pinboard> = std::collections::HashMap::new();
+    for board in boards {
+        by_addr
+            .entry(board.a_tag.clone())
+            .and_modify(|cur| {
+                if (board.created_at, std::cmp::Reverse(&board.event_id))
+                    > (cur.created_at, std::cmp::Reverse(&cur.event_id))
+                {
+                    *cur = board.clone();
+                }
+            })
+            .or_insert(board);
+    }
+    let mut out: Vec<Pinboard> = by_addr.into_values().collect();
+    out.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    out
+}
+
+/// Deduplicate addressable `kind 39067` pins by `(pubkey, d_tag)` (or `event_id` for legacy pins),
+/// keeping newest `(created_at, Reverse(event_id))`.
+fn dedup_pins(pins: impl IntoIterator<Item = Pin>) -> Vec<Pin> {
+    let mut by_key: std::collections::HashMap<(String, String), Pin> =
+        std::collections::HashMap::new();
+    let mut legacy: std::collections::HashMap<String, Pin> = std::collections::HashMap::new();
+    for pin in pins {
+        if pin.d_tag.is_empty() {
+            legacy.entry(pin.event_id.clone()).or_insert(pin);
+        } else {
+            let key = (pin.pubkey.clone(), pin.d_tag.clone());
+            by_key
+                .entry(key)
+                .and_modify(|cur| {
+                    if (pin.created_at, std::cmp::Reverse(&pin.event_id))
+                        > (cur.created_at, std::cmp::Reverse(&cur.event_id))
+                    {
+                        *cur = pin.clone();
+                    }
+                })
+                .or_insert(pin);
+        }
+    }
+    let mut out: Vec<Pin> = by_key.into_values().chain(legacy.into_values()).collect();
+    out.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    out
+}
+
 /// Fetch pinboards with pagination
 pub async fn fetch_pinboards_page(
     limit: usize,
@@ -110,10 +159,11 @@ pub async fn fetch_pinboards_page(
     let filter = pinboards_paginated_filter(limit, until);
     let current_user = crate::stores::auth_store::get_pubkey();
     let events = nostr_client::fetch_events_from_relays(filter, Duration::from_secs(15)).await?;
-    let boards: Vec<Pinboard> = events
-        .iter()
-        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
-        .collect();
+    let boards = dedup_pinboards(
+        events
+            .iter()
+            .filter_map(|e| parse_pinboard_event(e, current_user.as_deref())),
+    );
     cache_pinboards(&boards);
     log::info!("Fetched {} pinboards (paginated)", boards.len());
     Ok(boards)
@@ -127,11 +177,11 @@ pub async fn fetch_cookbooks(limit: usize) -> std::result::Result<Vec<Pinboard>,
         .limit(limit);
     let current_user = crate::stores::auth_store::get_pubkey();
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    let mut cookbooks: Vec<Pinboard> = events
-        .iter()
-        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
-        .collect();
-    cookbooks.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let cookbooks = dedup_pinboards(
+        events
+            .iter()
+            .filter_map(|e| parse_pinboard_event(e, current_user.as_deref())),
+    );
     cache_pinboards(&cookbooks);
     log::info!("Fetched {} cookbooks", cookbooks.len());
     Ok(cookbooks)
@@ -190,8 +240,7 @@ pub async fn fetch_pins_for_board_filtered(
         filter = filter.authors(pks);
     }
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    let mut pins: Vec<Pin> = events.iter().filter_map(parse_pin_event).collect();
-    pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let pins = dedup_pins(events.iter().filter_map(parse_pin_event));
     cache_pins(&pins);
     let mode = if owner_pubkey.is_some() {
         "owner-only"
@@ -218,10 +267,11 @@ pub async fn fetch_pinboards_by_author(
     let filter = pinboards_by_author_filter(pk, limit);
     let current_user = crate::stores::auth_store::get_pubkey();
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    let boards: Vec<Pinboard> = events
-        .iter()
-        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
-        .collect();
+    let boards = dedup_pinboards(
+        events
+            .iter()
+            .filter_map(|e| parse_pinboard_event(e, current_user.as_deref())),
+    );
     cache_pinboards(&boards);
     log::info!("Fetched {} pinboards for author {}", boards.len(), pubkey);
     Ok(boards)
@@ -239,26 +289,7 @@ pub async fn fetch_my_pins() -> std::result::Result<Vec<Pin>, String> {
     let pk = PublicKey::parse(&pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = pins_by_author_filter(pk, 500);
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    // Deduplicate addressable pins by d_tag keeping newest `(created_at, Reverse(id))`.
-    let mut newest_by_d: std::collections::HashMap<String, Pin> = std::collections::HashMap::new();
-    let mut legacy_pins: Vec<Pin> = Vec::new();
-    for ev in &events {
-        if let Some(pin) = parse_pin_event(ev) {
-            if pin.d_tag.is_empty() {
-                legacy_pins.push(pin);
-            } else {
-                let replace = newest_by_d
-                    .get(&pin.d_tag)
-                    .map(|cur| (cur.created_at, &cur.event_id) < (pin.created_at, &pin.event_id))
-                    .unwrap_or(true);
-                if replace {
-                    newest_by_d.insert(pin.d_tag.clone(), pin);
-                }
-            }
-        }
-    }
-    let mut pins: Vec<Pin> = newest_by_d.into_values().chain(legacy_pins).collect();
-    pins.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let pins = dedup_pins(events.iter().filter_map(parse_pin_event));
     cache_pins(&pins);
     if dioxus_core::Runtime::try_current().is_some() {
         for pin in &pins {
@@ -334,11 +365,11 @@ pub async fn fetch_pinboards_by_domain(
     let filter = pinboards_by_hashtag_filter(preset.canonical_tag, limit);
     let current_user = crate::stores::auth_store::get_pubkey();
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(12)).await?;
-    let mut boards: Vec<Pinboard> = events
-        .iter()
-        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
-        .collect();
-    boards.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let boards = dedup_pinboards(
+        events
+            .iter()
+            .filter_map(|e| parse_pinboard_event(e, current_user.as_deref())),
+    );
     cache_pinboards(&boards);
     Ok(boards)
 }
@@ -361,11 +392,11 @@ pub async fn fetch_pinboards_by_authors(
         .limit(limit);
     let current_user = crate::stores::auth_store::get_pubkey();
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
-    let mut boards: Vec<Pinboard> = events
-        .iter()
-        .filter_map(|e| parse_pinboard_event(e, current_user.as_deref()))
-        .collect();
-    boards.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    let boards = dedup_pinboards(
+        events
+            .iter()
+            .filter_map(|e| parse_pinboard_event(e, current_user.as_deref())),
+    );
     cache_pinboards(&boards);
     Ok(boards)
 }
@@ -477,13 +508,29 @@ pub async fn fetch_pinboard_reactions(
     )
     .await
     .map_err(|e| format!("Failed to fetch reactions: {}", e))?;
-    let reactions: Vec<BoardReaction> = events
-        .iter()
-        .map(|event| BoardReaction {
+    let mut by_author: std::collections::HashMap<String, (u64, EventId, BoardReaction)> =
+        std::collections::HashMap::new();
+    for event in &events {
+        let trimmed = event.content.trim();
+        if trimmed == "-" || trimmed == "👎" {
+            continue;
+        }
+        let pk_hex = event.pubkey.to_hex();
+        let ts = event.created_at.as_secs();
+        let reaction = BoardReaction {
             event_id: event.id.to_hex(),
-            pubkey: event.pubkey.to_hex(),
-        })
-        .collect();
+            pubkey: pk_hex.clone(),
+        };
+        by_author
+            .entry(pk_hex)
+            .and_modify(|cur| {
+                if (ts, std::cmp::Reverse(event.id)) > (cur.0, std::cmp::Reverse(cur.1)) {
+                    *cur = (ts, event.id, reaction.clone());
+                }
+            })
+            .or_insert((ts, event.id, reaction));
+    }
+    let reactions: Vec<BoardReaction> = by_author.into_values().map(|(_, _, r)| r).collect();
     Ok(reactions)
 }
 

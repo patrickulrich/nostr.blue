@@ -72,6 +72,16 @@ pub fn update_fitness_goals(goals: FitnessGoals) {
 
 // ─── 26-Week Personal History Fetch (+ Android Health Connect Merge) ────────
 
+struct PersonalWorkoutsLoadingGuard;
+
+impl Drop for PersonalWorkoutsLoadingGuard {
+    fn drop(&mut self) {
+        if dioxus::core::Runtime::try_current().is_some() {
+            *PERSONAL_WORKOUTS_LOADING.write() = false;
+        }
+    }
+}
+
 /// Fetch 26 weeks of the signed-in user's personal `kind:1301` workout history
 /// and (on Android `mobile_platform`) merge unposted Health Connect sessions.
 pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
@@ -88,6 +98,7 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
     let pk = PublicKey::parse(&pk_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
 
     *PERSONAL_WORKOUTS_LOADING.write() = true;
+    let _loading_guard = PersonalWorkoutsLoadingGuard;
     let since_ts = now_secs().saturating_sub(HISTORY_LOOKBACK_SECS);
     let filter = Filter::new()
         .kind(Kind::from(KIND_WORKOUT))
@@ -103,12 +114,10 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
                 .map(|rec| TrainingEntry::from_workout_record(&rec))
                 .collect(),
             Err(e) => {
-                *PERSONAL_WORKOUTS_LOADING.write() = false;
                 return Err(e);
             }
         };
     if !crate::stores::auth_store::session_current(generation) {
-        *PERSONAL_WORKOUTS_LOADING.write() = false;
         return Ok(());
     }
 
@@ -133,19 +142,17 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
     #[cfg(not(feature = "mobile_platform"))]
     let hc_entries: Vec<TrainingEntry> = Vec::new();
     if !crate::stores::auth_store::session_current(generation) {
-        *PERSONAL_WORKOUTS_LOADING.write() = false;
         return Ok(());
     }
 
     let merged = dedup_training_entries(nostr_entries, hc_entries);
     *PERSONAL_WORKOUTS.write() = merged;
     *PERSONAL_WORKOUTS_LOADED.write() = true;
-    *PERSONAL_WORKOUTS_LOADING.write() = false;
     Ok(())
 }
 
 /// Return the local timezone offset in seconds (Web via `Date().getTimezoneOffset()`;
-/// falls back to `0` / UTC on platforms without a local-offset query).
+/// native via `chrono::Local` offset).
 pub fn local_tz_offset_secs() -> i64 {
     #[cfg(feature = "web")]
     {
@@ -155,7 +162,13 @@ pub fn local_tz_offset_secs() -> i64 {
     }
     #[cfg(not(feature = "web"))]
     {
-        0
+        use chrono::TimeZone;
+        let now_i64 = now_secs() as i64;
+        chrono::Local
+            .timestamp_opt(now_i64, 0)
+            .single()
+            .map(|dt| i64::from(dt.offset().local_minus_utc()))
+            .unwrap_or(0)
     }
 }
 

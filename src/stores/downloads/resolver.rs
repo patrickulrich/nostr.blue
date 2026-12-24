@@ -87,7 +87,13 @@ pub fn resolve_local_artwork_url(track: &MusicTrack) -> Option<String> {
 #[cfg(feature = "native")]
 pub fn rewrite_track(track: &mut MusicTrack) {
     if let Some(local) = resolve_playable_url(track) {
-        log::info!("Using local media for {}: {}", track.id, local);
+        // Never log the loopback URL verbatim — it carries the secret per-process session token.
+        let redacted = if local.starts_with("http://127.0.0.1:") {
+            "http://127.0.0.1:<redacted>"
+        } else {
+            "local-file"
+        };
+        log::info!("Using local media for {} ({})", track.id, redacted);
         track.media_url = local;
     }
     if let Some(local_art) = resolve_local_artwork_url(track) {

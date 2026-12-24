@@ -252,12 +252,28 @@ pub fn ZapPollCard(
         })
     });
 
+    // Deduplicated votes that pass the exact same rules as `ZapPoll::tally`
+    // (declared option, within bounds, and at or before `closed_at`).
+    let counted_votes: Vec<crate::utils::nips::zap_poll::ZapPollVote> = parsed_poll
+        .as_ref()
+        .zip(active_report.as_ref())
+        .map(|(poll, report)| {
+            let mut seen_receipts: HashSet<EventId> = HashSet::new();
+            report
+                .votes
+                .iter()
+                .filter(|vote| seen_receipts.insert(vote.receipt_id) && poll.counts_vote(vote))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
     // Aggregate verified zap voters for avatar stack + PollResultsSheet
     let zap_voters: Vec<PollVoterEntry> = active_report
         .as_ref()
         .map(|report| {
             let mut by_sender: HashMap<String, (Vec<String>, u64, u64)> = HashMap::new();
-            for vote in &report.votes {
+            for vote in &counted_votes {
                 if let Some((pk, ts)) = report.vote_senders.get(&vote.receipt_id) {
                     let entry = by_sender
                         .entry(pk.clone())
@@ -873,7 +889,7 @@ pub fn ZapPollCard(
                             .as_ref()
                             .and_then(|t| poll.share_percent(t, opt.index))
                             .unwrap_or(0.0) as f32;
-                        let count = report.votes.iter().filter(|v| v.option == opt.index).count();
+                        let count = counted_votes.iter().filter(|v| v.option == opt.index).count();
                         PollResultsOption {
                             id: opt.index.to_string(),
                             label: opt.label.clone(),
@@ -891,7 +907,7 @@ pub fn ZapPollCard(
                         options: sheet_options,
                         voters: zap_voters.clone(),
                         integrity: PollTallyIntegrity {
-                            verified_votes: report.votes.len(),
+                            verified_votes: counted_votes.len(),
                             unique_voters: unique_set.len(),
                             pending: report.pending,
                             rejected: report.rejected,

@@ -182,6 +182,22 @@ pub fn badge_award_recipient(award: &Event, profile: &PublicKey) -> bool {
         PublicKey::from_hex(&pubkey.to_ascii_lowercase()).is_ok_and(|awardee| awardee == *profile)
     })
 }
+/// Normalize a badge definition coordinate (`30009:<issuer>:<d>`) so the hex
+/// pubkey segment is always lowercase while preserving the `d` tag verbatim.
+pub fn normalize_badge_coordinate(coordinate: &str) -> String {
+    let mut parts = coordinate.splitn(3, ':');
+    let (Some(kind), Some(issuer), Some(identifier)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return coordinate.to_string();
+    };
+    if kind.parse::<u16>() == Ok(KIND_BADGE_DEFINITION)
+        && let Ok(pk) = PublicKey::from_hex(&issuer.to_ascii_lowercase())
+    {
+        return format!("{KIND_BADGE_DEFINITION}:{}:{identifier}", pk.to_hex());
+    }
+    coordinate.to_string()
+}
+
 /// Whether the kind-8 award `award` proves that `profile` holds the badge at
 /// `definition_coordinate`: the award must be signed by that badge's issuer,
 /// name that same badge, and list `profile` as an awardee. This is the check
@@ -191,8 +207,12 @@ pub fn badge_award_proves(
     definition_coordinate: &str,
     profile: &PublicKey,
 ) -> bool {
+    let expected = normalize_badge_coordinate(definition_coordinate);
     badge_award_is_authentic(award)
-        && tag_value(award, "a").as_deref() == Some(definition_coordinate)
+        && tag_value(award, "a")
+            .map(|c| normalize_badge_coordinate(&c))
+            .as_deref()
+            == Some(expected.as_str())
         && badge_award_recipient(award, profile)
 }
 /// Parse a badge award from a Kind 8 event
@@ -208,14 +228,15 @@ pub fn parse_badge_award(event: &Event) -> Result<BadgeAward, String> {
             event.kind.as_u16()
         ));
     }
-    let definition_coordinate =
+    let raw_coord =
         tag_value(event, "a").ok_or("Missing required 'a' tag (badge definition)")?;
-    if badge_definition_issuer(&definition_coordinate).is_none() {
+    if badge_definition_issuer(&raw_coord).is_none() {
         return Err(format!(
             "Invalid badge definition coordinate: {}",
-            definition_coordinate
+            raw_coord
         ));
     }
+    let definition_coordinate = normalize_badge_coordinate(&raw_coord);
     let awardees = tag_values(event, "p");
     if awardees.is_empty() {
         return Err("Missing required 'p' tags (awardees)".to_string());
@@ -271,8 +292,8 @@ pub fn parse_profile_badges(event: &Event) -> Result<Vec<ProfileBadgeEntry>, Str
                     if next_slice.first().map(|s| s.as_str()) == Some("e")
                         && let Some(event_id) = next_slice.get(1) {
                             entries.push(ProfileBadgeEntry {
-                                definition_coordinate: coordinate.to_string(),
-                                award_event_id: event_id.to_string(),
+                                definition_coordinate: normalize_badge_coordinate(coordinate),
+                                award_event_id: event_id.to_ascii_lowercase(),
                             });
                             i += 2;
                             continue;
@@ -604,7 +625,7 @@ pub async fn verified_profile_badges(
     let awards = fetch_badge_awards(&entries).await;
     entries
         .into_iter()
-        .filter(|entry| match awards.get(&entry.award_event_id) {
+        .filter(|entry| match awards.get(&entry.award_event_id.to_ascii_lowercase()) {
             Some(award) if badge_award_proves(award, &entry.definition_coordinate, profile) => true,
             Some(_) => {
                 log::warn!(
@@ -829,6 +850,9 @@ struct ProfileBadgesBase {
     /// with a kind-10008 event, so without this a user's badges would vanish
     /// at the migration.
     carry_over: Vec<ProfileBadgeEntry>,
+    /// True when the newest list came from deprecated kind-30008 and any
+    /// older kind-10008 `a`/`e` pairs should be replaced cleanly during migration.
+    migrating_from_deprecated: bool,
 }
 impl ProfileBadgesBase {
     /// Derived from the user's Profile Badges events in both forms
@@ -838,13 +862,19 @@ impl ProfileBadgesBase {
         let entries = newest
             .and_then(|event| parse_profile_badges(event).ok())
             .unwrap_or_default();
-        let carry_over = match newest {
-            Some(event) if event.kind.as_u16() == KIND_PROFILE_BADGES_DEPRECATED => entries.clone(),
-            _ => Vec::new(),
+        let migrating_from_deprecated = matches!(
+            newest,
+            Some(event) if event.kind.as_u16() == KIND_PROFILE_BADGES_DEPRECATED
+        );
+        let carry_over = if migrating_from_deprecated {
+            entries.clone()
+        } else {
+            Vec::new()
         };
         Self {
             entries,
             carry_over,
+            migrating_from_deprecated,
         }
     }
 }
@@ -858,14 +888,17 @@ struct ProfileBadgesDelta {
     remove_coordinate: Option<String>,
     /// On reject: the award ids that go with `remove_coordinate`.
     remove_awards: Vec<String>,
+    /// When migrating from a newer kind-30008 over an older kind-10008, strip
+    /// superseded kind-10008 `a`/`e` pairs before inserting the migrated pairs.
+    replace_existing_pairs: bool,
 }
 impl ProfileBadgesDelta {
     /// Accepting adds the badge's pair, after the carried-over entries (if
     /// the deprecated form is the newest, the write migrates them).
     fn accept(base: &ProfileBadgesBase, definition_coordinate: &str, award_event_id: &str) -> Self {
         let accepted = ProfileBadgeEntry {
-            definition_coordinate: definition_coordinate.to_string(),
-            award_event_id: award_event_id.to_string(),
+            definition_coordinate: normalize_badge_coordinate(definition_coordinate),
+            award_event_id: award_event_id.to_ascii_lowercase(),
         };
         let mut add = badge_pairs(&base.carry_over);
         add.extend(badge_pairs(std::slice::from_ref(&accepted)));
@@ -873,38 +906,51 @@ impl ProfileBadgesDelta {
             add,
             remove_coordinate: None,
             remove_awards: Vec::new(),
+            replace_existing_pairs: base.migrating_from_deprecated,
         }
     }
     /// Rejecting removes every pair of the badge (its `a` tag and the `e`
     /// tags of the awards listed for it) and keeps the rest, carrying the
     /// other deprecated entries over when the deprecated form is the newest.
     fn reject(base: &ProfileBadgesBase, definition_coordinate: &str) -> Self {
+        let norm_coord = normalize_badge_coordinate(definition_coordinate);
         let kept: Vec<ProfileBadgeEntry> = base
             .carry_over
             .iter()
-            .filter(|entry| entry.definition_coordinate != definition_coordinate)
+            .filter(|entry| normalize_badge_coordinate(&entry.definition_coordinate) != norm_coord)
             .cloned()
             .collect();
         Self {
             add: badge_pairs(&kept),
-            remove_coordinate: Some(definition_coordinate.to_string()),
+            remove_coordinate: Some(norm_coord.clone()),
             remove_awards: base
                 .entries
                 .iter()
-                .filter(|entry| entry.definition_coordinate == definition_coordinate)
-                .map(|entry| entry.award_event_id.clone())
+                .filter(|entry| {
+                    normalize_badge_coordinate(&entry.definition_coordinate) == norm_coord
+                })
+                .map(|entry| entry.award_event_id.to_ascii_lowercase())
                 .collect(),
+            replace_existing_pairs: base.migrating_from_deprecated,
         }
     }
     fn into_mutation(self) -> ListMutation {
         let mut mutation = ListMutation::add_all(self.add);
-        if let Some(coordinate) = self.remove_coordinate {
+        if self.replace_existing_pairs {
+            mutation = mutation.and_remove_where(|tag| matches!(tag.kind(), "a" | "e"));
+        } else if let Some(coordinate) = self.remove_coordinate {
             let award_ids: HashSet<String> = self.remove_awards.into_iter().collect();
             let removes_definition = move |tag: &Tag| {
-                tag.kind() == "a" && tag.content() == Some(coordinate.as_str())
+                tag.kind() == "a"
+                    && tag
+                        .content()
+                        .is_some_and(|c| normalize_badge_coordinate(c) == coordinate)
             };
             let removes_award = move |tag: &Tag| {
-                tag.kind() == "e" && tag.content().is_some_and(|id| award_ids.contains(id))
+                tag.kind() == "e"
+                    && tag
+                        .content()
+                        .is_some_and(|id| award_ids.contains(&id.to_ascii_lowercase()))
             };
             mutation = mutation
                 .and_remove_where(removes_definition)
@@ -943,10 +989,11 @@ pub async fn accept_badge(
     }
     let pubkey = nostr_client::get_cached_pubkey()?;
     let base = ProfileBadgesBase::from_events(&fetch_profile_badges_events(&pubkey).await);
+    let norm_coord = normalize_badge_coordinate(definition_coordinate);
     if base
         .entries
         .iter()
-        .any(|entry| entry.definition_coordinate == definition_coordinate)
+        .any(|entry| normalize_badge_coordinate(&entry.definition_coordinate) == norm_coord)
     {
         return Err("Badge already accepted".to_string());
     }
@@ -980,18 +1027,46 @@ pub(crate) fn reorder_profile_badges_mutation(
     ListMutation::add_all(pairs).and_remove_where(|tag| matches!(tag.kind(), "a" | "e"))
 }
 
+/// Merge a UI-supplied display order with existing remote Profile Badges pairs so
+/// badges whose definitions failed to load (or were accepted on another device)
+/// are never dropped during a reorder, while also carrying over kind-30008 entries.
+pub(crate) fn merge_reorder_preserving_unloaded(
+    ordered_entries: &[ProfileBadgeEntry],
+    remote_entries: &[ProfileBadgeEntry],
+) -> Vec<ProfileBadgeEntry> {
+    let mut merged: Vec<ProfileBadgeEntry> = Vec::with_capacity(
+        ordered_entries.len().max(remote_entries.len()),
+    );
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for entry in ordered_entries.iter().chain(remote_entries.iter()) {
+        let norm_coord = normalize_badge_coordinate(&entry.definition_coordinate);
+        let norm_award = entry.award_event_id.to_ascii_lowercase();
+        if seen.insert((norm_coord.clone(), norm_award.clone())) {
+            merged.push(ProfileBadgeEntry {
+                definition_coordinate: norm_coord,
+                award_event_id: norm_award,
+            });
+        }
+    }
+    merged
+}
+
 /// Publish a new display priority order for the signed-in user's accepted
-/// `kind 10008` Profile Badges via `publish_verified_replaceable`.
+/// `kind 10008` Profile Badges via `publish_verified_replaceable`, preserving
+/// any unloaded or remote badge pairs and cleanly migrating deprecated `30008` lists.
 pub async fn reorder_profile_badges(
     ordered_entries: Vec<ProfileBadgeEntry>,
 ) -> Result<String, String> {
     if !nostr_client::has_signer() {
         return Err("No signer available".to_string());
     }
+    let pubkey = nostr_client::get_cached_pubkey()?;
+    let base = ProfileBadgesBase::from_events(&fetch_profile_badges_events(&pubkey).await);
+    let merged = merge_reorder_preserving_unloaded(&ordered_entries, &base.entries);
     let published = publish_verified_replaceable(
         Kind::from(KIND_PROFILE_BADGES),
         None,
-        reorder_profile_badges_mutation(&ordered_entries),
+        reorder_profile_badges_mutation(&merged),
         QueueEventType::Other("badge".to_string()),
     )
     .await

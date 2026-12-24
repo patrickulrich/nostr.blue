@@ -155,26 +155,30 @@ pub fn compute_activity_summary(
                 }
             }
             NotificationType::Zap(ev) => {
-                let sats = extract_zap_amount(ev, my_pubkey).unwrap_or(0);
-                if in_period {
-                    summary.zap_count += 1;
-                    summary.zap_sats = summary.zap_sats.saturating_add(sats);
-                }
-                if let Some(i) = bucket_idx {
-                    buckets[i].zap_count += 1;
-                    buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                // Fail closed: only count verified NIP-57 zaps addressed to `my_pubkey`.
+                if let Some(sats) = extract_zap_amount(ev, my_pubkey) {
+                    if in_period {
+                        summary.zap_count += 1;
+                        summary.zap_sats = summary.zap_sats.saturating_add(sats);
+                    }
+                    if let Some(i) = bucket_idx {
+                        buckets[i].zap_count += 1;
+                        buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                    }
                 }
             }
             #[cfg(feature = "cashu")]
             NotificationType::Nutzap(ev) => {
-                let sats = super::loader::extract_nutzap_amount(ev).unwrap_or(0);
-                if in_period {
-                    summary.zap_count += 1;
-                    summary.zap_sats = summary.zap_sats.saturating_add(sats);
-                }
-                if let Some(i) = bucket_idx {
-                    buckets[i].zap_count += 1;
-                    buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                // Fail closed: only count verified/redeemed Nutzaps from trusted mints.
+                if let Some(sats) = super::loader::extract_nutzap_amount(ev) {
+                    if in_period {
+                        summary.zap_count += 1;
+                        summary.zap_sats = summary.zap_sats.saturating_add(sats);
+                    }
+                    if let Some(i) = bucket_idx {
+                        buckets[i].zap_count += 1;
+                        buckets[i].zap_sats = buckets[i].zap_sats.saturating_add(sats);
+                    }
                 }
             }
             _ => {}

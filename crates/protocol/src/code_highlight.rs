@@ -1114,7 +1114,9 @@ fn highlight_sql_line(line: &str, state: &mut LexState) -> Vec<HighlightedSpan> 
             break;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            push_span(&mut out, TokenKind::Comment, &line[i..i + 2]);
             state.block_comment_depth = 1;
+            i += 2;
             continue;
         }
         if b == b'\'' || b == b'"' {
@@ -1183,7 +1185,9 @@ fn highlight_nix_line(line: &str, state: &mut LexState) -> Vec<HighlightedSpan> 
             break;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            push_span(&mut out, TokenKind::Comment, &line[i..i + 2]);
             state.block_comment_depth = 1;
+            i += 2;
             continue;
         }
         if b == b'"' {

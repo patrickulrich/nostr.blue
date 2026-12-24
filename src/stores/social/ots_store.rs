@@ -20,7 +20,7 @@ use dioxus::prelude::*;
 use nostr::event::{EventBuilder, EventId, Kind, Tag};
 use nostr::filter::Filter;
 use nostrblue_protocol::ots::{
-    evaluate_ots_proof, parse_nip03_ots_event, verify_bitcoin_header_commitment,
+    evaluate_ots_proof, parse_nip03_ots_event, verify_bitcoin_header_commitment_with_hash,
     wrap_calendar_response_as_ots, KIND_NIP03_OTS,
 };
 use std::time::Duration;
@@ -123,8 +123,11 @@ pub async fn verify_ots_for_target(
                     match mempool::get_block_hash(&endpoint, height).await {
                         Ok(hash) => match mempool::get_block_header_hex(&endpoint, &hash).await {
                             Ok(header_hex) => {
-                                match verify_bitcoin_header_commitment(&header_hex, &expected_root)
-                                {
+                                match verify_bitcoin_header_commitment_with_hash(
+                                    &header_hex,
+                                    Some(&hash),
+                                    &expected_root,
+                                ) {
                                     Ok(block_time) => {
                                         let verified = OtsVerdict::Verified {
                                             block_height: height,
@@ -184,19 +187,18 @@ pub async fn stamp_event_with_ots(
     let mut calendar_bytes = None;
     let mut last_err = String::new();
     for url in OTS_CALENDARS {
-        match client
+        let req = client
             .post(*url)
             .header("Accept", "application/vnd.opentimestamps.v1")
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(digest.to_vec())
-            .send()
-            .await
-        {
+            .body(digest.to_vec());
+        match crate::platform::http::send_with_timeout(req, "OTS calendar digest submit").await {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(bytes) = resp.bytes().await
+                if let Ok(bytes) =
+                    crate::platform::http::read_response_bytes_bounded(resp, 64 * 1024).await
                     && !bytes.is_empty()
                 {
-                    calendar_bytes = Some(bytes.to_vec());
+                    calendar_bytes = Some(bytes);
                     break;
                 }
             }

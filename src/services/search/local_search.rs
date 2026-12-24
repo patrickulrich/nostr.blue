@@ -43,6 +43,27 @@ const MATCHABLE_TAG_NAMES: &[&str] = &["title", "description", "subject", "name"
 /// How many recent events to pull from the local database per query.
 const LOCAL_CORPUS_LIMIT: usize = 400;
 
+fn recency_bonus(event: &Event) -> u32 {
+    let now_secs = crate::platform::timestamp::now_secs();
+    let age_days = now_secs.saturating_sub(event.created_at.as_secs()) / 86400;
+    if age_days < 1 {
+        6
+    } else if age_days < 7 {
+        3
+    } else {
+        0
+    }
+}
+
+/// Baseline recency score for filter-only queries (hashtag-only or author-only)
+/// where `terms` is empty and DB filtering already matched the event.
+pub fn score_local_filter_match(event: &Event) -> Option<u32> {
+    if EXCLUDED_KINDS.contains(&event.kind.as_u16()) {
+        return None;
+    }
+    Some(1 + recency_bonus(event))
+}
+
 /// Tokenized match score for an event against lowercased `terms`.
 ///
 /// Every term must match (in `content` or an allowlisted tag value) or the
@@ -83,13 +104,7 @@ pub fn score_local_match(event: &Event, terms: &[String]) -> Option<u32> {
             return None;
         }
     }
-    let now = Timestamp::now();
-    let age_days = now.as_secs().saturating_sub(event.created_at.as_secs()) / 86400;
-    if age_days < 1 {
-        score += 6;
-    } else if age_days < 7 {
-        score += 3;
-    }
+    score += recency_bonus(event);
     Some(score)
 }
 
@@ -148,9 +163,13 @@ pub async fn search_local_content(
     let mut results: Vec<ContentSearchResult> = events
         .into_iter()
         .filter_map(|event| {
-            // Hashtag queries already matched via the #t filter; text terms
-            // still need tokenized matching.
-            let score = score_local_match(&event, &terms)?;
+            // Hashtag-only or author-only queries already matched via DB filter;
+            // allow baseline recency score when `terms` is empty.
+            let score = if terms.is_empty() {
+                score_local_filter_match(&event)?
+            } else {
+                score_local_match(&event, &terms)?
+            };
             let is_from_contact = contact_pubkeys.contains(&event.pubkey);
             Some(ContentSearchResult {
                 is_from_contact,

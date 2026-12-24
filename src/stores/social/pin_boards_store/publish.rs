@@ -282,9 +282,7 @@ pub async fn remove_pin_from_board(pin: &Pin, board_a_tag: &str) -> std::result:
     } else {
         pin.d_tag.clone()
     };
-    let latest_boards = fetch_my_existing_pin_boards(&d_tag)
-        .await
-        .unwrap_or_else(|_| pin.board_addresses.clone());
+    let latest_boards = fetch_my_existing_pin_boards(&d_tag).await?;
     let remaining = remove_board_from_addresses(&latest_boards, board_a_tag);
     let input = PinInput {
         board_addresses: remaining,
@@ -296,7 +294,11 @@ pub async fn remove_pin_from_board(pin: &Pin, board_a_tag: &str) -> std::result:
         content: pin.content.clone(),
         tags: pin.tags.clone(),
     };
-    publish_pin(input).await
+    let new_event_id = publish_pin(input).await?;
+    if new_event_id != pin.event_id {
+        remove_pin_from_cache(&pin.event_id);
+    }
+    Ok(new_event_id)
 }
 
 /// Delete a pin globally across ALL boards using NIP-09 (`a` + `e` + `k` tags).
@@ -304,20 +306,38 @@ pub async fn delete_pin(pin_event_id: &str) -> std::result::Result<(), String> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached. Cannot delete pin.".to_string());
     }
+    let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     let event_id =
         EventId::from_hex(pin_event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    let cached_pin = PINS_CACHE
+    let mut cached_pin = PINS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .peek(pin_event_id)
         .cloned();
+    if cached_pin.is_none()
+        && let Ok(Some(located)) =
+            nostr_client::fetch_event_by_id(pin_event_id, nostr_client::FetchProfile::Fast).await
+    {
+        cached_pin = parse_pin_event(&located.event);
+    }
+    if let Some(ref pin) = cached_pin
+        && !pin.pubkey.eq_ignore_ascii_case(&current_pubkey)
+    {
+        return Err("You can only delete your own pins".to_string());
+    }
     let mut deletion_request = EventDeletionRequest::new().id(event_id);
     if let Some(ref pin) = cached_pin
         && let Ok(pk) = PublicKey::from_hex(&pin.pubkey)
-        && !pin.d_tag.is_empty()
     {
-        let coord = Coordinate::new(Kind::Custom(KIND_PIN), pk).identifier(&pin.d_tag);
-        deletion_request = deletion_request.coordinate(coord);
+        let d_tag = if pin.d_tag.is_empty() {
+            pin.reference.d_tag_value()
+        } else {
+            pin.d_tag.clone()
+        };
+        if !d_tag.is_empty() {
+            let coord = Coordinate::new(Kind::Custom(KIND_PIN), pk).identifier(&d_tag);
+            deletion_request = deletion_request.coordinate(coord);
+        }
     }
     let builder = deletion_request
         .into_event_builder()

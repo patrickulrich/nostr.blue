@@ -1731,6 +1731,15 @@ async fn republish_stream_edits(
     recording_url: &str,
     tags_csv: &str,
 ) -> Result<Event, String> {
+    // Preserve secondary/backup `streaming` tags when editing primary stream fields.
+    let secondary_streaming_tags: Vec<Tag> = base
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "streaming")
+        .skip(1)
+        .filter(|t| t.content().map(str::trim) != Some(streaming_url.trim()))
+        .cloned()
+        .collect();
     let replace_keys = ["title", "summary", "status", "streaming", "recording", "t", "ends"];
     let mut tags: Vec<Tag> = base
         .tags
@@ -1745,6 +1754,7 @@ async fn republish_stream_edits(
     if !streaming_url.is_empty() {
         tags.push(Tag::custom("streaming", [streaming_url]));
     }
+    tags.extend(secondary_streaming_tags);
     if !recording_url.is_empty() {
         tags.push(Tag::custom("recording", [recording_url]));
     }

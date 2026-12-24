@@ -225,6 +225,7 @@ pub async fn load_surah(
     if let Some(cached) = get_cached_surah(surah, translation) {
         return Ok(cached);
     }
+    let mut offline_translation: Option<SurahData> = None;
     if is_offline_available(translation) || is_offline_available(DEFAULT_ARABIC_EDITION) {
         let store = match QuranOffline::open().await {
             Ok(store) => Some(store),
@@ -234,18 +235,30 @@ pub async fn load_surah(
             }
         };
         if let Some(store) = store {
-            let arabic_edition = if is_offline_available(DEFAULT_ARABIC_EDITION) {
-                DEFAULT_ARABIC_EDITION
-            } else {
-                translation
-            };
-            if let Some(arabic) = store.load_surah(arabic_edition, surah).await {
+            if is_offline_available(DEFAULT_ARABIC_EDITION)
+                && let Some(arabic) = store.load_surah(DEFAULT_ARABIC_EDITION, surah).await
+            {
                 let translation_data = if translation != DEFAULT_ARABIC_EDITION
                     && is_offline_available(translation)
                 {
                     store.load_surah(translation, surah).await
                 } else {
                     None
+                };
+                // If user asked for a non-offline translation alongside offline Arabic, try
+                // fetching only the translation online while still succeeding offline if unreachable.
+                let translation_data = if translation_data.is_none()
+                    && translation != DEFAULT_ARABIC_EDITION
+                {
+                    fetch_surah_multi(surah, &[translation])
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.into_iter()
+                                .find(|s| s.edition.identifier == translation)
+                        })
+                } else {
+                    translation_data
                 };
                 let cached = CachedSurah {
                     arabic,
@@ -254,7 +267,25 @@ pub async fn load_surah(
                 cache_surah(surah, translation, cached.clone());
                 return Ok(cached);
             }
+            // Never place a non-Arabic translation into the `arabic` slot: keep it ready to pair
+            // with an online Arabic fetch so the translation is never rendered twice.
+            if translation != DEFAULT_ARABIC_EDITION && is_offline_available(translation) {
+                offline_translation = store.load_surah(translation, surah).await;
+            }
         }
+    }
+    if let Some(tr_data) = offline_translation {
+        let multi = fetch_surah_multi(surah, &[DEFAULT_ARABIC_EDITION]).await?;
+        let arabic = multi
+            .into_iter()
+            .find(|s| s.edition.identifier == DEFAULT_ARABIC_EDITION)
+            .ok_or("Arabic edition not found in response")?;
+        let cached = CachedSurah {
+            arabic,
+            translation: Some(tr_data),
+        };
+        cache_surah(surah, translation, cached.clone());
+        return Ok(cached);
     }
     let editions = vec![DEFAULT_ARABIC_EDITION, translation];
     let multi = fetch_surah_multi(surah, &editions).await?;

@@ -302,12 +302,12 @@ pub fn WikiViewer(
     let current_user_pk = auth_store::get_pubkey();
     let reader_prefs = SETTINGS.resolve().articles().cloned();
 
-    // Load page (honoring prefetched instant paint + naddr hints + redirect check).
-    let prefetched_sig = prefetched.clone();
+    // Load page (honoring prefetched instant paint + naddr hints + author-scoped redirect check).
     let naddr_for_load = naddr.clone();
+    let prefetched_for_load = prefetched.clone();
     use_effect(use_reactive(
-        (&npub, &identifier, &naddr_for_load),
-        move |(n, id, naddr_opt)| {
+        (&npub, &identifier, &naddr_for_load, &prefetched_for_load),
+        move |(n, id, naddr_opt, prefetched_opt)| {
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 return;
             }
@@ -318,7 +318,7 @@ pub fn WikiViewer(
             error.set(None);
 
             // Instant 0ms paint when already cached or prefetched for this exact coordinate.
-            if let Some(ref pre) = prefetched_sig
+            if let Some(ref pre) = prefetched_opt
                 && pre.article.identifier == id
                 && pre
                     .event
@@ -338,12 +338,19 @@ pub fn WikiViewer(
             }
 
             spawn(async move {
-                if let Some(target) = wiki_store::get_redirect_target(&id) {
-                    nav.push(Route::WikiDetail {
-                        npub: n,
-                        identifier: target,
-                    });
-                    return;
+                // Only follow redirects authored by the requested page author, using a cycle-safe chain.
+                if naddr_opt.is_none() {
+                    let resolved = wiki_store::resolve_author_redirect_chain(&n, &id);
+                    if !resolved.is_empty()
+                        && nostrblue_protocol::nips::nip54::normalize_wiki_dtag(&resolved)
+                            != nostrblue_protocol::nips::nip54::normalize_wiki_dtag(&id)
+                    {
+                        nav.replace(Route::WikiDetail {
+                            npub: n,
+                            identifier: resolved,
+                        });
+                        return;
+                    }
                 }
                 let res = if let Some(ref addr) = naddr_opt {
                     wiki_store::fetch_wiki_page_by_naddr(addr).await
@@ -380,21 +387,30 @@ pub fn WikiViewer(
     ));
 
     // Fetch sibling author versions for the topic (powers `"N versions · Switch author"` drawer).
-    let has_initial_versions = topic_versions.as_ref().is_some_and(|v| !v.is_empty());
-    use_effect(use_reactive(&identifier, move |id| {
-        if has_initial_versions || !*nostr_client::CLIENT_INITIALIZED.read() {
-            return;
-        }
-        let token = versions_guard.bump();
-        spawn(async move {
-            if let Ok(pages) = wiki_store::fetch_wiki_pages_by_topic(&id).await {
-                let ranked = wiki_store::rank_wiki_topic_versions(pages, None).await;
-                if !versions_guard.is_stale(token) {
-                    versions.set(ranked);
-                }
+    let topic_versions_for_effect = topic_versions.clone();
+    use_effect(use_reactive(
+        (&identifier, &topic_versions_for_effect),
+        move |(id, tv_opt)| {
+            if let Some(tv) = tv_opt
+                && !tv.is_empty()
+            {
+                versions.set(tv);
+                return;
             }
-        });
-    }));
+            if !*nostr_client::CLIENT_INITIALIZED.read() {
+                return;
+            }
+            let token = versions_guard.bump();
+            spawn(async move {
+                if let Ok(pages) = wiki_store::fetch_wiki_pages_by_topic(&id).await {
+                    let ranked = wiki_store::rank_wiki_topic_versions(pages, None).await;
+                    if !versions_guard.is_stale(token) {
+                        versions.set(ranked);
+                    }
+                }
+            });
+        },
+    ));
 
     // Fetch NIP-84 highlights for the active wiki coordinate.
     let active_a_tag_memo = use_memo(move || page.read().as_ref().map(|p| (p.a_tag.clone(), p.event.id.to_hex())));

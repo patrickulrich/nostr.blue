@@ -192,6 +192,8 @@ pub fn OtsProofPill(
         .trim_end_matches("/api")
         .trim_end_matches('/')
         .to_string();
+    let safe_mempool_base = nostrblue_protocol::validation::is_valid_http_url(&mempool_base)
+        .then_some(mempool_base);
 
     let eid_verify = event_id_hex.clone();
     let eid_stamp = event_id_hex.clone();
@@ -207,18 +209,33 @@ pub fn OtsProofPill(
                 }
             } else if let Some(ref v) = verdict {
                 match v {
-                    OtsVerdict::Verified { block_height, block_hash, .. } => rsx! {
-                        a {
-                            href: "{mempool_base}/block/{block_hash}",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition",
-                            title: "Verified OpenTimestamps Bitcoin block commitment",
-                            CheckCircleIcon { class: "w-3 h-3".to_string() }
-                            "BTC #{block_height}"
-                            ExternalLinkIcon { class: "w-2.5 h-2.5 opacity-70".to_string() }
+                    OtsVerdict::Verified { block_height, block_hash, .. } => {
+                        let valid_hash = block_hash.len() == 64
+                            && block_hash.bytes().all(|b| b.is_ascii_hexdigit());
+                        if let (Some(base), true) = (safe_mempool_base.as_deref(), valid_hash) {
+                            rsx! {
+                                a {
+                                    href: "{base}/block/{block_hash}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition",
+                                    title: "Verified OpenTimestamps Bitcoin block commitment",
+                                    CheckCircleIcon { class: "w-3 h-3".to_string() }
+                                    "BTC #{block_height}"
+                                    ExternalLinkIcon { class: "w-2.5 h-2.5 opacity-70".to_string() }
+                                }
+                            }
+                        } else {
+                            rsx! {
+                                span {
+                                    class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30",
+                                    title: "Verified OpenTimestamps Bitcoin block commitment",
+                                    CheckCircleIcon { class: "w-3 h-3".to_string() }
+                                    "BTC #{block_height}"
+                                }
+                            }
                         }
-                    },
+                    }
                     OtsVerdict::Pending { .. } => rsx! {
                         span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30",
                             ClockIcon { class: "w-3 h-3".to_string() }

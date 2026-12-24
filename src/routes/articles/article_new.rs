@@ -89,7 +89,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
         && *HAS_SIGNER.read();
     let edit_naddr_for_load = edit_naddr.clone();
     use_effect(move || {
-        if !*is_authenticated.read() {
+        if !*is_authenticated.read()
+            || !*crate::stores::nostr_client::CLIENT_INITIALIZED.read()
+        {
             return;
         }
         if let Some(ref naddr_str) = edit_naddr_for_load {
@@ -167,9 +169,18 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
             });
             return;
         }
+        // Gate NIP-37 encrypted draft loading on signer + user relays readiness so
+        // cold page loads never skip cloud drafts before the signer attaches.
+        if !*HAS_SIGNER.read() || !*crate::stores::relay::USER_RELAYS_APPLIED.read() {
+            return;
+        }
+        let stamp = edit_load_guard.bump();
         spawn(async move {
             match load_drafts().await {
                 Ok(drafts) => {
+                    if edit_load_guard.is_stale(stamp) {
+                        return;
+                    }
                     if drafts.is_empty() {
                         editor_state.set(EditorState::Editing);
                     } else {
@@ -178,6 +189,9 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                     }
                 }
                 Err(e) => {
+                    if edit_load_guard.is_stale(stamp) {
+                        return;
+                    }
                     log::warn!("Failed to load drafts: {}", e);
                     editor_state.set(EditorState::Editing);
                 }

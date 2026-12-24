@@ -597,6 +597,46 @@ pub fn extract_book_wikilinks(content: &str) -> Vec<BookReference> {
     refs
 }
 
+/// Split raw unescaped prose into alternating plain slices (`false`) and rendered `book::` HTML (`true`).
+pub(crate) fn split_book_wikilinks_segments<'a>(
+    text: &'a str,
+    out: &mut Vec<(bool, std::borrow::Cow<'a, str>)>,
+) {
+    let mut last = 0usize;
+    for caps in BOOK_MACRO_IN_PROSE_REGEX.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let Some(body) = caps.get(1).or_else(|| caps.get(2)).map(|c| c.as_str()) else {
+            continue;
+        };
+        let refs = parse_book_body(body);
+        if refs.is_empty() {
+            continue;
+        }
+        if m.start() > last {
+            out.push((false, std::borrow::Cow::Borrowed(&text[last..m.start()])));
+        }
+        let html = refs
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"<a href="{}" class="book-wikilink" title="{}">{}</a>"#,
+                    html_escape(&r.search_href()),
+                    html_escape(&r.to_macro()),
+                    html_escape(&r.display_text()),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push((true, std::borrow::Cow::Owned(html)));
+        last = m.end();
+    }
+    if last < text.len() {
+        out.push((false, std::borrow::Cow::Borrowed(&text[last..])));
+    }
+}
+
 /// Render `book::` wikilinks in content to clickable HTML using a single-pass regex replacement
 /// (eliminating `.replace()` prefix corruption and routing to `/publications/search?query=...`).
 pub fn render_book_wikilinks(content: &str) -> String {

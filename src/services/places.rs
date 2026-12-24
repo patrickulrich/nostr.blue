@@ -160,6 +160,33 @@ struct GeoJsonGeometry {
     coordinates: Option<serde_json::Value>,
 }
 
+fn extract_point_coords(geom: &GeoJsonGeometry) -> Option<[f64; 2]> {
+    if let Some(ref gtype) = geom.type_field
+        && !gtype.eq_ignore_ascii_case("Point")
+    {
+        return None;
+    }
+    let coords = geom.coordinates.as_ref()?;
+    let (lng, lat) = if let Some(arr) = coords.as_array() {
+        if arr.len() < 2 {
+            return None;
+        }
+        (arr[0].as_f64()?, arr[1].as_f64()?)
+    } else {
+        let obj = coords.as_object()?;
+        (obj.get("lng")?.as_f64()?, obj.get("lat")?.as_f64()?)
+    };
+    if lng.is_finite()
+        && lat.is_finite()
+        && (-180.0..=180.0).contains(&lng)
+        && (-90.0..=90.0).contains(&lat)
+    {
+        Some([lng, lat])
+    } else {
+        None
+    }
+}
+
 pub fn parse_place(event: &Event) -> Option<Place> {
     let content = &event.content;
     let mut coordinates = None::<[f64; 2]>;
@@ -168,22 +195,12 @@ pub fn parse_place(event: &Event) -> Option<Place> {
         && let Some(features) = &fc.features
     {
         for feature in features {
-            if let Some(geom) = &feature.geometry
-                && let Some(coords) = &geom.coordinates
-            {
-                if let Some(arr) = coords.as_array() {
-                    if arr.len() >= 2 {
-                        let lng = arr[0].as_f64()?;
-                        let lat = arr[1].as_f64()?;
-                        coordinates = Some([lng, lat]);
-                        break;
-                    }
-                } else if let Some(obj) = coords.as_object() {
-                    let lng = obj.get("lng")?.as_f64()?;
-                    let lat = obj.get("lat")?.as_f64()?;
-                    coordinates = Some([lng, lat]);
-                    break;
-                }
+            let Some(geom) = &feature.geometry else {
+                continue;
+            };
+            if let Some(coords) = extract_point_coords(geom) {
+                coordinates = Some(coords);
+                break;
             }
         }
     }
@@ -191,13 +208,8 @@ pub fn parse_place(event: &Event) -> Option<Place> {
     if coordinates.is_none()
         && let Ok(feature) = serde_json::from_str::<GeoJsonFeature>(content)
         && let Some(geom) = &feature.geometry
-        && let Some(coords) = &geom.coordinates
-        && let Some(arr) = coords.as_array()
-        && arr.len() >= 2
     {
-        let lng = arr[0].as_f64()?;
-        let lat = arr[1].as_f64()?;
-        coordinates = Some([lng, lat]);
+        coordinates = extract_point_coords(geom);
     }
 
     coordinates?;

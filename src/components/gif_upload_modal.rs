@@ -40,7 +40,16 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
     // The file, and its preview's object URL (on the web).
     let mut selected_file = use_signal(|| None::<(PickedFile, Option<String>)>);
     let mut caption = use_signal(String::new);
-    let mut upload_server = use_signal(|| UploadServer::NostrBuild);
+    let mut upload_server = use_signal(|| {
+        #[cfg(feature = "web")]
+        {
+            UploadServer::NostrBuild
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            UploadServer::Blossom
+        }
+    });
     let selected_blossom_server = use_signal(blossom_store::get_primary_server);
     let mut uploading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);

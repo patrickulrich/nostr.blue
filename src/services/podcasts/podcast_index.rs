@@ -81,27 +81,39 @@ fn cache_feed_entry(feed: &PodcastFeed) {
 
 /// Base URL for the Podcast Index proxy
 const API_BASE: &str = "https://podnostrblue.ulrich-patrickr.workers.dev";
+const MAX_PODCAST_INDEX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PODCAST_INDEX_ERROR_BYTES: usize = 64 * 1024;
+
 /// Make an authenticated GET request to the Podcast Index proxy.
 /// On a parse failure the error carries an excerpt of the response body, so
 /// schema drift is diagnosable from the client log alone.
 async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
     let auth_result = nip98_utils::create_auth_header(url, nip98::HttpMethod::GET, None).await?;
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&auth_result.signed_url)
-        .header("Authorization", &auth_result.header)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = crate::platform::http::send_with_timeout(
+        client
+            .get(&auth_result.signed_url)
+            .header("Authorization", &auth_result.header),
+        "Podcast Index GET",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::platform::http::read_response_text_bounded(
+            response,
+            MAX_PODCAST_INDEX_ERROR_BYTES,
+        )
+        .await
+        .unwrap_or_default();
         return Err(format!("API error {}: {}", status, body));
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
+    let body = crate::platform::http::read_response_text_bounded(
+        response,
+        MAX_PODCAST_INDEX_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|e| format!("Failed to read response body: {}", e))?;
     serde_json::from_str(&body).map_err(|e| {
         let excerpt: String = body.chars().take(300).collect();
         format!("Parse error: {} — body: {}", e, excerpt)
@@ -120,24 +132,33 @@ async fn authenticated_post<B: Serialize, T: for<'de> Deserialize<'de>>(
     let payload_hash = nip98::Sha256Hash::from_byte_array(digest);
     let auth_result =
         nip98_utils::create_auth_header(url, nip98::HttpMethod::POST, Some(payload_hash)).await?;
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .post(&auth_result.signed_url)
-        .header("Authorization", &auth_result.header)
-        .header("Content-Type", "application/json")
-        .body(body_str)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = crate::platform::http::send_with_timeout(
+        client
+            .post(&auth_result.signed_url)
+            .header("Authorization", &auth_result.header)
+            .header("Content-Type", "application/json")
+            .body(body_str),
+        "Podcast Index POST",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::platform::http::read_response_text_bounded(
+            response,
+            MAX_PODCAST_INDEX_ERROR_BYTES,
+        )
+        .await
+        .unwrap_or_default();
         return Err(format!("API error {}: {}", status, body));
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
+    let body = crate::platform::http::read_response_text_bounded(
+        response,
+        MAX_PODCAST_INDEX_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|e| format!("Failed to read response body: {}", e))?;
     serde_json::from_str(&body).map_err(|e| {
         let excerpt: String = body.chars().take(300).collect();
         format!("Parse error: {} — body: {}", e, excerpt)

@@ -229,8 +229,61 @@ pub async fn fetch_directory(
     Err("Failed to fetch directory from any source".to_string())
 }
 
+const MAX_FORGE_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FORGE_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+async fn fetch_forge_json<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    op: &'static str,
+) -> Result<T, String> {
+    let resp = crate::platform::http::send_with_timeout(req, op)
+        .await
+        .map_err(|e| format!("Request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{op} error: {}", resp.status()));
+    }
+    let body = crate::platform::http::read_response_text_bounded(resp, MAX_FORGE_API_BYTES)
+        .await
+        .map_err(|e| format!("Read error: {e}"))?;
+    serde_json::from_str(&body).map_err(|e| format!("Parse error: {e}"))
+}
+
+async fn fetch_forge_text(
+    req: reqwest::RequestBuilder,
+    op: &'static str,
+) -> Result<String, String> {
+    let resp = crate::platform::http::send_with_timeout(req, op)
+        .await
+        .map_err(|e| format!("Request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{op} error: {}", resp.status()));
+    }
+    crate::platform::http::read_response_text_bounded(resp, MAX_FORGE_FILE_BYTES)
+        .await
+        .map_err(|e| format!("Read error: {e}"))
+}
+
+async fn fetch_forge_bytes(
+    req: reqwest::RequestBuilder,
+    op: &'static str,
+) -> Result<Vec<u8>, String> {
+    let resp = crate::platform::http::send_with_timeout(req, op)
+        .await
+        .map_err(|e| format!("Request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{op} error: {}", resp.status()));
+    }
+    crate::platform::http::read_response_bytes_bounded(resp, MAX_FORGE_FILE_BYTES)
+        .await
+        .map_err(|e| format!("Read error: {e}"))
+}
+
 /// Fetch branches via forge REST APIs (instant, zero-clone fast path).
 pub async fn fetch_branches_rest(repo: &Repository) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct BranchName {
+        name: String,
+    }
     for url in all_repo_urls(repo) {
         if let Some((owner, repo_name)) = parse_github_url(url) {
             let api = format!(
@@ -239,21 +292,16 @@ pub async fn fetch_branches_rest(repo: &Repository) -> Result<Vec<String>, Strin
                 urlencoding::encode(&repo_name),
             );
             if let Ok(client) = http_client()
-                && let Ok(resp) = client
-                    .get(&api)
-                    .header("Accept", "application/vnd.github.v3+json")
-                    .header("User-Agent", "nostr-blue")
-                    .send()
-                    .await
-                && resp.status().is_success()
+                && let Ok(list) = fetch_forge_json::<Vec<BranchName>>(
+                    client
+                        .get(&api)
+                        .header("Accept", "application/vnd.github.v3+json")
+                        .header("User-Agent", "nostr-blue"),
+                    "GitHub branches",
+                )
+                .await
             {
-                #[derive(Deserialize)]
-                struct BranchName {
-                    name: String,
-                }
-                if let Ok(list) = resp.json::<Vec<BranchName>>().await {
-                    return Ok(list.into_iter().map(|b| b.name).collect());
-                }
+                return Ok(list.into_iter().map(|b| b.name).collect());
             }
         } else if let Some(project_path) = parse_gitlab_project_path(url) {
             let api = format!(
@@ -261,16 +309,10 @@ pub async fn fetch_branches_rest(repo: &Repository) -> Result<Vec<String>, Strin
                 urlencoding::encode(&project_path),
             );
             if let Ok(client) = http_client()
-                && let Ok(resp) = client.get(&api).send().await
-                && resp.status().is_success()
+                && let Ok(list) =
+                    fetch_forge_json::<Vec<BranchName>>(client.get(&api), "GitLab branches").await
             {
-                #[derive(Deserialize)]
-                struct BranchName {
-                    name: String,
-                }
-                if let Ok(list) = resp.json::<Vec<BranchName>>().await {
-                    return Ok(list.into_iter().map(|b| b.name).collect());
-                }
+                return Ok(list.into_iter().map(|b| b.name).collect());
             }
         } else if let Some((owner, repo_name)) = parse_codeberg_url(url) {
             let api = format!(
@@ -279,16 +321,10 @@ pub async fn fetch_branches_rest(repo: &Repository) -> Result<Vec<String>, Strin
                 urlencoding::encode(&repo_name),
             );
             if let Ok(client) = http_client()
-                && let Ok(resp) = client.get(&api).send().await
-                && resp.status().is_success()
+                && let Ok(list) =
+                    fetch_forge_json::<Vec<BranchName>>(client.get(&api), "Codeberg branches").await
             {
-                #[derive(Deserialize)]
-                struct BranchName {
-                    name: String,
-                }
-                if let Ok(list) = resp.json::<Vec<BranchName>>().await {
-                    return Ok(list.into_iter().map(|b| b.name).collect());
-                }
+                return Ok(list.into_iter().map(|b| b.name).collect());
             }
         }
     }
@@ -297,6 +333,10 @@ pub async fn fetch_branches_rest(repo: &Repository) -> Result<Vec<String>, Strin
 
 /// Fetch tags via forge REST APIs (instant, zero-clone fast path).
 pub async fn fetch_tags_rest(repo: &Repository) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct TagName {
+        name: String,
+    }
     for url in all_repo_urls(repo) {
         if let Some((owner, repo_name)) = parse_github_url(url) {
             let api = format!(
@@ -305,21 +345,16 @@ pub async fn fetch_tags_rest(repo: &Repository) -> Result<Vec<String>, String> {
                 urlencoding::encode(&repo_name),
             );
             if let Ok(client) = http_client()
-                && let Ok(resp) = client
-                    .get(&api)
-                    .header("Accept", "application/vnd.github.v3+json")
-                    .header("User-Agent", "nostr-blue")
-                    .send()
-                    .await
-                && resp.status().is_success()
+                && let Ok(list) = fetch_forge_json::<Vec<TagName>>(
+                    client
+                        .get(&api)
+                        .header("Accept", "application/vnd.github.v3+json")
+                        .header("User-Agent", "nostr-blue"),
+                    "GitHub tags",
+                )
+                .await
             {
-                #[derive(Deserialize)]
-                struct TagName {
-                    name: String,
-                }
-                if let Ok(list) = resp.json::<Vec<TagName>>().await {
-                    return Ok(list.into_iter().map(|t| t.name).collect());
-                }
+                return Ok(list.into_iter().map(|t| t.name).collect());
             }
         } else if let Some(project_path) = parse_gitlab_project_path(url) {
             let api = format!(
@@ -327,16 +362,10 @@ pub async fn fetch_tags_rest(repo: &Repository) -> Result<Vec<String>, String> {
                 urlencoding::encode(&project_path),
             );
             if let Ok(client) = http_client()
-                && let Ok(resp) = client.get(&api).send().await
-                && resp.status().is_success()
+                && let Ok(list) =
+                    fetch_forge_json::<Vec<TagName>>(client.get(&api), "GitLab tags").await
             {
-                #[derive(Deserialize)]
-                struct TagName {
-                    name: String,
-                }
-                if let Ok(list) = resp.json::<Vec<TagName>>().await {
-                    return Ok(list.into_iter().map(|t| t.name).collect());
-                }
+                return Ok(list.into_iter().map(|t| t.name).collect());
             }
         } else if let Some((owner, repo_name)) = parse_codeberg_url(url) {
             let api = format!(
@@ -345,16 +374,10 @@ pub async fn fetch_tags_rest(repo: &Repository) -> Result<Vec<String>, String> {
                 urlencoding::encode(&repo_name),
             );
             if let Ok(client) = http_client()
-                && let Ok(resp) = client.get(&api).send().await
-                && resp.status().is_success()
+                && let Ok(list) =
+                    fetch_forge_json::<Vec<TagName>>(client.get(&api), "Codeberg tags").await
             {
-                #[derive(Deserialize)]
-                struct TagName {
-                    name: String,
-                }
-                if let Ok(list) = resp.json::<Vec<TagName>>().await {
-                    return Ok(list.into_iter().map(|t| t.name).collect());
-                }
+                return Ok(list.into_iter().map(|t| t.name).collect());
             }
         }
     }
@@ -381,70 +404,69 @@ pub async fn fetch_commits_rest(
             if let Some(r) = ref_q {
                 api.push_str(&format!("&sha={}", urlencoding::encode(r)));
             }
+            #[derive(Deserialize)]
+            struct GhAuthor {
+                name: Option<String>,
+                email: Option<String>,
+                date: Option<String>,
+            }
+            #[derive(Deserialize)]
+            struct GhInner {
+                message: String,
+                author: Option<GhAuthor>,
+            }
+            #[derive(Deserialize)]
+            struct GhParent {
+                sha: String,
+            }
+            #[derive(Deserialize)]
+            struct GhCommit {
+                sha: String,
+                commit: GhInner,
+                #[serde(default)]
+                parents: Vec<GhParent>,
+            }
             if let Ok(client) = http_client()
-                && let Ok(resp) = client
-                    .get(&api)
-                    .header("Accept", "application/vnd.github.v3+json")
-                    .header("User-Agent", "nostr-blue")
-                    .send()
-                    .await
-                && resp.status().is_success()
+                && let Ok(list) = fetch_forge_json::<Vec<GhCommit>>(
+                    client
+                        .get(&api)
+                        .header("Accept", "application/vnd.github.v3+json")
+                        .header("User-Agent", "nostr-blue"),
+                    "GitHub commits",
+                )
+                .await
             {
-                #[derive(Deserialize)]
-                struct GhAuthor {
-                    name: Option<String>,
-                    email: Option<String>,
-                    date: Option<String>,
-                }
-                #[derive(Deserialize)]
-                struct GhInner {
-                    message: String,
-                    author: Option<GhAuthor>,
-                }
-                #[derive(Deserialize)]
-                struct GhParent {
-                    sha: String,
-                }
-                #[derive(Deserialize)]
-                struct GhCommit {
-                    sha: String,
-                    commit: GhInner,
-                    #[serde(default)]
-                    parents: Vec<GhParent>,
-                }
-                if let Ok(list) = resp.json::<Vec<GhCommit>>().await {
-                    return Ok(list
-                        .into_iter()
-                        .map(|c| {
-                            let ts = c
+                return Ok(list
+                    .into_iter()
+                    .map(|c| {
+                        let ts = c
+                            .commit
+                            .author
+                            .as_ref()
+                            .and_then(|a| a.date.as_deref())
+                            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                            .map(|dt| dt.timestamp().max(0) as u64)
+                            .unwrap_or(0);
+                        CommitEntry {
+                            oid: c.sha,
+                            message: c.commit.message,
+                            author: c
                                 .commit
                                 .author
                                 .as_ref()
-                                .and_then(|a| a.date.as_deref())
-                                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
-                                .map(|dt| dt.timestamp().max(0) as u64)
-                                .unwrap_or(0);
-                            CommitEntry {
-                                oid: c.sha,
-                                message: c.commit.message,
-                                author: c
-                                    .commit
-                                    .author
-                                    .as_ref()
-                                    .and_then(|a| a.name.clone())
-                                    .unwrap_or_else(|| "Unknown".to_string()),
-                                email: c
-                                    .commit
-                                    .author
-                                    .as_ref()
-                                    .and_then(|a| a.email.clone())
-                                    .unwrap_or_default(),
-                                timestamp: ts,
-                                parents: c.parents.into_iter().map(|p| p.sha).collect(),
-                            }
-                        })
-                        .collect());
-                }
+                                .and_then(|a| a.name.clone())
+                                .unwrap_or_else(|| "Unknown".to_string()),
+                            email: c
+                                .commit
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.email.clone())
+                                .unwrap_or_default(),
+                            timestamp: ts,
+                            parents: c.parents.into_iter().map(|p| p.sha).collect(),
+                        }
+                    })
+                    .collect());
             }
         } else if let Some(project_path) = parse_gitlab_project_path(url) {
             let mut api = format!(
@@ -455,41 +477,39 @@ pub async fn fetch_commits_rest(
             if let Some(r) = ref_q {
                 api.push_str(&format!("&ref_name={}", urlencoding::encode(r)));
             }
+            #[derive(Deserialize)]
+            struct GlCommit {
+                id: String,
+                message: String,
+                author_name: String,
+                author_email: String,
+                committed_date: Option<String>,
+                #[serde(default)]
+                parent_ids: Vec<String>,
+            }
             if let Ok(client) = http_client()
-                && let Ok(resp) = client.get(&api).send().await
-                && resp.status().is_success()
+                && let Ok(list) =
+                    fetch_forge_json::<Vec<GlCommit>>(client.get(&api), "GitLab commits").await
             {
-                #[derive(Deserialize)]
-                struct GlCommit {
-                    id: String,
-                    message: String,
-                    author_name: String,
-                    author_email: String,
-                    committed_date: Option<String>,
-                    #[serde(default)]
-                    parent_ids: Vec<String>,
-                }
-                if let Ok(list) = resp.json::<Vec<GlCommit>>().await {
-                    return Ok(list
-                        .into_iter()
-                        .map(|c| {
-                            let ts = c
-                                .committed_date
-                                .as_deref()
-                                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
-                                .map(|dt| dt.timestamp().max(0) as u64)
-                                .unwrap_or(0);
-                            CommitEntry {
-                                oid: c.id,
-                                message: c.message,
-                                author: c.author_name,
-                                email: c.author_email,
-                                timestamp: ts,
-                                parents: c.parent_ids,
-                            }
-                        })
-                        .collect());
-                }
+                return Ok(list
+                    .into_iter()
+                    .map(|c| {
+                        let ts = c
+                            .committed_date
+                            .as_deref()
+                            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                            .map(|dt| dt.timestamp().max(0) as u64)
+                            .unwrap_or(0);
+                        CommitEntry {
+                            oid: c.id,
+                            message: c.message,
+                            author: c.author_name,
+                            email: c.author_email,
+                            timestamp: ts,
+                            parents: c.parent_ids,
+                        }
+                    })
+                    .collect());
             }
         } else if let Some((owner, repo_name)) = parse_codeberg_url(url) {
             let mut api = format!(
@@ -501,65 +521,63 @@ pub async fn fetch_commits_rest(
             if let Some(r) = ref_q {
                 api.push_str(&format!("&sha={}", urlencoding::encode(r)));
             }
+            #[derive(Deserialize)]
+            struct CbAuthor {
+                name: Option<String>,
+                email: Option<String>,
+                date: Option<String>,
+            }
+            #[derive(Deserialize)]
+            struct CbInner {
+                message: String,
+                author: Option<CbAuthor>,
+            }
+            #[derive(Deserialize)]
+            struct CbParent {
+                sha: String,
+            }
+            #[derive(Deserialize)]
+            struct CbCommit {
+                sha: String,
+                commit: CbInner,
+                #[serde(default)]
+                parents: Vec<CbParent>,
+            }
             if let Ok(client) = http_client()
-                && let Ok(resp) = client.get(&api).send().await
-                && resp.status().is_success()
+                && let Ok(list) =
+                    fetch_forge_json::<Vec<CbCommit>>(client.get(&api), "Codeberg commits").await
             {
-                #[derive(Deserialize)]
-                struct CbAuthor {
-                    name: Option<String>,
-                    email: Option<String>,
-                    date: Option<String>,
-                }
-                #[derive(Deserialize)]
-                struct CbInner {
-                    message: String,
-                    author: Option<CbAuthor>,
-                }
-                #[derive(Deserialize)]
-                struct CbParent {
-                    sha: String,
-                }
-                #[derive(Deserialize)]
-                struct CbCommit {
-                    sha: String,
-                    commit: CbInner,
-                    #[serde(default)]
-                    parents: Vec<CbParent>,
-                }
-                if let Ok(list) = resp.json::<Vec<CbCommit>>().await {
-                    return Ok(list
-                        .into_iter()
-                        .map(|c| {
-                            let ts = c
+                return Ok(list
+                    .into_iter()
+                    .map(|c| {
+                        let ts = c
+                            .commit
+                            .author
+                            .as_ref()
+                            .and_then(|a| a.date.as_deref())
+                            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                            .map(|dt| dt.timestamp().max(0) as u64)
+                            .unwrap_or(0);
+                        CommitEntry {
+                            oid: c.sha,
+                            message: c.commit.message,
+                            author: c
                                 .commit
                                 .author
                                 .as_ref()
-                                .and_then(|a| a.date.as_deref())
-                                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
-                                .map(|dt| dt.timestamp().max(0) as u64)
-                                .unwrap_or(0);
-                            CommitEntry {
-                                oid: c.sha,
-                                message: c.commit.message,
-                                author: c
-                                    .commit
-                                    .author
-                                    .as_ref()
-                                    .and_then(|a| a.name.clone())
-                                    .unwrap_or_else(|| "Unknown".to_string()),
-                                email: c
-                                    .commit
-                                    .author
-                                    .as_ref()
-                                    .and_then(|a| a.email.clone())
-                                    .unwrap_or_default(),
-                                timestamp: ts,
-                                parents: c.parents.into_iter().map(|p| p.sha).collect(),
-                            }
-                        })
-                        .collect());
-                }
+                                .and_then(|a| a.name.clone())
+                                .unwrap_or_else(|| "Unknown".to_string()),
+                            email: c
+                                .commit
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.email.clone())
+                                .unwrap_or_default(),
+                            timestamp: ts,
+                            parents: c.parents.into_iter().map(|p| p.sha).collect(),
+                        }
+                    })
+                    .collect());
             }
         }
     }
@@ -590,20 +608,14 @@ async fn fetch_github_file_bytes(
         urlencoding::encode(git_ref),
     );
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let response = client
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    let content: GitHubContentResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {}", e))?;
+    let content: GitHubContentResponse = fetch_forge_json(
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "nostr-blue"),
+        "GitHub file",
+    )
+    .await?;
     if let (Some(content), Some(encoding)) = (content.content, content.encoding)
         && encoding == "base64"
         && !content.trim().is_empty()
@@ -613,21 +625,14 @@ async fn fetch_github_file_bytes(
             .map_err(|e| format!("Base64 decode error: {}", e));
     }
     // Fallback for files > 1 MB where GitHub omits base64 `content`: fetch raw payload
-    let raw_resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github.raw+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Raw request failed: {}", e))?;
-    if !raw_resp.status().is_success() {
-        return Err(format!("GitHub raw API error: {}", raw_resp.status()));
-    }
-    raw_resp
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("Read error: {}", e))
+    fetch_forge_bytes(
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github.raw+json")
+            .header("User-Agent", "nostr-blue"),
+        "GitHub raw file",
+    )
+    .await
 }
 
 async fn fetch_github_tree(
@@ -642,21 +647,15 @@ async fn fetch_github_tree(
         urlencoding::encode(repo),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    let tree: GitHubTreeResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let tree: GitHubTreeResponse = fetch_forge_json(
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "nostr-blue"),
+        "GitHub tree",
+    )
+    .await?;
     let prefix = path.trim_matches('/');
     let mut entries: Vec<TreeEntry> = tree
         .tree
@@ -705,19 +704,8 @@ async fn fetch_gitlab_file(
         urlencoding::encode(clean),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitLab API error: {}", response.status()));
-    }
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Read error: {}", e))
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    fetch_forge_text(client.get(&url), "GitLab file").await
 }
 
 async fn fetch_gitlab_file_bytes(
@@ -732,20 +720,8 @@ async fn fetch_gitlab_file_bytes(
         urlencoding::encode(clean),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitLab API error: {}", response.status()));
-    }
-    response
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("Read error: {}", e))
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    fetch_forge_bytes(client.get(&url), "GitLab raw file").await
 }
 
 async fn fetch_gitlab_tree(
@@ -760,15 +736,6 @@ async fn fetch_gitlab_tree(
         urlencoding::encode(git_ref),
         urlencoding::encode(clean),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitLab API error: {}", response.status()));
-    }
     #[derive(Deserialize)]
     struct GitLabEntry {
         name: String,
@@ -776,10 +743,8 @@ async fn fetch_gitlab_tree(
         #[serde(rename = "type")]
         entry_type: String,
     }
-    let entries: Vec<GitLabEntry> = response
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let entries: Vec<GitLabEntry> = fetch_forge_json(client.get(&url), "GitLab tree").await?;
     let mut mapped: Vec<TreeEntry> = entries
         .into_iter()
         .map(|e| TreeEntry {
@@ -812,19 +777,8 @@ async fn fetch_codeberg_file(
         encode_repo_path(path),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("Codeberg API error: {}", response.status()));
-    }
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Read error: {}", e))
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    fetch_forge_text(client.get(&url), "Codeberg file").await
 }
 
 async fn fetch_codeberg_file_bytes(
@@ -840,20 +794,8 @@ async fn fetch_codeberg_file_bytes(
         encode_repo_path(path),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("Codeberg API error: {}", response.status()));
-    }
-    response
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("Read error: {}", e))
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    fetch_forge_bytes(client.get(&url), "Codeberg raw file").await
 }
 
 async fn fetch_codeberg_tree(
@@ -869,15 +811,6 @@ async fn fetch_codeberg_tree(
         encode_repo_path(path),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("Codeberg API error: {}", response.status()));
-    }
     #[derive(Deserialize)]
     struct CodebergEntry {
         name: String,
@@ -885,10 +818,8 @@ async fn fetch_codeberg_tree(
         #[serde(rename = "type")]
         entry_type: String,
     }
-    let entries: Vec<CodebergEntry> = response
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let entries: Vec<CodebergEntry> = fetch_forge_json(client.get(&url), "Codeberg tree").await?;
     let mut mapped: Vec<TreeEntry> = entries
         .into_iter()
         .map(|e| TreeEntry {
@@ -942,21 +873,15 @@ async fn fetch_github_all_paths(
         urlencoding::encode(repo),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub API error: {}", response.status()));
-    }
-    let tree: GitHubTreeResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let tree: GitHubTreeResponse = fetch_forge_json(
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "nostr-blue"),
+        "GitHub recursive tree",
+    )
+    .await?;
     Ok(tree
         .tree
         .into_iter()
@@ -971,25 +896,15 @@ async fn fetch_gitlab_all_paths(project_path: &str, git_ref: &str) -> Result<Vec
         urlencoding::encode(project_path),
         urlencoding::encode(git_ref),
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("GitLab API error: {}", response.status()));
-    }
     #[derive(Deserialize)]
     struct GlEntry {
         path: String,
         #[serde(rename = "type")]
         entry_type: String,
     }
-    let entries: Vec<GlEntry> = response
-        .json()
-        .await
-        .map_err(|e| format!("Parse error: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let entries: Vec<GlEntry> =
+        fetch_forge_json(client.get(&url), "GitLab recursive tree").await?;
     Ok(entries
         .into_iter()
         .filter(|e| e.entry_type == "blob")

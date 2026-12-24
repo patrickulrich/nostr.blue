@@ -346,10 +346,7 @@ try {
             .map_err(|e| e.to_string())?;
         let err: String = append.recv().await.map_err(|e| e.to_string())?;
         if !err.is_empty() {
-            let abort = dioxus::document::eval(
-                r#"const [id] = await dioxus.recv(); await window.nbMapStorage?.abortWrite(id);"#,
-            );
-            let _ = abort.send((id.to_string(),));
+            abort_web_write(id).await;
             return Err(err);
         }
     }
@@ -368,9 +365,26 @@ try {
     finish.send((id.to_string(),)).map_err(|e| e.to_string())?;
     let err: String = finish.recv().await.map_err(|e| e.to_string())?;
     if !err.is_empty() {
+        abort_web_write(id).await;
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(not(feature = "native"))]
+async fn abort_web_write(id: &str) {
+    let mut abort = dioxus::document::eval(
+        r#"
+const [id] = await dioxus.recv();
+try {
+  await window.nbMapStorage?.abortWrite(id);
+} catch (_) {}
+dioxus.send(true);
+"#,
+    );
+    if abort.send((id.to_string(),)).is_ok() {
+        let _ = abort.recv::<bool>().await;
+    }
 }
 
 #[cfg(feature = "native")]

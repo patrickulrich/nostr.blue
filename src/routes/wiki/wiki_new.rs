@@ -107,8 +107,7 @@ pub fn WikiNew(
 
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
-    #[allow(unused_mut)]
-    let mut cursor_position = use_signal(|| 0usize);
+    let mut cursor_position = use_signal(|| None::<usize>);
     let mut inline_trigger_prefix = use_signal(String::new);
     let hydrate_guard = use_stale_guard();
 
@@ -282,7 +281,12 @@ pub fn WikiNew(
 
     let handle_content_change = move |e: Event<FormData>| {
         let value = e.value();
+        let value_len = value.len();
         content.set(value.clone());
+        // Track end-of-input as fallback cursor on non-web targets when click/keyup hasn't synced yet.
+        if cursor_position.peek().is_none() {
+            cursor_position.set(Some(value_len));
+        }
         // Fix double-colon triggers (`[[citation::` and `[[book::`) while tolerating single colon.
         if value.ends_with("[[citation::") {
             inline_trigger_prefix.set("[[citation::".to_string());
@@ -299,7 +303,6 @@ pub fn WikiNew(
         }
     };
 
-    #[cfg(feature = "web")]
     let utf16_to_utf8_offset = |s: &str, utf16_units: usize| -> usize {
         let mut units = 0usize;
         for (byte_idx, ch) in s.char_indices() {
@@ -311,7 +314,7 @@ pub fn WikiNew(
         s.len()
     };
 
-    let sync_cursor_click = move |_: Event<MouseData>| {
+    let sync_cursor_now = move || {
         #[cfg(feature = "web")]
         if let Some(window) = web_sys::window()
             && let Some(document) = window.document()
@@ -320,30 +323,43 @@ pub fn WikiNew(
         {
             let utf16_pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
             let byte_pos = utf16_to_utf8_offset(&content.read(), utf16_pos);
-            cursor_position.set(byte_pos);
+            let mut cursor_pos = cursor_position;
+            cursor_pos.set(Some(byte_pos));
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            spawn(async move {
+                let mut eval = document::eval(
+                    r#"
+                    const el = document.getElementById('wiki-content-editor');
+                    dioxus.send(el && typeof el.selectionStart === 'number' ? el.selectionStart : -1);
+                    "#,
+                );
+                if let Ok(val) = eval.recv::<i64>().await
+                    && val >= 0
+                {
+                    let byte_pos = utf16_to_utf8_offset(&content.peek(), val as usize);
+                    cursor_position.set(Some(byte_pos));
+                }
+            });
         }
     };
 
+    let sync_cursor_click = move |_: Event<MouseData>| {
+        sync_cursor_now();
+    };
+
     let sync_cursor_keyup = move |_: Event<KeyboardData>| {
-        #[cfg(feature = "web")]
-        if let Some(window) = web_sys::window()
-            && let Some(document) = window.document()
-            && let Some(elem) = document.get_element_by_id("wiki-content-editor")
-            && let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>()
-        {
-            let utf16_pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
-            let byte_pos = utf16_to_utf8_offset(&content.read(), utf16_pos);
-            cursor_position.set(byte_pos);
-        }
+        sync_cursor_now();
     };
 
     let mut insert_at_cursor = move |text: &str| {
         let current = content.read().clone();
-        let pos = *cursor_position.read();
+        let pos = cursor_position.read().unwrap_or(current.len());
         let prefix = inline_trigger_prefix.read().clone();
         let (adjusted_content, adjusted_pos) = if !prefix.is_empty() && current.ends_with(&prefix) {
             let new_content = current[..current.len() - prefix.len()].to_string();
-            let new_pos = pos.saturating_sub(prefix.len());
+            let new_pos = pos.saturating_sub(prefix.len()).min(new_content.len());
             inline_trigger_prefix.set(String::new());
             (new_content, new_pos)
         } else {
@@ -352,7 +368,9 @@ pub fn WikiNew(
         let safe_pos =
             adjusted_content.floor_char_boundary(adjusted_pos.min(adjusted_content.len()));
         let (before, after) = adjusted_content.split_at(safe_pos);
+        let new_cursor = before.len() + text.len();
         content.set(format!("{before}{text}{after}"));
+        cursor_position.set(Some(new_cursor));
     };
 
     let handle_citation_selected = move |selection: CitationSelection| {

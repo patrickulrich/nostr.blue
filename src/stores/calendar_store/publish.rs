@@ -278,8 +278,8 @@ pub async fn publish_date_event_with_extras(
     if let Some(end) = end_date {
         let parsed_end = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d")
             .map_err(|_| format!("Invalid end date format '{}', expected YYYY-MM-DD", end))?;
-        if parsed_end < parsed_start {
-            return Err("End date must be on or after start date".to_string());
+        if parsed_end <= parsed_start {
+            return Err("End date must be strictly after start date".to_string());
         }
     }
 
@@ -383,10 +383,18 @@ pub async fn publish_time_event_with_extras(
     .tag(Tag::custom("title", vec![title.to_string()]))
     .tag(Tag::custom("start", vec![start_timestamp.to_string()]));
     if let Some(end) = end_timestamp {
-        if end < start_timestamp {
-            return Err("End timestamp must be >= start timestamp".to_string());
+        if end <= start_timestamp {
+            return Err("End timestamp must be strictly after start timestamp".to_string());
         }
         builder = builder.tag(Tag::custom("end", vec![end.to_string()]));
+    }
+    // NIP-52 required `D` tags: day-granularity Unix day numbers covering `[start, end)`.
+    let start_day = start_timestamp / 86_400;
+    let end_day = end_timestamp
+        .map(|e| e.saturating_sub(1).max(start_timestamp) / 86_400)
+        .unwrap_or(start_day);
+    for day in start_day..=end_day.min(start_day.saturating_add(365)) {
+        builder = builder.tag(Tag::custom("D", vec![day.to_string()]));
     }
     if let Some(s) = summary {
         builder = builder.tag(Tag::custom("summary", vec![s.to_string()]));
@@ -480,7 +488,11 @@ pub async fn publish_rsvp_with_options(
         .map(|existing| existing.d_tag)
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| format!("rsvp-{event_coordinate}"));
-    let free_busy = free_busy_override.unwrap_or_else(|| FreeBusy::from_rsvp_status(status));
+    let free_busy = if status == RsvpStatus::Declined {
+        FreeBusy::Free
+    } else {
+        free_busy_override.unwrap_or_else(|| FreeBusy::from_rsvp_status(status))
+    };
     let mut a_vals = vec![event_coordinate.to_string()];
     if let Some(hint) = relay_hint.map(str::trim).filter(|s| !s.is_empty()) {
         a_vals.push(hint.to_string());
@@ -492,8 +504,11 @@ pub async fn publish_rsvp_with_options(
             PublicKey::from_hex(event_author)
                 .map_err(|e| format!("Invalid author pubkey: {}", e))?,
         ))
-        .tag(Tag::custom("status", vec![status.as_str().to_string()]))
-        .tag(Tag::custom("fb", vec![free_busy.as_str().to_string()]));
+        .tag(Tag::custom("status", vec![status.as_str().to_string()]));
+    // NIP-52: `fb` MUST be omitted when `status` is `declined`.
+    if status != RsvpStatus::Declined {
+        builder = builder.tag(Tag::custom("fb", vec![free_busy.as_str().to_string()]));
+    }
     if let Some(eid) = event_id_ref.map(str::trim).filter(|s| !s.is_empty()) {
         let mut e_vals = vec![eid.to_string()];
         if let Some(hint) = relay_hint.map(str::trim).filter(|s| !s.is_empty()) {
@@ -989,11 +1004,14 @@ pub async fn publish_marmot_rsvp(
         vec!["d".to_string(), format!("rsvp-{event_coordinate}")],
         vec!["a".to_string(), event_coordinate.to_string()],
         vec!["status".to_string(), status.as_str().to_string()],
-        vec![
+    ];
+    // NIP-52: `fb` MUST be omitted when `status` is `declined`.
+    if status != RsvpStatus::Declined {
+        tags.push(vec![
             "fb".to_string(),
             FreeBusy::from_rsvp_status(status).as_str().to_string(),
-        ],
-    ];
+        ]);
+    }
     if let Some(eid) = event_id_ref.filter(|s| !s.is_empty()) {
         tags.push(vec!["e".to_string(), eid.to_string()]);
     }

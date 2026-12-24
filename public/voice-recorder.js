@@ -6,6 +6,25 @@ class VoiceRecorderManager {
         this.recorders = new Map();
         this.cancelledIds = new Set();
         this.generations = new Map();
+        this.presetGenerations = new Map();
+    }
+
+    _pruneTrackingMaps() {
+        const MAX_TRACKED = 128;
+        while (this.cancelledIds.size > MAX_TRACKED) {
+            const oldest = this.cancelledIds.values().next().value;
+            this.cancelledIds.delete(oldest);
+        }
+        for (const map of [this.generations, this.presetGenerations]) {
+            if (map.size > MAX_TRACKED) {
+                for (const key of map.keys()) {
+                    if (map.size <= MAX_TRACKED) break;
+                    if (!this.recorders.has(key)) {
+                        map.delete(key);
+                    }
+                }
+            }
+        }
     }
 
     async startRecording(recorderId) {
@@ -277,7 +296,20 @@ class VoiceRecorderManager {
             return this.getStatus(recorderId);
         }
 
+        const startGen = data.gen;
+        const presetGen = (this.presetGenerations.get(recorderId) || 0) + 1;
+        this.presetGenerations.set(recorderId, presetGen);
+        const isStale = () =>
+            data.cancelled
+            || this.cancelledIds.has(recorderId)
+            || this.generations.get(recorderId) !== startGen
+            || this.presetGenerations.get(recorderId) !== presetGen
+            || this.recorders.get(recorderId) !== data;
+
         if (normalizedPreset === 'original') {
+            if (isStale()) {
+                return { success: false, error: 'Recording cancelled' };
+            }
             this._swapPreviewUrl(data, r, r.originalBytes, r.originalMimeType);
             r.bytes = r.originalBytes;
             r.mimeType = r.originalMimeType;
@@ -293,12 +325,18 @@ class VoiceRecorderManager {
                 const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
                 const decodeCtx = new OfflineCtx(1, 1, 24000);
                 srcBuf = await decodeCtx.decodeAudioData(r.originalBytes.buffer.slice(0));
+                if (isStale()) {
+                    return { success: false, error: 'Recording cancelled' };
+                }
                 r.originalBuffer = srcBuf;
             }
 
             // Downmix & resample to 16 kHz mono for fast, deterministic offline WSOLA + compact WAV
             const targetRate = 16000;
             const monoInput = await this._resampleToMono(srcBuf, targetRate);
+            if (isStale()) {
+                return { success: false, error: 'Recording cancelled' };
+            }
 
             const cfg = {
                 deep:    { pitch: 0.78, lowShelfDb: 5.5, highShelfDb: -3.5, peakFreq: 420,  peakDb: 2.5, jitter: 0.008 },
@@ -313,11 +351,17 @@ class VoiceRecorderManager {
 
             // Step 3: Formant-shaping EQ via OfflineAudioContext (disguises vocal tract resonance)
             const shaped = await this._applyFormantEq(shifted, targetRate, cfg);
+            if (isStale()) {
+                return { success: false, error: 'Recording cancelled' };
+            }
 
             // Step 4: Encode compact 16kHz mono 16-bit PCM WAV + re-extract NIP-92 waveform
             const wavBytes = this._encodeMonoWav16(shaped, targetRate);
             const newWaveform = this.extractWaveformFromSamples(shaped, 100);
 
+            if (isStale()) {
+                return { success: false, error: 'Recording cancelled' };
+            }
             this._swapPreviewUrl(data, r, wavBytes, 'audio/wav');
             r.bytes = wavBytes;
             r.mimeType = 'audio/wav';
@@ -560,6 +604,7 @@ class VoiceRecorderManager {
 
     cleanup(recorderId) {
         this.cancelledIds.add(recorderId);
+        this.presetGenerations.set(recorderId, (this.presetGenerations.get(recorderId) || 0) + 1);
         const data = this.recorders.get(recorderId);
         if (data) {
             data.cancelled = true;
@@ -580,6 +625,7 @@ class VoiceRecorderManager {
             }
         }
         this.recorders.delete(recorderId);
+        this._pruneTrackingMaps();
     }
 
     extractWaveformFromSamples(samples, numBuckets = 100) {

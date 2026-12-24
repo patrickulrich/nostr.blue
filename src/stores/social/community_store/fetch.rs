@@ -6,7 +6,7 @@ const MODERATION_TTL_SECS: u64 = 60;
 
 /// Fetch filters from BOTH the user's pool (`Auto`) AND optional community-advertised
 /// relays (via GOSSIP-only pool registration + `FetchTarget::Targeted`), deduplicating by ID.
-async fn fetch_with_community_relays(
+pub(super) async fn fetch_with_community_relays(
     filters: Vec<Filter>,
     community_relays: &[String],
     profile: FetchProfile,
@@ -220,7 +220,7 @@ pub async fn fetch_community_posts_page(
         || MODERATION_LOADED_AT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&community.a_tag)
+            .peek(&community.a_tag)
             .is_none_or(|&ts| now.saturating_sub(ts) >= MODERATION_TTL_SECS);
 
     let posts_filter = posts_filter_by_community(&community.a_tag, limit, until);
@@ -353,7 +353,7 @@ pub async fn fetch_community_posts_page(
         MODERATION_LOADED_AT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(community.a_tag.clone(), now);
+            .put(community.a_tag.clone(), now);
     }
 
     if !deletion_events.is_empty() {
@@ -361,9 +361,10 @@ pub async fn fetch_community_posts_page(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for ev in &deletion_events {
-            if is_community_moderator(&ev.pubkey.to_hex(), community) {
+            let deleting_pk = ev.pubkey.to_hex();
+            if is_community_moderator(&deleting_pk, community) {
                 for target_id in nip72::parse_deleted_event_ids(ev) {
-                    del_cache.insert(target_id);
+                    del_cache.put((target_id.to_ascii_lowercase(), deleting_pk.clone()), ());
                 }
             }
         }
@@ -453,7 +454,122 @@ pub async fn fetch_community_posts_page(
     })
 }
 
+/// Ensure moderation state (approvals `4550`, removals `4551`, moderator NIP-09
+/// deletions `5`, approved members `34551`, and banned members `34553`) is populated
+/// before rendering a direct community thread (`/communities/:naddr/post/:id`).
+pub async fn ensure_community_moderation_loaded(community: &Community, force: bool) {
+    let now = crate::platform::timestamp::now_secs();
+    let needs_load = force
+        || MODERATION_LOADED_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peek(&community.a_tag)
+            .is_none_or(|&ts| now.saturating_sub(ts) >= MODERATION_TTL_SECS);
+    if !needs_load {
+        return;
+    }
+
+    let approval_relays = community.relays_for(Some(CommunityRelayMarker::Approvals));
+    let approvals_filter = approvals_filter_by_community(community, 500);
+    let removals_filter = removals_filter_by_community(community);
+    let mods = community_moderator_pubkeys(community);
+    let deletions_filter = (!mods.is_empty()).then(|| {
+        Filter::new()
+            .kind(Kind::EventDeletion)
+            .authors(mods)
+            .limit(200)
+    });
+    let mut mod_filters = vec![approvals_filter.clone(), removals_filter.clone()];
+    if let Some(ref df) = deletions_filter {
+        mod_filters.push(df.clone());
+    }
+
+    let (app_db, rem_db, del_db, extra_mod, _, _) = futures::join!(
+        crate::stores::nostr_client::fetch_events_db_merge(
+            approvals_filter,
+            Duration::from_secs(8)
+        ),
+        crate::stores::nostr_client::fetch_events_db_merge(
+            removals_filter,
+            Duration::from_secs(6)
+        ),
+        async {
+            if let Some(df) = deletions_filter {
+                crate::stores::nostr_client::fetch_events_db_merge(df, Duration::from_secs(6))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if approval_relays.is_empty() {
+                Vec::new()
+            } else {
+                fetch_with_community_relays(mod_filters, &approval_relays, FetchProfile::Fast)
+                    .await
+                    .unwrap_or_default()
+            }
+        },
+        fetch_approved_members(community),
+        fetch_banned_members(community),
+    );
+
+    let mut approval_events = app_db.unwrap_or_default();
+    let mut removal_events = rem_db.unwrap_or_default();
+    let mut deletion_events = del_db;
+    for ev in extra_mod {
+        match ev.kind.as_u16() {
+            KIND_APPROVAL => approval_events.push(ev),
+            KIND_REMOVAL => removal_events.push(ev),
+            5 => deletion_events.push(ev),
+            _ => {}
+        }
+    }
+
+    if !deletion_events.is_empty() {
+        let mut del_cache = DELETED_APPROVALS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for ev in &deletion_events {
+            let deleting_pk = ev.pubkey.to_hex();
+            if is_community_moderator(&deleting_pk, community) {
+                for target_id in nip72::parse_deleted_event_ids(ev) {
+                    del_cache.put((target_id.to_ascii_lowercase(), deleting_pk.clone()), ());
+                }
+            }
+        }
+    }
+    if !approval_events.is_empty() {
+        let mut approvals_cache = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for event in &approval_events {
+            if let Some(parsed) = nip72::parse_approval(event) {
+                let approval = Approval {
+                    event_id: parsed.event_id,
+                    moderator_pubkey: parsed.moderator_pubkey,
+                    approved_at: parsed.approved_at,
+                    community_a_tag: parsed.community_a_tag,
+                };
+                cache_validated_approval(&mut approvals_cache, community, parsed.post_id, approval);
+            }
+        }
+    }
+    if !removal_events.is_empty() {
+        let mut removals_cache = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for event in &removal_events {
+            if let Some((post_id, removal)) = parse_removal_event(event) {
+                cache_validated_removal(&mut removals_cache, community, post_id, removal);
+            }
+        }
+    }
+    MODERATION_LOADED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(community.a_tag.clone(), now);
+}
+
 /// Fetch a single community post by event ID (cache-first, then DB + community relays).
+/// Rejects events that are not valid NIP-72/NIP-22 posts bound to `community`.
 pub async fn fetch_community_post_by_id(
     community: &Community,
     event_id: &str,
@@ -468,21 +584,9 @@ pub async fn fetch_community_post_by_id(
     let filter = Filter::new().id(eid).limit(1);
     let relays = community.relays_for(Some(CommunityRelayMarker::Requests));
     let events = fetch_with_community_relays(vec![filter], &relays, FetchProfile::Ui).await?;
-    if let Some(ev) = events.into_iter().next() {
-        let mut post = parse_community_post(&ev, &community.a_tag).unwrap_or(CommunityPost {
-            id: ev.id.to_hex(),
-            pubkey: ev.pubkey.to_hex(),
-            content: ev.content.clone(),
-            title: None,
-            community_a_tag: community.a_tag.clone(),
-            parent_id: None,
-            parent_pubkey: None,
-            kind: ev.kind.as_u16(),
-            created_at: ev.created_at.as_secs(),
-            event: ev,
-            approval_status: ApprovalStatus::Pending,
-            is_top_level: true,
-        });
+    if let Some(ev) = events.into_iter().next()
+        && let Some(mut post) = parse_community_post(&ev, &community.a_tag)
+    {
         post.approval_status = compute_approval_status(&post, community);
         cache_post(post.clone());
         return Ok(Some(post));
@@ -514,10 +618,28 @@ pub async fn fetch_post_replies(
     )
     .await?;
 
+    let current_pk = crate::stores::auth_store::get_pubkey();
+    let viewer_is_mod = current_pk
+        .as_deref()
+        .is_some_and(|pk| is_community_moderator(pk, community));
+
     let mut seen = HashSet::new();
     let mut replies = Vec::new();
     for ev in events {
         if ev.id.to_hex() == root_post_id || !seen.insert(ev.id) {
+            continue;
+        }
+        if !matches!(ev.kind, Kind::Comment | Kind::TextNote) {
+            continue;
+        }
+        // Reject replies explicitly tagged to a DIFFERENT community.
+        let targets_other_community = ev.tags.iter().any(|t| {
+            matches!(t.kind(), "a" | "A")
+                && t.content().is_some_and(|v| {
+                    v.starts_with("34550:") && !coordinates_match(v, &community.a_tag)
+                })
+        });
+        if targets_other_community {
             continue;
         }
         let mut post = parse_community_post(&ev, &community.a_tag).unwrap_or_else(|| {
@@ -544,7 +666,15 @@ pub async fn fetch_post_replies(
             }
         });
         post.approval_status = compute_approval_status(&post, community);
-        if !matches!(post.approval_status, ApprovalStatus::Removed(_)) {
+        let is_own = current_pk
+            .as_deref()
+            .is_some_and(|me| me.eq_ignore_ascii_case(&post.pubkey));
+        let visible = match post.approval_status {
+            ApprovalStatus::Removed(_) => false,
+            ApprovalStatus::Pending => viewer_is_mod || is_own,
+            ApprovalStatus::Approved(_) | ApprovalStatus::AutoApproved(_) => true,
+        };
+        if visible {
             replies.push(post);
         }
     }
@@ -694,27 +824,47 @@ pub async fn fetch_user_communities(
         }
     }
 
-    let mut member_community_a_tags: HashSet<String> = HashSet::new();
+    // Deduplicate `kind 34551` member/rules events by `(coordinate, is_rules)` keeping strictly
+    // the newest `created_at` so stale relay responses never overwrite newer member lists.
+    let mut newest_34551: HashMap<(String, bool), NostrEvent> = HashMap::new();
     for event in member_events {
-        if let Some(a_tag) = event
+        let coord = event
             .tags
             .iter()
             .find(|t| t.kind() == "a")
             .and_then(|t| t.content())
             .and_then(normalize_coordinate)
-        {
-            if let Some(coord) = cache_member_list_if_authentic(&event, a_tag) {
-                member_community_a_tags.insert(coord);
-            }
-        } else if let Some(d_tag) = event
-            .tags
-            .iter()
-            .find(|t| t.kind() == "d")
-            .and_then(|t| t.content())
-            .and_then(normalize_coordinate)
-            && let Some(coord) = cache_member_list_if_authentic(&event, d_tag)
-        {
-            member_community_a_tags.insert(coord);
+            .or_else(|| {
+                event
+                    .tags
+                    .iter()
+                    .find(|t| t.kind() == "d")
+                    .and_then(|t| t.content())
+                    .and_then(normalize_coordinate)
+            });
+        let Some(coord) = coord else {
+            continue;
+        };
+        if !member_list_is_authentic(&event, &coord) {
+            continue;
+        }
+        let Some(payload) = nip72::parse_kind_34551(&event) else {
+            continue;
+        };
+        let is_rules = matches!(payload, Kind34551Payload::StructuredRules(_));
+        let key = (coord, is_rules);
+        let replace = newest_34551
+            .get(&key)
+            .is_none_or(|prev| event.created_at > prev.created_at);
+        if replace {
+            newest_34551.insert(key, event);
+        }
+    }
+
+    let mut member_community_a_tags: HashSet<String> = HashSet::new();
+    for ((coord, _), event) in newest_34551 {
+        if let Some(matched_coord) = cache_member_list_if_authentic(&event, coord) {
+            member_community_a_tags.insert(matched_coord);
         }
     }
 
@@ -869,7 +1019,9 @@ pub async fn fetch_approved_members(
     let mut member_events = Vec::new();
     let mut rules_events = Vec::new();
     for ev in events {
-        if !is_community_moderator(&ev.pubkey.to_hex(), community) {
+        if !is_community_moderator(&ev.pubkey.to_hex(), community)
+            || !community_list_targets_community(&ev, community)
+        {
             continue;
         }
         match nip72::parse_kind_34551(&ev) {

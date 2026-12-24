@@ -4,6 +4,13 @@ use super::types::AirQualityData;
 use nostrblue_platform::http::http_client;
 
 pub async fn fetch_air_quality(lat: f64, lon: f64) -> Result<AirQualityData, String> {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return Err("Invalid coordinates".to_string());
+    }
     let hourly_params = "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen";
 
     let url = format!(
@@ -11,10 +18,8 @@ pub async fn fetch_air_quality(lat: f64, lon: f64) -> Result<AirQualityData, Str
         lat, lon, hourly_params
     );
 
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(client.get(&url), "Open-Meteo air quality")
         .await
         .map_err(|e| format!("Air quality request failed: {}", e))?;
 
@@ -22,10 +27,11 @@ pub async fn fetch_air_quality(lat: f64, lon: f64) -> Result<AirQualityData, Str
         return Ok(AirQualityData { hourly: vec![] });
     }
 
-    let raw: AirQualityResponse = response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 4 * 1024 * 1024)
         .await
-        .map_err(|e| format!("Failed to parse air quality: {}", e))?;
+        .map_err(|e| format!("Failed to read air quality: {}", e))?;
+    let raw: AirQualityResponse =
+        serde_json::from_str(&body).map_err(|e| format!("Failed to parse air quality: {}", e))?;
 
     let hourly = parse_hourly_aq(&raw);
     Ok(AirQualityData { hourly })

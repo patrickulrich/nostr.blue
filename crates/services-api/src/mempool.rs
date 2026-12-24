@@ -132,46 +132,74 @@ pub async fn get_address(endpoint: &str, address: &str) -> Result<BitcoinAddress
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))
 }
+const MAX_MEMPOOL_TEXT_BYTES: usize = 4 * 1024;
+
+fn validate_mempool_url(url: &str) -> Result<(), String> {
+    if !nostrblue_protocol::validation::is_valid_http_url(url) {
+        return Err("Invalid mempool endpoint URL".to_string());
+    }
+    nostrblue_platform::http::validate_outbound_url(url, false)
+        .map(|_| ())
+        .map_err(|e| format!("Blocked mempool endpoint URL: {e}"))
+}
+
+fn is_valid_block_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Fetch the block hash at a given Bitcoin height (used by pure-Rust NIP-03 OTS verification).
 pub async fn get_block_hash(endpoint: &str, height: u64) -> Result<String, String> {
     let url = format!("{}/block-height/{}", endpoint.trim_end_matches('/'), height);
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    validate_mempool_url(&url)?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response =
+        nostrblue_platform::http::send_with_timeout(client.get(&url), "mempool get_block_hash")
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response
-        .text()
+    let hash = nostrblue_platform::http::read_response_text_bounded(response, MAX_MEMPOOL_TEXT_BYTES)
         .await
-        .map(|s| s.trim().to_string())
-        .map_err(|e| format!("Failed to read block hash: {}", e))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .map_err(|e| format!("Failed to read block hash: {}", e))?;
+    if !is_valid_block_hash(&hash) {
+        return Err("Invalid 64-hex Bitcoin block hash returned by mempool endpoint".to_string());
+    }
+    Ok(hash)
 }
 
 /// Fetch the raw 80-byte Bitcoin block header hex for a block hash (used by NIP-03 OTS verification).
 pub async fn get_block_header_hex(endpoint: &str, block_hash: &str) -> Result<String, String> {
+    let trimmed = block_hash.trim();
+    if !is_valid_block_hash(trimmed) {
+        return Err("Invalid Bitcoin block hash".to_string());
+    }
     let url = format!(
         "{}/block/{}/header",
         endpoint.trim_end_matches('/'),
-        block_hash.trim()
+        trimmed.to_ascii_lowercase()
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    validate_mempool_url(&url)?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client.get(&url),
+        "mempool get_block_header_hex",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response
-        .text()
-        .await
-        .map(|s| s.trim().to_string())
-        .map_err(|e| format!("Failed to read block header: {}", e))
+    let header_hex =
+        nostrblue_platform::http::read_response_text_bounded(response, MAX_MEMPOOL_TEXT_BYTES)
+            .await
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("Failed to read block header: {}", e))?;
+    if header_hex.len() != 160 || !header_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid 80-byte Bitcoin block header hex returned by endpoint".to_string());
+    }
+    Ok(header_hex)
 }
 
 /// Truncate a txid or address for display

@@ -176,6 +176,7 @@ pub(super) fn classify_one_zap_poll_receipt(
                         receipt_id: receipt.id,
                         amount_msats: verified.amount_msats,
                         option,
+                        created_at: receipt.created_at.as_secs(),
                     });
                 }
                 None => *rejected += 1,

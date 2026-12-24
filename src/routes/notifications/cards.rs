@@ -1497,6 +1497,10 @@ fn NutzapNotification(event: NostrEvent) -> Element {
                             span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-semibold tabular-nums",
                                 "{format_sats_exact(amount)} sats"
                             }
+                        } else {
+                            span { class: "inline-flex items-center px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-xs font-medium",
+                                "Unverified"
+                            }
                         }
                         span { class: "inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium",
                             "Cashu"

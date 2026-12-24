@@ -36,6 +36,13 @@ struct SectionDraft {
     #[serde(default)]
     identifier: String,
     content: String,
+    /// Original `SectionReference` preserved verbatim for unloaded sections or nested `30040` sub-indexes.
+    #[serde(default)]
+    preserved_ref: Option<SectionReference>,
+    /// True when this entry represents an unloaded section or nested `30040` sub-index
+    /// that must be preserved intact rather than overwritten with a blank `30041` section.
+    #[serde(default)]
+    is_preserved_only: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -166,11 +173,30 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
 
                             let mut drafts = Vec::new();
                             for sref in &root.section_addresses {
-                                if let Some(sec) = tree.sections.get(&sref.address) {
+                                if let Some(sec) = tree.sections.get(&sref.address)
+                                    && !sec.is_index
+                                {
                                     drafts.push(SectionDraft {
                                         title: sec.title.clone(),
                                         identifier: sec.d_tag.clone(),
                                         content: sec.content.clone(),
+                                        preserved_ref: Some(sref.clone()),
+                                        is_preserved_only: false,
+                                    });
+                                } else {
+                                    // Preserve unloaded sections and nested `30040` sub-indexes verbatim
+                                    // so editing the root publication never silently drops them.
+                                    let fallback_title = tree
+                                        .nodes
+                                        .get(&sref.address)
+                                        .map(|n| n.title.clone())
+                                        .unwrap_or_else(|| sref.address.clone());
+                                    drafts.push(SectionDraft {
+                                        title: fallback_title,
+                                        identifier: sref.address.clone(),
+                                        content: String::new(),
+                                        preserved_ref: Some(sref.clone()),
+                                        is_preserved_only: true,
                                     });
                                 }
                             }
@@ -359,6 +385,10 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             error.set(Some("Client not initialized yet".to_string()));
             return;
         }
+        if !*nostr_client::HAS_SIGNER.read() {
+            error.set(Some("Sign in with a writable signer to publish".to_string()));
+            return;
+        }
         let title_val = title.read().clone();
         let identifier_val = identifier.read().clone();
         if title_val.trim().is_empty() {
@@ -396,9 +426,15 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
             saving.set(true);
             error.set(None);
 
-            // 1. Publish every section as Kind 30041 and collect canonical `30041:<pk>:<d>` + 4th-element `event_id`!
+            // 1. Publish edited sections as Kind 30041 while preserving unloaded / nested `30040` references verbatim.
             let mut section_refs: Vec<SectionReference> = Vec::new();
             for (idx, section) in sections_val.iter().enumerate() {
+                if section.is_preserved_only
+                    && let Some(ref orig_ref) = section.preserved_ref
+                {
+                    section_refs.push(orig_ref.clone());
+                    continue;
+                }
                 let sec_title = if section.title.trim().is_empty() {
                     format!("Section {}", idx + 1)
                 } else {
@@ -522,11 +558,12 @@ pub fn PublicationNew(#[props(default)] edit: Option<String>) -> Element {
         }
     };
 
-    let can_submit = !*saving.read()
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let can_submit = has_signer
+        && !*saving.read()
         && !title.read().trim().is_empty()
         && !identifier.read().trim().is_empty()
         && !sections.read().is_empty();
-    let has_signer = *nostr_client::HAS_SIGNER.read();
     let sections_len = sections.read().len();
 
     rsx! {
@@ -965,90 +1002,90 @@ fn SectionEditor(
                 }
             }
             if *expanded.read() {
-                div { class: "p-4 space-y-4",
-                    div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
-                        ComposerField { label: "Section Title".to_string(),
-                            input {
-                                class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                r#type: "text",
-                                placeholder: "Chapter title",
-                                value: "{section.title}",
-                                oninput: {
-                                    let sec = section.clone();
-                                    move |e| {
-                                        on_update.call((
-                                            index,
-                                            SectionDraft {
-                                                title: e.value(),
-                                                identifier: sec.identifier.clone(),
-                                                content: sec.content.clone(),
-                                            },
-                                        ));
-                                    }
-                                },
+                if section.is_preserved_only {
+                    div { class: "p-4 space-y-2 text-xs text-muted-foreground",
+                        p {
+                            if section.identifier.starts_with("30040:") {
+                                "Nested sub-index preserved verbatim on update."
+                            } else {
+                                "Existing section reference could not be loaded and will be preserved verbatim on update."
                             }
                         }
-                        ComposerField { label: "Section Slug (optional d-tag)".to_string(),
-                            input {
-                                class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                r#type: "text",
-                                placeholder: "Auto-derived from publication + index",
-                                value: "{section.identifier}",
-                                oninput: {
-                                    let sec = section.clone();
-                                    move |e| {
-                                        on_update.call((
-                                            index,
-                                            SectionDraft {
-                                                title: sec.title.clone(),
-                                                identifier: e.value(),
-                                                content: sec.content.clone(),
-                                            },
-                                        ));
-                                    }
-                                },
-                            }
+                        div { class: "font-mono text-[11px] break-all px-2.5 py-1.5 rounded-lg bg-muted/40 text-foreground",
+                            "{section.identifier}"
                         }
                     }
-                    div { class: "space-y-1.5",
-                        div { class: "flex items-center justify-between gap-2 flex-wrap",
-                            label { class: "text-xs font-medium text-muted-foreground",
-                                "Content (AsciiDoc · supports [[wikilinks]], [[book::…]], [[citation::…]])"
-                            }
-                            div { class: "flex items-center gap-1.5",
-                                button {
-                                    r#type: "button",
-                                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/70 hover:bg-accent text-foreground transition cursor-pointer",
-                                    onclick: move |_| on_open_citation_picker.call(index),
-                                    BookmarkIcon { class: "w-3 h-3".to_string() }
-                                    "Insert Citation"
+                } else {
+                    div { class: "p-4 space-y-4",
+                        div { class: "grid grid-cols-1 md:grid-cols-2 gap-3",
+                            ComposerField { label: "Section Title".to_string(),
+                                input {
+                                    class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    r#type: "text",
+                                    placeholder: "Chapter title",
+                                    value: "{section.title}",
+                                    oninput: {
+                                        let sec = section.clone();
+                                        move |e| {
+                                            let mut updated = sec.clone();
+                                            updated.title = e.value();
+                                            on_update.call((index, updated));
+                                        }
+                                    },
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/70 hover:bg-accent text-foreground transition cursor-pointer",
-                                    onclick: move |_| on_open_book_picker.call(index),
-                                    BookOpenIcon { class: "w-3 h-3".to_string() }
-                                    "Insert Book Ref"
+                            }
+                            ComposerField { label: "Section Slug (optional d-tag)".to_string(),
+                                input {
+                                    class: "w-full px-3.5 py-2 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    r#type: "text",
+                                    placeholder: "Auto-derived from publication + index",
+                                    value: "{section.identifier}",
+                                    oninput: {
+                                        let sec = section.clone();
+                                        move |e| {
+                                            let mut updated = sec.clone();
+                                            updated.identifier = e.value();
+                                            on_update.call((index, updated));
+                                        }
+                                    },
                                 }
                             }
                         }
-                        textarea {
-                            class: "w-full h-52 px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
-                            placeholder: "Write chapter prose in AsciiDoc…",
-                            value: "{section.content}",
-                            oninput: {
-                                let sec = section.clone();
-                                move |e| {
-                                    on_update.call((
-                                        index,
-                                        SectionDraft {
-                                            title: sec.title.clone(),
-                                            identifier: sec.identifier.clone(),
-                                            content: e.value(),
-                                        },
-                                    ));
+                        div { class: "space-y-1.5",
+                            div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                label { class: "text-xs font-medium text-muted-foreground",
+                                    "Content (AsciiDoc · supports [[wikilinks]], [[book::…]], [[citation::…]])"
                                 }
-                            },
+                                div { class: "flex items-center gap-1.5",
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/70 hover:bg-accent text-foreground transition cursor-pointer",
+                                        onclick: move |_| on_open_citation_picker.call(index),
+                                        BookmarkIcon { class: "w-3 h-3".to_string() }
+                                        "Insert Citation"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-muted/70 hover:bg-accent text-foreground transition cursor-pointer",
+                                        onclick: move |_| on_open_book_picker.call(index),
+                                        BookOpenIcon { class: "w-3 h-3".to_string() }
+                                        "Insert Book Ref"
+                                    }
+                                }
+                            }
+                            textarea {
+                                class: "w-full h-52 px-3.5 py-2.5 bg-background border border-border rounded-xl font-mono text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/50 resize-y",
+                                placeholder: "Write chapter prose in AsciiDoc…",
+                                value: "{section.content}",
+                                oninput: {
+                                    let sec = section.clone();
+                                    move |e| {
+                                        let mut updated = sec.clone();
+                                        updated.content = e.value();
+                                        on_update.call((index, updated));
+                                    }
+                                },
+                            }
                         }
                     }
                 }

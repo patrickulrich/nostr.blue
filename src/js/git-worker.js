@@ -92,7 +92,8 @@ async function resolveRefWithFallback(dir, ref) {
   }
 }
 
-// Domains that need CORS proxy
+// Domains that need CORS proxy (explicit allowlist — never send arbitrary/private
+// self-hosted URLs through a third-party proxy).
 const NEEDS_PROXY = ['github.com', 'gitlab.com', 'codeberg.org', 'gitea.com'];
 
 // Known GRASP servers (have CORS enabled per spec)
@@ -108,26 +109,81 @@ let graspServers = new Set([
 ]);
 
 /**
- * Check if a URL needs CORS proxy
+ * Reject non-HTTPS, credentialed, loopback, RFC1918/link-local/ULA, and local-domain URLs
+ * before making outbound git requests or routing through a proxy.
+ */
+function isPrivateOrLocalHostname(hostname) {
+  const h = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+    return true;
+  }
+  // IPv6 literals (loopback ::1, ULA fc00::/7, link-local fe80::/10, mapped IPv4, etc.)
+  if (h.includes(':')) {
+    return true;
+  }
+  // IPv4 dotted-quad check
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validateGitRemoteUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) {
+    throw new Error('Invalid git remote URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('Malformed git remote URL');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Blocked non-HTTPS git remote URL (${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked git remote URL containing embedded credentials');
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    throw new Error(`Blocked private/local git remote host: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+function isAllowlistedProxyHost(hostname) {
+  const lower = (hostname || '').toLowerCase();
+  return NEEDS_PROXY.some(domain => lower === domain || lower.endsWith('.' + domain));
+}
+
+/**
+ * Check if a validated public HTTPS URL needs the third-party CORS proxy.
+ * Never returns true on invalid URLs or arbitrary/self-hosted domains.
  */
 function needsProxy(url) {
   try {
-    const parsed = new URL(url);
-    // GRASP servers don't need proxy
-    if (graspServers.has(parsed.hostname)) return false;
-    // Check if hostname matches or is subdomain of blocked domains
-    // This prevents matching malicious subdomains like github.com.malicious.com
-    return NEEDS_PROXY.some(domain =>
-      parsed.hostname === domain || parsed.hostname.endsWith('.' + domain)
-    );
+    const parsed = validateGitRemoteUrl(url);
+    if (graspServers.has(parsed.hostname.toLowerCase())) return false;
+    return isAllowlistedProxyHost(parsed.hostname);
   } catch {
-    // Invalid URL, use proxy as fallback
-    return true;
+    return false;
   }
 }
 
 /**
- * Get CORS proxy URL if needed
+ * Get CORS proxy URL if needed (strictly for allowlisted public forges).
  */
 function getCorsProxy(url) {
   return needsProxy(url) ? CORS_PROXY : undefined;
@@ -515,8 +571,9 @@ const methods = {
    */
   async clone({ url, dir, depth = 1, timeout = 60000 }) {
     dir = validateRepoDir(dir);
+    const parsedUrl = validateGitRemoteUrl(url);
 
-    console.log(`[GitWorker] Cloning ${url} to ${dir} (depth: ${depth}, timeout: ${timeout}ms)`);
+    console.log(`[GitWorker] Cloning ${parsedUrl.origin}${parsedUrl.pathname} to ${dir} (depth: ${depth}, timeout: ${timeout}ms)`);
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
@@ -550,7 +607,14 @@ const methods = {
       try {
         await runClone(initialProxy);
       } catch (firstErr) {
-        if (!initialProxy && isLikelyCorsOrNetworkError(firstErr) && firstErr?.name !== 'AbortError') {
+        // Only fall back to the third-party CORS proxy for explicitly allowlisted
+        // public forges — never leak arbitrary/self-hosted URLs to a third party.
+        if (
+          !initialProxy &&
+          isAllowlistedProxyHost(parsedUrl.hostname) &&
+          isLikelyCorsOrNetworkError(firstErr) &&
+          firstErr?.name !== 'AbortError'
+        ) {
           console.warn(`[GitWorker] Direct clone failed (${firstErr.message}), retrying via CORS proxy`);
           await deleteDirRecursive(dir).catch(() => {});
           await runClone(CORS_PROXY);
@@ -577,6 +641,7 @@ const methods = {
    */
   async fetchRef({ url, dir, ref, depth = 30 }) {
     dir = validateRepoDir(dir);
+    const parsedUrl = validateGitRemoteUrl(url);
     const runFetch = async (corsProxy) => {
       await git.fetch({
         fs,
@@ -593,7 +658,11 @@ const methods = {
     try {
       await runFetch(initialProxy);
     } catch (firstErr) {
-      if (!initialProxy && isLikelyCorsOrNetworkError(firstErr)) {
+      if (
+        !initialProxy &&
+        isAllowlistedProxyHost(parsedUrl.hostname) &&
+        isLikelyCorsOrNetworkError(firstErr)
+      ) {
         await runFetch(CORS_PROXY);
       } else {
         throw firstErr;
@@ -606,13 +675,18 @@ const methods = {
    * List remote server refs (branches/tags) without full clone.
    */
   async listRemoteRefs({ url }) {
+    const parsedUrl = validateGitRemoteUrl(url);
     const runList = async (corsProxy) =>
       await git.listServerRefs({ http, url, corsProxy });
     const initialProxy = getCorsProxy(url);
     try {
       return await runList(initialProxy);
     } catch (firstErr) {
-      if (!initialProxy && isLikelyCorsOrNetworkError(firstErr)) {
+      if (
+        !initialProxy &&
+        isAllowlistedProxyHost(parsedUrl.hostname) &&
+        isLikelyCorsOrNetworkError(firstErr)
+      ) {
         return await runList(CORS_PROXY);
       }
       throw firstErr;
@@ -693,7 +767,11 @@ const methods = {
         oid: commitOid,
         filepath: sanitizeFilepath(filepath),
       });
-      return Array.from(new Uint8Array(blob));
+      // Return an owned Uint8Array so postMessage transfers its underlying
+      // ArrayBuffer without 8x JS Number-array allocation overhead.
+      const bytes = new Uint8Array(blob.byteLength);
+      bytes.set(blob);
+      return bytes;
     } catch (e) {
       throw new Error(`Could not read file bytes '${sanitizeFilepath(filepath)}': ${e.message}`);
     }
@@ -813,10 +891,16 @@ const methods = {
         console.warn(`[GitWorker] Could not diff parent ${parents[0]}..${oid}:`, e);
       }
     } else {
-      // Root commit: emit added files
+      // Root commit: emit added files (bounded to prevent OOM on large initial imports)
+      const MAX_ROOT_DIFF_BYTES = 4 * 1024 * 1024;
       const files = await git.listFiles({ fs, dir, ref: oid });
       const parts = [];
+      let totalRootBytes = 0;
       for (const filepath of files.slice(0, 60)) {
+        if (totalRootBytes >= MAX_ROOT_DIFF_BYTES) {
+          parts.push('... root commit diff truncated (size limit reached) ...');
+          break;
+        }
         const safePath = sanitizeFilepath(filepath);
         try {
           const { blob } = await git.readBlob({ fs, dir, oid, filepath });
@@ -827,7 +911,10 @@ const methods = {
             parts.push('--- /dev/null');
             parts.push(`+++ b/${safePath}`);
             parts.push(`@@ -0,0 +1,${lines.length} @@`);
-            for (const line of lines) parts.push(`+${line}`);
+            for (const line of lines) {
+              parts.push(`+${line}`);
+              totalRootBytes += line.length + 2;
+            }
           }
         } catch {}
       }
@@ -880,8 +967,11 @@ const methods = {
       throw new Error('Invalid head ref: must be a non-empty string');
     }
 
-    // Maximum blob size to include in diff (2 MB)
+    // Maximum single-blob size (2 MB), aggregate output size (8 MB), and file count
+    // to prevent worker OOM when diffing huge repositories.
     const MAX_DIFF_BYTES = 2 * 1024 * 1024;
+    const MAX_TOTAL_DIFF_BYTES = 8 * 1024 * 1024;
+    const MAX_DIFF_FILES = 250;
 
     let baseOid, headOid;
     try {
@@ -903,8 +993,20 @@ const methods = {
 
     const allFiles = new Set([...baseFiles, ...headFiles]);
     const diffParts = [];
+    let totalDiffBytes = 0;
+    let diffedFiles = 0;
+    const pushPart = (line) => {
+      diffParts.push(line);
+      totalDiffBytes += line.length + 1;
+    };
 
     for (const filepath of allFiles) {
+      if (diffedFiles >= MAX_DIFF_FILES || totalDiffBytes >= MAX_TOTAL_DIFF_BYTES) {
+        diffParts.push(
+          `... diff truncated after ${diffedFiles} changed file(s) (limit: ${MAX_DIFF_FILES} files / ${MAX_TOTAL_DIFF_BYTES / (1024 * 1024)} MiB) ...`
+        );
+        break;
+      }
       const safePath = sanitizeFilepath(filepath);
       let baseContent = null;
       let headContent = null;
@@ -948,46 +1050,51 @@ const methods = {
       if (baseSkipReason && headSkipReason) {
         // If file exists in both refs with same skip reason, it's unchanged - skip it
         if (inBase && inHead && baseSkipReason === headSkipReason) continue;
-        diffParts.push(`diff --git a/${safePath} b/${safePath}`);
-        diffParts.push(`--- a/${safePath}`);
-        diffParts.push(`+++ b/${safePath}`);
-        diffParts.push(`File skipped: ${baseSkipReason}`);
+        diffedFiles++;
+        pushPart(`diff --git a/${safePath} b/${safePath}`);
+        pushPart(`--- a/${safePath}`);
+        pushPart(`+++ b/${safePath}`);
+        pushPart(`File skipped: ${baseSkipReason}`);
         continue;
       }
       if (baseSkipReason || headSkipReason) {
-        diffParts.push(`diff --git a/${safePath} b/${safePath}`);
-        diffParts.push(inBase ? `--- a/${safePath}` : `--- /dev/null`);
-        diffParts.push(inHead ? `+++ b/${safePath}` : `+++ /dev/null`);
-        if (baseSkipReason) diffParts.push(`Base file skipped: ${baseSkipReason}`);
-        if (headSkipReason) diffParts.push(`Head file skipped: ${headSkipReason}`);
+        diffedFiles++;
+        pushPart(`diff --git a/${safePath} b/${safePath}`);
+        pushPart(inBase ? `--- a/${safePath}` : `--- /dev/null`);
+        pushPart(inHead ? `+++ b/${safePath}` : `+++ /dev/null`);
+        if (baseSkipReason) pushPart(`Base file skipped: ${baseSkipReason}`);
+        if (headSkipReason) pushPart(`Head file skipped: ${headSkipReason}`);
         continue;
       }
 
       // Skip unchanged files
       if (baseContent === headContent) continue;
 
+      diffedFiles++;
       // Generate unified diff header
       if (baseContent === null) {
         // New file
         const lines = normalizeAndSplit(headContent);
-        diffParts.push(`diff --git a/${safePath} b/${safePath}`);
-        diffParts.push('new file mode 100644');
-        diffParts.push(`--- /dev/null`);
-        diffParts.push(`+++ b/${safePath}`);
-        diffParts.push(`@@ -0,0 +1,${lines.length} @@`);
+        pushPart(`diff --git a/${safePath} b/${safePath}`);
+        pushPart('new file mode 100644');
+        pushPart(`--- /dev/null`);
+        pushPart(`+++ b/${safePath}`);
+        pushPart(`@@ -0,0 +1,${lines.length} @@`);
         for (const line of lines) {
-          diffParts.push(`+${line}`);
+          pushPart(`+${line}`);
+          if (totalDiffBytes >= MAX_TOTAL_DIFF_BYTES) break;
         }
       } else if (headContent === null) {
         // Deleted file
         const lines = normalizeAndSplit(baseContent);
-        diffParts.push(`diff --git a/${safePath} b/${safePath}`);
-        diffParts.push('deleted file mode 100644');
-        diffParts.push(`--- a/${safePath}`);
-        diffParts.push(`+++ /dev/null`);
-        diffParts.push(`@@ -1,${lines.length} +0,0 @@`);
+        pushPart(`diff --git a/${safePath} b/${safePath}`);
+        pushPart('deleted file mode 100644');
+        pushPart(`--- a/${safePath}`);
+        pushPart(`+++ /dev/null`);
+        pushPart(`@@ -1,${lines.length} +0,0 @@`);
         for (const line of lines) {
-          diffParts.push(`-${line}`);
+          pushPart(`-${line}`);
+          if (totalDiffBytes >= MAX_TOTAL_DIFF_BYTES) break;
         }
       } else {
         // Modified file - proper unified diff with LCS algorithm
@@ -999,11 +1106,12 @@ const methods = {
         // Generate unified diff hunks with 3 lines of context
         const hunks = generateHunks(edits, baseLines, headLines, 3);
         if (hunks.length > 0) {
-          diffParts.push(`diff --git a/${safePath} b/${safePath}`);
-          diffParts.push(`--- a/${safePath}`);
-          diffParts.push(`+++ b/${safePath}`);
+          pushPart(`diff --git a/${safePath} b/${safePath}`);
+          pushPart(`--- a/${safePath}`);
+          pushPart(`+++ b/${safePath}`);
           for (const hunk of hunks) {
-            diffParts.push(hunk);
+            pushPart(hunk);
+            if (totalDiffBytes >= MAX_TOTAL_DIFF_BYTES) break;
           }
         }
       }
@@ -1060,7 +1168,11 @@ self.onmessage = async (e) => {
     }
 
     const result = await methods[method](params);
-    self.postMessage({ id, type: 'result', result });
+    if (result instanceof Uint8Array && result.buffer instanceof ArrayBuffer) {
+      self.postMessage({ id, type: 'result', result }, [result.buffer]);
+    } else {
+      self.postMessage({ id, type: 'result', result });
+    }
   } catch (error) {
     console.error(`[GitWorker] Error in ${method}:`, error);
     self.postMessage({ id, type: 'error', error: error.message });

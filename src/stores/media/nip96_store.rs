@@ -280,16 +280,25 @@ async fn upload_with_fetch(
     Ok(metadata)
 }
 
-/// Whether a NIP-96 upload response names the file that was uploaded: its
-/// `ox` (original) hash, or failing that its `x` hash, equals `local_sha256`
-/// (case-insensitive). A response with neither hash cannot be verified.
+/// Whether a NIP-96 upload response matches the exact uploaded file (`no_transform=true`):
+/// requires at least one hash (`x` or `ox`) to be present, AND every hash the server
+/// reports (`x` transformed/stored hash and `ox` original hash) must match `local_sha256`
+/// case-insensitively. Rejects responses where `ox` echoes our hash while `x` differs.
 #[cfg(any(feature = "web", test))]
 fn nip96_response_hash_matches(metadata: &UploadedFileMetadata, local_sha256: &str) -> bool {
-    metadata
+    let has_any = metadata.original_hash.is_some() || metadata.transformed_hash.is_some();
+    if !has_any {
+        return false;
+    }
+    let orig_ok = metadata
         .original_hash
         .as_deref()
-        .or(metadata.transformed_hash.as_deref())
-        .is_some_and(|hash| hash.eq_ignore_ascii_case(local_sha256))
+        .is_none_or(|h| h.eq_ignore_ascii_case(local_sha256));
+    let stored_ok = metadata
+        .transformed_hash
+        .as_deref()
+        .is_none_or(|h| h.eq_ignore_ascii_case(local_sha256));
+    orig_ok && stored_ok
 }
 
 #[cfg(test)]

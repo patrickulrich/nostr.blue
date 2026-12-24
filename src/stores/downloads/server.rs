@@ -34,7 +34,8 @@ const MAX_ACTIVE_CONNS: usize = 32;
 pub fn session_token() -> &'static str {
     SESSION_TOKEN.get_or_init(|| {
         let mut bytes = [0u8; 16];
-        let _ = getrandom::getrandom(&mut bytes);
+        getrandom::getrandom(&mut bytes)
+            .expect("OS CSPRNG unavailable for local media server session token");
         hex::encode(bytes)
     })
 }
@@ -88,6 +89,15 @@ impl Drop for ConnPermit {
     }
 }
 
+/// RAII guard ensuring `STARTING` is always cleared even on early return or panic.
+struct StartingGuard;
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        STARTING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Ensure the server is running, returning its port. Returns `None` when the
 /// media root cannot be determined or binding fails.
 pub fn ensure_started() -> Option<u16> {
@@ -102,29 +112,42 @@ pub fn ensure_started() -> Option<u16> {
             if port != 0 {
                 return Some(port);
             }
+            if !STARTING.load(Ordering::SeqCst) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        return None;
+        return (PORT.load(Ordering::SeqCst) != 0).then(|| PORT.load(Ordering::SeqCst));
+    }
+    let _starting_guard = StartingGuard;
+    let port = PORT.load(Ordering::SeqCst);
+    if port != 0 {
+        return Some(port);
     }
     let root = super::resolver::media_dir();
     if std::fs::create_dir_all(&root).is_err() {
         log::error!("Failed to create media dir: {}", root.display());
-        STARTING.store(false, Ordering::SeqCst);
         return None;
     }
     let listener = match TcpListener::bind(("127.0.0.1", 0)) {
         Ok(l) => l,
         Err(e) => {
             log::error!("Failed to bind media server: {}", e);
-            STARTING.store(false, Ordering::SeqCst);
             return None;
         }
     };
-    let port = listener.local_addr().ok()?.port();
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(e) => {
+            log::error!("Failed to resolve media server local_addr: {}", e);
+            return None;
+        }
+    };
     let _ = session_token();
     let _ = MEDIA_ROOT.set(root);
-    PORT.store(port, Ordering::SeqCst);
-    std::thread::Builder::new()
+    // Spawn the accept thread BEFORE publishing `PORT` so callers never receive a
+    // non-zero port if thread creation fails.
+    if let Err(e) = std::thread::Builder::new()
         .name("media-server".to_string())
         .spawn(move || {
             for stream in listener.incoming() {
@@ -155,7 +178,11 @@ pub fn ensure_started() -> Option<u16> {
                 }
             }
         })
-        .ok()?;
+    {
+        log::error!("Failed to spawn media server thread: {}", e);
+        return None;
+    }
+    PORT.store(port, Ordering::SeqCst);
     log::info!("Media server listening on 127.0.0.1:{}", port);
     Some(port)
 }
@@ -303,26 +330,40 @@ fn handle_conn(mut stream: TcpStream) {
     let _ = stream.flush();
 }
 
-/// Read one HTTP request; returns `(method, path, range_header)`.
+/// Read one HTTP request with a bounded total header deadline and buffered reads
+/// (preventing Slowloris / byte-by-byte trickle DoS); returns `(method, path, range_header)`.
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     let mut buf = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    loop {
-        if buf.len() > MAX_HEADER_BYTES {
+    let mut chunk = [0u8; 1024];
+    let deadline_ms =
+        crate::platform::timestamp::now_millis().saturating_add(READ_TIMEOUT.as_millis() as u64);
+    let header_end = loop {
+        let now_ms = crate::platform::timestamp::now_millis();
+        if now_ms >= deadline_ms {
             return None;
         }
-        match stream.read(&mut byte) {
+        let remaining_ms = (deadline_ms - now_ms).max(1);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(remaining_ms)));
+        let max_read = (MAX_HEADER_BYTES + 1).saturating_sub(buf.len()).min(chunk.len());
+        if max_read == 0 {
+            return None;
+        }
+        match stream.read(&mut chunk[..max_read]) {
             Ok(0) => return None,
-            Ok(_) => {
-                buf.push(byte[0]);
-                if buf.ends_with(b"\r\n\r\n") {
-                    break;
+            Ok(n) => {
+                let search_from = buf.len().saturating_sub(3);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    break search_from + pos + 4;
+                }
+                if buf.len() > MAX_HEADER_BYTES {
+                    return None;
                 }
             }
             Err(_) => return None,
         }
-    }
-    let text = String::from_utf8_lossy(&buf);
+    };
+    let text = String::from_utf8_lossy(&buf[..header_end]);
     let mut lines = text.lines();
     let request_line = lines.next()?;
     let mut parts = request_line.split_whitespace();

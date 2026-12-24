@@ -485,7 +485,8 @@ pub fn is_place_open_at_offset(rule: &str, now_secs: u64, offset_hours: i64) -> 
     is_place_open(rule, Some(dt))
 }
 
-/// Compute the privacy-preserving hashed `d` tag for a Trip Board's encrypted scratchpad.
+/// Compute the legacy unsalted hashed `d` tag for a Trip Board's encrypted scratchpad
+/// (retained for read-migration of pre-keyed scratchpads).
 pub fn trip_scratchpad_d_tag(board_a_tag: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -493,6 +494,20 @@ pub fn trip_scratchpad_d_tag(board_a_tag: &str) -> String {
     let digest = hasher.finalize();
     let hex_prefix = hex::encode(&digest[..8]);
     format!("{TRIP_SCRATCHPAD_D_PREFIX}{hex_prefix}")
+}
+
+/// Compute a secret-keyed, unlinkable `d` tag for a Trip Board's encrypted scratchpad
+/// so relay observers cannot correlate `kind 30078` scratchpads with public Trip Boards.
+pub fn trip_scratchpad_d_tag_keyed(board_a_tag: &str, secret_salt: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"nostr.blue/trip-pad-v2\0");
+    hasher.update(secret_salt);
+    hasher.update(b"\0");
+    hasher.update(board_a_tag.trim().as_bytes());
+    let digest = hasher.finalize();
+    let hex_prefix = hex::encode(&digest[..16]);
+    format!("{TRIP_SCRATCHPAD_D_PREFIX}v2:{hex_prefix}")
 }
 
 /// Optional Sovereign Business Self-Claiming storefront coordinate (`["a", "30405:...", relay, "storefront"]`).
@@ -537,15 +552,53 @@ pub struct TripStopExport {
 }
 
 fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        // Strip XML 1.0 illegal control characters.
+        if (ch as u32) < 0x20 && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_valid_export_coord(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+}
+
+fn sanitize_md_inline(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '>' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c if (c as u32) < 0x20 && c != '\t' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Export ordered Trip Board stops to valid GPX 1.1 XML (waypoints + sequential route).
 pub fn export_trip_gpx(board_title: &str, stops: &[TripStopExport]) -> String {
+    let valid_stops: Vec<&TripStopExport> = stops
+        .iter()
+        .filter(|s| is_valid_export_coord(s.lat, s.lon))
+        .collect();
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <gpx version=\"1.1\" creator=\"nostr.blue\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
@@ -554,7 +607,7 @@ pub fn export_trip_gpx(board_title: &str, stops: &[TripStopExport]) -> String {
         "  <metadata><name>{}</name></metadata>\n",
         xml_escape(board_title)
     ));
-    for stop in stops {
+    for stop in &valid_stops {
         out.push_str(&format!(
             "  <wpt lat=\"{:.6}\" lon=\"{:.6}\">\n    <name>{}</name>\n",
             stop.lat,
@@ -573,12 +626,12 @@ pub fn export_trip_gpx(board_title: &str, stops: &[TripStopExport]) -> String {
         }
         out.push_str("  </wpt>\n");
     }
-    if stops.len() >= 2 {
+    if valid_stops.len() >= 2 {
         out.push_str(&format!(
             "  <rte>\n    <name>{}</name>\n",
             xml_escape(board_title)
         ));
-        for stop in stops {
+        for stop in &valid_stops {
             out.push_str(&format!(
                 "    <rtept lat=\"{:.6}\" lon=\"{:.6}\"><name>{}</name></rtept>\n",
                 stop.lat,
@@ -594,7 +647,11 @@ pub fn export_trip_gpx(board_title: &str, stops: &[TripStopExport]) -> String {
 
 /// Export ordered Trip Board stops to a GeoJSON FeatureCollection (`Point` stops + `LineString` route).
 pub fn export_trip_geojson(board_title: &str, stops: &[TripStopExport]) -> String {
-    let mut features: Vec<Value> = stops
+    let valid_stops: Vec<&TripStopExport> = stops
+        .iter()
+        .filter(|s| is_valid_export_coord(s.lat, s.lon))
+        .collect();
+    let mut features: Vec<Value> = valid_stops
         .iter()
         .enumerate()
         .map(|(i, s)| {
@@ -613,8 +670,8 @@ pub fn export_trip_geojson(board_title: &str, stops: &[TripStopExport]) -> Strin
             })
         })
         .collect();
-    if stops.len() >= 2 {
-        let coords: Vec<Value> = stops.iter().map(|s| json!([s.lon, s.lat])).collect();
+    if valid_stops.len() >= 2 {
+        let coords: Vec<Value> = valid_stops.iter().map(|s| json!([s.lon, s.lat])).collect();
         features.push(json!({
             "type": "Feature",
             "geometry": {
@@ -637,7 +694,7 @@ pub fn export_trip_geojson(board_title: &str, stops: &[TripStopExport]) -> Strin
 
 /// Export ordered Trip Board stops to a clean Markdown Post-Trip Memory Reel.
 pub fn export_trip_markdown_reel(board_title: &str, stops: &[TripStopExport]) -> String {
-    let mut out = format!("# {board_title}\n\n");
+    let mut out = format!("# {}\n\n", sanitize_md_inline(board_title));
     let points: Vec<Point> = stops
         .iter()
         .filter_map(|s| Point::new(s.lat, s.lon))
@@ -655,13 +712,20 @@ pub fn export_trip_markdown_reel(board_title: &str, stops: &[TripStopExport]) ->
             .section
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|s| format!(" ({s})"))
+            .map(|s| format!(" ({})", sanitize_md_inline(s)))
             .unwrap_or_default();
-        out.push_str(&format!("{}. **{}**{}\n", idx + 1, stop.name, sec));
+        out.push_str(&format!(
+            "{}. **{}**{}\n",
+            idx + 1,
+            sanitize_md_inline(&stop.name),
+            sec
+        ));
         if let Some(ref note) = stop.note
             && !note.trim().is_empty()
         {
-            out.push_str(&format!("   > {}\n", note.trim()));
+            for line in note.trim().lines() {
+                out.push_str(&format!("   > {}\n", sanitize_md_inline(line)));
+            }
         }
     }
     out
@@ -933,7 +997,8 @@ mod tests {
         let md = export_trip_markdown_reel("NYC Trip", &stops);
         assert!(md.contains("# NYC Trip"));
         assert!(md.contains("1. **Coffee & Co** (Day 1)"));
-        assert!(md.contains("Morning espresso <best>"));
+        assert!(md.contains(r"Morning espresso \<best\>"));
+        assert!(!md.contains("<best>"));
     }
 
     #[test]

@@ -524,53 +524,73 @@ pub fn topic_pins_d_tag(topic: &str) -> String {
     format!("nostr.blue/topic-pins:{}", topic.to_lowercase())
 }
 
-/// Parse kind 30078 metadata events, returning the earliest as creator
+/// Parse kind 30078 metadata events, ignoring invalid `created_at == 0` timestamps,
+/// deduplicating per author by newest revision, and prioritizing the signed-in user,
+/// then WoT-trusted authors, then the newest valid revision.
 pub fn parse_topic_metadata(events: &[NostrEvent], topic: &str) -> Option<TopicMetadata> {
-    let mut earliest: Option<TopicMetadata> = None;
+    let mut latest_by_author: HashMap<String, (u64, EventId, TopicMetadata)> = HashMap::new();
     for event in events {
-        let description = serde_json::from_value::<serde_json::Value>(
-            serde_json::Value::String(event.content.clone()),
-        )
-        .ok()
-        .and_then(|v| {
-            if v.is_string() {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(v.as_str().unwrap_or("")).ok()?;
-                Some(parsed)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| {
-            serde_json::from_str(&event.content).unwrap_or(serde_json::Value::Null)
-        });
-
-        let desc = description
+        let created_at = event.created_at.as_secs();
+        if created_at == 0 {
+            continue;
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&event.content).unwrap_or(serde_json::Value::Null);
+        let desc = parsed
             .as_object()
             .and_then(|o| o.get("description"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let rules = description
+        let rules = parsed
             .as_object()
             .and_then(|o| o.get("rules"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
 
+        let pubkey_hex = event.pubkey.to_hex();
         let meta = TopicMetadata {
             name: topic.to_string(),
             description: desc,
             rules,
-            created_at: event.created_at.as_secs(),
-            creator_pubkey: event.pubkey.to_hex(),
+            created_at,
+            creator_pubkey: pubkey_hex.clone(),
         };
 
-        if earliest.is_none() || meta.created_at < earliest.as_ref()?.created_at {
-            earliest = Some(meta);
-        }
+        latest_by_author
+            .entry(pubkey_hex)
+            .and_modify(|cur| {
+                if (created_at, std::cmp::Reverse(event.id))
+                    > (cur.0, std::cmp::Reverse(cur.1))
+                {
+                    *cur = (created_at, event.id, meta.clone());
+                }
+            })
+            .or_insert((created_at, event.id, meta));
     }
-    earliest
+
+    let self_pk = if dioxus_core::Runtime::try_current().is_some() {
+        crate::stores::auth_store::get_pubkey().map(|s| s.to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    latest_by_author
+        .into_values()
+        .max_by(|(ts_a, id_a, meta_a), (ts_b, id_b, meta_b)| {
+            let self_a = self_pk.as_deref() == Some(meta_a.creator_pubkey.as_str());
+            let self_b = self_pk.as_deref() == Some(meta_b.creator_pubkey.as_str());
+            let wot_a = crate::stores::social::wot_store::is_known_or_trusted(
+                &meta_a.creator_pubkey,
+            );
+            let wot_b = crate::stores::social::wot_store::is_known_or_trusted(
+                &meta_b.creator_pubkey,
+            );
+            (self_a, wot_a, *ts_a, std::cmp::Reverse(*id_a))
+                .cmp(&(self_b, wot_b, *ts_b, std::cmp::Reverse(*id_b)))
+        })
+        .map(|(_, _, meta)| meta)
 }
 
 // --- Helpers ---
@@ -720,14 +740,38 @@ pub fn extract_root_external_content(event: &NostrEvent) -> Option<ExternalConte
     })
 }
 
-/// Build a thread tree from flat posts list
+/// Build a thread tree from flat posts list.
 pub fn build_topic_thread_tree(posts: Vec<TopicPost>) -> Vec<Rc<TopicThread>> {
+    build_topic_thread_tree_impl(None, posts)
+}
+
+/// Build a thread tree rooted under a thread OP's `root_id`.
+///
+/// Direct replies to `root_id`, replies without a `parent_id`, and replies whose
+/// parent was not fetched in `posts` attach at depth 0 under the thread OP.
+pub fn build_topic_thread_tree_for_root(root_id: &str, posts: Vec<TopicPost>) -> Vec<Rc<TopicThread>> {
+    build_topic_thread_tree_impl(Some(root_id), posts)
+}
+
+fn build_topic_thread_tree_impl(
+    root_id: Option<&str>,
+    posts: Vec<TopicPost>,
+) -> Vec<Rc<TopicThread>> {
+    let present_ids: std::collections::HashSet<String> =
+        posts.iter().map(|p| p.id.clone()).collect();
     let mut children_map: HashMap<Option<String>, Vec<TopicPost>> = HashMap::new();
     for post in posts {
-        children_map
-            .entry(post.parent_id.clone())
-            .or_default()
-            .push(post);
+        let effective_parent = match post.parent_id.as_deref() {
+            Some(pid)
+                if pid != post.id
+                    && root_id != Some(pid)
+                    && present_ids.contains(pid) =>
+            {
+                Some(pid.to_string())
+            }
+            _ => None,
+        };
+        children_map.entry(effective_parent).or_default().push(post);
     }
     // Sort children by created_at ascending (oldest first)
     for posts_vec in children_map.values_mut() {
@@ -739,6 +783,7 @@ pub fn build_topic_thread_tree(posts: Vec<TopicPost>) -> Vec<Rc<TopicThread>> {
         map: &HashMap<Option<String>, Vec<TopicPost>>,
         depth: usize,
         max_depth: usize,
+        visiting: &mut std::collections::HashSet<String>,
     ) -> Vec<Rc<TopicThread>> {
         if depth > max_depth {
             return Vec::new();
@@ -747,19 +792,26 @@ pub fn build_topic_thread_tree(posts: Vec<TopicPost>) -> Vec<Rc<TopicThread>> {
             .map(|posts| {
                 posts
                     .iter()
-                    .map(|post| {
-                        Rc::new(TopicThread {
+                    .filter_map(|post| {
+                        if !visiting.insert(post.id.clone()) {
+                            return None;
+                        }
+                        let replies =
+                            build_tree(Some(post.id.clone()), map, depth + 1, max_depth, visiting);
+                        visiting.remove(&post.id);
+                        Some(Rc::new(TopicThread {
                             post: post.clone(),
-                            replies: build_tree(Some(post.id.clone()), map, depth + 1, max_depth),
+                            replies,
                             depth,
-                        })
+                        }))
                     })
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    let mut tree = build_tree(None, &children_map, 0, 10);
+    let mut visiting = std::collections::HashSet::new();
+    let mut tree = build_tree(None, &children_map, 0, 10, &mut visiting);
     tree.sort_by_key(|b| std::cmp::Reverse(b.post.created_at));
     tree
 }

@@ -338,7 +338,7 @@ impl Repository {
                         fork_of = Some(id_val.clone());
                     }
                 }
-                "forkedFrom" => {
+                "forkedFrom" | "u" => {
                     if fork_of.is_none()
                         && let Some(val) = tag_vec.get(1).filter(|s| !s.trim().is_empty())
                     {
@@ -1517,11 +1517,13 @@ pub fn fold_bounty_events(events: &[Event]) -> Vec<Bounty> {
                 .then_with(|| a.event_id.cmp(&b.event_id))
         });
 
-        let root_idx = chain
-            .iter()
-            .position(|b| b.event_id == root_id)
-            .unwrap_or(0);
+        // Drop orphan update chains whose root creation event was not fetched;
+        // otherwise an attacker could promote an arbitrary forged Claimed/Paid event as root.
+        let Some(root_idx) = chain.iter().position(|b| b.event_id == root_id) else {
+            continue;
+        };
         let mut state = chain[root_idx].clone();
+        let root_created_at = state.created_at;
         state.root_event_id = root_id.clone();
 
         let repo_owner_hex = state.repository_coord.as_deref().and_then(|c| {
@@ -1529,7 +1531,7 @@ pub fn fold_bounty_events(events: &[Event]) -> Vec<Bounty> {
         });
 
         for ev in chain {
-            if ev.event_id == state.event_id {
+            if ev.event_id == state.event_id || ev.created_at < root_created_at {
                 continue;
             }
             let is_creator_or_owner = ev.pubkey.eq_ignore_ascii_case(&state.pubkey)

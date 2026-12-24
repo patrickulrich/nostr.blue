@@ -125,11 +125,21 @@ pub async fn fetch_favorites() -> Result<Pc20FavoritesDoc, String> {
     let pubkey_hex = pubkey.to_hex();
     let floor = load_local_floor(&pubkey_hex);
 
+    struct Pc20LoadingGuard;
+    impl Drop for Pc20LoadingGuard {
+        fn drop(&mut self) {
+            if dioxus::core::Runtime::try_current().is_some() {
+                PC20_FAVORITES.write().loading = false;
+            }
+        }
+    }
+
     {
         let mut state = PC20_FAVORITES.write();
         state.loading = true;
         state.error = None;
     }
+    let _loading_guard = Pc20LoadingGuard;
 
     relay::wait_for_user_relays(Duration::from_secs(10), "kind 10333 favorites").await;
     nostr_client::ensure_relays_ready(&client).await;
@@ -179,7 +189,15 @@ pub async fn fetch_favorites() -> Result<Pc20FavoritesDoc, String> {
         match evaluate_quorum(connected, &summaries, floor.as_ref()) {
             QuorumDecision::AcceptedNewest(idx) => {
                 let newest = &verified[idx];
-                let doc = decode_event(newest).await?;
+                let doc = match decode_event(newest).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let mut state = PC20_FAVORITES.write();
+                        state.loading = false;
+                        state.error = Some(e.clone());
+                        return Err(e);
+                    }
+                };
                 let created_at = newest.created_at.as_secs();
                 save_local_floor(
                     &pubkey_hex,

@@ -43,8 +43,8 @@ pub async fn create_topic_metadata(
                 name: topic.to_string(),
                 description: description.to_string(),
                 rules: rules.to_string(),
-                created_at: 0,
-                creator_pubkey: String::new(),
+                created_at: event.created_at.as_secs(),
+                creator_pubkey: event.pubkey.to_hex(),
             },
         );
     }

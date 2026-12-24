@@ -219,17 +219,36 @@ pub fn ArticleEngagementBar(
     };
 
     let toggle_private_bookmark = {
+        let coord_c = coord.clone();
+        let eid_c = event_id_hex.clone();
         let target = bookmark_ref.clone();
         move |_| {
             if !has_signer || *bookmark_busy.peek() {
                 return;
             }
+            let coord_inner = coord_c.clone();
+            let eid_inner = eid_c.clone();
             let target_inner = target.clone();
             bookmark_busy.set(true);
             spawn(async move {
-                if bookmarks::is_privately_bookmarked_peek(&target_inner) {
-                    let _ = bookmarks::unbookmark_event(target_inner).await;
+                let priv_coord = coord_inner
+                    .as_deref()
+                    .is_some_and(bookmarks::is_privately_bookmarked_peek);
+                let priv_eid = bookmarks::is_privately_bookmarked_peek(&eid_inner);
+                if priv_coord || priv_eid {
+                    if let Some(c) = coord_inner
+                        && priv_coord
+                    {
+                        let _ = bookmarks::unbookmark_event(c).await;
+                    }
+                    if priv_eid {
+                        let _ = bookmarks::unbookmark_event(eid_inner).await;
+                    }
                 } else {
+                    // Clean up any legacy public event-ID entry when moving a coordinate-addressed article to private.
+                    if coord_inner.is_some() && bookmarks::is_bookmarked_peek(&eid_inner) {
+                        let _ = bookmarks::unbookmark_event(eid_inner).await;
+                    }
                     let _ = bookmarks::bookmark_event_private(target_inner).await;
                 }
                 bookmark_busy.set(false);

@@ -57,14 +57,32 @@ impl GitWorkerManager {
                         ready: false,
 
                         call(method, params) {
+                            if (!this.ready) {
+                                return Promise.reject(new Error('Git worker is not ready'));
+                            }
                             if (method === 'clone' && params && params.dir) {
                                 const existing = this.cloneInFlight.get(params.dir);
                                 if (existing) return existing;
                             }
                             const id = ++this.nextId;
+                            const timeoutMs = (method === 'clone' || method === 'fetchRef') ? 90000 : 30000;
                             const p = new Promise((resolve, reject) => {
-                                this.pending.set(id, { resolve, reject });
-                                this.worker.postMessage({ id, method, params });
+                                const timerId = setTimeout(() => {
+                                    if (this.pending.delete(id)) {
+                                        reject(new Error(`Git worker RPC '${method}' timed out after ${timeoutMs / 1000}s`));
+                                    }
+                                }, timeoutMs);
+                                this.pending.set(id, {
+                                    resolve: (val) => { clearTimeout(timerId); resolve(val); },
+                                    reject: (err) => { clearTimeout(timerId); reject(err); },
+                                });
+                                try {
+                                    this.worker.postMessage({ id, method, params });
+                                } catch (postErr) {
+                                    clearTimeout(timerId);
+                                    this.pending.delete(id);
+                                    reject(postErr);
+                                }
                             });
                             if (method === 'clone' && params && params.dir) {
                                 this.cloneInFlight.set(params.dir, p);
@@ -107,11 +125,16 @@ impl GitWorkerManager {
                         console.error('[GitWorker] Worker error:', e);
                         clearTimeout(timeoutId);
                         mgr.ready = false;
+                        try { mgr.worker.terminate(); } catch (_) {}
                         const err = new Error('Git worker error: ' + (e.message || 'crashed'));
                         for (const handler of mgr.pending.values()) {
                             handler.reject(err);
                         }
                         mgr.pending.clear();
+                        mgr.cloneInFlight.clear();
+                        if (window.gitWorkerManager === mgr) {
+                            window.gitWorkerManager = null;
+                        }
                         window.__gitWorkerInitPromise = null;
                         settleReject(err);
                     };
@@ -179,6 +202,9 @@ impl GitWorkerManager {
             &serde_json::json!({ "dir": dir, "filepath": filepath, "ref": git_ref }),
         )
         .await?;
+        if let Ok(arr) = result.clone().dyn_into::<js_sys::Uint8Array>() {
+            return Ok(arr.to_vec());
+        }
         let nums: Vec<u8> = serde_wasm_bindgen::from_value(result)
             .map_err(|e| format!("Parse error: {:?}", e))?;
         Ok(nums)
@@ -267,6 +293,9 @@ impl GitWorkerManager {
     /// via JS reflection (structured `serde_wasm_bindgen` objects, zero `eval`
     /// string interpolation).
     async fn call_method(method: &str, params: &serde_json::Value) -> Result<JsValue, String> {
+        if !Self::is_initialized() {
+            Self::init().await?;
+        }
         let window = web_sys::window().ok_or_else(|| "No window object".to_string())?;
         let mgr = Reflect::get(&window, &JsValue::from_str("gitWorkerManager"))
             .map_err(|e| format!("Missing gitWorkerManager: {:?}", e))?;

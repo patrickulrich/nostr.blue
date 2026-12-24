@@ -9,11 +9,14 @@
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
+use crate::stores::social::wot_store;
+use lru::LruCache;
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Event, ToBech32};
 use nostr_sdk::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 type StdResult<T, E> = std::result::Result<T, E>;
@@ -23,11 +26,23 @@ pub const KIND_EMBEDDING: u16 = 1987;
 
 /// Minimum cosine similarity threshold for showing a related item.
 const MIN_RELATED_SIMILARITY: f32 = 0.25;
+/// Hard cap on embedding vector dimensions to prevent untrusted-event OOM DoS.
+const MAX_EMBEDDING_DIMS: usize = 4_096;
+/// Maximum cached source event buckets in `EMBEDDINGS_CACHE`.
+const EMBEDDINGS_CACHE_CAPACITY: usize = 256;
+/// Maximum embeddings retained per source event ID.
+const MAX_EMBEDDINGS_PER_SOURCE: usize = 16;
+/// Maximum distinct models tracked in `KNOWN_MODELS`.
+const KNOWN_MODELS_CAPACITY: usize = 64;
 
 /// Parsed NKBIP-02 Kind 1987 embedding event.
 #[derive(Clone, Debug)]
 pub struct EmbeddingEvent {
     pub event_id: String,
+    /// Pubkey hex of the event author who published this embedding.
+    pub author_pubkey: String,
+    /// Creation timestamp (seconds).
+    pub created_at: u64,
     /// Hex ID of the embedded source event (`e` tag).
     pub source_event_id: String,
     /// Model name/version (`model` tag [1]).
@@ -72,40 +87,53 @@ pub struct RelatedEmbeddingHit {
     pub address: String,
 }
 
-/// Embeddings cache (keyed by lowercase source event ID -> list of embeddings).
+/// Bounded LRU embeddings cache (keyed by lowercase source event ID -> list of embeddings).
 pub static EMBEDDINGS_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, Vec<EmbeddingEvent>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    std::sync::Mutex<LruCache<String, Vec<EmbeddingEvent>>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(EMBEDDINGS_CACHE_CAPACITY).unwrap(),
+    ))
+});
 
-/// Known embedding models discovered across fetched events.
-pub static KNOWN_MODELS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, EmbeddingModel>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Bounded LRU of known embedding models discovered across fetched events.
+pub static KNOWN_MODELS: std::sync::LazyLock<std::sync::Mutex<LruCache<String, EmbeddingModel>>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(LruCache::new(
+            NonZeroUsize::new(KNOWN_MODELS_CAPACITY).unwrap(),
+        ))
+    });
 
 pub fn get_cached_embeddings(source_event_id: &str) -> Vec<EmbeddingEvent> {
     EMBEDDINGS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&source_event_id.to_ascii_lowercase())
+        .peek(&source_event_id.to_ascii_lowercase())
         .cloned()
         .unwrap_or_default()
 }
 
-pub fn cache_embeddings(source_event_id: &str, embeddings: Vec<EmbeddingEvent>) {
+pub fn cache_embeddings(source_event_id: &str, mut embeddings: Vec<EmbeddingEvent>) {
+    embeddings.truncate(MAX_EMBEDDINGS_PER_SOURCE);
     record_models(&embeddings);
     EMBEDDINGS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(source_event_id.to_ascii_lowercase(), embeddings);
+        .put(source_event_id.to_ascii_lowercase(), embeddings);
 }
 
 pub fn add_embedding_to_cache(embedding: EmbeddingEvent) {
     record_models(std::slice::from_ref(&embedding));
     let mut cache = EMBEDDINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = cache
-        .entry(embedding.source_event_id.to_ascii_lowercase())
-        .or_default();
-    if !entry.iter().any(|e| e.event_id == embedding.event_id) {
-        entry.push(embedding);
+    let key = embedding.source_event_id.to_ascii_lowercase();
+    if let Some(entry) = cache.get_mut(&key) {
+        if !entry.iter().any(|e| e.event_id == embedding.event_id)
+            && entry.len() < MAX_EMBEDDINGS_PER_SOURCE
+        {
+            entry.push(embedding);
+        }
+    } else {
+        cache.put(key, vec![embedding]);
     }
 }
 
@@ -115,14 +143,17 @@ fn record_models(embeddings: &[EmbeddingEvent]) {
     }
     let mut models = KNOWN_MODELS.lock().unwrap_or_else(|e| e.into_inner());
     for emb in embeddings {
-        models
-            .entry(emb.model.clone())
-            .or_insert_with(|| EmbeddingModel {
-                name: emb.model.clone(),
-                download_url: emb.model_download.clone(),
-                dimensions: emb.dimensions,
-                hash: emb.model_hash.clone(),
-            });
+        if models.peek(&emb.model).is_none() {
+            models.put(
+                emb.model.clone(),
+                EmbeddingModel {
+                    name: emb.model.clone(),
+                    download_url: emb.model_download.clone(),
+                    dimensions: emb.dimensions,
+                    hash: emb.model_hash.clone(),
+                },
+            );
+        }
     }
 }
 
@@ -161,26 +192,34 @@ pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {
                 source_event_id = slice
                     .get(1)
                     .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| EventId::from_hex(s).is_ok());
             }
             Some("model") => {
                 model = slice
                     .get(1)
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty() && s.len() <= 256);
                 model_download = slice
                     .get(2)
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| nostrblue_protocol::validation::is_valid_http_url(s));
             }
             Some("vector") => {
                 if let Some(v) = slice.get(1) {
                     let trimmed = v.trim().trim_start_matches('[').trim_end_matches(']');
-                    vector = trimmed
-                        .split(',')
-                        .filter_map(|s| s.trim().parse::<f32>().ok())
-                        .filter(|f| f.is_finite())
-                        .collect();
+                    let mut parsed = Vec::new();
+                    for piece in trimmed.split(',') {
+                        if parsed.len() >= MAX_EMBEDDING_DIMS {
+                            // Reject oversized hostile vectors instead of allocating unboundedly.
+                            return None;
+                        }
+                        if let Ok(f) = piece.trim().parse::<f32>()
+                            && f.is_finite()
+                        {
+                            parsed.push(f);
+                        }
+                    }
+                    vector = parsed;
                 }
             }
             Some("dims") => {
@@ -198,12 +237,20 @@ pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {
 
     let source_event_id = source_event_id?;
     let model = model?;
-    if vector.is_empty() {
+    if vector.is_empty() || vector.len() > MAX_EMBEDDING_DIMS {
         return None;
     }
-    let dimensions = dimensions.filter(|&d| d > 0).unwrap_or(vector.len());
+    // Reject mismatched declared dimensions vs actual parsed vector length.
+    if let Some(declared_dims) = dimensions
+        && declared_dims != vector.len()
+    {
+        return None;
+    }
+    let dimensions = vector.len();
     Some(EmbeddingEvent {
         event_id: event.id.to_hex(),
+        author_pubkey: event.pubkey.to_hex(),
+        created_at: event.created_at.as_secs(),
         source_event_id,
         model,
         model_download,
@@ -303,19 +350,80 @@ pub async fn fetch_embeddings_by_model(
     Ok(matching)
 }
 
+fn embedding_trust_tier(
+    emb: &EmbeddingEvent,
+    source_author_hex: Option<&str>,
+    my_pubkey: Option<&str>,
+    wot_active: bool,
+) -> u8 {
+    if source_author_hex.is_some_and(|a| a.eq_ignore_ascii_case(&emb.author_pubkey)) {
+        return 3;
+    }
+    if my_pubkey.is_some_and(|me| me.eq_ignore_ascii_case(&emb.author_pubkey)) {
+        return 2;
+    }
+    if wot_active && wot_store::is_known_or_trusted(&emb.author_pubkey) {
+        return 1;
+    }
+    0
+}
+
 /// Find semantically related Nostr events for `source_event_id` using NKBIP-02 `kind 1987` vectors.
 ///
 /// Returns an empty `Vec` quickly when no embedding exists for `source_event_id` so UI panels
 /// remain completely hidden on un-embedded documents. Compares strictly within the exact same
-/// `(model, dimensions)` vector space.
+/// `(model, dimensions)` vector space, preferring source-author / self / WoT embeddings over
+/// arbitrary untrusted publishers.
 pub async fn fetch_related_events_for_source(
     source_event_id: &str,
     limit: usize,
 ) -> StdResult<Vec<RelatedEmbeddingHit>, String> {
-    let source_embeddings = fetch_embeddings_for_event(source_event_id).await?;
-    let Some(anchor) = source_embeddings.first() else {
+    let mut source_embeddings = fetch_embeddings_for_event(source_event_id).await?;
+    if source_embeddings.is_empty() {
         return Ok(Vec::new());
+    }
+
+    // Resolve source event author (from local event cache / DB) to prefer author-signed embeddings.
+    let source_author_hex: Option<String> = EventId::from_hex(source_event_id).ok().and_then(|eid| {
+        crate::stores::event_cache::get_note(&eid).map(|n| n.event.pubkey.to_hex())
+    });
+    let source_author_hex = match source_author_hex {
+        Some(pk) => Some(pk),
+        None => {
+            if let (Ok(eid), Some(client)) =
+                (EventId::from_hex(source_event_id), nostr_client::get_client())
+            {
+                client
+                    .database()
+                    .event_by_id(&eid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|ev| ev.pubkey.to_hex())
+            } else {
+                None
+            }
+        }
     };
+
+    let my_pubkey = crate::stores::auth_store::get_pubkey();
+    let wot_active = wot_store::is_wot_active();
+    source_embeddings.sort_by(|a, b| {
+        let ta = embedding_trust_tier(
+            a,
+            source_author_hex.as_deref(),
+            my_pubkey.as_deref(),
+            wot_active,
+        );
+        let tb = embedding_trust_tier(
+            b,
+            source_author_hex.as_deref(),
+            my_pubkey.as_deref(),
+            wot_active,
+        );
+        tb.cmp(&ta).then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    let anchor = &source_embeddings[0];
 
     let target_model = anchor.model.clone();
     let target_dims = anchor.vector.len();
@@ -325,8 +433,8 @@ pub async fn fetch_related_events_for_source(
     let mut candidates: Vec<EmbeddingEvent> = {
         let cache = EMBEDDINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache
-            .values()
-            .flatten()
+            .iter()
+            .flat_map(|(_, v)| v.iter())
             .filter(|e| {
                 e.model == target_model
                     && e.vector.len() == target_dims

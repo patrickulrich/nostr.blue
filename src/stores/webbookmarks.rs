@@ -66,16 +66,33 @@ pub async fn add_webbookmark(
         bookmark = bookmark.hashtags(tag);
     }
     let mut builder = bookmark.into_event_builder();
-    if let Some(img) = image_url {
+    if let Some(img) = image_url
+        && crate::utils::validation::is_valid_http_url(&img)
+    {
         builder = builder.tag(Tag::custom("image", vec![img]));
     }
-    crate::stores::publish_queue::enqueue_builder(
+    let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("webbookmark".to_string()),
     )
     .await
     .map_err(|e| format!("Failed to sign: {}", e))?;
+    // Update local reactive `WEB_BOOKMARKS` list immediately (deduping by `(pubkey, d_tag)`).
+    upsert_local_webbookmark(event);
     Ok(())
+}
+
+fn upsert_local_webbookmark(event: Event) {
+    let target_d = get_url(&event);
+    let mut bookmarks = WEB_BOOKMARKS.resolve().data().peek().clone();
+    bookmarks.retain(|existing| {
+        !(existing.id == event.id
+            || (existing.pubkey == event.pubkey
+                && target_d.is_some()
+                && get_url(existing) == target_d))
+    });
+    bookmarks.insert(0, event);
+    *WEB_BOOKMARKS.resolve().data().write() = bookmarks;
 }
 /// Update an existing web bookmark (creates new event with same URL)
 ///
@@ -103,8 +120,15 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
     }
     log::info!("Deleting web bookmark: {}", event.id);
     use nostr::nips::nip09::EventDeletionRequest;
-    let request = EventDeletionRequest::new().id(event.id);
-    let builder = request.into_event_builder();
+    let mut request = EventDeletionRequest::new().id(event.id);
+    if let Some(d_tag) = event.tags.identifier() {
+        let coord = nostr::nips::nip01::Coordinate::new(Kind::WebBookmark, event.pubkey)
+            .identifier(d_tag);
+        request = request.coordinate(coord);
+    }
+    let builder = request
+        .into_event_builder()
+        .tag(Tag::custom("k", vec![Kind::WebBookmark.as_u16().to_string()]));
     crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("webbookmark".to_string()),
@@ -112,8 +136,12 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to sign: {}", e))?;
     log::info!("Web bookmark deleted");
+    let target_d = get_url(event);
     let mut bookmarks = WEB_BOOKMARKS.resolve().data().read().clone();
-    bookmarks.retain(|e| e.id != event.id);
+    bookmarks.retain(|e| {
+        !(e.id == event.id
+            || (e.pubkey == event.pubkey && target_d.is_some() && get_url(e) == target_d))
+    });
     *WEB_BOOKMARKS.resolve().data().write() = bookmarks;
     Ok(())
 }
@@ -141,15 +169,21 @@ async fn set_bookmark_hashtag(url: &str, hashtag: &str, present: bool) -> Result
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    publish_verified_replaceable(
+    let published = publish_verified_replaceable(
         Kind::WebBookmark,
         Some(url.to_string()),
         set_hashtag(hashtag, present),
         QueueEventType::Other("webbookmark".to_string()),
     )
     .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Reflect the updated event in local `WEB_BOOKMARKS` if stored in local DB.
+    if let Some(client) = nostr_client::get_client()
+        && let Ok(Some(updated)) = client.database().event_by_id(&published.event_id).await
+    {
+        upsert_local_webbookmark(updated);
+    }
+    Ok(())
 }
 
 /// Set a bookmark's favorite status (the `favorite` hashtag).
@@ -244,9 +278,14 @@ pub fn get_image(event: &Event) -> Option<String> {
 }
 /// Extract domain from URL (for display purposes)
 pub fn get_domain(url: &str) -> String {
-    let without_scheme = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
+    let trimmed = url.trim();
+    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
     without_scheme
         .split('/')
         .next()
@@ -364,7 +403,12 @@ pub async fn load_global_webbookmarks(
 /// resource and http/https bookmarks don't collide under one addressable
 /// coordinate.
 pub fn normalize_bookmark_url(url: &str) -> String {
-    url.trim().trim_start_matches("https://").to_string()
+    let trimmed = url.trim();
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        trimmed[8..].to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(test)]

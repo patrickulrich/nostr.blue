@@ -93,14 +93,24 @@ fn DynamicTocList(
 
     use_effect(use_reactive(&refs_key, move |_| {
         let token = guard.bump();
-        // Seed synchronously from `tree.sections` + `SECTIONS_CACHE`.
+        // Seed synchronously from `tree.sections` + `SECTIONS_CACHE` honoring version pinning.
         let mut initial = std::collections::HashMap::new();
         let mut missing = Vec::new();
         for r in &refs_for_effect {
-            if let Some(sec) = tree_sections_snapshot
+            let from_tree = tree_sections_snapshot
                 .get(&r.address)
-                .cloned()
-                .or_else(|| publication_store::get_cached_section(&r.address))
+                .filter(|sec| {
+                    if auto_update == publication_store::AutoUpdate::No
+                        && let Some(ref pinned) = r.event_id
+                    {
+                        sec.event.id.to_hex().eq_ignore_ascii_case(pinned)
+                    } else {
+                        true
+                    }
+                })
+                .cloned();
+            if let Some(sec) = from_tree
+                .or_else(|| publication_store::get_cached_section_for_ref(r, auto_update))
             {
                 initial.insert(r.address.clone(), sec);
             } else {

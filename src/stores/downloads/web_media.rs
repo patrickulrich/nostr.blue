@@ -107,6 +107,61 @@ pub fn enqueue_web(track: &MusicTrack) -> bool {
     enqueue_many_web(std::slice::from_ref(track)) > 0
 }
 
+const MAX_WEB_CONCURRENT: usize = 2;
+static WEB_ACTIVE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WEB_PENDING_QUEUE: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<DownloadItem>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+struct WebActiveGuard;
+impl Drop for WebActiveGuard {
+    fn drop(&mut self) {
+        WEB_ACTIVE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        pump_web_download_queue();
+    }
+}
+
+struct DoneFlagGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for DoneFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn pump_web_download_queue() {
+    loop {
+        let active = WEB_ACTIVE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        if active >= MAX_WEB_CONCURRENT {
+            return;
+        }
+        let next = {
+            let mut q = WEB_PENDING_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        let Some(item) = next else {
+            return;
+        };
+        // Skip items deleted while queued.
+        let still_queued = super::store::DOWNLOADS
+            .read()
+            .items
+            .iter()
+            .any(|i| i.id == item.id && i.status == DownloadStatus::Queued);
+        if !still_queued {
+            continue;
+        }
+        {
+            let mut state = super::store::DOWNLOADS.write();
+            if let Some(entry) = state.items.iter_mut().find(|i| i.id == item.id) {
+                entry.status = DownloadStatus::Downloading;
+            }
+        }
+        WEB_ACTIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        run_web_download_task(item);
+    }
+}
+
 /// Start manual browser OPFS downloads for a batch of tracks.
 pub fn enqueue_many_web(tracks: &[MusicTrack]) -> usize {
     let now = now_secs();
@@ -117,7 +172,14 @@ pub fn enqueue_many_web(tracks: &[MusicTrack]) -> usize {
             if track.is_live_stream || track.media_url.is_empty() {
                 continue;
             }
-            if !track.media_url.starts_with("https://") && !track.media_url.starts_with("http://") {
+            if let Err(reason) =
+                crate::platform::http::validate_media_download_url(&track.media_url, true)
+            {
+                log::warn!(
+                    "Refusing to enqueue web download for unsafe URL ({}): {}",
+                    track.id,
+                    reason
+                );
                 continue;
             }
             let candidates = identity::lookup_id_candidates(track);
@@ -133,7 +195,7 @@ pub fn enqueue_many_web(tracks: &[MusicTrack]) -> usize {
             let item = DownloadItem {
                 id: canonical_id,
                 kind: MediaKind::for_track(&normalized),
-                status: DownloadStatus::Downloading,
+                status: DownloadStatus::Queued,
                 remote_url: normalized.media_url.clone(),
                 file_path: None,
                 artwork_path: None,
@@ -155,20 +217,28 @@ pub fn enqueue_many_web(tracks: &[MusicTrack]) -> usize {
         }
     }
     let count = queued.len();
-    for item in queued {
-        run_web_download_task(item);
+    if count > 0 {
+        {
+            let mut q = WEB_PENDING_QUEUE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.extend(queued);
+        }
+        pump_web_download_queue();
     }
     count
 }
 
 fn run_web_download_task(item: DownloadItem) {
     crate::platform::spawn::spawn_forever_catch_unwind("web-download-item", async move {
+        let _active_guard = WebActiveGuard;
         if let Err(e) = ensure_storage_script().await {
             mark_web_failed(&item.id, e);
             return;
         }
         let id_for_poll = item.id.clone();
         let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _done_guard = DoneFlagGuard(done_flag.clone());
         let poll_done = done_flag.clone();
         crate::platform::spawn::spawn_forever_catch_unwind("web-download-progress", async move {
             let id_json = serde_json::to_string(&id_for_poll).unwrap_or_else(|_| "\"\"".into());
@@ -257,6 +327,12 @@ pub fn retry_web(id: &str) {
 }
 
 pub fn delete_web(id: &str) {
+    {
+        let mut q = WEB_PENDING_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.retain(|item| item.id != id);
+    }
     super::store::remove_item_from_store(id);
     let id = id.to_string();
     crate::platform::spawn::spawn_forever_catch_unwind("web-download-delete", async move {
@@ -273,6 +349,12 @@ pub fn delete_web(id: &str) {
 }
 
 pub fn delete_all_web() {
+    {
+        let mut q = WEB_PENDING_QUEUE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.clear();
+    }
     {
         let mut state = super::store::DOWNLOADS.write();
         state.items.clear();

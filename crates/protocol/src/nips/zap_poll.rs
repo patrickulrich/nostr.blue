@@ -23,6 +23,7 @@ pub struct ZapPollVote {
     pub receipt_id: EventId,
     pub amount_msats: u64,
     pub option: u32,
+    pub created_at: u64,
 }
 
 /// Verified millisatoshi total for one declared option.
@@ -161,12 +162,22 @@ impl ZapPoll {
         true
     }
 
+    /// Whether a verified vote qualifies to be counted in this poll:
+    /// submitted at or before `closed_at` (when set), targeting a declared
+    /// option, and within `[value_minimum, value_maximum]`.
+    pub fn counts_vote(&self, vote: &ZapPollVote) -> bool {
+        if self.closed_at.is_some_and(|closed_at| vote.created_at > closed_at) {
+            return false;
+        }
+        self.options.iter().any(|o| o.index == vote.option) && self.accepts_msats(vote.amount_msats)
+    }
+
     /// Reduce NIP-57-verified votes into per-option totals in millisatoshis.
     ///
-    /// Deduplicates by `receipt_id`, excludes undeclared options into
+    /// Deduplicates by `receipt_id`, excludes votes whose `created_at` is
+    /// strictly after `closed_at`, excludes undeclared options into
     /// `invalid_option_msats`, and excludes out-of-bounds amounts into
-    /// `out_of_bounds_msats`. Repeat verified zaps from one voter accumulate,
-    /// and votes after `closed_at` remain counted.
+    /// `out_of_bounds_msats`. Repeat verified zaps from one voter accumulate.
     pub fn tally(
         &self,
         votes: impl Iterator<Item = ZapPollVote>,
@@ -186,6 +197,9 @@ impl ZapPoll {
 
         for vote in votes {
             if !seen_receipts.insert(vote.receipt_id) {
+                continue;
+            }
+            if self.closed_at.is_some_and(|closed_at| vote.created_at > closed_at) {
                 continue;
             }
             if !per_option.contains_key(&vote.option) {
@@ -625,8 +639,8 @@ mod tests {
         let unbounded = two_option_poll(None, None, None);
         let t = unbounded.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 0, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 1, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 0, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 1, option: 0, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -640,8 +654,8 @@ mod tests {
         let min_only = two_option_poll(Some(21), None, None);
         let t = min_only.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 20_999, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 20_999, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -655,8 +669,8 @@ mod tests {
         let max_only = two_option_poll(None, Some(100), None);
         let t = max_only.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 100_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 100_001, option: 1 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 100_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 100_001, option: 1, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -670,10 +684,10 @@ mod tests {
         let both = two_option_poll(Some(21), Some(100), None);
         let t = both.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 20_999, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(3), amount_msats: 100_000, option: 1 },
-                ZapPollVote { receipt_id: receipt_id(4), amount_msats: 100_001, option: 1 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 20_999, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(3), amount_msats: 100_000, option: 1, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(4), amount_msats: 100_001, option: 1, created_at: 100 },
             ]
             .into_iter(),
             1,
@@ -693,8 +707,8 @@ mod tests {
         let poll = two_option_poll(None, None, None);
         let t = poll.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 50_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 75_000, option: 99 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 50_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 75_000, option: 99, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -711,9 +725,9 @@ mod tests {
         let poll = two_option_poll(Some(21), Some(21), None);
         let t = poll.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -722,6 +736,21 @@ mod tests {
         );
         assert_eq!(t.total_msats, 42_000);
         assert_eq!(t.options[0].amount_msats, 42_000);
+    }
+
+    /// T6b: Votes submitted strictly after `closed_at` are excluded from `tally` and `counts_vote`.
+    #[test]
+    fn t6b_tally_excludes_post_close_votes() {
+        let mut poll = two_option_poll(None, None, None);
+        poll.closed_at = Some(500);
+        let on_time = ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0, created_at: 500 };
+        let late = ZapPollVote { receipt_id: receipt_id(2), amount_msats: 100_000, option: 1, created_at: 501 };
+        assert!(poll.counts_vote(&on_time));
+        assert!(!poll.counts_vote(&late));
+        let t = poll.tally(vec![on_time, late].into_iter(), 0, 0, false);
+        assert_eq!(t.total_msats, 21_000);
+        assert_eq!(t.options[0].amount_msats, 21_000);
+        assert_eq!(t.options[1].amount_msats, 0);
     }
 
     /// T7: `share_percent` returns `None` when `total_msats == 0` or undeclared
@@ -734,8 +763,8 @@ mod tests {
 
         let t = poll.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 25_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 75_000, option: 1 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 25_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 75_000, option: 1, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -753,7 +782,7 @@ mod tests {
     fn t8_reached_threshold_exact_boundaries() {
         let no_thresh = two_option_poll(None, None, None);
         let t0 = no_thresh.tally(
-            vec![ZapPollVote { receipt_id: receipt_id(1), amount_msats: 100_000, option: 0 }].into_iter(),
+            vec![ZapPollVote { receipt_id: receipt_id(1), amount_msats: 100_000, option: 0, created_at: 100 }].into_iter(),
             0,
             0,
             false,
@@ -767,8 +796,8 @@ mod tests {
         // 49_996 / 100_000 = 49.996% < 50% -> Some(false); 50_004 / 100_000 > 50% -> Some(true)
         let just_below = half.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 49_996, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 50_004, option: 1 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 49_996, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 50_004, option: 1, created_at: 100 },
             ]
             .into_iter(),
             0,
@@ -782,8 +811,8 @@ mod tests {
         // Exact 50% boundary -> Some(true)
         let exact = half.tally(
             vec![
-                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 50_000, option: 0 },
-                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 50_000, option: 1 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 50_000, option: 0, created_at: 100 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 50_000, option: 1, created_at: 100 },
             ]
             .into_iter(),
             0,

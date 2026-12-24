@@ -246,8 +246,11 @@ fn AttestationsFeedTab(author_filter: Option<String>) -> Element {
                 return false;
             }
             if only_trusted {
-                tset.contains(&rec.parsed.attestor_pubkey)
-                    || wot_store::is_known_or_trusted(&rec.parsed.attestor_pubkey)
+                if !tset.is_empty() {
+                    tset.contains(&rec.parsed.attestor_pubkey)
+                } else {
+                    wot_store::is_known_or_trusted(&rec.parsed.attestor_pubkey)
+                }
             } else {
                 true
             }
@@ -588,14 +591,20 @@ fn AttestationsTrustTab() -> Element {
     let mut new_provider_relay = use_signal(String::new);
     let mut saving_delegation = use_signal(|| false);
 
+    let trust_guard = use_stale_guard();
+
     // Load current policy, proficiencies, and kind-10040 delegations.
     use_effect(move || {
         let kind = *policy_kind.read();
         let Some(me) = auth_store::get_pubkey() else {
             return;
         };
+        let stamp = trust_guard.bump();
         spawn(async move {
             if let Ok(trusted) = attestation_store::resolve_trusted_attestors(&me, kind).await {
+                if trust_guard.is_stale(stamp) {
+                    return;
+                }
                 let directs: Vec<String> = trusted
                     .iter()
                     .filter(|r| r.via_direct_list)
@@ -608,9 +617,15 @@ fn AttestationsTrustTab() -> Element {
                 resolved_trusted.set(trusted);
             }
             if let Ok(profs) = attestation_store::fetch_proficiencies_for_pubkey(&me).await {
+                if trust_guard.is_stale(stamp) {
+                    return;
+                }
                 my_proficiencies.set(profs);
             }
             if let Ok(Some(ev10040)) = attestation_store::fetch_user_kind_10040(&me).await {
+                if trust_guard.is_stale(stamp) {
+                    return;
+                }
                 delegations.set(nip85::parse_trusted_list_delegations(ev10040.tags.as_slice()));
             }
         });

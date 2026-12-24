@@ -23,19 +23,16 @@ use jotdown::{
 use regex::Regex;
 
 use crate::article_meta::strip_leading_matching_title;
-use crate::nips::nip54::{
-    normalize_wiki_dtag, render_wikilinks_to_html, wiki_href,
-};
-use crate::nkbips::nkbip03::{
-    ResolvedCitation, has_citations, render_citations_with_data,
-};
-use crate::nkbips::nkbip08::render_book_wikilinks;
+use crate::nips::nip54::{normalize_wiki_dtag, split_wikilinks_segments, wiki_href};
+use crate::nkbips::nkbip03::{ResolvedCitation, has_citations, split_citations_segments};
+use crate::nkbips::nkbip08::split_book_wikilinks_segments;
 use crate::parsing::markdown::{
     ArticleHeading, ArticleHighlightSpan, ArticleImage, RenderedArticle,
     apply_highlights_to_plain_text, escape_html_text, format_inline_nostr_label,
     is_safe_highlight_id, normalize_nostr_entity, sanitize_code_lang, sanitize_html_with_options,
     slugify_heading,
 };
+use crate::validation::is_valid_http_url;
 
 static DJOT_NOSTR_INLINE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -176,6 +173,10 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
     let mut link_depth: usize = 0;
     let mut code_depth: usize = 0;
     let mut image_depth: usize = 0;
+    let mut skipped_image_depth: usize = 0;
+    let mut pending_heading: Option<(u16, String)> = None;
+    let mut footnote_counter: usize = 0;
+    let mut endnote_counter: usize = 0;
     let mut i = 0usize;
 
     while i < raw_events.len() {
@@ -188,8 +189,8 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                 continue;
             }
 
-            // Headings: collect plain text, assign deduplicated slug, record TOC entry,
-            // and inject a copy/scroll heading anchor link.
+            // Headings: collect plain text for TOC slug, then let inner events flow through
+            // the main loop so links/wikilinks/code inside headings keep depths balanced!
             Event::Start(Container::Heading { level, .. }, attrs) => {
                 let lvl = (*level).clamp(1, 6) as u8;
                 let mut end_idx = i + 1;
@@ -226,39 +227,42 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                 let mut h_attrs = attrs.clone();
                 // Remove any duplicate Id attr so our deduplicated slug wins.
                 h_attrs.retain(|(k, _)| !matches!(k, AttributeKind::Id));
+                pending_heading = Some((*level, unique_slug.clone()));
                 out.push(Event::Start(
                     Container::Heading {
                         level: *level,
                         has_section: false,
-                        id: Cow::from(unique_slug.clone()),
+                        id: Cow::from(unique_slug),
                     },
                     h_attrs,
                 ));
-                // Process inner heading events verbatim (preserving inline formatting).
-                for inner in &raw_events[i + 1..end_idx] {
-                    if let Event::Str(t) = inner {
-                        word_count += t.split_whitespace().count();
-                    }
-                    out.push(inner.clone());
-                }
-                out.push(Event::Start(
-                    Container::RawInline {
+                i += 1;
+                continue;
+            }
+            Event::End(Container::Heading { level, .. }) => {
+                let (lvl, unique_slug) = pending_heading
+                    .take()
+                    .unwrap_or_else(|| (*level, String::new()));
+                if !unique_slug.is_empty() {
+                    out.push(Event::Start(
+                        Container::RawInline {
+                            format: Cow::Borrowed("html"),
+                        },
+                        Attributes::new(),
+                    ));
+                    out.push(Event::Str(Cow::from(format!(
+                        r##"<a href="#user-content-{unique_slug}" class="heading-anchor" aria-label="Link to section">#</a>"##
+                    ))));
+                    out.push(Event::End(Container::RawInline {
                         format: Cow::Borrowed("html"),
-                    },
-                    Attributes::new(),
-                ));
-                out.push(Event::Str(Cow::from(format!(
-                    r##"<a href="#user-content-{unique_slug}" class="heading-anchor" aria-label="Link to section">#</a>"##
-                ))));
-                out.push(Event::End(Container::RawInline {
-                    format: Cow::Borrowed("html"),
-                }));
+                    }));
+                }
                 out.push(Event::End(Container::Heading {
-                    level: *level,
+                    level: lvl,
                     has_section: false,
                     id: Cow::from(unique_slug),
                 }));
-                i = (end_idx + 1).min(raw_events.len());
+                i += 1;
                 continue;
             }
 
@@ -387,7 +391,7 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                 out.push(raw_events[i].clone());
             }
 
-            // Images: record in `images` for MediaLightbox + attach `data-article-img`.
+            // Images: validate http(s) scheme before recording in `images` or emitting `<img>`.
             Event::Start(Container::Image(src, link_type), attrs) => {
                 image_depth += 1;
                 let mut end_idx = i + 1;
@@ -400,6 +404,11 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                         _ => {}
                     }
                     end_idx += 1;
+                }
+                if !is_valid_http_url(src.as_ref()) {
+                    skipped_image_depth += 1;
+                    i += 1;
+                    continue;
                 }
                 let img_idx = images.len();
                 let title = attrs
@@ -431,7 +440,11 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
             }
             Event::End(Container::Image(..)) => {
                 image_depth = image_depth.saturating_sub(1);
-                out.push(raw_events[i].clone());
+                if skipped_image_depth > 0 {
+                    skipped_image_depth -= 1;
+                } else {
+                    out.push(raw_events[i].clone());
+                }
             }
 
             // Tables: wrap with scrollable `.article-table-wrap`.
@@ -472,6 +485,8 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
                         opts,
                         &sorted_highlights,
                         &mut inline_uris,
+                        &mut footnote_counter,
+                        &mut endnote_counter,
                     ) {
                         out.push(Event::Start(
                             Container::RawInline {
@@ -514,11 +529,17 @@ pub fn render_djot_document(source: &str, opts: &DjotRenderOptions<'_>) -> Rende
 /// Transform a Djot prose text slice if it contains legacy macros (`[[citation::...]]`,
 /// `[[book::...]]`, `[[wikilink]]`, `link:wikilink:...`), inline `nostr:` mentions, or
 /// matching NIP-84 highlight spans. Returns `None` on the common fast path (plain text).
+///
+/// Runs all inline macros over raw unescaped plain segments in a single segmented pass so
+/// characters like `&` and `'` are never double-escaped, document-level citation counters
+/// stay continuous across paragraphs, and NIP-84 highlights still apply alongside macros.
 fn transform_prose_text(
     text: &str,
     opts: &DjotRenderOptions<'_>,
     highlights: &[&ArticleHighlightSpan],
     inline_uris: &mut Vec<String>,
+    footnote_counter: &mut usize,
+    endnote_counter: &mut usize,
 ) -> Option<String> {
     let has_cit = opts.resolved_citations.is_some() && has_citations(text);
     let has_book = opts.enable_book_links && text.contains("book::");
@@ -530,69 +551,114 @@ fn transform_prose_text(
         return apply_highlights_to_plain_text(text, highlights);
     }
 
-    // Build safe HTML fragment strictly in macro precedence order:
-    // 1. Escape raw HTML chars first ONLY on untouched plain segments; because the macro
-    //    helpers emit trusted HTML and escape their own labels, we run them on a copy
-    //    where `<` / `>` / `&` outside macros are safe (ammonia also runs strictly last!).
-    let mut s = escape_html_text(text);
+    // Segments: `(is_rendered_html, slice)` — macros ONLY scan `is_rendered_html == false`
+    // plain slices and emit `is_rendered_html == true` HTML fragments once.
+    let mut segments: Vec<(bool, Cow<'_, str>)> = vec![(false, Cow::Borrowed(text))];
+
     if has_cit
         && let Some(resolved) = opts.resolved_citations
     {
-        s = render_citations_with_data(&s, resolved);
+        let mut next = Vec::with_capacity(segments.len() + 4);
+        for (is_html, seg) in segments {
+            if is_html {
+                next.push((true, seg));
+            } else if let Cow::Borrowed(plain) = seg {
+                split_citations_segments(
+                    plain,
+                    resolved,
+                    footnote_counter,
+                    endnote_counter,
+                    &mut next,
+                );
+            }
+        }
+        segments = next;
     }
-    if has_book {
-        s = render_book_wikilinks(&s);
-    }
-    if has_legacy_wiki {
-        s = render_wikilinks_to_html(&s, opts.preferred_author_npub);
-    }
-    if has_nostr {
-        s = replace_inline_nostr_outside_tags(&s, inline_uris);
-    }
-    Some(s)
-}
 
-/// Replace bare/prefixed `nostr:` mentions in text segments outside already-emitted `<...>` HTML tags.
-fn replace_inline_nostr_outside_tags(html_frag: &str, inline_uris: &mut Vec<String>) -> String {
-    let mut out = String::with_capacity(html_frag.len());
-    let mut rest = html_frag;
-    while let Some(lt) = rest.find('<') {
-        let plain = &rest[..lt];
-        out.push_str(&replace_inline_nostr_plain(plain, inline_uris));
-        let after_lt = &rest[lt..];
-        if let Some(gt) = after_lt.find('>') {
-            out.push_str(&after_lt[..=gt]);
-            rest = &after_lt[gt + 1..];
+    if has_book {
+        let mut next = Vec::with_capacity(segments.len() + 4);
+        for (is_html, seg) in segments {
+            if is_html {
+                next.push((true, seg));
+            } else if let Cow::Borrowed(plain) = seg {
+                split_book_wikilinks_segments(plain, &mut next);
+            }
+        }
+        segments = next;
+    }
+
+    if has_legacy_wiki {
+        let mut next = Vec::with_capacity(segments.len() + 4);
+        for (is_html, seg) in segments {
+            if is_html {
+                next.push((true, seg));
+            } else if let Cow::Borrowed(plain) = seg {
+                split_wikilinks_segments(plain, opts.preferred_author_npub, &mut next);
+            }
+        }
+        segments = next;
+    }
+
+    if has_nostr {
+        let mut next = Vec::with_capacity(segments.len() + 4);
+        for (is_html, seg) in segments {
+            if is_html {
+                next.push((true, seg));
+            } else if let Cow::Borrowed(plain) = seg {
+                split_inline_nostr_segments(plain, inline_uris, &mut next);
+            }
+        }
+        segments = next;
+    }
+
+    // Escape remaining plain segments ONCE (applying NIP-84 highlights where matched).
+    let mut out = String::with_capacity(text.len() + 32);
+    for (is_html, seg) in segments {
+        if is_html {
+            out.push_str(&seg);
+        } else if !highlights.is_empty()
+            && let Some(hl) = apply_highlights_to_plain_text(&seg, highlights)
+        {
+            out.push_str(&hl);
         } else {
-            out.push_str(after_lt);
-            rest = "";
-            break;
+            out.push_str(&escape_html_text(&seg));
         }
     }
-    if !rest.is_empty() {
-        out.push_str(&replace_inline_nostr_plain(rest, inline_uris));
-    }
-    out
+    Some(out)
 }
 
-fn replace_inline_nostr_plain(text: &str, inline_uris: &mut Vec<String>) -> String {
-    DJOT_NOSTR_INLINE_RE
-        .replace_all(text, |caps: &regex::Captures| {
-            let raw = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-            if let Some((uri, bech32)) = normalize_nostr_entity(raw) {
-                if !inline_uris.contains(&uri) {
-                    inline_uris.push(uri.clone());
-                }
-                let label = format_inline_nostr_label(&bech32);
-                format!(
+fn split_inline_nostr_segments<'a>(
+    text: &'a str,
+    inline_uris: &mut Vec<String>,
+    out: &mut Vec<(bool, Cow<'a, str>)>,
+) {
+    let mut last = 0usize;
+    for caps in DJOT_NOSTR_INLINE_RE.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let raw = m.as_str();
+        if let Some((uri, bech32)) = normalize_nostr_entity(raw) {
+            if !inline_uris.contains(&uri) {
+                inline_uris.push(uri.clone());
+            }
+            let label = format_inline_nostr_label(&bech32);
+            if m.start() > last {
+                out.push((false, Cow::Borrowed(&text[last..m.start()])));
+            }
+            out.push((
+                true,
+                Cow::Owned(format!(
                     r#"<a href="/{bech32}" class="nostr-inline-mention" data-nostr-uri="{uri}">{}</a>"#,
                     escape_html_text(&label),
-                )
-            } else {
-                raw.to_string()
-            }
-        })
-        .into_owned()
+                )),
+            ));
+            last = m.end();
+        }
+    }
+    if last < text.len() {
+        out.push((false, Cow::Borrowed(&text[last..])));
+    }
 }
 
 #[cfg(test)]
@@ -646,5 +712,48 @@ mod tests {
             "Read [NKBIP-01][] and [the network][Lightning Network] and [Known][].\n\n[Known]: https://example.com\n",
         );
         assert_eq!(targets, vec!["nkbip-01", "lightning-network"]);
+    }
+
+    #[test]
+    fn test_djot_no_double_escape_continuous_citations_highlights_and_safe_images() {
+        let resolved = HashMap::new();
+        let hl = vec![ArticleHighlightSpan {
+            id: "hl1".to_string(),
+            quote: "highlighted phrase".to_string(),
+            color_id: "yellow".to_string(),
+        }];
+        let src = concat!(
+            "# About [Bitcoin][]\n\n",
+            "Read [[Q&A|Q & A]] and [[citation::foot::nevent1abc1234567890]] with a highlighted phrase.\n\n",
+            "Second paragraph [[citation::foot::nevent1def1234567890]] and ![evil](javascript:alert(1)) and ![ok](https://example.com/ok.png).\n",
+        );
+        let opts = DjotRenderOptions {
+            highlights: &hl,
+            resolved_citations: Some(&resolved),
+            ..Default::default()
+        };
+        let doc = render_djot_document(src, &opts);
+
+        // No double-escaped `&amp;amp;` in wikilink display or `amp` in slug.
+        assert!(doc.html.contains(r#"data-target="qa""#), "{}", doc.html);
+        assert!(!doc.html.contains("q-amp-a"), "{}", doc.html);
+        assert!(doc.html.contains(">Q &amp; A</a>"), "{}", doc.html);
+        assert!(!doc.html.contains("&amp;amp;"), "{}", doc.html);
+
+        // Continuous document-level footnote counters across paragraphs (1 then 2).
+        assert!(doc.html.contains("fnref1"), "{}", doc.html);
+        assert!(doc.html.contains("fnref2"), "{}", doc.html);
+
+        // Highlights still apply alongside macros.
+        assert!(doc.html.contains("<mark"), "{}", doc.html);
+        assert!(doc.html.contains("highlighted phrase"), "{}", doc.html);
+
+        // Wikilink inside heading resolved cleanly.
+        assert!(doc.html.contains(r#"href="/wiki/bitcoin""#), "{}", doc.html);
+
+        // Unsafe image scheme excluded from `images` and sanitized HTML.
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[0].src, "https://example.com/ok.png");
+        assert!(!doc.html.contains("javascript:"), "{}", doc.html);
     }
 }

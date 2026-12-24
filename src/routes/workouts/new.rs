@@ -39,13 +39,19 @@ pub fn WorkoutNew() -> Element {
     });
     let mut calories = use_signal(String::new);
     let mut notes = use_signal(String::new);
-    // Hidden carry-through fields set by the Health Connect carousel on Android.
+    // Imported Health Connect biometrics — surfaced transparently with explicit
+    // opt-in toggles so sensitive health telemetry is never silently published publicly.
     let mut hc_source = use_signal(|| Option::<String>::None);
     let mut hc_avg_heart_rate = use_signal(|| 0u32);
     let mut hc_max_heart_rate = use_signal(|| 0u32);
     let mut hc_steps = use_signal(|| 0u32);
     let mut hc_elevation_gain = use_signal(|| 0.0f64);
     let mut hc_start_time = use_signal(|| 0u64);
+    let mut include_hc_heart_rate = use_signal(|| false);
+    let mut include_hc_steps = use_signal(|| false);
+    let mut include_hc_elevation = use_signal(|| false);
+    let mut include_hc_start_time = use_signal(|| false);
+    let mut include_hc_source = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
 
@@ -81,12 +87,36 @@ pub fn WorkoutNew() -> Element {
         let unit_val = distance_unit.read().clone();
         let calories_val = calories.read().parse::<u32>().ok();
         let notes_val = notes.read().clone();
-        let source_val = hc_source.read().clone();
-        let avg_hr = *hc_avg_heart_rate.read();
-        let max_hr = *hc_max_heart_rate.read();
-        let steps = *hc_steps.read();
-        let elevation = *hc_elevation_gain.read();
-        let start_time = *hc_start_time.read();
+        let source_val = if *include_hc_source.read() {
+            hc_source.read().clone()
+        } else {
+            None
+        };
+        let avg_hr = if *include_hc_heart_rate.read() {
+            *hc_avg_heart_rate.read()
+        } else {
+            0
+        };
+        let max_hr = if *include_hc_heart_rate.read() {
+            *hc_max_heart_rate.read()
+        } else {
+            0
+        };
+        let steps = if *include_hc_steps.read() {
+            *hc_steps.read()
+        } else {
+            0
+        };
+        let elevation = if *include_hc_elevation.read() {
+            *hc_elevation_gain.read()
+        } else {
+            0.0
+        };
+        let start_time = if *include_hc_start_time.read() {
+            *hc_start_time.read()
+        } else {
+            0
+        };
         is_publishing.set(true);
         error_message.set(None);
         let toast_api = toast;
@@ -178,7 +208,21 @@ pub fn WorkoutNew() -> Element {
             hc_steps.set(detected.steps.unwrap_or(0));
             hc_elevation_gain.set(detected.elevation_gain_meters.unwrap_or(0.0));
             hc_start_time.set(detected.start_time);
+            // Reset all opt-in toggles to off on every prefill so users explicitly choose
+            // which biometric fields to publish publicly.
+            include_hc_heart_rate.set(false);
+            include_hc_steps.set(false);
+            include_hc_elevation.set(false);
+            include_hc_start_time.set(false);
+            include_hc_source.set(false);
         };
+
+    let has_imported_biometrics = hc_source.read().is_some()
+        || *hc_avg_heart_rate.read() > 0
+        || *hc_max_heart_rate.read() > 0
+        || *hc_steps.read() > 0
+        || *hc_elevation_gain.read() > 0.0
+        || *hc_start_time.read() > 0;
 
     rsx! {
         ComposerShell {
@@ -215,7 +259,22 @@ pub fn WorkoutNew() -> Element {
                                     } else {
                                         "px-3 py-1.5 rounded-full border border-border bg-background hover:bg-accent text-foreground text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
                                     },
-                                    onclick: move |_| exercise.set(t),
+                                    onclick: move |_| {
+                                        if *exercise.read() != t {
+                                            exercise.set(t);
+                                            hc_source.set(None);
+                                            hc_avg_heart_rate.set(0);
+                                            hc_max_heart_rate.set(0);
+                                            hc_steps.set(0);
+                                            hc_elevation_gain.set(0.0);
+                                            hc_start_time.set(0);
+                                            include_hc_heart_rate.set(false);
+                                            include_hc_steps.set(false);
+                                            include_hc_elevation.set(false);
+                                            include_hc_start_time.set(false);
+                                            include_hc_source.set(false);
+                                        }
+                                    },
                                     ExerciseTypeIcon { exercise_type: Some(t), class: "w-4 h-4".to_string() }
                                     "{t.hashtag()}"
                                 }
@@ -309,6 +368,99 @@ pub fn WorkoutNew() -> Element {
                             min: "0",
                             value: "{calories}",
                             oninput: move |evt| calories.set(evt.value()),
+                        }
+                    }
+                }
+            }
+
+            if has_imported_biometrics {
+                ComposerCard {
+                    title: Some("Imported Health Connect Biometrics (Optional)".to_string()),
+                    p { class: "text-xs text-muted-foreground",
+                        "Nostr workout events are public. Choose which imported biometric fields to include before posting."
+                    }
+                    div { class: "space-y-2 text-sm",
+                        if *hc_avg_heart_rate.read() > 0 || *hc_max_heart_rate.read() > 0 {
+                            label { class: "flex items-center gap-2.5 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: *include_hc_heart_rate.read(),
+                                    onchange: move |evt| include_hc_heart_rate.set(evt.checked()),
+                                }
+                                span {
+                                    "Heart rate ("
+                                    if *hc_avg_heart_rate.read() > 0 {
+                                        "avg {hc_avg_heart_rate} bpm"
+                                    }
+                                    if *hc_avg_heart_rate.read() > 0 && *hc_max_heart_rate.read() > 0 {
+                                        ", "
+                                    }
+                                    if *hc_max_heart_rate.read() > 0 {
+                                        "max {hc_max_heart_rate} bpm"
+                                    }
+                                    ")"
+                                }
+                            }
+                        }
+                        if *hc_steps.read() > 0 {
+                            label { class: "flex items-center gap-2.5 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: *include_hc_steps.read(),
+                                    onchange: move |evt| include_hc_steps.set(evt.checked()),
+                                }
+                                span { "Steps ({hc_steps})" }
+                            }
+                        }
+                        if *hc_elevation_gain.read() > 0.0 {
+                            label { class: "flex items-center gap-2.5 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: *include_hc_elevation.read(),
+                                    onchange: move |evt| include_hc_elevation.set(evt.checked()),
+                                }
+                                span { {format!("Elevation gain ({:.0} m)", *hc_elevation_gain.read())} }
+                            }
+                        }
+                        if *hc_start_time.read() > 0 {
+                            label { class: "flex items-center gap-2.5 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: *include_hc_start_time.read(),
+                                    onchange: move |evt| include_hc_start_time.set(evt.checked()),
+                                }
+                                span { "Exact workout start timestamp" }
+                            }
+                        }
+                        if let Some(ref src) = *hc_source.read() {
+                            label { class: "flex items-center gap-2.5 cursor-pointer",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: *include_hc_source.read(),
+                                    onchange: move |evt| include_hc_source.set(evt.checked()),
+                                }
+                                span { "Source app ({src})" }
+                            }
+                        }
+                    }
+                    div { class: "pt-1",
+                        button {
+                            r#type: "button",
+                            class: "text-xs text-muted-foreground hover:text-destructive underline cursor-pointer",
+                            onclick: move |_| {
+                                hc_source.set(None);
+                                hc_avg_heart_rate.set(0);
+                                hc_max_heart_rate.set(0);
+                                hc_steps.set(0);
+                                hc_elevation_gain.set(0.0);
+                                hc_start_time.set(0);
+                                include_hc_heart_rate.set(false);
+                                include_hc_steps.set(false);
+                                include_hc_elevation.set(false);
+                                include_hc_start_time.set(false);
+                                include_hc_source.set(false);
+                            },
+                            "Clear imported biometrics"
                         }
                     }
                 }

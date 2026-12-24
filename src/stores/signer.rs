@@ -428,6 +428,11 @@ pub async fn set_signer_with_pubkey(
     };
     crate::platform::storage::set("signer_info", &info)
         .map_err(|e| format!("Failed to persist signer info: {}", e))?;
+    // Restore any saved NIP-OA owner-to-agent credential for this account BEFORE
+    // `nostr_client::set_signer` rebuilds the client and responds to NIP-42 AUTH.
+    crate::stores::social::agent_attestation_store::restore_held_attestation_for_account(
+        &public_key.to_hex(),
+    );
     *SIGNER_INFO.write() = Some(info);
     *CURRENT_SIGNER.write() = Some(signer);
     Ok(())
@@ -435,6 +440,7 @@ pub async fn set_signer_with_pubkey(
 
 /// Clear the current signer and remove persisted session
 pub fn clear_signer() {
+    crate::stores::social::agent_attestation_store::clear_agent_attestation_state();
     let _ = crate::platform::storage::delete("signer_info");
     *SIGNER_INFO.write() = None;
     *CURRENT_SIGNER.write() = None;

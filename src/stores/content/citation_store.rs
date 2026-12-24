@@ -309,9 +309,18 @@ pub async fn fetch_citations_by_author(
     pubkey_hex: &str,
     limit: usize,
 ) -> StdResult<CitationGroup, String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     let group = load_citations_by_author(pubkey_hex, limit).await?;
-    *USER_CITATIONS.write() = group.clone();
-    *CITATION_STORE_INITIALIZED.write() = true;
+    // Only populate `USER_CITATIONS` when the fetched author is the active signed-in user
+    // and the session has not switched/logged out mid-flight.
+    if crate::stores::auth_store::session_current(session_gen)
+        && crate::stores::auth_store::get_pubkey()
+            .as_deref()
+            .is_some_and(|me| me.eq_ignore_ascii_case(pubkey_hex))
+    {
+        *USER_CITATIONS.write() = group.clone();
+        *CITATION_STORE_INITIALIZED.write() = true;
+    }
     Ok(group)
 }
 
@@ -465,10 +474,15 @@ pub async fn search_citations(
     limit: usize,
 ) -> StdResult<Vec<CachedCitation>, String> {
     let query_lower = query.trim().to_lowercase();
-    let group = if *CITATION_STORE_INITIALIZED.peek() {
+    let is_current_user = crate::stores::auth_store::get_pubkey()
+        .as_deref()
+        .is_some_and(|me| me.eq_ignore_ascii_case(pubkey_hex));
+    let group = if is_current_user && *CITATION_STORE_INITIALIZED.peek() {
         USER_CITATIONS.peek().clone()
-    } else {
+    } else if is_current_user {
         fetch_citations_by_author(pubkey_hex, 200).await?
+    } else {
+        load_citations_by_author(pubkey_hex, 200).await?
     };
     let matching: Vec<CachedCitation> = group
         .all()

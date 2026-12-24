@@ -74,8 +74,9 @@ impl StarterPack {
             .iter()
             .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("image"))
             .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-            .filter(|s| !s.is_empty());
+            .filter(|s| crate::utils::validation::is_valid_http_url(s));
 
+        let mut seen_members: std::collections::HashSet<String> = std::collections::HashSet::new();
         let members: Vec<PackMember> = event
             .tags
             .iter()
@@ -83,9 +84,12 @@ impl StarterPack {
             .filter_map(|t| {
                 let slice = t.as_slice();
                 let pk_str = slice.get(1)?;
-                // Validate as proper hex public key
-                PublicKey::from_hex(pk_str).ok()?;
-                let pubkey = pk_str.to_string();
+                // Validate as proper hex public key and deduplicate by canonical lowercase hex.
+                let pk = PublicKey::from_hex(pk_str).ok()?;
+                let pubkey = pk.to_hex();
+                if !seen_members.insert(pubkey.clone()) {
+                    return None;
+                }
                 let relay_hint = slice
                     .get(2)
                     .map(|s| s.to_string())
@@ -406,14 +410,19 @@ pub async fn publish_starter_pack(
         }
 
     if let Some(img) = image_url
-        && !img.is_empty()
-            && let Ok(url) = Url::parse(img) {
-                tags.push(Tag::custom("image", vec![url.to_string()]));
-            }
+        && crate::utils::validation::is_valid_http_url(img)
+        && let Ok(url) = Url::parse(img)
+    {
+        tags.push(Tag::custom("image", vec![url.to_string()]));
+    }
 
+    let mut seen_member_pks: std::collections::HashSet<String> = std::collections::HashSet::new();
     for member in members {
         let pk = PublicKey::from_hex(&member.pubkey)
             .map_err(|e| format!("Invalid member pubkey {}: {}", member.pubkey, e))?;
+        if !seen_member_pks.insert(pk.to_hex()) {
+            continue;
+        }
         if let Some(ref hint) = member.relay_hint {
             let relay_url = nostr::types::url::RelayUrl::parse(hint).ok();
             tags.push(Tag::from(Nip01Tag::PublicKey {

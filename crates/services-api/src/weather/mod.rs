@@ -15,6 +15,13 @@ pub async fn fetch_all_weather(
     lat: f64,
     lon: f64,
 ) -> Result<WeatherData, String> {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return Err("Invalid weather coordinates".to_string());
+    }
     let (forecast_res, aq_res, alerts_res) = futures::join!(
         retry_request(|| openmeteo::fetch_forecast(lat, lon)),
         retry_request(|| openmeteo_aq::fetch_air_quality(lat, lon)),

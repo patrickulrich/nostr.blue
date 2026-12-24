@@ -20,7 +20,8 @@ use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::nips::nip01::{Coordinate, Nip01Tag};
 use nostrblue_protocol::places::{
-    trip_scratchpad_d_tag, PassportVisit, Point, TravelPassport, TripPackingItem, TripScratchpad,
+    trip_scratchpad_d_tag, trip_scratchpad_d_tag_keyed, PassportVisit, Point, TravelPassport,
+    TripPackingItem, TripScratchpad,
     TRAVEL_PASSPORT_D_TAG,
 };
 use std::collections::HashSet;
@@ -114,6 +115,27 @@ fn mark_board_hydrated_for_gen(board_a_tag: &str, generation: u64) {
     }
 }
 
+/// Return (or lazily generate) a per-account 32-byte random secret salt for
+/// secret-keyed Trip Scratchpad `d` tags so relays cannot link private scratchpads
+/// to public Trip Board coordinates.
+fn scratchpad_salt_for_account(pubkey_hex: &str) -> Vec<u8> {
+    let salt_key = format!("nostrblue_trip_pad_salt_v2:{pubkey_hex}");
+    if let Ok(hex_salt) = storage::get::<String>(&salt_key)
+        && let Ok(bytes) = hex::decode(&hex_salt)
+        && bytes.len() == 32
+    {
+        return bytes;
+    }
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // Fallback entropy via two UUID v4 values if OS CSPRNG is unavailable.
+        bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
+    let _ = storage::set(&salt_key, &hex::encode(bytes));
+    bytes.to_vec()
+}
+
 async fn ensure_trip_scratchpad_hydrated_locked(
     board_a_tag: &str,
     generation: u64,
@@ -130,11 +152,15 @@ async fn ensure_trip_scratchpad_hydrated_locked(
         return Ok(existing);
     }
 
-    let d_tag = trip_scratchpad_d_tag(board_a_tag);
     let pubkey_hex = auth_store::get_pubkey()
         .ok_or_else(|| "Sign in to sync trip companion notes.".to_string())?;
+    let salt = scratchpad_salt_for_account(&pubkey_hex);
+    let d_tag = trip_scratchpad_d_tag_keyed(board_a_tag, &salt);
+    let legacy_d_tag = trip_scratchpad_d_tag(board_a_tag);
     let local_key = format!("nostrblue_trip_pad_v1:{pubkey_hex}:{d_tag}");
+    let legacy_local_key = format!("nostrblue_trip_pad_v1:{pubkey_hex}:{legacy_d_tag}");
     let mut best = storage::get::<TripScratchpad>(&local_key)
+        .or_else(|_| storage::get::<TripScratchpad>(&legacy_local_key))
         .unwrap_or_else(|_| TripScratchpad::new(board_a_tag.to_string(), 0));
 
     if !*nostr_client::HAS_SIGNER.peek() {
@@ -144,8 +170,8 @@ async fn ensure_trip_scratchpad_hydrated_locked(
     let filter = Filter::new()
         .author(pk)
         .kind(Kind::Custom(KIND_APP_DATA))
-        .identifier(&d_tag)
-        .limit(3);
+        .identifiers([d_tag.clone(), legacy_d_tag])
+        .limit(4);
     let events = nostr_client::fetch_private_outbox_events_verified(
         filter,
         "trip_companion_store::load_trip_scratchpad",
@@ -216,7 +242,6 @@ async fn persist_trip_scratchpad_locked(
         return Err("Account session changed before saving scratchpad.".to_string());
     }
     pad.updated_at = now_secs();
-    let d_tag = trip_scratchpad_d_tag(&pad.board);
 
     if dioxus::core::Runtime::try_current().is_some() {
         TRIP_SCRATCHPADS
@@ -227,6 +252,8 @@ async fn persist_trip_scratchpad_locked(
     let Some(pubkey_hex) = auth_store::get_pubkey() else {
         return Ok(pad);
     };
+    let salt = scratchpad_salt_for_account(&pubkey_hex);
+    let d_tag = trip_scratchpad_d_tag_keyed(&pad.board, &salt);
     let local_key = format!("nostrblue_trip_pad_v1:{pubkey_hex}:{d_tag}");
     let _ = storage::set(&local_key, &pad);
 

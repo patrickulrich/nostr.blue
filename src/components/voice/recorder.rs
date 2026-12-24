@@ -272,6 +272,7 @@ pub fn VoiceRecorder(
         current_time.set(0.0);
         preview_playing.set(false);
         preview_time.set(0.0);
+        applying_preset.set(false);
         active_preset.set(VoicePrivacyPreset::Original);
 
         spawn(async move {
@@ -341,39 +342,56 @@ pub fn VoiceRecorder(
         });
     });
 
-    // Sync preview playback progress while preview is playing.
+    // Sync preview playback progress while preview is playing (StaleGuard-protected).
+    let preview_poll_guard = use_stale_guard();
     let audio_id_poll = preview_audio_id.clone();
     use_effect(move || {
         let playing = *preview_playing.read();
+        let poll_stamp = preview_poll_guard.bump();
         if !playing {
             return;
         }
         let aid = audio_id_poll.clone();
         spawn(async move {
             let aid_lit = js_str(&aid);
-            while *preview_playing.peek() {
+            while *preview_playing.peek() && !preview_poll_guard.is_stale(poll_stamp) {
                 crate::platform::timer::sleep_ms(100).await;
+                if preview_poll_guard.is_stale(poll_stamp) || !*preview_playing.peek() {
+                    break;
+                }
                 let js = format!(
                     "const a=document.getElementById({aid_lit});if(!a)return null;return [a.currentTime||0,a.duration||0,a.ended,a.paused];"
                 );
-                if let Ok(val) = document::eval(&js).await
-                    && let Some(arr) = val.as_array()
-                {
-                    let t = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let d = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let ended = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
-                    let paused = arr.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
-                    if t.is_finite() {
-                        preview_time.set(t);
-                    }
-                    if d.is_finite() && d > 0.0 {
-                        preview_duration.set(d);
-                    }
-                    if ended || paused {
-                        if ended {
-                            preview_time.set(0.0);
+                match document::eval(&js).await {
+                    Ok(val) if !val.is_null() => {
+                        if preview_poll_guard.is_stale(poll_stamp) {
+                            break;
                         }
-                        preview_playing.set(false);
+                        if let Some(arr) = val.as_array() {
+                            let t = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let d = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let ended = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+                            let paused = arr.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+                            if t.is_finite() {
+                                preview_time.set(t);
+                            }
+                            if d.is_finite() && d > 0.0 {
+                                preview_duration.set(d);
+                            }
+                            if ended || paused {
+                                if ended {
+                                    preview_time.set(0.0);
+                                }
+                                preview_playing.set(false);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Audio element unmounted or eval unavailable: stop polling cleanly.
+                        if !preview_poll_guard.is_stale(poll_stamp) {
+                            preview_playing.set(false);
+                        }
                         break;
                     }
                 }
@@ -473,6 +491,7 @@ pub fn VoiceRecorder(
         let _ = session_guard.bump();
         let rec_id = rec_id_discard.clone();
         preview_playing.set(false);
+        applying_preset.set(false);
         preview_url.set(String::new());
         preview_waveform.set(Vec::new());
         current_time.set(0.0);

@@ -312,9 +312,27 @@ pub fn render_document(content: &str, opts: &DocumentRenderOptions<'_>) -> Rende
 
     let empty_citations = HashMap::new();
     let resolved_map = opts.resolved_citations.unwrap_or(&empty_citations);
-    let has_cit = opts.enable_citations && has_citations(content);
+    // Strip code regions before extracting citations so code examples do not leak into footnotes/endnotes.
+    let citation_scan_source: std::borrow::Cow<'_, str> = match format {
+        ContentFormat::Markdown => {
+            let (masked, _, _) = extract_markdown_code_regions(content);
+            std::borrow::Cow::Owned(masked)
+        }
+        ContentFormat::AsciiDoc => {
+            let mut stripped = content.replace("\r\n", "\n");
+            stripped = BLOCK_COMMENT_REGEX.replace_all(&stripped, "").into_owned();
+            stripped = CODE_BLOCK_REGEX.replace_all(&stripped, "").into_owned();
+            stripped = BARE_LISTING_REGEX.replace_all(&stripped, "").into_owned();
+            stripped = LITERAL_BLOCK_REGEX.replace_all(&stripped, "").into_owned();
+            stripped = PASSTHROUGH_BLOCK_REGEX.replace_all(&stripped, "").into_owned();
+            stripped = MONO_REGEX.replace_all(&stripped, "").into_owned();
+            std::borrow::Cow::Owned(stripped)
+        }
+        ContentFormat::Djot => std::borrow::Cow::Borrowed(content),
+    };
+    let has_cit = opts.enable_citations && has_citations(&citation_scan_source);
     let citation_refs = if has_cit {
-        extract_citations(content)
+        extract_citations(&citation_scan_source)
     } else {
         Vec::new()
     };
@@ -337,8 +355,8 @@ pub fn render_document(content: &str, opts: &DocumentRenderOptions<'_>) -> Rende
             },
         ),
         ContentFormat::Markdown => {
-            // Protect fenced code blocks before running NKBIP/NIP-54 macros on Markdown text.
-            let (protected, blocks, prefix) = extract_markdown_code_fences(content);
+            // Protect fenced code blocks AND inline backtick spans before running NKBIP/NIP-54 macros.
+            let (protected, blocks, prefix) = extract_markdown_code_regions(content);
             let mut pre = protected;
             if has_cit {
                 pre = render_citations_with_data(&pre, resolved_map);
@@ -409,22 +427,113 @@ fn unique_sentinel_prefix(content: &str, kind: &str) -> String {
     }
 }
 
-/// Extract Markdown fenced code blocks (` ``` ` / ` ~~~ `) into unique sentinels so macro
+/// Extract Markdown fenced code blocks (` ``` ` / ` ~~~ `, matching fence char & length,
+/// including empty fences) AND inline backtick code spans into unique sentinels so macro
 /// regexes never corrupt code snippets inside Markdown specs or articles.
-fn extract_markdown_code_fences(content: &str) -> (String, Vec<String>, String) {
-    static MD_FENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?ms)^(`{3,}|~{3,})[^\n]*\n.*?\n(?:`{3,}|~{3,})[ \t]*$")
-            .expect("md fence regex")
-    });
+fn extract_markdown_code_regions(content: &str) -> (String, Vec<String>, String) {
     let prefix = unique_sentinel_prefix(content, "MDFENCE");
     let mut blocks = Vec::new();
-    let out = MD_FENCE_RE
-        .replace_all(content, |caps: &regex::Captures| {
-            let idx = blocks.len();
-            blocks.push(caps[0].to_string());
-            format!("{prefix}{idx}\u{1F}")
-        })
-        .into_owned();
+    let mut after_fences = String::with_capacity(content.len());
+    let mut active_fence: Option<(char, usize, String)> = None;
+
+    for segment in content.split_inclusive('\n') {
+        let line_no_nl = segment.strip_suffix('\n').unwrap_or(segment);
+        let line_trimmed_cr = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
+        let trimmed_start = line_trimmed_cr.trim_start_matches(' ');
+        let leading_spaces = line_trimmed_cr.len() - trimmed_start.len();
+
+        if let Some((fence_char, fence_len, ref mut buf)) = active_fence {
+            buf.push_str(segment);
+            if leading_spaces <= 3 {
+                let run_len = trimmed_start
+                    .chars()
+                    .take_while(|&c| c == fence_char)
+                    .count();
+                if run_len >= fence_len
+                    && trimmed_start[run_len..].trim().is_empty()
+                {
+                    let captured = std::mem::take(buf);
+                    active_fence = None;
+                    let idx = blocks.len();
+                    blocks.push(captured);
+                    after_fences.push_str(&format!("{prefix}{idx}\u{1F}"));
+                }
+            }
+            continue;
+        }
+
+        if leading_spaces <= 3
+            && let Some(first_ch) = trimmed_start.chars().next()
+            && (first_ch == '`' || first_ch == '~')
+        {
+            let run_len = trimmed_start
+                .chars()
+                .take_while(|&c| c == first_ch)
+                .count();
+            let info = &trimmed_start[run_len..];
+            // CommonMark: backtick fence info strings cannot contain backticks.
+            if run_len >= 3 && (first_ch != '`' || !info.contains('`')) {
+                active_fence = Some((first_ch, run_len, segment.to_string()));
+                continue;
+            }
+        }
+        after_fences.push_str(segment);
+    }
+    if let Some((_, _, buf)) = active_fence {
+        let idx = blocks.len();
+        blocks.push(buf);
+        after_fences.push_str(&format!("{prefix}{idx}\u{1F}"));
+    }
+
+    // Also mask inline backtick code spans (`...`, ``...``) outside fenced blocks.
+    let mut out = String::with_capacity(after_fences.len());
+    let bytes = after_fences.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] == b'`' {
+                pos += 1;
+            }
+            let tick_len = pos - start;
+            // Find matching closing run of exact length `tick_len` on the same paragraph (no `\n\n`).
+            let mut scan = pos;
+            let mut found_end = None;
+            while scan < bytes.len() {
+                if bytes[scan] == b'\n' && bytes.get(scan + 1) == Some(&b'\n') {
+                    break;
+                }
+                if bytes[scan] == b'`' {
+                    let close_start = scan;
+                    while scan < bytes.len() && bytes[scan] == b'`' {
+                        scan += 1;
+                    }
+                    if scan - close_start == tick_len {
+                        found_end = Some(scan);
+                        break;
+                    }
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(end) = found_end {
+                let idx = blocks.len();
+                blocks.push(after_fences[start..end].to_string());
+                out.push_str(&format!("{prefix}{idx}\u{1F}"));
+                pos = end;
+            } else {
+                out.push_str(&after_fences[start..pos]);
+            }
+        } else {
+            let next_tick = after_fences[pos..]
+                .find('`')
+                .map(|rel| pos + rel)
+                .unwrap_or(bytes.len());
+            out.push_str(&after_fences[pos..next_tick]);
+            pos = next_tick;
+        }
+    }
+
     (out, blocks, prefix)
 }
 
@@ -749,6 +858,9 @@ fn render_asciidoc_article(
             // AsciiDoc `image::url[Alt text, 600]` -> strip optional width/height params from alt.
             let mut parts = raw_attrs.split(',');
             let alt = parts.next().unwrap_or("").trim().trim_matches('"');
+            if !nostrblue_protocol::validation::is_valid_http_url(url) {
+                return html_escape(alt);
+            }
             let width = parts
                 .next()
                 .map(str::trim)
@@ -774,6 +886,9 @@ fn render_asciidoc_article(
             let url = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             let text_raw = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
             let display = if text_raw.is_empty() { url } else { text_raw };
+            if !nostrblue_protocol::validation::is_valid_http_url(url) {
+                return html_escape(display);
+            }
             let link_html = format!(
                 r#"<a href="{}" target="_blank">{}</a>"#,
                 html_escape(url),

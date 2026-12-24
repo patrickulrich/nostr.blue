@@ -57,6 +57,9 @@ pub fn is_valid_grasp_domain(domain: &str) -> bool {
     true
 }
 
+/// Upper bound on session-discovered GRASP domains to prevent unbounded memory growth.
+const MAX_GRASP_SERVERS: usize = 256;
+
 /// Global GRASP server registry (domains without scheme).
 static GRASP_SERVERS: GlobalSignal<HashSet<String>> = Signal::global(default_grasp_set);
 
@@ -64,14 +67,20 @@ static GRASP_SERVERS: GlobalSignal<HashSet<String>> = Signal::global(default_gra
 /// (`GitUserGraspList`, `g` tags as `wss://...`).
 pub static USER_GRASP_RELAYS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 
-/// Add a discovered GRASP server domain (ignoring centralized non-CORS forges
-/// and private/LAN hosts).
+/// Add a discovered GRASP server domain (ignoring centralized non-CORS forges,
+/// private/LAN hosts, and excess untrusted entries past `MAX_GRASP_SERVERS`).
 pub fn add_grasp_server(domain: &str) {
     let normalized = domain.trim().to_ascii_lowercase();
     if !is_valid_grasp_domain(&normalized) {
         return;
     }
     let mut servers = GRASP_SERVERS.write();
+    if servers.contains(&normalized) {
+        return;
+    }
+    if servers.len() >= MAX_GRASP_SERVERS {
+        return;
+    }
     if servers.insert(normalized.clone()) {
         log::debug!("Discovered new GRASP server: {}", normalized);
     }
@@ -120,7 +129,10 @@ pub async fn load_user_grasp_list(pubkey: &PublicKey) -> Result<Vec<String>, Str
     .await?;
 
     let mut urls: Vec<String> = Vec::new();
-    if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+    if let Some(latest) = events
+        .into_iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
         for tag in latest.tags.iter() {
             if let Ok(Nip34Tag::Grasp(relay_url)) = Nip34Tag::try_from(tag) {
                 let s = relay_url.to_string();

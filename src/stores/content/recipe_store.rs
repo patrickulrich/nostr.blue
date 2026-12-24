@@ -43,24 +43,63 @@ static KITCHEN_KEEPERS_HYDRATED_GEN: std::sync::atomic::AtomicU64 =
 pub fn get_cached_recipe(a_tag: &str) -> Option<CachedRecipe> {
     RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).peek(a_tag).cloned()
 }
-/// Get a recipe from cache by naddr
+/// Get a recipe from cache by naddr (resolving canonical `(kind, pubkey, d)` coordinate
+/// so relay-hinted `naddr1…` strings hit the same cache entry).
 pub fn get_cached_recipe_by_naddr(naddr: &str) -> Option<CachedRecipe> {
+    if let Ok(parsed) = crate::utils::nips::nip19::parse_naddr(naddr) {
+        let a_tag = format!("{}:{}:{}", parsed.kind, parsed.pubkey, parsed.identifier);
+        if let Some(hit) = get_cached_recipe(&a_tag) {
+            return Some(hit);
+        }
+    }
     let cache = RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .iter()
         .find(|(_, r)| r.naddr == naddr)
         .map(|(_, r)| r.clone())
 }
-/// Cache a recipe
+/// Cache a recipe, keeping the newest revision per `a_tag`.
 pub fn cache_recipe(recipe: CachedRecipe) {
-    RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(recipe.a_tag.clone(), recipe);
+    let mut cache = RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cache.peek(&recipe.a_tag)
+        && existing.event.created_at > recipe.event.created_at
+    {
+        return;
+    }
+    cache.put(recipe.a_tag.clone(), recipe);
 }
-/// Cache multiple recipes
+/// Cache multiple recipes, keeping the newest revision per `a_tag`.
 pub fn cache_recipes(recipes: &[CachedRecipe]) {
     let mut cache = RECIPES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     for recipe in recipes {
+        if let Some(existing) = cache.peek(&recipe.a_tag)
+            && existing.event.created_at > recipe.event.created_at
+        {
+            continue;
+        }
         cache.put(recipe.a_tag.clone(), recipe.clone());
     }
+}
+
+/// Deduplicate addressable Kind `30023` recipe events by `(pubkey, d_tag)` (`a_tag`),
+/// strictly keeping the newest `created_at` per coordinate.
+fn dedup_recipe_events(events: &[NostrEvent]) -> Vec<CachedRecipe> {
+    let mut by_coord: std::collections::HashMap<String, CachedRecipe> =
+        std::collections::HashMap::new();
+    for event in events {
+        let Some(recipe) = parse_recipe_event(event) else {
+            continue;
+        };
+        let replace = by_coord
+            .get(&recipe.a_tag)
+            .is_none_or(|prev| recipe.event.created_at > prev.event.created_at);
+        if replace {
+            by_coord.insert(recipe.a_tag.clone(), recipe);
+        }
+    }
+    let mut recipes: Vec<CachedRecipe> = by_coord.into_values().collect();
+    recipes.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
+    recipes
 }
 /// Get all cached recipes
 pub fn get_all_cached_recipes() -> Vec<CachedRecipe> {
@@ -229,9 +268,7 @@ pub async fn fetch_recipes(
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(15)).await;
     match result {
         Ok(events) => {
-            let mut recipes: Vec<CachedRecipe> =
-                events.iter().filter_map(parse_recipe_event).collect();
-            recipes.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
+            let mut recipes = dedup_recipe_events(&events);
             recipes.truncate(limit);
             cache_recipes(&recipes);
             log::info!("Fetched {} recipes", recipes.len());
@@ -253,9 +290,7 @@ pub async fn fetch_recipes_by_tag(
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(15)).await;
     match result {
         Ok(events) => {
-            let mut recipes: Vec<CachedRecipe> =
-                events.iter().filter_map(parse_recipe_event).collect();
-            recipes.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
+            let mut recipes = dedup_recipe_events(&events);
             recipes.truncate(limit);
             cache_recipes(&recipes);
             log::info!("Fetched {} recipes for tag '{}'", recipes.len(), tag);
@@ -278,9 +313,7 @@ pub async fn fetch_recipes_by_author(
     let result = fetch_with_multiple_filters(filters, Duration::from_secs(15)).await;
     match result {
         Ok(events) => {
-            let mut recipes: Vec<CachedRecipe> =
-                events.iter().filter_map(parse_recipe_event).collect();
-            recipes.sort_by_key(|b| std::cmp::Reverse(b.event.created_at));
+            let mut recipes = dedup_recipe_events(&events);
             recipes.truncate(limit);
             cache_recipes(&recipes);
             log::info!("Fetched {} recipes by author", recipes.len());
@@ -380,8 +413,9 @@ pub async fn update_recipe(
         ));
     }
     for img in image_urls {
-        if let Ok(url) = Url::parse(img) {
-            event_tags.push(Tag::custom("image", vec![url.to_string()]));
+        let trimmed = img.trim();
+        if crate::utils::validation::is_valid_http_url(trimmed) {
+            event_tags.push(Tag::custom("image", vec![trimmed.to_string()]));
         }
     }
     for tag in tags {
@@ -504,8 +538,9 @@ pub async fn publish_recipe_with_extras(
         event_tags.push(Tag::custom("summary", vec![s.trim().to_string()]));
     }
     for img in image_urls {
-        if let Ok(url) = Url::parse(img) {
-            event_tags.push(Tag::custom("image", vec![url.to_string()]));
+        let trimmed = img.trim();
+        if crate::utils::validation::is_valid_http_url(trimmed) {
+            event_tags.push(Tag::custom("image", vec![trimmed.to_string()]));
         }
     }
     if let Some(ref sc) = extras.soundtrack_coord

@@ -164,6 +164,7 @@ pub fn extract_first_image_url(event: &Event) -> Option<String> {
                 }
             }
             if let Some(u) = url
+                && crate::validation::is_valid_http_url(&u)
                 && (is_img || looks_like_image_url(&u))
             {
                 return Some(u);
@@ -178,7 +179,7 @@ pub fn extract_first_image_url(event: &Event) -> Option<String> {
 }
 
 fn looks_like_image_url(url: &str) -> bool {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if !crate::validation::is_valid_http_url(url) {
         return false;
     }
     let clean = url.split('?').next().unwrap_or(url).to_ascii_lowercase();

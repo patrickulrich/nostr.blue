@@ -289,19 +289,22 @@ pub(crate) fn resolve_active_lists(
     list_events: &[nostr::event::Event],
     deletion_events: &[nostr::event::Event],
 ) -> Vec<RadioFavoritesList> {
-    let mut deleted_ids: HashSet<String> = HashSet::new();
-    let mut deleted_coords: HashMap<String, u64> = HashMap::new();
+    // Key deletions by deleting author pubkey so a third party's kind-5 event can
+    // never delete another user's radio favorites list (NIP-09 authorship rule).
+    let mut deleted_ids: HashSet<(String, String)> = HashSet::new();
+    let mut deleted_coords: HashMap<(String, String), u64> = HashMap::new();
     for del in deletion_events {
+        let del_pk = del.pubkey.to_hex();
         let del_ts = del.created_at.as_secs();
         for tag in del.tags.iter() {
             let slice = tag.as_slice();
             match (slice.first().map(String::as_str), slice.get(1)) {
                 (Some("e"), Some(eid)) => {
-                    deleted_ids.insert(eid.clone());
+                    deleted_ids.insert((del_pk.clone(), eid.to_ascii_lowercase()));
                 }
                 (Some("a"), Some(coord)) => {
                     deleted_coords
-                        .entry(coord.clone())
+                        .entry((del_pk.clone(), coord.clone()))
                         .and_modify(|ts| *ts = (*ts).max(del_ts))
                         .or_insert(del_ts);
                 }
@@ -312,15 +315,16 @@ pub(crate) fn resolve_active_lists(
 
     let mut newest_by_coord: HashMap<String, &nostr::event::Event> = HashMap::new();
     for ev in list_events {
-        if deleted_ids.contains(&ev.id.to_hex()) {
+        let ev_pk = ev.pubkey.to_hex();
+        if deleted_ids.contains(&(ev_pk.clone(), ev.id.to_hex())) {
             continue;
         }
         let Some(d) = ev.tags.identifier().filter(|d| !d.is_empty()) else {
             continue;
         };
-        let coord = format!("30078:{}:{}", ev.pubkey.to_hex(), d);
+        let coord = format!("30078:{}:{}", ev_pk, d);
         if deleted_coords
-            .get(&coord)
+            .get(&(ev_pk, coord.clone()))
             .is_some_and(|del_ts| *del_ts >= ev.created_at.as_secs())
         {
             continue;

@@ -371,7 +371,7 @@ fn parse_time_value(input: &str) -> Option<Timestamp> {
 
 fn parse_relative_time(input: &str) -> Option<Timestamp> {
     let input_lower = input.to_lowercase();
-    let now_secs = Timestamp::now().as_secs();
+    let now_secs = nostrblue_platform::timestamp::now_secs();
 
     let (num_str, multiplier) = if input_lower.ends_with('h') {
         (&input_lower[..input_lower.len() - 1], 3600u64)
@@ -388,7 +388,18 @@ fn parse_relative_time(input: &str) -> Option<Timestamp> {
     };
 
     let num: u64 = num_str.parse().ok()?;
-    Some(Timestamp::from(now_secs.saturating_sub(num * multiplier)))
+    let delta = num.checked_mul(multiplier)?;
+    Some(Timestamp::from(now_secs.saturating_sub(delta)))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => 0,
+    }
 }
 
 fn parse_date(input: &str) -> Option<Timestamp> {
@@ -404,7 +415,7 @@ fn parse_date(input: &str) -> Option<Timestamp> {
         2 => {
             let year: u32 = parts[0].parse().ok()?;
             let month: u32 = parts[1].parse().ok()?;
-            if !(1..=12).contains(&month) {
+            if !(2000..=2100).contains(&year) || !(1..=12).contains(&month) {
                 return None;
             }
             naive_datetime_to_timestamp(year, month, 1, 0, 0, 0)
@@ -413,7 +424,11 @@ fn parse_date(input: &str) -> Option<Timestamp> {
             let year: u32 = parts[0].parse().ok()?;
             let month: u32 = parts[1].parse().ok()?;
             let day: u32 = parts[2].parse().ok()?;
-            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            if !(2000..=2100).contains(&year)
+                || !(1..=12).contains(&month)
+                || day == 0
+                || day > days_in_month(year, month)
+            {
                 return None;
             }
             naive_datetime_to_timestamp(year, month, day, 0, 0, 0)
@@ -430,10 +445,13 @@ fn naive_datetime_to_timestamp(
     minute: u32,
     second: u32,
 ) -> Option<Timestamp> {
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
     let days = [
         0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365,
     ];
-    let y = (year as u64).saturating_sub(1970);
+    let y = (year as u64).checked_sub(1970)?;
     let leap_years = (y + 1) / 4 - (y + 69) / 100 + (y + 369) / 400;
     let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let day_of_year = days
@@ -442,11 +460,16 @@ fn naive_datetime_to_timestamp(
         .unwrap_or(0)
         + day
         + if is_leap && month > 2 { 1 } else { 0 };
-    let total_days = y * 365 + leap_years + day_of_year as u64 - 1;
-    let total_secs = total_days * 86400
-        + hour as u64 * 3600
-        + minute as u64 * 60
-        + second as u64;
+    let total_days = y
+        .checked_mul(365)?
+        .checked_add(leap_years)?
+        .checked_add(day_of_year as u64)?
+        .checked_sub(1)?;
+    let total_secs = total_days
+        .checked_mul(86400)?
+        .checked_add((hour as u64).checked_mul(3600)?)?
+        .checked_add((minute as u64).checked_mul(60)?)?
+        .checked_add(second as u64)?;
     Some(Timestamp::from(total_secs))
 }
 

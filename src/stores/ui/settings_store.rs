@@ -1628,14 +1628,22 @@ pub async fn update_locale(locale: Option<String>) {
     }
 }
 
-/// Get current mempool endpoint (returns default if empty)
+/// Validate that a mempool endpoint is a public `http(s)://` URL (blocking `javascript:` XSS & SSRF).
+fn sanitize_mempool_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty()
+        || !nostrblue_protocol::validation::is_valid_http_url(trimmed)
+        || crate::platform::http::validate_outbound_url(trimmed, false).is_err()
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Get current mempool endpoint (returns default if empty or invalid)
 pub fn get_mempool_endpoint() -> String {
     let endpoint = SETTINGS.resolve().mempool_endpoint().read().clone();
-    if endpoint.is_empty() {
-        default_mempool_endpoint()
-    } else {
-        endpoint
-    }
+    sanitize_mempool_endpoint(&endpoint).unwrap_or_else(default_mempool_endpoint)
 }
 
 /// Get the canonical external origin for links shared outside the app.
@@ -1652,14 +1660,11 @@ pub fn get_canonical_external_origin() -> String {
         "https://nostr.blue".to_string()
     }
 }
-/// Update mempool endpoint and save to Nostr
+/// Update mempool endpoint and save to Nostr (rejecting non-HTTP/SSRF endpoints).
 pub async fn update_mempool_endpoint(endpoint: String) {
-    update_and_publish("the mempool endpoint", |settings| {
-        settings.mempool_endpoint = if endpoint.is_empty() {
-            default_mempool_endpoint()
-        } else {
-            endpoint.trim_end_matches('/').to_string()
-        };
+    let validated = sanitize_mempool_endpoint(&endpoint).unwrap_or_else(default_mempool_endpoint);
+    update_and_publish("the mempool endpoint", move |settings| {
+        settings.mempool_endpoint = validated;
     })
     .await;
 }

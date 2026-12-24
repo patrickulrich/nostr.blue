@@ -499,6 +499,152 @@ fn citation_type_badge_html(citation_type: &CitationType) -> &'static str {
     }
 }
 
+/// Render a single matched citation capture into HTML, updating document-wide footnote/endnote counters.
+fn render_citation_capture(
+    caps: &regex::Captures<'_>,
+    resolved: &HashMap<String, ResolvedCitation>,
+    footnote_counter: &mut usize,
+    endnote_counter: &mut usize,
+) -> Option<String> {
+    let (style_str, identifier) = capture_style_and_id(caps)?;
+    let style = CitationStyle::from_prefix(style_str)?;
+    let citation_data = resolved.get(identifier);
+    let is_resolved = citation_data.is_some();
+    let resolved_class = if is_resolved {
+        ""
+    } else {
+        " citation-unresolved"
+    };
+    let safe_id = html_escape(identifier);
+    let title_attr = citation_data
+        .filter(|c| !c.title.is_empty())
+        .map(|c| format!(r#" title="{}""#, html_escape(&c.title)))
+        .unwrap_or_default();
+
+    let html = match style {
+        CitationStyle::Inline | CitationStyle::PromptInline => {
+            let display = citation_data
+                .map(|c| c.inline_text())
+                .unwrap_or_else(|| format!("[{}]", truncate_identifier(identifier)));
+            format!(
+                r#"<a href="/{id}" class="citation citation-inline{rc}" data-identifier="{id}" data-nostr-uri="nostr:{id}"{ta} data-resolved="{res}">{disp}</a>"#,
+                id = safe_id,
+                rc = resolved_class,
+                ta = title_attr,
+                res = is_resolved,
+                disp = html_escape(&display),
+            )
+        }
+        CitationStyle::Foot => {
+            *footnote_counter += 1;
+            format!(
+                r##"<sup id="fnref{n}" class="citation citation-footnote{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#fn{n}">{n}</a></sup>"##,
+                n = *footnote_counter,
+                rc = resolved_class,
+                id = safe_id,
+                ta = title_attr,
+                res = is_resolved,
+            )
+        }
+        CitationStyle::FootEnd => {
+            *footnote_counter += 1;
+            *endnote_counter += 1;
+            format!(
+                r##"<sup id="fnref{fn_n}" class="citation citation-footnote citation-foot-end{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#fn{fn_n}">{fn_n}</a><a id="enref{en_n}" href="#en{en_n}" class="citation-end-ref">[→]</a></sup>"##,
+                fn_n = *footnote_counter,
+                en_n = *endnote_counter,
+                rc = resolved_class,
+                id = safe_id,
+                ta = title_attr,
+                res = is_resolved,
+            )
+        }
+        CitationStyle::End | CitationStyle::PromptEnd => {
+            *endnote_counter += 1;
+            format!(
+                r##"<sup id="enref{n}" class="citation citation-endnote{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#en{n}">{n}</a></sup>"##,
+                n = *endnote_counter,
+                rc = resolved_class,
+                id = safe_id,
+                ta = title_attr,
+                res = is_resolved,
+            )
+        }
+        CitationStyle::Quote => {
+            let quote_content = citation_data
+                .map(|c| html_escape(&c.content))
+                .unwrap_or_default();
+            let attribution = citation_data
+                .map(|c| {
+                    let mut attr = String::new();
+                    if !c.author.is_empty() {
+                        attr.push_str(&format!("— {}", html_escape(&c.author)));
+                        if !c.title.is_empty() {
+                            attr.push_str(&format!(", <cite>{}</cite>", html_escape(&c.title)));
+                        }
+                    } else if !c.title.is_empty() {
+                        attr.push_str(&format!("— <cite>{}</cite>", html_escape(&c.title)));
+                    }
+                    attr
+                })
+                .unwrap_or_default();
+            format!(
+                r#"<figure class="citation citation-quote{rc}" data-identifier="{id}" data-resolved="{res}"><blockquote>{quote}</blockquote><figcaption>{attr} <a href="/{id}" class="citation-link" data-nostr-uri="nostr:{id}">Source</a></figcaption></figure>"#,
+                rc = resolved_class,
+                id = safe_id,
+                res = is_resolved,
+                quote = quote_content,
+                attr = attribution,
+            )
+        }
+    };
+    Some(html)
+}
+
+/// Split raw unescaped prose into alternating plain slices (`false`) and rendered citation HTML (`true`),
+/// advancing document-wide footnote/endnote counters across chunks.
+pub(crate) fn split_citations_segments<'a>(
+    text: &'a str,
+    resolved: &HashMap<String, ResolvedCitation>,
+    footnote_counter: &mut usize,
+    endnote_counter: &mut usize,
+    out: &mut Vec<(bool, std::borrow::Cow<'a, str>)>,
+) {
+    let mut last = 0usize;
+    for caps in CITATION_MARKUP_REGEX.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        if let Some(html) =
+            render_citation_capture(&caps, resolved, footnote_counter, endnote_counter)
+        {
+            if m.start() > last {
+                out.push((false, std::borrow::Cow::Borrowed(&text[last..m.start()])));
+            }
+            out.push((true, std::borrow::Cow::Owned(html)));
+            last = m.end();
+        }
+    }
+    if last < text.len() {
+        out.push((false, std::borrow::Cow::Borrowed(&text[last..])));
+    }
+}
+
+/// Render citation markup to HTML with resolved citation data, preserving shared document counters.
+pub fn render_citations_with_data_and_counters(
+    content: &str,
+    resolved: &HashMap<String, ResolvedCitation>,
+    footnote_counter: &mut usize,
+    endnote_counter: &mut usize,
+) -> String {
+    CITATION_MARKUP_REGEX
+        .replace_all(content, |caps: &regex::Captures| {
+            render_citation_capture(caps, resolved, footnote_counter, endnote_counter)
+                .unwrap_or_else(|| caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string())
+        })
+        .to_string()
+}
+
 /// Render citation markup to HTML with resolved citation data.
 ///
 /// Emits safe in-app `/<identifier>` hrefs (instead of `nostr:` URLs stripped by HTML sanitizers),
@@ -509,111 +655,12 @@ pub fn render_citations_with_data(
 ) -> String {
     let mut footnote_counter = 0usize;
     let mut endnote_counter = 0usize;
-    CITATION_MARKUP_REGEX
-        .replace_all(content, |caps: &regex::Captures| {
-            let Some((style_str, identifier)) = capture_style_and_id(caps) else {
-                return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
-            };
-            let style = CitationStyle::from_prefix(style_str);
-            let citation_data = resolved.get(identifier);
-            let is_resolved = citation_data.is_some();
-            let resolved_class = if is_resolved {
-                ""
-            } else {
-                " citation-unresolved"
-            };
-            let safe_id = html_escape(identifier);
-            let title_attr = citation_data
-                .filter(|c| !c.title.is_empty())
-                .map(|c| format!(r#" title="{}""#, html_escape(&c.title)))
-                .unwrap_or_default();
-
-            match style {
-                Some(CitationStyle::Inline) | Some(CitationStyle::PromptInline) => {
-                    let display = citation_data
-                        .map(|c| c.inline_text())
-                        .unwrap_or_else(|| format!("[{}]", truncate_identifier(identifier)));
-                    format!(
-                        r#"<a href="/{id}" class="citation citation-inline{rc}" data-identifier="{id}" data-nostr-uri="nostr:{id}"{ta} data-resolved="{res}">{disp}</a>"#,
-                        id = safe_id,
-                        rc = resolved_class,
-                        ta = title_attr,
-                        res = is_resolved,
-                        disp = html_escape(&display),
-                    )
-                }
-                Some(CitationStyle::Foot) => {
-                    footnote_counter += 1;
-                    format!(
-                        r##"<sup id="fnref{n}" class="citation citation-footnote{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#fn{n}">{n}</a></sup>"##,
-                        n = footnote_counter,
-                        rc = resolved_class,
-                        id = safe_id,
-                        ta = title_attr,
-                        res = is_resolved,
-                    )
-                }
-                Some(CitationStyle::FootEnd) => {
-                    footnote_counter += 1;
-                    endnote_counter += 1;
-                    format!(
-                        r##"<sup id="fnref{fn_n}" class="citation citation-footnote citation-foot-end{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#fn{fn_n}">{fn_n}</a><a id="enref{en_n}" href="#en{en_n}" class="citation-end-ref">[→]</a></sup>"##,
-                        fn_n = footnote_counter,
-                        en_n = endnote_counter,
-                        rc = resolved_class,
-                        id = safe_id,
-                        ta = title_attr,
-                        res = is_resolved,
-                    )
-                }
-                Some(CitationStyle::End) | Some(CitationStyle::PromptEnd) => {
-                    endnote_counter += 1;
-                    format!(
-                        r##"<sup id="enref{n}" class="citation citation-endnote{rc}" data-identifier="{id}"{ta} data-resolved="{res}"><a href="#en{n}">{n}</a></sup>"##,
-                        n = endnote_counter,
-                        rc = resolved_class,
-                        id = safe_id,
-                        ta = title_attr,
-                        res = is_resolved,
-                    )
-                }
-                Some(CitationStyle::Quote) => {
-                    let quote_content = citation_data
-                        .map(|c| html_escape(&c.content))
-                        .unwrap_or_default();
-                    let attribution = citation_data
-                        .map(|c| {
-                            let mut attr = String::new();
-                            if !c.author.is_empty() {
-                                attr.push_str(&format!("— {}", html_escape(&c.author)));
-                                if !c.title.is_empty() {
-                                    attr.push_str(&format!(
-                                        ", <cite>{}</cite>",
-                                        html_escape(&c.title)
-                                    ));
-                                }
-                            } else if !c.title.is_empty() {
-                                attr.push_str(&format!(
-                                    "— <cite>{}</cite>",
-                                    html_escape(&c.title)
-                                ));
-                            }
-                            attr
-                        })
-                        .unwrap_or_default();
-                    format!(
-                        r#"<figure class="citation citation-quote{rc}" data-identifier="{id}" data-resolved="{res}"><blockquote>{quote}</blockquote><figcaption>{attr} <a href="/{id}" class="citation-link" data-nostr-uri="nostr:{id}">Source</a></figcaption></figure>"#,
-                        rc = resolved_class,
-                        id = safe_id,
-                        res = is_resolved,
-                        quote = quote_content,
-                        attr = attribution,
-                    )
-                }
-                None => caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string(),
-            }
-        })
-        .to_string()
+    render_citations_with_data_and_counters(
+        content,
+        resolved,
+        &mut footnote_counter,
+        &mut endnote_counter,
+    )
 }
 
 /// Generate footnotes HTML section with resolved citation data

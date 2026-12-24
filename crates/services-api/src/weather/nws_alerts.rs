@@ -1,19 +1,40 @@
 use super::types::{LocationCandidate, WeatherAlert, AlertSeverity};
 use nostrblue_platform::http::http_client;
 
+/// Coarse bounding-box check covering US states and NWS-covered territories
+/// (CONUS, Alaska, Hawaii, Puerto Rico/USVI, Guam/CNMI, American Samoa) so
+/// non-US users never leak coordinates or burn retries against `api.weather.gov`.
+fn is_in_nws_coverage(lat: f64, lon: f64) -> bool {
+    if !lat.is_finite() || !lon.is_finite() {
+        return false;
+    }
+    let conus = (24.0..=49.5).contains(&lat) && (-125.5..=-66.5).contains(&lon);
+    let alaska = (51.0..=72.0).contains(&lat) && ((-180.0..=-129.0).contains(&lon) || (172.0..=180.0).contains(&lon));
+    let hawaii = (18.5..=23.0).contains(&lat) && (-161.0..=-154.0).contains(&lon);
+    let pr_usvi = (17.5..=19.0).contains(&lat) && (-68.0..=-64.0).contains(&lon);
+    let guam_cnmi = (13.0..=21.0).contains(&lat) && (144.0..=146.5).contains(&lon);
+    let am_samoa = (-15.0..=-11.0).contains(&lat) && (-172.0..=-168.0).contains(&lon);
+    conus || alaska || hawaii || pr_usvi || guam_cnmi || am_samoa
+}
+
 pub async fn fetch_active_alerts(lat: f64, lon: f64) -> Result<Vec<WeatherAlert>, String> {
+    if !is_in_nws_coverage(lat, lon) {
+        return Ok(vec![]);
+    }
     let url = format!(
         "https://api.weather.gov/alerts/active?point={},{}",
         lat, lon
     );
 
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("User-Agent", "(nostr.blue, https://nostr.blue)")
-        .header("Accept", "application/ld+json")
-        .send()
-        .await;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client
+            .get(&url)
+            .header("User-Agent", "(nostr.blue, https://nostr.blue)")
+            .header("Accept", "application/ld+json"),
+        "NWS alerts",
+    )
+    .await;
 
     let response = match response {
         Ok(r) => r,
@@ -24,9 +45,10 @@ pub async fn fetch_active_alerts(lat: f64, lon: f64) -> Result<Vec<WeatherAlert>
         return Ok(vec![]);
     }
 
-    let body: serde_json::Value = response
-        .json()
+    let text = nostrblue_platform::http::read_response_text_bounded(response, 2 * 1024 * 1024)
         .await
+        .map_err(|e| format!("Failed to read NWS response: {}", e))?;
+    let body: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("Failed to parse NWS response: {}", e))?;
 
     let features = body
@@ -107,12 +129,13 @@ pub async fn search_locations(query: &str) -> Result<Vec<LocationCandidate>, Str
         urlencoding::encode(query)
     );
 
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Geocoding request failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client.get(&url),
+        "Open-Meteo geocoding",
+    )
+    .await
+    .map_err(|e| format!("Geocoding request failed: {}", e))?;
 
     if !response.status().is_success() {
         return Ok(vec![]);
@@ -138,10 +161,11 @@ pub async fn search_locations(query: &str) -> Result<Vec<LocationCandidate>, Str
         timezone: Option<String>,
     }
 
-    let data: GeoResponse = response
-        .json()
+    let text = nostrblue_platform::http::read_response_text_bounded(response, 1024 * 1024)
         .await
-        .map_err(|e| format!("Failed to parse geocoding: {}", e))?;
+        .map_err(|e| format!("Failed to read geocoding: {}", e))?;
+    let data: GeoResponse =
+        serde_json::from_str(&text).map_err(|e| format!("Failed to parse geocoding: {}", e))?;
 
     Ok(data
         .results

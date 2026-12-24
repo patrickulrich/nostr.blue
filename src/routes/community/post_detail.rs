@@ -94,6 +94,15 @@ pub fn CommunityPostDetail(naddr: String, event_id: String) -> Element {
                 }
                 community.set(Some(comm.clone()));
 
+                // Load moderation state (approvals, removals, deletions, bans, approved members)
+                // BEFORE evaluating the direct-thread post and replies so removed/banned/unapproved
+                // content cannot bypass community moderation on direct thread URLs.
+                crate::stores::community_store::ensure_community_moderation_loaded(&comm, false)
+                    .await;
+                if load_guard.is_stale(stamp) {
+                    return;
+                }
+
                 let (post_res, replies_res) = futures::join!(
                     fetch_community_post_by_id(&comm, &eid),
                     fetch_post_replies(&comm, &eid, 200),
@@ -102,14 +111,43 @@ pub fn CommunityPostDetail(naddr: String, event_id: String) -> Element {
                     return;
                 }
 
+                let current_pk = crate::stores::auth_store::get_pubkey();
+                let viewer_is_mod = current_pk
+                    .as_deref()
+                    .is_some_and(|pk| crate::stores::community_store::can_moderate(pk, &comm));
+
                 let mut pubkeys = HashSet::new();
                 match post_res {
                     Ok(Some(p)) => {
-                        pubkeys.insert(p.pubkey.clone());
-                        root_post.set(Some(p));
+                        let is_own = current_pk
+                            .as_deref()
+                            .is_some_and(|me| me.eq_ignore_ascii_case(&p.pubkey));
+                        match &p.approval_status {
+                            crate::stores::community_store::ApprovalStatus::Removed(_)
+                                if !viewer_is_mod =>
+                            {
+                                root_post.set(None);
+                                error.set(Some(
+                                    "This post has been removed by community moderators."
+                                        .to_string(),
+                                ));
+                            }
+                            crate::stores::community_store::ApprovalStatus::Pending
+                                if !viewer_is_mod && !is_own =>
+                            {
+                                root_post.set(None);
+                                error.set(Some(
+                                    "This post is awaiting moderator approval.".to_string(),
+                                ));
+                            }
+                            _ => {
+                                pubkeys.insert(p.pubkey.clone());
+                                root_post.set(Some(p));
+                            }
+                        }
                     }
                     Ok(None) => {
-                        error.set(Some("Post not found on connected relays.".to_string()));
+                        error.set(Some("Post not found in this community.".to_string()));
                     }
                     Err(e) => {
                         error.set(Some(e));

@@ -152,24 +152,30 @@ fn cache_private_relays(relays: Vec<String>) {
 ///
 /// Decryption goes through the shared NIP-51 codec: public `relay` tags are
 /// merged in and a legacy NIP-04 payload is still read.
-pub async fn get_private_relays() -> Result<Vec<String>, String> {
+/// Internal helper distinguishing "no kind-10013 configured (`Ok(None)`)"
+/// from "configured list (`Ok(Some(urls))`)" and "fetch/decryption error (`Err`)".
+async fn fetch_private_relays_opt() -> Result<Option<Vec<String>>, String> {
     if *PRIVATE_RELAYS_LOADED.read() {
         let relays = PRIVATE_RELAYS.read().clone();
         if !relays.is_empty() {
-            return Ok(relays);
+            return Ok(Some(relays));
         }
     }
     let loaded = crate::stores::relay::nip65::OUTBOX_RELAYS.peek().clone();
     if !loaded.is_empty() {
         cache_private_relays(loaded.clone());
-        return Ok(loaded);
+        return Ok(Some(loaded));
+    }
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("No signer available".to_string());
     }
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let pubkey = nostr_client::get_cached_pubkey()?;
+    crate::stores::relay::wait_for_user_relays(Duration::from_secs(5), "draft_store::get_private_relays").await;
     let filter = Filter::new()
         .author(pubkey)
         .kind(Kind::from(KIND_PRIVATE_RELAY_LIST))
-        .limit(1);
+        .limit(5);
     let events = nostr_client::fetch_with_client(
         &client,
         nostr_client::FetchTarget::Auto(vec![filter]),
@@ -178,13 +184,9 @@ pub async fn get_private_relays() -> Result<Vec<String>, String> {
     .await
     .map_err(|e| format!("Failed to fetch private relay list: {}", e))?;
     let Some(event) = events.into_iter().max_by_key(|event| event.created_at) else {
-        log::info!("No Kind 10013 found, will use defaults");
-        return Ok(default_private_relays());
+        log::info!("No Kind 10013 found on relays");
+        return Ok(None);
     };
-    if event.content.is_empty() {
-        log::info!("Kind 10013 has empty content, using defaults");
-        return Ok(default_private_relays());
-    }
     let relays = match crate::stores::relay::nip51_lists::merge_relay_list_event(&event).await {
         crate::stores::relay::nip51_lists::MergedRelayList::Complete(urls) => urls,
         crate::stores::relay::nip51_lists::MergedRelayList::Partial(public) => {
@@ -197,9 +199,19 @@ pub async fn get_private_relays() -> Result<Vec<String>, String> {
             ));
         }
     };
+    if relays.is_empty() {
+        log::info!("Kind 10013 contains no valid relay URLs");
+        return Ok(None);
+    }
     log::info!("Loaded {} private relays from Kind 10013", relays.len());
     cache_private_relays(relays.clone());
-    Ok(relays)
+    Ok(Some(relays))
+}
+
+pub async fn get_private_relays() -> Result<Vec<String>, String> {
+    Ok(fetch_private_relays_opt()
+        .await?
+        .unwrap_or_else(default_private_relays))
 }
 /// Set and publish the private relay list (kind 10013) through the shared
 /// NIP-51 publisher: NIP-44-encrypted content and a NIP-31 `alt` tag.
@@ -210,15 +222,15 @@ pub async fn set_private_relays(relays: Vec<String>) -> Result<String, String> {
     cache_private_relays(relays);
     Ok(event_id)
 }
-/// Ensure user has private relays configured, creating default if needed
+/// Ensure user has private relays configured, publishing defaults only when no kind 10013 exists.
 pub async fn ensure_private_relays() -> Result<Vec<String>, String> {
-    let relays = get_private_relays().await?;
-    if relays.is_empty() {
-        let defaults = default_private_relays();
-        set_private_relays(defaults.clone()).await?;
-        Ok(defaults)
-    } else {
-        Ok(relays)
+    match fetch_private_relays_opt().await? {
+        Some(relays) if !relays.is_empty() => Ok(relays),
+        _ => {
+            let defaults = default_private_relays();
+            set_private_relays(defaults.clone()).await?;
+            Ok(defaults)
+        }
     }
 }
 /// Get default private relays
@@ -283,8 +295,9 @@ pub async fn save_generic_draft(
         .nip44_encrypt(&pubkey, unsigned_event_json)
         .await
         .map_err(|e| format!("Failed to encrypt draft: {}", e))?;
-    let expiration =
-        Timestamp::now() + Duration::from_secs(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60);
+    let expiration = Timestamp::from(
+        current_timestamp().saturating_add(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60),
+    );
     let tags = vec![
         Tag::identifier(identifier),
         Tag::custom("k", vec![target_kind.to_string()]),
@@ -384,16 +397,18 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     log::info!("Loaded {} drafts", drafts.len());
     Ok(drafts)
 }
-/// Delete a draft by publishing a newer empty-content tombstone with NIP-40 expiration
-pub async fn delete_draft(identifier: &str) -> Result<(), String> {
+/// Delete a generic NIP-37 draft by publishing a newer empty-content tombstone with
+/// the matching target `k` tag and NIP-40 expiration.
+pub async fn delete_generic_draft(target_kind: u16, identifier: &str) -> Result<(), String> {
     let private_relays = get_private_relays()
         .await
         .unwrap_or_else(|_| default_private_relays());
-    let expiration =
-        Timestamp::now() + Duration::from_secs(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60);
+    let expiration = Timestamp::from(
+        current_timestamp().saturating_add(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60),
+    );
     let tags = vec![
         Tag::identifier(identifier),
-        Tag::custom("k", vec![KIND_LONG_FORM.to_string()]),
+        Tag::custom("k", vec![target_kind.to_string()]),
         Tag::expiration(expiration),
     ];
     let builder = EventBuilder::new(Kind::from(KIND_DRAFT), "").tags(tags);
@@ -408,8 +423,13 @@ pub async fn delete_draft(identifier: &str) -> Result<(), String> {
         std::collections::HashMap::new(),
     )
     .await?;
-    log::info!("Draft deleted: {}", identifier);
+    log::info!("Draft (kind {}) deleted: {}", target_kind, identifier);
     Ok(())
+}
+
+/// Delete a long-form article draft (kind 30023) by publishing a newer empty-content tombstone.
+pub async fn delete_draft(identifier: &str) -> Result<(), String> {
+    delete_generic_draft(KIND_LONG_FORM, identifier).await
 }
 /// Get current WASM-compatible timestamp
 fn current_timestamp() -> u64 {

@@ -231,21 +231,44 @@ pub static POSTS_CACHE: LazyLock<Mutex<LruCache<String, CommunityPost>>> =
 
 type CommunityPostKey = (String, String);
 
-/// Approvals cache (keyed by `(community_a_tag, post_event_id)` -> deduplicated `Vec<Approval>`)
-pub static APPROVALS_CACHE: LazyLock<Mutex<HashMap<CommunityPostKey, Vec<Approval>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const APPROVALS_CACHE_SIZE: usize = 2_000;
+const REMOVALS_CACHE_SIZE: usize = 2_000;
+const DELETED_APPROVALS_CACHE_SIZE: usize = 4_000;
+const MODERATION_LOADED_CACHE_SIZE: usize = 256;
 
-/// Removals cache (keyed by `(community_a_tag, post_event_id)` -> newest valid `Removal`)
-pub static REMOVALS_CACHE: LazyLock<Mutex<HashMap<CommunityPostKey, Removal>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Bounded approvals cache (keyed by `(community_a_tag, post_event_id)` -> deduplicated `Vec<Approval>`)
+pub static APPROVALS_CACHE: LazyLock<Mutex<LruCache<CommunityPostKey, Vec<Approval>>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(APPROVALS_CACHE_SIZE).unwrap(),
+        ))
+    });
 
-/// Moderator-authored NIP-09 `kind 5` deletions of `4550` approval event IDs.
-pub static DELETED_APPROVALS_CACHE: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Bounded removals cache (keyed by `(community_a_tag, post_event_id)` -> newest valid `Removal`)
+pub static REMOVALS_CACHE: LazyLock<Mutex<LruCache<CommunityPostKey, Removal>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(REMOVALS_CACHE_SIZE).unwrap(),
+        ))
+    });
 
-/// Last moderation-fetch epoch seconds per community `a_tag` (prevents re-fetching 500 approvals on every pagination scroll).
-pub(super) static MODERATION_LOADED_AT: LazyLock<Mutex<HashMap<String, u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Moderator-authored NIP-09 `kind 5` deletions of `4550` approval events, keyed strictly by
+/// `(approval_event_id_lower, deleting_pubkey_lower)` so Moderator B cannot forge deletions of
+/// Moderator A's approvals.
+pub static DELETED_APPROVALS_CACHE: LazyLock<Mutex<LruCache<(String, String), ()>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(DELETED_APPROVALS_CACHE_SIZE).unwrap(),
+        ))
+    });
+
+/// Bounded last moderation-fetch epoch seconds per community `a_tag`.
+pub(super) static MODERATION_LOADED_AT: LazyLock<Mutex<LruCache<String, u64>>> =
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(MODERATION_LOADED_CACHE_SIZE).unwrap(),
+        ))
+    });
 
 /// Approved members by community (a_tag -> Set of lowercase hex pubkeys, O(1) per-community reactive)
 pub static APPROVED_MEMBERS_CACHE: GlobalEntityStore<String, HashSet<String>> =
@@ -279,10 +302,33 @@ pub static COMMUNITY_RULES_CACHE: GlobalEntityStore<String, CommunityStructuredR
 pub static COMMUNITY_REPORTS_CACHE: GlobalEntityStore<String, Vec<CommunityReport>> =
     Global::new(|| EntityMap::new(MEMBERSHIP_CACHE_SIZE));
 
-/// Reset account-scoped community state (logout / account switch).
+/// Reset account-scoped and moderation community state (logout / account switch).
 pub fn reset_account_state() {
+    APPROVALS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    REMOVALS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    DELETED_APPROVALS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    MODERATION_LOADED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     if dioxus_core::Runtime::try_current().is_some() {
         USER_PENDING_REQUESTS.resolve().clear_entries();
+        APPROVED_MEMBERS_CACHE.resolve().clear_entries();
+        DECLINED_MEMBERS_CACHE.resolve().clear_entries();
+        BANNED_MEMBERS_CACHE.resolve().clear_entries();
+        PENDING_JOIN_REQUESTS_CACHE.resolve().clear_entries();
+        PINNED_POSTS_CACHE.resolve().clear_entries();
+        COMMUNITY_RULES_CACHE.resolve().clear_entries();
+        COMMUNITY_REPORTS_CACHE.resolve().clear_entries();
     }
 }
 
@@ -506,15 +552,45 @@ pub fn newest_members_list_event(
         .max_by_key(|event| event.created_at)
 }
 
+/// Verify that an addressable community list (`34551`/`34552`/`34553`/`34554`)
+/// is explicitly bound to `community` (preventing cross-community poisoning when
+/// one moderator oversees multiple communities sharing the same `d` tag).
+pub fn community_list_targets_community(ev: &NostrEvent, community: &Community) -> bool {
+    let mut saw_a_tag = false;
+    for tag in ev.tags.iter() {
+        if tag.kind() == "a"
+            && let Some(val) = tag.content()
+        {
+            saw_a_tag = true;
+            if coordinates_match(val, &community.a_tag) {
+                return true;
+            }
+        }
+    }
+    if saw_a_tag {
+        return false;
+    }
+    // Legacy lists without an explicit `a` tag: require either `d == community.a_tag`,
+    // or owner authorship with `d == community.d_tag`.
+    let Some(d_tag) = ev.tags.identifier() else {
+        return false;
+    };
+    coordinates_match(&d_tag, &community.a_tag)
+        || (ev.pubkey.to_hex().eq_ignore_ascii_case(&community.pubkey) && d_tag == community.d_tag)
+}
+
 /// The newest moderator-or-owner-authored list event (`34551`/`34552`/`34553`/`34554`)
-/// targeting `community`.
+/// strictly bound to `community`.
 pub fn newest_community_list_event(
     events: Vec<NostrEvent>,
     community: &Community,
 ) -> Option<NostrEvent> {
     events
         .into_iter()
-        .filter(|ev| is_community_moderator(&ev.pubkey.to_hex(), community))
+        .filter(|ev| {
+            is_community_moderator(&ev.pubkey.to_hex(), community)
+                && community_list_targets_community(ev, community)
+        })
         .max_by_key(|ev| ev.created_at)
 }
 
@@ -561,7 +637,7 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
 
 /// Cache a validated NIP-72 removal for `(community.a_tag, post_id)`.
 pub(super) fn cache_validated_removal(
-    removals_cache: &mut HashMap<(String, String), Removal>,
+    removals_cache: &mut LruCache<(String, String), Removal>,
     community: &Community,
     post_id: String,
     removal: Removal,
@@ -570,19 +646,19 @@ pub(super) fn cache_validated_removal(
         return;
     }
     let key = (community.a_tag.clone(), post_id);
-    let replace = removals_cache.get(&key).is_none_or(|cur| {
+    let replace = removals_cache.peek(&key).is_none_or(|cur| {
         removal.removed_at > cur.removed_at
             || (removal.removed_at == cur.removed_at && removal.event_id < cur.event_id)
     });
     if replace {
-        removals_cache.insert(key, removal);
+        removals_cache.put(key, removal);
     }
 }
 
 /// Cache a validated NIP-72 approval for `(community.a_tag, post_id)`,
 /// deduplicating by `approval.event_id`.
 pub(super) fn cache_validated_approval(
-    approvals_cache: &mut HashMap<(String, String), Vec<Approval>>,
+    approvals_cache: &mut LruCache<(String, String), Vec<Approval>>,
     community: &Community,
     post_id: String,
     approval: Approval,
@@ -590,11 +666,13 @@ pub(super) fn cache_validated_approval(
     if !approval_applies_to_community(&approval, community) {
         return;
     }
-    let entry = approvals_cache
-        .entry((community.a_tag.clone(), post_id))
-        .or_default();
-    if !entry.iter().any(|existing| existing.event_id == approval.event_id) {
-        entry.push(approval);
+    let key = (community.a_tag.clone(), post_id);
+    if let Some(entry) = approvals_cache.get_mut(&key) {
+        if !entry.iter().any(|existing| existing.event_id == approval.event_id) {
+            entry.push(approval);
+        }
+    } else {
+        approvals_cache.put(key, vec![approval]);
     }
 }
 
@@ -628,7 +706,7 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
         UserRole::Owner => ApprovalStatus::AutoApproved(AutoApprovalReason::Owner),
         UserRole::Moderator => {
             let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(removal) = removals.get(&cache_key).filter(|removal| {
+            if let Some(removal) = removals.peek(&cache_key).filter(|removal| {
                 removal_applies_to_community(removal, community)
                     && community
                         .pubkey
@@ -641,7 +719,7 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
         UserRole::ApprovedMember => {
             let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(removal) = removals
-                .get(&cache_key)
+                .peek(&cache_key)
                 .filter(|removal| removal_applies_to_community(removal, community))
             {
                 return ApprovalStatus::Removed(removal.clone());
@@ -651,7 +729,7 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
         UserRole::Pending | UserRole::Declined | UserRole::Visitor => {
             let removals = REMOVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(removal) = removals
-                .get(&cache_key)
+                .peek(&cache_key)
                 .filter(|removal| removal_applies_to_community(removal, community))
             {
                 return ApprovalStatus::Removed(removal.clone());
@@ -662,12 +740,15 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let approvals = APPROVALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(post_approvals) = approvals.get(&cache_key) {
+            if let Some(post_approvals) = approvals.peek(&cache_key) {
                 let valid_approvals: Vec<_> = post_approvals
                     .iter()
                     .filter(|a| {
-                        approval_applies_to_community(a, community)
-                            && !deleted.contains(&a.event_id)
+                        let del_key = (
+                            a.event_id.to_ascii_lowercase(),
+                            a.moderator_pubkey.to_ascii_lowercase(),
+                        );
+                        approval_applies_to_community(a, community) && deleted.peek(&del_key).is_none()
                     })
                     .cloned()
                     .collect();
@@ -1078,7 +1159,7 @@ mod tests {
         comm_b.d_tag = "other".to_string();
         comm_b.a_tag = format!("34550:{}:other", owner.public_key().to_hex());
 
-        let mut cache = HashMap::new();
+        let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
         let legit_ev = moderation_event(KIND_REMOVAL, &owner, Some(&comm_a.a_tag));
         let (post_id, legit) = parse_removal_event(&legit_ev).unwrap();
         cache_validated_removal(&mut cache, &comm_a, post_id.clone(), legit.clone());
@@ -1087,9 +1168,30 @@ mod tests {
         let (_, forged) = parse_removal_event(&forged_ev).unwrap();
         cache_validated_removal(&mut cache, &comm_a, post_id.clone(), forged);
 
-        let stored = cache.get(&(comm_a.a_tag.clone(), post_id.clone())).unwrap();
+        let stored = cache.peek(&(comm_a.a_tag.clone(), post_id.clone())).unwrap();
         assert_eq!(stored.event_id, legit.event_id);
-        assert!(!cache.contains_key(&(comm_b.a_tag.clone(), post_id)));
+        assert!(cache.peek(&(comm_b.a_tag.clone(), post_id)).is_none());
+    }
+
+    #[test]
+    fn cross_community_list_is_rejected_even_from_shared_moderator() {
+        let owner_a = nostr::key::Keys::generate();
+        let owner_b = nostr::key::Keys::generate();
+        let shared_mod = nostr::key::Keys::generate();
+        let comm_a = make_community(&owner_a, &[shared_mod.public_key().to_hex()]);
+        let comm_b = make_community(&owner_b, &[shared_mod.public_key().to_hex()]);
+        // List targets comm_a via `a` tag, even though `d` tag matches comm_b's `d_tag`.
+        let list_for_a = signed(
+            KIND_BANNED_MEMBERS,
+            vec![
+                Tag::identifier(comm_b.d_tag.clone()),
+                Tag::parse(["a", comm_a.a_tag.as_str()]).unwrap(),
+            ],
+            &shared_mod,
+        );
+        assert!(community_list_targets_community(&list_for_a, &comm_a));
+        assert!(!community_list_targets_community(&list_for_a, &comm_b));
+        assert!(newest_community_list_event(vec![list_for_a], &comm_b).is_none());
     }
 
     #[test]

@@ -656,11 +656,18 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
         ));
     }
 
+    // Keep candidate URLs in a reactive signal so mid-stream recovery never reconnects
+    // to stale render-#1 URLs when the stream switches or updates.
+    let mut latest_candidate_urls = use_signal(|| candidate_urls.clone());
+    if *latest_candidate_urls.peek() != candidate_urls {
+        latest_candidate_urls.set(candidate_urls.clone());
+    }
+
     // Helper closure to trigger bounded auto-reconnect for live streams before surfacing a fatal error.
     let trigger_mid_stream_recovery = {
         let video_id = video_id.clone();
-        let urls = candidate_urls.clone();
         move |err_detail: String| {
+            let urls = latest_candidate_urls.peek().clone();
             if !*mounted.peek() || error.peek().is_some() || *reconnecting.peek() || urls.is_empty()
             {
                 return;
@@ -684,7 +691,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                     backoff_ms
                 );
                 let vid = video_id.clone();
-                let urls_retry = urls.clone();
+                let urls_retry = urls;
                 spawn(async move {
                     crate::platform::timer::sleep_ms(backoff_ms).await;
                     if init_gen.current() != generation || !*mounted.peek() {
@@ -721,13 +728,12 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
         let video_id_poll = video_id.clone();
         let is_live_poll = is_live;
         let dom_ready = *dom_mounted.read();
-        let has_urls = url_valid;
         let recover = trigger_mid_stream_recovery.clone();
         use_effect(use_reactive(
-            (&dom_ready, &is_live_poll, &has_urls),
-            move |(ready, live_flag, urls_ok)| {
+            (&dom_ready, &is_live_poll, &candidate_urls),
+            move |(ready, live_flag, urls)| {
                 let poll_stamp = poll_guard.bump();
-                if !ready || !urls_ok {
+                if !ready || urls.is_empty() {
                     return;
                 }
                 let vid = video_id_poll.clone();

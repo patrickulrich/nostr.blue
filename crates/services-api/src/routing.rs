@@ -86,11 +86,15 @@ fn decode_shape(encoded: &str) -> Option<Vec<[f64; 2]>> {
         }
         None
     }
+    const MAX_SHAPE_POINTS: usize = 100_000;
     let (mut lat, mut lon) = (0i64, 0i64);
     let mut path = vec![];
     while bytes.peek().is_some() {
-        lat += delta(&mut bytes)?;
-        lon += delta(&mut bytes)?;
+        if path.len() >= MAX_SHAPE_POINTS {
+            return None;
+        }
+        lat = lat.checked_add(delta(&mut bytes)?)?;
+        lon = lon.checked_add(delta(&mut bytes)?)?;
         path.push([lon as f64 / 1e6, lat as f64 / 1e6]);
     }
     Some(path)
@@ -139,7 +143,9 @@ fn parse(v: &Value, provider: Provider) -> Option<RouteResult> {
             )
         }
     };
-    if km < 0.
+    if !km.is_finite()
+        || !seconds.is_finite()
+        || km < 0.
         || seconds < 0.
         || coordinates.len() < 2
         || coordinates

@@ -1425,7 +1425,7 @@ pub fn build_room_presence_tags(
     onstage: bool,
 ) -> Vec<Tag> {
     vec![
-        Tag::custom("a", [room_coordinate]),
+        Tag::custom("a", [room_coordinate, "", "root"]),
         Tag::custom("hand", [if hand { "1" } else { "0" }]),
         Tag::custom("muted", [if muted { "1" } else { "0" }]),
         Tag::custom("publishing", [if publishing { "1" } else { "0" }]),

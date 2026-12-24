@@ -539,14 +539,20 @@ pub async fn fetch_attestation_event_by_naddr(input: &str) -> Result<Option<Even
                 let events =
                     fetch_from_attestation_and_read_relays(vec![filter], &hints, FetchProfile::Std)
                         .await?;
-                return Ok(events.into_iter().next());
+                if let Some(ev) = events.into_iter().next() {
+                    return Ok(Some(resolve_latest_addressable_attestation(ev, &hints).await));
+                }
+                return Ok(None);
             }
             Nip19::EventId(eid) => {
                 let filter = Filter::new().id(eid).limit(1);
                 let events =
                     fetch_from_attestation_and_read_relays(vec![filter], &[], FetchProfile::Std)
                         .await?;
-                return Ok(events.into_iter().next());
+                if let Some(ev) = events.into_iter().next() {
+                    return Ok(Some(resolve_latest_addressable_attestation(ev, &[]).await));
+                }
+                return Ok(None);
             }
             _ => {}
         }
@@ -555,9 +561,48 @@ pub async fn fetch_attestation_event_by_naddr(input: &str) -> Result<Option<Even
         let filter = Filter::new().id(eid).limit(1);
         let events =
             fetch_from_attestation_and_read_relays(vec![filter], &[], FetchProfile::Std).await?;
-        return Ok(events.into_iter().next());
+        if let Some(ev) = events.into_iter().next() {
+            return Ok(Some(resolve_latest_addressable_attestation(ev, &[]).await));
+        }
+        return Ok(None);
     }
     Ok(None)
+}
+
+/// If `ev` is an addressable kind-`31871` attestation fetched by historical event ID
+/// (`nevent`/`note`/hex), re-query `(31871, ev.pubkey, d_tag)` so a newer revocation
+/// or status update supersedes the stale snapshot.
+async fn resolve_latest_addressable_attestation(ev: Event, hints: &[String]) -> Event {
+    if ev.kind.as_u16() != KIND_ATTESTATION {
+        return ev;
+    }
+    let Some(d_tag) = ev.tags.identifier() else {
+        return ev;
+    };
+    let mut filter = Filter::new()
+        .kind(Kind::Custom(KIND_ATTESTATION))
+        .author(ev.pubkey)
+        .limit(5);
+    if !d_tag.is_empty() {
+        filter = filter.identifier(d_tag.clone());
+    }
+    let Ok(events) =
+        fetch_from_attestation_and_read_relays(vec![filter], hints, FetchProfile::Std).await
+    else {
+        return ev;
+    };
+    let mut best = ev;
+    for candidate in events {
+        if candidate.kind.as_u16() == KIND_ATTESTATION
+            && candidate.pubkey == best.pubkey
+            && candidate.tags.identifier().unwrap_or_default() == d_tag
+            && (candidate.created_at, std::cmp::Reverse(candidate.id))
+                > (best.created_at, std::cmp::Reverse(best.id))
+        {
+            best = candidate;
+        }
+    }
+    best
 }
 
 /// Fetch NIP-03 kind-`1040` OpenTimestamps anchor events targeting `event_id_hex`.
@@ -1055,10 +1100,17 @@ pub async fn revoke_attestation(
     existing: &ParsedAttestation,
     reason: &str,
 ) -> Result<Event, String> {
+    let my_pk = auth_store::get_pubkey()
+        .ok_or_else(|| "Sign in required to revoke an attestation".to_string())?;
+    if !my_pk.eq_ignore_ascii_case(&existing.attestor_pubkey) {
+        return Err("You can only revoke your own attestations".to_string());
+    }
     let target = existing
         .assertion_ref
         .as_ref()
         .ok_or_else(|| "Cannot revoke attestation without assertion reference".to_string())?;
+    // Omit NIP-40 `expiration` on revocation so an already-expired attestation can still be
+    // superseded with `s=revoked` without relays immediately dropping the revocation event.
     publish_attestation(
         &existing.d_tag,
         target,
@@ -1066,7 +1118,7 @@ pub async fn revoke_attestation(
         AttestationStatus::Revoked,
         existing.valid_from,
         existing.valid_to,
-        existing.expiration,
+        None,
         existing.request_ref.as_deref(),
         reason,
     )
@@ -1130,14 +1182,28 @@ pub async fn publish_attestor_recommendation(
     )
     .await?;
 
-    let mut merged_kinds: Vec<u16> = vec![assertion_kind];
+    let mut parsed_tl_edges = Vec::new();
+    let mut parsed_legacy_edges = Vec::new();
     for ev in &existing_events {
         if ev.pubkey != self_pk {
             continue;
         }
-        if let Some(edge) = attestations::parse_trusted_attestor(ev)
-            && edge.target_pubkey == target_lower
-        {
+        let Some(edge) = attestations::parse_trusted_attestor(ev) else {
+            continue;
+        };
+        if edge.is_self_declaration || edge.target_pubkey != target_lower {
+            continue;
+        }
+        let k = ev.kind.as_u16();
+        if (KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&k) {
+            parsed_tl_edges.push(edge);
+        } else if k == KIND_ATTESTOR_RECOMMENDATION {
+            parsed_legacy_edges.push(edge);
+        }
+    }
+    let mut merged_kinds: Vec<u16> = vec![assertion_kind];
+    for edge in attestations::merge_trusted_attestor_edges(&parsed_tl_edges, &parsed_legacy_edges) {
+        if edge.target_pubkey == target_lower {
             for k in edge.kinds {
                 if !merged_kinds.contains(&k) {
                     merged_kinds.push(k);
@@ -1186,13 +1252,84 @@ pub async fn publish_proficiency_declaration(
     Ok(primary)
 }
 
-/// Publish the user's direct kind-`30392` `trusted-attestors:<kind>` policy list.
+/// Publish the user's direct kind-`30392` `trusted-attestors:<kind>` policy list,
+/// and remove `assertion_kind` from any direct singular recommendations (`30392`
+/// `t=trusted-attestor` / legacy `31873`) for attestors that were untrusted.
 pub async fn publish_trusted_attestors_list(
     assertion_kind: u16,
     attestor_pubkeys: &[String],
 ) -> Result<Event, String> {
     let builder = attestations::build_trusted_attestors_builder(assertion_kind, attestor_pubkeys);
     let event = publish_attestation_builder(builder, "Trusted Attestors").await?;
+
+    // Also clear `assertion_kind` from any direct singular recommendations for attestors
+    // no longer in `attestor_pubkeys`, so `resolve_trusted_attestors` does not resurrect them.
+    if let Some(self_pk_hex) = auth_store::get_pubkey()
+        && let Ok(self_pk) = PublicKey::parse(&self_pk_hex)
+    {
+        let keep_set: HashSet<String> = attestor_pubkeys
+            .iter()
+            .filter_map(|p| PublicKey::parse(p.trim()).ok().map(|pk| pk.to_hex()))
+            .collect();
+        let filters = vec![
+            Filter::new()
+                .author(self_pk)
+                .kinds((KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).map(Kind::Custom))
+                .custom_tag(SingleLetterTag::LOWERCASE_T, "trusted-attestor")
+                .limit(100),
+            Filter::new()
+                .author(self_pk)
+                .kind(Kind::Custom(KIND_ATTESTOR_RECOMMENDATION))
+                .limit(100),
+        ];
+        if let Ok(events) =
+            fetch_from_attestation_and_read_relays(filters, &[], FetchProfile::Fast).await
+        {
+            let mut tl_edges = Vec::new();
+            let mut legacy_edges = Vec::new();
+            for ev in &events {
+                if ev.pubkey != self_pk {
+                    continue;
+                }
+                let Some(edge) = attestations::parse_trusted_attestor(ev) else {
+                    continue;
+                };
+                if edge.is_self_declaration {
+                    continue;
+                }
+                let k = ev.kind.as_u16();
+                if (KIND_TRUSTED_LIST_MIN..=KIND_TRUSTED_LIST_MAX).contains(&k) {
+                    tl_edges.push(edge);
+                } else if k == KIND_ATTESTOR_RECOMMENDATION {
+                    legacy_edges.push(edge);
+                }
+            }
+            for edge in attestations::merge_trusted_attestor_edges(&tl_edges, &legacy_edges) {
+                if edge.kinds.contains(&assertion_kind) && !keep_set.contains(&edge.target_pubkey) {
+                    let remaining: Vec<u16> = edge
+                        .kinds
+                        .into_iter()
+                        .filter(|&k| k != assertion_kind)
+                        .collect();
+                    if let Ok((tl_b, leg_b)) = attestations::build_dual_write_recommendation_builders(
+                        &edge.target_pubkey,
+                        &remaining,
+                        &edge.content,
+                    ) {
+                        if let Err(e) = publish_attestation_builder(tl_b, "Trusted Attestor").await {
+                            log::warn!("Failed to revoke 30392 recommendation for {}: {e}", edge.target_pubkey);
+                        }
+                        if let Err(e) =
+                            publish_attestation_builder(leg_b, "Attestor Recommendation").await
+                        {
+                            log::warn!("Failed to revoke 31873 recommendation for {}: {e}", edge.target_pubkey);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     invalidate_trusted_attestors_cache(auth_store::get_pubkey().as_deref());
     Ok(event)
 }

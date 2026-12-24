@@ -114,7 +114,11 @@ pub async fn search_topic_posts(
         Ok(e) => e,
         Err(_) => {
             mode = SearchMode::Local;
-            let fallback_filter = recent_topic_posts_filter(500, None, None);
+            let fallback_filter = if let Some(t) = topic {
+                topic_posts_filter(t, 500, None)
+            } else {
+                recent_topic_posts_filter(500, None, None)
+            };
             crate::stores::nostr_client::fetch_topic_events(fallback_filter, Duration::from_secs(10))
                 .await
                 .unwrap_or_default()
@@ -125,6 +129,11 @@ pub async fn search_topic_posts(
         let query_lower = query.to_lowercase();
         let terms: Vec<&str> = query_lower.split_whitespace().collect();
         events.retain(|e| {
+            if let Some(t) = topic
+                && !extract_topic_name(e).is_some_and(|name| name.eq_ignore_ascii_case(t))
+            {
+                return false;
+            }
             let content_lower = e.content.to_lowercase();
             terms.iter().all(|t| content_lower.contains(t))
         });

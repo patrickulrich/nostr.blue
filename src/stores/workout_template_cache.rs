@@ -25,10 +25,21 @@ pub static WORKOUT_TEMPLATE_CACHE: std::sync::LazyLock<
 pub static WORKOUT_TEMPLATE_CACHE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 /// In-flight fetch dedup so concurrent cards don't double-fetch.
-static IN_FLIGHT: std::sync::LazyLock<tokio::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(|| {
-        tokio::sync::Mutex::new(std::collections::HashSet::new())
-    });
+static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// RAII guard ensuring `reference` is always removed from `IN_FLIGHT` even on task
+/// cancellation or panic.
+struct InFlightGuard(String);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
 
 /// Best-effort display title for a template coordinate: the `title` tag,
 /// else the slug prettified. `None` when not yet cached (caller falls
@@ -53,16 +64,16 @@ pub async fn fetch_template(reference: String) {
         return;
     }
     {
-        let mut in_flight = IN_FLIGHT.lock().await;
+        let mut in_flight = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         if !in_flight.insert(reference.clone()) {
             return;
         }
     }
+    let _in_flight_guard = InFlightGuard(reference.clone());
     let coordinate = match Coordinate::parse(&reference) {
         Ok(c) => c,
         Err(_) => {
             insert(reference.clone(), None).await;
-            IN_FLIGHT.lock().await.remove(&reference);
             return;
         }
     };
@@ -87,7 +98,6 @@ pub async fn fetch_template(reference: String) {
             log::debug!("Exercise template fetch failed (will retry later): {}", e);
         }
     }
-    IN_FLIGHT.lock().await.remove(&reference);
 }
 
 async fn insert(reference: String, template: Option<ExerciseTemplate>) {

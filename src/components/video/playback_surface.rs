@@ -461,6 +461,10 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
             return;
         }
         prev_reset_key.set(next_key);
+        let stale_urls = std::mem::take(&mut *caption_object_urls.write());
+        for url in stale_urls {
+            revoke_object_url(Some(&url));
+        }
         candidate_idx.set(0);
         all_failed.set(false);
         failure_reason.set(None);
@@ -526,8 +530,9 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
                     })
                     .filter(|t| !t.url.is_empty())
                     .collect();
-                if !new_urls.is_empty() {
-                    caption_object_urls.write().extend(new_urls);
+                let prev_urls = std::mem::replace(&mut *caption_object_urls.write(), new_urls);
+                for url in prev_urls {
+                    revoke_object_url(Some(&url));
                 }
                 let has_any = !materialized.is_empty();
                 resolved_captions.set(materialized);
@@ -541,9 +546,11 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
     // Teardown on unmount: detach HLS worker, pause video, and revoke caption blob URLs.
     let drop_dom_id = props.video_dom_id.clone();
     use_drop(move || {
-        let urls = std::mem::take(&mut *caption_object_urls.write());
-        for url in urls {
-            revoke_object_url(Some(&url));
+        if let Ok(mut guard) = caption_object_urls.try_write() {
+            let urls = std::mem::take(&mut *guard);
+            for url in urls {
+                revoke_object_url(Some(&url));
+            }
         }
         let dom_id = drop_dom_id.clone();
         spawn_forever_catch_unwind("video_surface_detach", async move {
@@ -591,7 +598,9 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         }
     };
 
-    // Main attach / play / pause / mute / rate effect driven by active candidate & slot mode.
+    // Main attach / play / pause effect driven by active candidate & slot mode.
+    // Deliberately excludes `props.muted` (handled live by the sync effect below)
+    // so toggling audio mute never re-attaches HLS or restarts buffering.
     let attach_key = (
         props.video_dom_id.clone(),
         props.identity_key.clone(),
@@ -600,17 +609,18 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
         current_candidate.as_ref().map(|c| c.is_hls),
         props.active,
         props.preload_mode,
-        props.muted,
         props.mode,
         props.retry_nonce,
     );
+    let muted_for_attach = props.muted;
     let on_autoplay_blocked = props.on_autoplay_blocked;
     let on_quality_levels = props.on_quality_levels;
     let resume_secs_prop = props.resume_secs;
     let playback_rate_prop = props.playback_rate;
     let captions_enabled_prop = props.captions_enabled;
     let advance_for_attach = advance_or_fail.clone();
-    use_effect(use_reactive(&attach_key, move |(dom_id, _ident, _idx, url_opt, is_hls_opt, active, preload_mode, muted, mode, _nonce)| {
+    use_effect(use_reactive(&attach_key, move |(dom_id, _ident, _idx, url_opt, is_hls_opt, active, preload_mode, mode, _nonce)| {
+        let muted = muted_for_attach;
         let Some(url) = url_opt else {
             return;
         };
@@ -956,8 +966,8 @@ pub fn VideoSurface(props: VideoSurfaceProps) -> Element {
             video {
                 id: "{props.video_dom_id}",
                 class: "{video_fit_class}",
-                src: direct_src.unwrap_or_default(),
-                poster: poster_url.unwrap_or_default(),
+                src: direct_src,
+                poster: poster_url,
                 preload: "{props.preload_mode.html_preload_attr()}",
                 controls: props.native_controls,
                 r#loop: props.loop_video,

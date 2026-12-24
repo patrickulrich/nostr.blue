@@ -16,21 +16,44 @@ pub(super) fn extract_zap_amount(
     crate::services::aggregation::extract_zap_amount_for_recipient(event, recipient)
 }
 
-/// Extract total satoshis from a NIP-61 Nutzap event (`kind 9321`) by summing
-/// the `amount` fields inside its `"proof"` JSON tags.
+/// Extract verified satoshis from a NIP-61 Nutzap event (`kind 9321`).
+///
+/// Fails closed (returns `None` = 0 counted sats) unless the user's `kind 10019`
+/// nutzap info is loaded, the event's `"u"` mint URL matches one of the user's
+/// trusted mints, AND the event has a verified/redeemed record in `PENDING_NUTZAPS`
+/// (never trusting raw unverified `"proof"` JSON from arbitrary relays/mints).
 #[cfg(feature = "cashu")]
 pub(super) fn extract_nutzap_amount(event: &NostrEvent) -> Option<u64> {
-    let mut total: u64 = 0;
-    for tag in event.tags.iter() {
-        if tag.kind() == "proof"
-            && let Some(raw) = tag.content()
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
-            && let Some(amt) = val.get("amount").and_then(|a| a.as_u64())
-        {
-            total = total.saturating_add(amt);
-        }
+    use crate::stores::cashu::{MY_NUTZAP_INFO, PENDING_NUTZAPS};
+    use crate::stores::cashu::nutzap::NutzapStatus;
+    use dioxus::prelude::ReadableExt;
+
+    let info = MY_NUTZAP_INFO.peek().clone()?;
+    let mint_url = event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "u")
+        .and_then(|t| t.content())
+        .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())?;
+    let mint_trusted = info.mints.iter().any(|m| {
+        m.url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(&mint_url)
+    });
+    if !mint_trusted {
+        return None;
     }
-    (total > 0).then_some(total)
+
+    let event_id_hex = event.id.to_hex();
+    let pending = PENDING_NUTZAPS.peek();
+    let rec = pending
+        .iter()
+        .find(|p| p.event_id.eq_ignore_ascii_case(&event_id_hex))?;
+    if !matches!(rec.status, NutzapStatus::Redeemed) {
+        return None;
+    }
+    (rec.amount > 0).then_some(rec.amount)
 }
 
 /// Helper to get timestamp from notification.

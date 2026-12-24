@@ -14,6 +14,8 @@ pub enum Nip05Status {
 }
 
 const CACHE_TTL_SECS: u64 = 8 * 60 * 60;
+/// Maximum time an entry may remain in `Verifying` before it expires and may be retried.
+const VERIFYING_TTL_SECS: u64 = 30;
 const NIP05_CACHE_CAPACITY: usize = 2_048;
 /// Hard ceiling on `.well-known/nostr.json` responses (256 KiB).
 const MAX_NIP05_RESPONSE_BYTES: usize = 256 * 1024;
@@ -30,20 +32,22 @@ fn cache_key(pubkey: &str, nip05: &str) -> String {
     format!("{}:{}", pubkey, nip05.to_lowercase())
 }
 
-fn is_error_fresh(key: &str) -> bool {
+fn is_fresh(key: &str, ttl_secs: u64) -> bool {
     NIP05_TIMESTAMPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(key)
-        .is_some_and(|checked_at| checked_at.elapsed().as_secs() < CACHE_TTL_SECS)
+        .is_some_and(|checked_at| checked_at.elapsed().as_secs() < ttl_secs)
 }
 
 fn resolve_status(key: &str, cached: Option<Nip05Status>) -> Nip05Status {
     match cached {
-        Some(Nip05Status::Verified) => Nip05Status::Verified,
-        Some(Nip05Status::Impersonator) => Nip05Status::Impersonator,
-        Some(Nip05Status::Verifying) => Nip05Status::Verifying,
-        Some(Nip05Status::Error) if is_error_fresh(key) => Nip05Status::Error,
+        Some(Nip05Status::Verified) if is_fresh(key, CACHE_TTL_SECS) => Nip05Status::Verified,
+        Some(Nip05Status::Impersonator) if is_fresh(key, CACHE_TTL_SECS) => {
+            Nip05Status::Impersonator
+        }
+        Some(Nip05Status::Verifying) if is_fresh(key, VERIFYING_TTL_SECS) => Nip05Status::Verifying,
+        Some(Nip05Status::Error) if is_fresh(key, CACHE_TTL_SECS) => Nip05Status::Error,
         _ => Nip05Status::Unknown,
     }
 }
@@ -107,7 +111,9 @@ fn verify_nip05_inner(pubkey: &str, nip05: &str) {
     let pubkey_hex = pubkey.to_string();
     let nip05_str = nip05.to_string();
     let key_clone = key.clone();
-    spawn(async move {
+    // Run detached from the calling badge component scope so scrolling past a badge
+    // cannot cancel the verification task and strand the entry in `Verifying`.
+    crate::platform::spawn::spawn_forever_catch_unwind("nip05_verify", async move {
         let result = do_verify(&pubkey_hex, &nip05_str).await;
         record_status(key_clone, result);
     });
@@ -180,7 +186,16 @@ async fn do_verify(pubkey_hex: &str, nip05: &str) -> Nip05Status {
     };
 
     let name_lower = name.to_lowercase();
-    let returned_pubkey = match names.get(&name_lower).and_then(|v| v.as_str()) {
+    let returned_pubkey = match names
+        .get(&name_lower)
+        .or_else(|| {
+            names
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.as_str())
+    {
         Some(pk) => pk,
         None => return Nip05Status::Impersonator,
     };

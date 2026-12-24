@@ -277,6 +277,7 @@ pub fn TopicCatalogCard(
     let img = sum
         .preview_image
         .clone()
+        .filter(|u| crate::utils::validation::is_valid_http_url(u))
         .or_else(|| nostrblue_protocol::topics::extract_first_image_url(&post.event));
     let short_id = nostrblue_protocol::topics::short_post_id(&post.id);
     let bump_ts = sum.last_bump_at.max(post.created_at);

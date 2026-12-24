@@ -80,9 +80,23 @@ fn WikiSlugTopic(topic: String, #[props(default)] prefer: Option<String>) -> Ele
     ));
 
     let ranked_list = ranked.read().clone();
-    let redirect_list = redirects.read().clone();
-    let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
     let normalized = normalize_wiki_dtag(&topic);
+    let redirect_targets: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for r in redirects.read().iter() {
+            let resolved = wiki_store::resolve_redirect_chain(&r.to);
+            let norm_target = normalize_wiki_dtag(&resolved);
+            if !norm_target.is_empty()
+                && norm_target != normalized
+                && seen.insert(norm_target.clone())
+            {
+                out.push(norm_target);
+            }
+        }
+        out
+    };
+    let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
 
     // Direct-to-Best: immediately render the highest-ranked version with the version switcher!
     if !*loading.read()
@@ -127,7 +141,7 @@ fn WikiSlugTopic(topic: String, #[props(default)] prefer: Option<String>) -> Ele
                     div { class: "rounded-2xl p-5 bg-destructive/10 border border-destructive/30 text-sm text-destructive",
                         "Error loading topic \"{topic}\": {e}"
                     }
-                } else if !redirect_list.is_empty() {
+                } else if !redirect_targets.is_empty() {
                     div { class: "space-y-5",
                         div { class: "rounded-2xl bg-blue-500/8 border border-blue-500/25 p-5 space-y-3",
                             h2 { class: "nb-font-editorial text-xl font-bold text-foreground",
@@ -137,15 +151,15 @@ fn WikiSlugTopic(topic: String, #[props(default)] prefer: Option<String>) -> Ele
                                 "No direct wiki page exists for this slug, but community redirects point to:"
                             }
                             div { class: "flex flex-wrap gap-2 pt-1",
-                                for r in redirect_list.iter() {
+                                for target in redirect_targets.iter() {
                                     Link {
-                                        key: "{r.event_id}",
+                                        key: "{target}",
                                         to: Route::WikiSlug {
-                                            slug: r.to.clone(),
+                                            slug: target.clone(),
                                             prefer: prefer.clone(),
                                         },
                                         class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition",
-                                        span { "{r.to}" }
+                                        span { "{target}" }
                                         ArrowRightLineIcon { class: "w-4 h-4".to_string() }
                                     }
                                 }

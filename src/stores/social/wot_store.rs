@@ -402,14 +402,14 @@ impl WotIndex {
             .collect()
     }
 
-    fn allowed_rank_providers(&self) -> HashSet<&str> {
+    fn allowed_providers_for_metric(&self, metric: &str) -> HashSet<String> {
         self.trusted_providers
             .iter()
             .filter(|p| {
                 p.assertion_kind == KIND_USER_ASSERTION
-                    && (p.metric_tag == "rank" || p.metric_tag.is_empty())
+                    && (p.metric_tag == metric || p.metric_tag.is_empty())
             })
-            .map(|p| p.provider_pubkey.as_str())
+            .map(|p| p.provider_pubkey.clone())
             .collect()
     }
 
@@ -458,11 +458,10 @@ impl WotIndex {
     }
 
     fn recompute_nip85_summaries(&mut self, targets: &HashSet<String>) {
-        let rank_providers: HashSet<String> = self
-            .allowed_rank_providers()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let rank_providers = self.allowed_providers_for_metric("rank");
+        let followers_providers = self.allowed_providers_for_metric("followers");
+        let first_created_providers = self.allowed_providers_for_metric("first_created_at");
+        let reports_providers = self.allowed_providers_for_metric("reports_cnt_recd");
         for target in targets {
             let mut rank_sum = 0u32;
             let mut rank_cnt = 0u32;
@@ -476,22 +475,35 @@ impl WotIndex {
                 if t != target {
                     continue;
                 }
-                provider_count = provider_count.saturating_add(1);
-                last_updated_at = last_updated_at.max(*ts);
+                let mut contributed = false;
                 if rank_providers.contains(provider)
                     && let Some(r) = parsed.rank
                 {
                     rank_sum += u32::from(r);
                     rank_cnt += 1;
+                    contributed = true;
                 }
-                if let Some(f) = parsed.followers {
+                if followers_providers.contains(provider)
+                    && let Some(f) = parsed.followers
+                {
                     followers = Some(followers.map_or(f, |cur| cur.max(f)));
+                    contributed = true;
                 }
-                if let Some(fc) = parsed.first_created_at {
+                if first_created_providers.contains(provider)
+                    && let Some(fc) = parsed.first_created_at
+                {
                     first_created_at = Some(first_created_at.map_or(fc, |cur| cur.min(fc)));
+                    contributed = true;
                 }
-                if let Some(rc) = parsed.reports_cnt_recd {
+                if reports_providers.contains(provider)
+                    && let Some(rc) = parsed.reports_cnt_recd
+                {
                     reports_cnt_recd = Some(reports_cnt_recd.map_or(rc, |cur| cur.max(rc)));
+                    contributed = true;
+                }
+                if contributed {
+                    provider_count = provider_count.saturating_add(1);
+                    last_updated_at = last_updated_at.max(*ts);
                 }
             }
             if provider_count > 0 {
@@ -506,6 +518,8 @@ impl WotIndex {
                         last_updated_at,
                     },
                 );
+            } else {
+                self.nip85_user_summaries.remove(target);
             }
         }
     }
@@ -1133,7 +1147,7 @@ async fn hydrate_wot_from_relays(session_gen: u64) {
         return;
     };
 
-    let (my_hex, missing_contact_pks, all_report_pks, skip_second_hop) = {
+    let (my_hex, capped_follow_pks, missing_contact_pks, all_report_pks, skip_second_hop) = {
         let guard = index().read().unwrap_or_else(|e| e.into_inner());
         let Some(me) = guard.self_pubkey.clone() else {
             return;
@@ -1145,6 +1159,10 @@ async fn hydrate_wot_from_relays(session_gen: u64) {
             .into_iter()
             .take(MAX_RELAY_HYDRATE_FOLLOWS)
             .collect();
+        let capped_pks: Vec<PublicKey> = capped
+            .iter()
+            .filter_map(|pk| PublicKey::from_hex(pk).ok())
+            .collect();
         let missing: Vec<PublicKey> = if skip {
             Vec::new()
         } else {
@@ -1154,14 +1172,11 @@ async fn hydrate_wot_from_relays(session_gen: u64) {
                 .filter_map(|pk| PublicKey::from_hex(pk).ok())
                 .collect()
         };
-        let mut report_pks: Vec<PublicKey> = capped
-            .iter()
-            .filter_map(|pk| PublicKey::from_hex(pk).ok())
-            .collect();
+        let mut report_pks = capped_pks.clone();
         if let Ok(me_pk) = PublicKey::from_hex(&me) {
             report_pks.push(me_pk);
         }
-        (me, missing, report_pks, skip)
+        (me, capped_pks, missing, report_pks, skip)
     };
 
     let mut fetched_contacts_count = 0usize;
@@ -1233,18 +1248,13 @@ async fn hydrate_wot_from_relays(session_gen: u64) {
     // (which already ingested all verified events fetched above) so newest-wins
     // folding is exact.
     let db = client.database();
-    let follow_pks: Vec<PublicKey> = {
+    {
         let guard = index().read().unwrap_or_else(|e| e.into_inner());
         if guard.self_pubkey.as_deref() != Some(my_hex.as_str()) {
             return;
         }
-        guard
-            .follows
-            .iter()
-            .take(MAX_RELAY_HYDRATE_FOLLOWS)
-            .filter_map(|pk| PublicKey::from_hex(pk).ok())
-            .collect()
-    };
+    }
+    let follow_pks = capped_follow_pks;
     let mut db_contacts = Vec::new();
     if !skip_second_hop && !follow_pks.is_empty() {
         let f_contacts = Filter::new()
@@ -1518,11 +1528,24 @@ mod tests {
         };
         idx.ingest_user_assertions(&[low]);
         let snap = idx.snapshot_for(&target.public_key().to_hex());
-        assert_eq!(snap.nip85.as_ref().and_then(|n| n.followers), Some(420));
+        // Provider was only delegated `rank`, so `followers` must not be trusted yet.
+        assert_eq!(snap.nip85.as_ref().and_then(|n| n.followers), None);
         assert_eq!(snap.verdict(25), TrustVerdict::BelowThreshold { rank: 20 });
         assert!(snap.verdict(25).is_outside());
         assert_eq!(snap.verdict(15), TrustVerdict::Nip85Trusted { rank: 20 });
         assert_eq!(snap.verdict(15).is_known(), Some(true));
+
+        // Once `followers` is explicitly delegated to the provider, it is reflected.
+        idx.trusted_providers.push(TrustedProvider {
+            assertion_kind: KIND_USER_ASSERTION,
+            metric_tag: "followers".to_string(),
+            provider_pubkey: provider.public_key().to_hex(),
+            relay_hint: None,
+        });
+        let targets = HashSet::from([target.public_key().to_hex()]);
+        idx.recompute_nip85_summaries(&targets);
+        let snap = idx.snapshot_for(&target.public_key().to_hex());
+        assert_eq!(snap.nip85.as_ref().and_then(|n| n.followers), Some(420));
     }
 
     #[test]

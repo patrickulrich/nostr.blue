@@ -1004,6 +1004,8 @@ impl Engine {
                 self.selected_input_device = device_id.filter(|s| !s.trim().is_empty());
                 let result = if self.input_stream.is_some() {
                     // Restart capture stream on the newly chosen device cleanly.
+                    // Signal only the previous encoding thread's private shutdown token so
+                    // starting the new stream never races against the old token.
                     self.encoding_shutdown.store(true, Ordering::Relaxed);
                     self.input_stream = None;
                     if !self.is_muted.load(Ordering::Relaxed) && self.publishing_armed {
@@ -1051,6 +1053,10 @@ impl Engine {
         jwt: &str,
         my_pubkey: &str,
     ) -> Result<(), String> {
+        // Tear down any previous session, capture/output streams, subscribers,
+        // and mixer channels before establishing a fresh connection.
+        self.do_disconnect();
+
         let mut url = url::Url::parse(relay_url).map_err(|e| format!("Invalid URL: {}", e))?;
 
         // The MoQ convention puts the namespace in the
@@ -1176,7 +1182,11 @@ impl Engine {
             .clone()
             .ok_or_else(|| NO_TRACK_ERROR.to_string())?;
 
-        self.encoding_shutdown.store(false, Ordering::Relaxed);
+        // Signal any prior encoder thread to stop via its own token, then allocate a
+        // fresh per-thread shutdown token so the old thread can never be un-stopped.
+        self.encoding_shutdown.store(true, Ordering::Relaxed);
+        let thread_shutdown = Arc::new(AtomicBool::new(false));
+        self.encoding_shutdown = thread_shutdown.clone();
 
         let host = cpal::default_host();
         let device = if let Some(ref wanted_name) = self.selected_input_device {
@@ -1195,7 +1205,12 @@ impl Engine {
         let hw_channels = stream_config.channels as usize;
         let hw_sample_rate = stream_config.sample_rate.0;
 
-        let (audio_tx, audio_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        // Lock-free SPSC ring between the real-time cpal capture callback and the
+        // encoding thread — zero heap allocations and zero blocking inside the RT callback.
+        let capture_capacity = ((hw_sample_rate as usize * hw_channels.max(1)) / 2).max(16_384);
+        let capture_ring = Arc::new(SpscSampleRing::with_capacity_samples(capture_capacity));
+        let capture_ring_rt = capture_ring.clone();
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let err_fn = |err: cpal::StreamError| {
             log::error!("Audio input error: {}", err);
@@ -1205,7 +1220,8 @@ impl Engine {
             .build_input_stream(
                 &stream_config,
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let _ = audio_tx.send(data.to_vec());
+                    let _ = capture_ring_rt.push_slice(data);
+                    let _ = wake_tx.try_send(());
                 },
                 err_fn,
                 None,
@@ -1218,7 +1234,7 @@ impl Engine {
 
         self.input_stream = Some(stream);
 
-        let encoding_shutdown = self.encoding_shutdown.clone();
+        let encoding_shutdown = thread_shutdown;
         let mic_level = self.mic_level.clone();
         let is_muted = self.is_muted.clone();
         std::thread::spawn(move || {
@@ -1233,6 +1249,7 @@ impl Engine {
                     return;
                 }
             };
+            let mut raw_scratch = vec![0.0f32; 4096];
             let mut mono_scratch = Vec::with_capacity(OPUS_FRAME_SIZE * 2);
             let mut resampler = LinearResampler::new(hw_sample_rate, SAMPLE_RATE);
             let mut pcm_buffer = Vec::with_capacity(OPUS_FRAME_SIZE * 2);
@@ -1242,73 +1259,82 @@ impl Engine {
             let mut was_muted = false;
             let mut current_group: Option<moq_lite::GroupProducer> = None;
             let mut pacer = GroupPacer::default();
-            while let Ok(samples) = audio_rx.recv() {
+            while wake_rx.recv().is_ok() {
                 if encoding_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                mono_scratch.clear();
-                downmix_to_mono(&samples, hw_channels, &mut mono_scratch);
-                resampler.process_into(&mono_scratch, &mut pcm_buffer);
-                let mut read_pos = 0;
-                while pcm_buffer.len() - read_pos >= OPUS_FRAME_SIZE {
-                    let frame = &pcm_buffer[read_pos..read_pos + OPUS_FRAME_SIZE];
-                    let timestamp_us = frame_index * FRAME_DURATION_US;
-                    frame_index += 1;
-                    read_pos += OPUS_FRAME_SIZE;
-                    if is_muted.load(Ordering::Relaxed) {
-                        if !was_muted {
-                            was_muted = true;
+                loop {
+                    let n = capture_ring.drain_into(&mut raw_scratch, capture_ring.capacity());
+                    if n == 0 {
+                        break;
+                    }
+                    if encoding_shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    mono_scratch.clear();
+                    downmix_to_mono(&raw_scratch[..n], hw_channels, &mut mono_scratch);
+                    resampler.process_into(&mono_scratch, &mut pcm_buffer);
+                    let mut read_pos = 0;
+                    while pcm_buffer.len() - read_pos >= OPUS_FRAME_SIZE {
+                        let frame = &pcm_buffer[read_pos..read_pos + OPUS_FRAME_SIZE];
+                        let timestamp_us = frame_index * FRAME_DURATION_US;
+                        frame_index += 1;
+                        read_pos += OPUS_FRAME_SIZE;
+                        if is_muted.load(Ordering::Relaxed) {
+                            if !was_muted {
+                                was_muted = true;
+                                if let Some(mut g) = current_group.take() {
+                                    let _ = g.finish();
+                                }
+                                pacer.reset();
+                            }
+                            mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+                            continue;
+                        }
+                        was_muted = false;
+                        let peak = frame
+                            .iter()
+                            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+                        mic_level.store(peak.to_bits(), Ordering::Relaxed);
+                        let encoded = match encoder.encode_float(frame, &mut output) {
+                            Ok(len) => &output[..len],
+                            Err(e) => {
+                                log::warn!("Opus encode error: {}", e);
+                                continue;
+                            }
+                        };
+                        let ts = encode_quic_varint(timestamp_us);
+                        let mut payload = Vec::with_capacity(ts.len() + encoded.len());
+                        payload.extend_from_slice(&ts);
+                        payload.extend_from_slice(encoded);
+                        if current_group.is_none() {
+                            match track.append_group() {
+                                Ok(g) => current_group = Some(g),
+                                Err(e) => {
+                                    log::warn!("Group open failed: {}, stopping encoding", e);
+                                    return;
+                                }
+                            }
+                        }
+                        let write_result = current_group
+                            .as_mut()
+                            .map_or(Ok(()), |g| g.write_frame(payload));
+                        if let Err(e) = write_result {
+                            log::warn!("Track write failed: {}, stopping encoding", e);
                             if let Some(mut g) = current_group.take() {
                                 let _ = g.finish();
                             }
-                            pacer.reset();
+                            return;
                         }
-                        mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
-                        continue;
-                    }
-                    was_muted = false;
-                    let peak = frame
-                        .iter()
-                        .fold(0.0f32, |acc, &s| acc.max(s.abs()));
-                    mic_level.store(peak.to_bits(), Ordering::Relaxed);
-                    let encoded = match encoder.encode_float(frame, &mut output) {
-                        Ok(len) => &output[..len],
-                        Err(e) => {
-                            log::warn!("Opus encode error: {}", e);
-                            continue;
-                        }
-                    };
-                    let ts = encode_quic_varint(timestamp_us);
-                    let mut payload = Vec::with_capacity(ts.len() + encoded.len());
-                    payload.extend_from_slice(&ts);
-                    payload.extend_from_slice(encoded);
-                    if current_group.is_none() {
-                        match track.append_group() {
-                            Ok(g) => current_group = Some(g),
-                            Err(e) => {
-                                log::warn!("Group open failed: {}, stopping encoding", e);
-                                return;
-                            }
-                        }
-                    }
-                    let write_result = current_group
-                        .as_mut()
-                        .map_or(Ok(()), |g| g.write_frame(payload));
-                    if let Err(e) = write_result {
-                        log::warn!("Track write failed: {}, stopping encoding", e);
-                        if let Some(mut g) = current_group.take() {
+                        if pacer.on_frame_written()
+                            && let Some(mut g) = current_group.take()
+                        {
                             let _ = g.finish();
                         }
-                        return;
                     }
-                    if pacer.on_frame_written()
-                        && let Some(mut g) = current_group.take()
-                    {
-                        let _ = g.finish();
+                    if read_pos > 0 {
+                        pcm_buffer.drain(..read_pos);
                     }
-                }
-                if read_pos > 0 {
-                    pcm_buffer.drain(..read_pos);
                 }
             }
             if let Some(mut g) = current_group.take() {
@@ -1467,10 +1493,43 @@ impl Engine {
         }
 
         let ring_buf_dec = ring_buf.clone();
+        let mixer_channels_dec = self.mixer_channels.clone();
         let levels_map = self.participant_levels.clone();
         let last_frame_map = self.last_frame_ms.clone();
         let pubkey_for_level = pubkey.to_string();
         let decode_task = tokio::spawn(async move {
+            struct MixerChannelCleanupGuard {
+                mixer_channels: Arc<StdMutex<Vec<MixerChannel>>>,
+                ring: Arc<SpscSampleRing>,
+                levels_map: Arc<StdMutex<HashMap<String, f32>>>,
+                last_frame_map: Arc<StdMutex<HashMap<String, f64>>>,
+                pubkey: String,
+            }
+            impl Drop for MixerChannelCleanupGuard {
+                fn drop(&mut self) {
+                    let mut removed = false;
+                    if let Ok(mut channels) = self.mixer_channels.lock() {
+                        let before = channels.len();
+                        channels.retain(|c| !Arc::ptr_eq(&c.ring, &self.ring));
+                        removed = channels.len() < before;
+                    }
+                    if removed {
+                        if let Ok(mut map) = self.levels_map.lock() {
+                            map.remove(&self.pubkey);
+                        }
+                        if let Ok(mut map) = self.last_frame_map.lock() {
+                            map.remove(&self.pubkey);
+                        }
+                    }
+                }
+            }
+            let _cleanup_guard = MixerChannelCleanupGuard {
+                mixer_channels: mixer_channels_dec,
+                ring: ring_buf_dec.clone(),
+                levels_map: levels_map.clone(),
+                last_frame_map: last_frame_map.clone(),
+                pubkey: pubkey_for_level.clone(),
+            };
             let mut decoder = match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
                 Ok(d) => d,
                 Err(e) => {

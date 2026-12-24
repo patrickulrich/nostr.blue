@@ -127,8 +127,20 @@ pub static BACKLINKS_CACHE: std::sync::LazyLock<
     ))
 });
 
-/// Redirects cache (normalized source -> normalized target identifier).
-pub static REDIRECTS_CACHE: std::sync::LazyLock<std::sync::Mutex<LruCache<String, String>>> =
+/// Redirects cache (normalized source -> `(normalized target, created_at)`).
+pub static REDIRECTS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, (String, u64)>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(REDIRECTS_CACHE_SIZE).unwrap(),
+    ))
+});
+
+type AuthorRedirectsMap = LruCache<(String, String), (String, u64)>;
+
+/// Author-scoped redirects cache (`(author_pubkey_hex, normalized_from)` -> `(normalized_to, created_at)`).
+/// Prevents untrusted global `kind 30819` events from hijacking `/wiki/<npub>/<slug>`.
+pub static AUTHOR_REDIRECTS_CACHE: std::sync::LazyLock<std::sync::Mutex<AuthorRedirectsMap>> =
     std::sync::LazyLock::new(|| {
         std::sync::Mutex::new(LruCache::new(
             NonZeroUsize::new(REDIRECTS_CACHE_SIZE).unwrap(),
@@ -261,9 +273,23 @@ pub fn get_redirect_target(identifier: &str) -> Option<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .peek(&normalized)
-        .cloned()
+        .map(|(target, _)| target.clone())
 }
 
+pub fn get_author_redirect_target(author_npub_or_hex: &str, identifier: &str) -> Option<String> {
+    let author_hex = PublicKey::from_bech32(author_npub_or_hex)
+        .or_else(|_| PublicKey::from_hex(author_npub_or_hex))
+        .ok()?
+        .to_hex();
+    let normalized = normalize_wiki_dtag(identifier);
+    AUTHOR_REDIRECTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&(author_hex, normalized))
+        .map(|(target, _)| target.clone())
+}
+
+#[cfg(test)]
 pub fn cache_redirect(source: &str, target: &str) {
     let source_normalized = normalize_wiki_dtag(source);
     let target_normalized = normalize_wiki_dtag(target);
@@ -273,10 +299,43 @@ pub fn cache_redirect(source: &str, target: &str) {
     REDIRECTS_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .put(source_normalized, target_normalized);
+        .put(source_normalized, (target_normalized, u64::MAX));
 }
 
-fn resolve_redirect_chain(identifier: &str) -> String {
+/// Cache a `kind 30819` redirect event in both author-scoped and community redirect caches,
+/// strictly keeping the newest `created_at` per key so older events never overwrite newer ones.
+pub fn cache_redirect_event(redirect: &WikiRedirect) {
+    let source_normalized = normalize_wiki_dtag(&redirect.from);
+    let target_normalized = normalize_wiki_dtag(&redirect.to);
+    if source_normalized == target_normalized
+        || source_normalized.is_empty()
+        || target_normalized.is_empty()
+    {
+        return;
+    }
+    let author_hex = redirect.pubkey.to_ascii_lowercase();
+    if !author_hex.is_empty() {
+        let mut author_cache = AUTHOR_REDIRECTS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (author_hex, source_normalized.clone());
+        let replace = author_cache
+            .peek(&key)
+            .is_none_or(|(_, ts)| redirect.created_at > *ts);
+        if replace {
+            author_cache.put(key, (target_normalized.clone(), redirect.created_at));
+        }
+    }
+    let mut cache = REDIRECTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let replace = cache
+        .peek(&source_normalized)
+        .is_none_or(|(_, ts)| redirect.created_at > *ts);
+    if replace {
+        cache.put(source_normalized, (target_normalized, redirect.created_at));
+    }
+}
+
+pub fn resolve_redirect_chain(identifier: &str) -> String {
     let mut current = identifier.to_string();
     let mut visited = HashSet::new();
     visited.insert(normalize_wiki_dtag(&current));
@@ -288,6 +347,31 @@ fn resolve_redirect_chain(identifier: &str) -> String {
         if !visited.insert(normalized_target) {
             log::warn!(
                 "Wiki redirect cycle detected starting from '{}' (revisited '{}')",
+                identifier,
+                target
+            );
+            break;
+        }
+        current = target;
+    }
+    current
+}
+
+/// Resolve a cycle-safe redirect chain restricted strictly to `kind 30819` redirects
+/// authored by `author_npub_or_hex`.
+pub fn resolve_author_redirect_chain(author_npub_or_hex: &str, identifier: &str) -> String {
+    let mut current = identifier.to_string();
+    let mut visited = HashSet::new();
+    visited.insert(normalize_wiki_dtag(&current));
+    for _ in 0..MAX_REDIRECT_HOPS {
+        let Some(target) = get_author_redirect_target(author_npub_or_hex, &current) else {
+            break;
+        };
+        let normalized_target = normalize_wiki_dtag(&target);
+        if !visited.insert(normalized_target) {
+            log::warn!(
+                "Author wiki redirect cycle detected for '{}' starting from '{}' (revisited '{}')",
+                author_npub_or_hex,
                 identifier,
                 target
             );
@@ -314,6 +398,10 @@ pub fn clear_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    AUTHOR_REDIRECTS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *WIKI_PREFERRED_AUTHORS.write() = Vec::new();
     *WIKI_USER_RELAYS.write() = Vec::new();
     *WIKI_CACHE_REVISION.write() = 0;
@@ -332,8 +420,9 @@ pub fn extract_all_wikilink_targets(content: &str) -> Vec<String> {
         }
     }
 
-    // 2. Djot `[term][]` / `[display][target]` reference links (excluding `[[...]]` macros)
-    for link in extract_djot_wikilink_targets(content) {
+    // 2. Djot `[term][]` / `[display][target]` reference links (parsed directly via jotdown
+    //    so non-ASCII slugs are preserved without HTML-scraping percent-encoded hrefs).
+    for link in nostrblue_protocol::parsing::djot::extract_djot_wikilink_targets(content) {
         let norm = normalize_wiki_dtag(&link);
         if !norm.is_empty() && seen.insert(norm.clone()) {
             targets.push(norm);
@@ -341,31 +430,6 @@ pub fn extract_all_wikilink_targets(content: &str) -> Vec<String> {
     }
 
     targets
-}
-
-fn extract_djot_wikilink_targets(content: &str) -> Vec<String> {
-    use nostrblue_protocol::parsing::djot::{render_djot_document, DjotRenderOptions};
-    // Fast check: only run jotdown if brackets exist.
-    if !content.contains('[') {
-        return Vec::new();
-    }
-    let rendered = render_djot_document(content, &DjotRenderOptions::default());
-    let mut out = Vec::new();
-    let marker = "href=\"/wiki/";
-    let mut rest = rendered.html.as_str();
-    while let Some(idx) = rest.find(marker) {
-        rest = &rest[idx + marker.len()..];
-        if let Some(end) = rest.find(['"', '?', '#']) {
-            let slug = &rest[..end];
-            if !slug.is_empty() {
-                out.push(slug.to_string());
-            }
-            rest = &rest[end..];
-        } else {
-            break;
-        }
-    }
-    out
 }
 
 pub fn parse_wiki_page_event(event: &NostrEvent) -> Option<CachedWikiPage> {
@@ -650,7 +714,7 @@ pub async fn fetch_wiki_page(
     let pubkey = PublicKey::from_bech32(npub)
         .or_else(|_| PublicKey::from_hex(npub))
         .map_err(|e| format!("Invalid author pubkey: {e}"))?;
-    let current = resolve_redirect_chain(identifier);
+    let current = resolve_author_redirect_chain(&pubkey.to_hex(), identifier);
     let norm = normalize_wiki_dtag(&current);
 
     let mut identifiers = vec![current.clone()];
@@ -953,7 +1017,7 @@ pub async fn fetch_wiki_redirects_for_slug(slug: &str) -> StdResult<Vec<WikiRedi
         .collect();
     redirects.sort_by_key(|r| std::cmp::Reverse(r.created_at));
     for r in &redirects {
-        cache_redirect(&r.from, &r.to);
+        cache_redirect_event(r);
     }
     Ok(redirects)
 }
@@ -1494,5 +1558,43 @@ mod tests {
         cache_redirect("hop-e-test", "hop-f-test");
         cache_redirect("hop-f-test", "hop-g-test");
         assert_eq!(resolve_redirect_chain("hop-a-test"), "hop-f-test");
+    }
+
+    #[test]
+    fn test_author_scoped_redirects_and_newest_precedence() {
+        let author_a = Keys::generate().public_key().to_hex();
+        let author_b = Keys::generate().public_key().to_hex();
+
+        let newer = WikiRedirect {
+            event_id: "1".repeat(64),
+            pubkey: author_a.clone(),
+            from: "old-slug-f5".to_string(),
+            to: "new-target-f5".to_string(),
+            created_at: 200,
+        };
+        let older = WikiRedirect {
+            event_id: "2".repeat(64),
+            pubkey: author_a.clone(),
+            from: "old-slug-f5".to_string(),
+            to: "stale-target-f5".to_string(),
+            created_at: 100,
+        };
+        // Insert newest first, then older — newest must still win.
+        cache_redirect_event(&newer);
+        cache_redirect_event(&older);
+
+        assert_eq!(
+            resolve_author_redirect_chain(&author_a, "old-slug-f5"),
+            "new-target-f5"
+        );
+        // Author B's route must NOT be hijacked by Author A's redirect.
+        assert_eq!(
+            resolve_author_redirect_chain(&author_b, "old-slug-f5"),
+            "old-slug-f5"
+        );
+        assert_eq!(
+            get_redirect_target("old-slug-f5").as_deref(),
+            Some("new-target-f5")
+        );
     }
 }

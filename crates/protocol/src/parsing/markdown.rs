@@ -564,9 +564,18 @@ pub fn render_article_document(
                     classes: classes_owned,
                     attrs: attrs_owned,
                 }));
+                let mut heading_link_depth = 0usize;
                 for inner_ev in &events[i + 1..end_idx.min(events.len())] {
                     match inner_ev {
-                        Event::Text(t) => {
+                        Event::Start(Tag::Link { .. }) => {
+                            heading_link_depth += 1;
+                            out.push(inner_ev.clone().into_static());
+                        }
+                        Event::End(TagEnd::Link) => {
+                            heading_link_depth = heading_link_depth.saturating_sub(1);
+                            out.push(inner_ev.clone().into_static());
+                        }
+                        Event::Text(t) if heading_link_depth == 0 => {
                             expand_inline_text(t, &mut out, &mut inline_uris, &sorted_highlights);
                         }
                         other => out.push(other.clone().into_static()),

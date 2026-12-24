@@ -111,7 +111,7 @@ pub async fn cancel_scheduled_post(id: &str) {
     let mut posts = list_scheduled_posts();
     posts.retain(|p| p.id != id);
     save_scheduled_posts(&pk, &posts);
-    let _ = draft_store::delete_draft(&draft_d_tag(id)).await;
+    let _ = draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(id)).await;
 }
 
 /// Re-entrancy guard preventing overlapping 30s ticker ticks from publishing
@@ -140,7 +140,8 @@ pub async fn publish_due_scheduled_posts() {
         return;
     }
 
-    let mut published_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut published_count = 0usize;
+    let key = storage_key_for(&pk);
     for post in due {
         // Abort immediately if the user switched accounts or logged out while
         // a previous post was awaiting external signer approval.
@@ -149,6 +150,16 @@ pub async fn publish_due_scheduled_posts() {
         {
             log::warn!("Scheduled post publish aborted: session changed mid-batch");
             break;
+        }
+        // Re-check local storage before publishing in case the user cancelled
+        // this post while an earlier post was awaiting signer approval.
+        let still_scheduled = storage::get::<Vec<ScheduledPost>>(&key)
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.id == post.id);
+        if !still_scheduled {
+            log::info!("Skipping scheduled post {}: cancelled before publish", post.id);
+            continue;
         }
         match publish_note_tracked(
             post.content.clone(),
@@ -159,31 +170,29 @@ pub async fn publish_due_scheduled_posts() {
         .await
         {
             Ok(result) => {
+                // Immediately remove from storage after each successful publish so a crash
+                // or interruption mid-batch cannot double-publish already-sent posts.
+                let mut latest = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
+                latest.retain(|p| p.id != post.id);
+                save_scheduled_posts(&pk, &latest);
+                published_count += 1;
                 if auth_store::session_current(session_gen) {
                     if let Some(ev) = result.event {
                         feed_cache::push_optimistic_feed_item(FeedItem::original(ev));
                     }
-                    let _ = draft_store::delete_draft(&draft_d_tag(&post.id)).await;
+                    let _ = draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&post.id))
+                        .await;
                 }
-                published_ids.insert(post.id);
             }
             Err(e) => {
                 log::warn!("Scheduled post {} failed, keeping for retry: {e}", post.id);
             }
         }
     }
-    if !published_ids.is_empty() {
-        // Re-read storage under the same account key and remove only published
-        // IDs so posts newly scheduled during `.await` are never overwritten.
-        let key = storage_key_for(&pk);
-        let mut latest = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
-        latest.retain(|p| !published_ids.contains(&p.id));
-        save_scheduled_posts(&pk, &latest);
-        if auth_store::session_current(session_gen) {
-            notices::push_notice(UserNotice::ScheduledPublished {
-                count: published_ids.len(),
-            });
-        }
+    if published_count > 0 && auth_store::session_current(session_gen) {
+        notices::push_notice(UserNotice::ScheduledPublished {
+            count: published_count,
+        });
     }
 }
 

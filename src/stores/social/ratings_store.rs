@@ -13,9 +13,9 @@ use nostr::filter::{Filter, SingleLetterTag};
 use nostr::key::PublicKey;
 use nostr::nips::nip01::{Coordinate, Nip01Tag};
 use nostrblue_protocol::ratings::{
-    aggregate_ratings, canonical_rating_d_tag, deduplicate_ratings, format_normalized_rating,
-    format_star_tag, parse_entity_rating, query_d_tags_for_target, EntityRatingRecord,
-    RatingAggregate, RatingMark, KIND_ENTITY_RATING,
+    aggregate_ratings, canonical_rating_d_tag, deduplicate_ratings_for_target,
+    format_normalized_rating, format_star_tag, parse_entity_rating, query_d_tags_for_target,
+    EntityRatingRecord, RatingAggregate, RatingMark, KIND_ENTITY_RATING,
 };
 use std::time::Duration;
 
@@ -77,8 +77,8 @@ pub async fn fetch_ratings_for_target(
     }
 
     let parsed: Vec<EntityRatingRecord> = events.iter().filter_map(parse_entity_rating).collect();
-    let deduped = deduplicate_ratings(parsed);
     let cache_key = canonical_rating_d_tag(mark, target);
+    let deduped = deduplicate_ratings_for_target(parsed, &cache_key);
     if dioxus::core::Runtime::try_current().is_some() {
         RATINGS_BY_TARGET
             .resolve()
@@ -159,7 +159,7 @@ pub async fn publish_entity_rating(
             .peek_entry(&d_tag)
             .unwrap_or_default();
         existing.push(record.clone());
-        let deduped = deduplicate_ratings(existing);
+        let deduped = deduplicate_ratings_for_target(existing, &d_tag);
         RATINGS_BY_TARGET.resolve().insert_entry(d_tag, deduped);
     }
     Ok(record)

@@ -238,6 +238,96 @@ pub fn wiki_href(target_slug: &str, preferred_author_npub: Option<&str>) -> Stri
     }
 }
 
+/// Split raw unescaped prose into alternating plain slices (`false`) and rendered wikilink HTML (`true`).
+pub(crate) fn split_wikilinks_segments<'a>(
+    text: &'a str,
+    preferred_author_npub: Option<&str>,
+    out: &mut Vec<(bool, std::borrow::Cow<'a, str>)>,
+) {
+    let mut step1: Vec<(bool, std::borrow::Cow<'a, str>)> = Vec::new();
+    let mut last = 0usize;
+    for caps in WIKILINK_REGEX.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let target_raw = caps.get(1).map(|c| c.as_str()).unwrap_or("");
+        if is_non_wiki_macro(target_raw) {
+            continue;
+        }
+        let stripped = strip_wikilink_prefix(target_raw);
+        let target = normalize_wiki_dtag(stripped);
+        if target.is_empty() {
+            continue;
+        }
+        let display = caps
+            .get(2)
+            .map(|c| c.as_str().trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stripped);
+        let href = wiki_href(&target, preferred_author_npub);
+        if m.start() > last {
+            step1.push((false, std::borrow::Cow::Borrowed(&text[last..m.start()])));
+        }
+        step1.push((
+            true,
+            std::borrow::Cow::Owned(format!(
+                r#"<a href="{}" class="wikilink" data-target="{}">{}</a>"#,
+                html_escape(&href),
+                html_escape(&target),
+                html_escape(display),
+            )),
+        ));
+        last = m.end();
+    }
+    if last < text.len() {
+        step1.push((false, std::borrow::Cow::Borrowed(&text[last..])));
+    }
+
+    for (is_html, seg) in step1 {
+        if is_html {
+            out.push((true, seg));
+            continue;
+        }
+        let s = match seg {
+            std::borrow::Cow::Borrowed(b) => b,
+            std::borrow::Cow::Owned(_) => unreachable!(),
+        };
+        let mut last2 = 0usize;
+        for caps in ASCIIDOC_WIKILINK_MACRO_REGEX.captures_iter(s) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            let target_raw = caps.get(1).map(|c| c.as_str()).unwrap_or("");
+            let target = normalize_wiki_dtag(target_raw);
+            if target.is_empty() {
+                continue;
+            }
+            let display = caps
+                .get(2)
+                .map(|c| c.as_str().trim())
+                .filter(|d| !d.is_empty())
+                .unwrap_or(target_raw);
+            let href = wiki_href(&target, preferred_author_npub);
+            if m.start() > last2 {
+                out.push((false, std::borrow::Cow::Borrowed(&s[last2..m.start()])));
+            }
+            out.push((
+                true,
+                std::borrow::Cow::Owned(format!(
+                    r#"<a href="{}" class="wikilink" data-target="{}">{}</a>"#,
+                    html_escape(&href),
+                    html_escape(&target),
+                    html_escape(display),
+                )),
+            ));
+            last2 = m.end();
+        }
+        if last2 < s.len() {
+            out.push((false, std::borrow::Cow::Borrowed(&s[last2..])));
+        }
+    }
+}
+
 /// Render wikilinks in content to clickable HTML links.
 ///
 /// Routes all wikilinks to `/wiki/<slug>` (or `/wiki/<slug>?prefer=<npub>` when

@@ -83,31 +83,48 @@ pub async fn fetch_engagement(
             Ok(events) => {
                 // Prime ONLY legitimate anchor recipients (never arbitrary attacker `p` tags).
                 prime_zap_recipient_keys_filtered(&events, Some(&allowed_union)).await;
+                let mut seen_reactions: HashSet<(EventId, PublicKey)> = HashSet::new();
+                let mut seen_reposts: HashSet<(EventId, PublicKey)> = HashSet::new();
+                let mut seen_zaps: HashSet<EventId> = HashSet::new();
                 for event in events {
                     let target_id = extract_e_tag_event_id(&event);
                     if let Some(target_id) = target_id
-                        && let Some(data) = engagement.get_mut(&target_id) {
-                            match event.kind.as_u16() {
-                                7 => data.reaction_count += 1,
-                                6 => data.repost_count += 1,
-                                // Only a verified receipt whose zap request
-                                // references this note AND pays its author or split counts.
-                                9735 => {
-                                    let allowed = allowed_by_id
-                                        .get(&target_id)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]);
-                                    if let Some(zap) = verified_zap_for_recipients(
-                                        &event,
-                                        Some(&target_id),
-                                        allowed,
-                                    ) {
-                                        data.zap_total_msat += zap.amount_msats;
-                                    }
+                        && let Some(data) = engagement.get_mut(&target_id)
+                    {
+                        match event.kind.as_u16() {
+                            // NIP-25: deduplicate reactions per (target, reactor pubkey) and ignore dislikes.
+                            7 => {
+                                let c = event.content.trim();
+                                if c != "-"
+                                    && c != "👎"
+                                    && seen_reactions.insert((target_id, event.pubkey))
+                                {
+                                    data.reaction_count += 1;
                                 }
-                                _ => {}
                             }
+                            6 => {
+                                if seen_reposts.insert((target_id, event.pubkey)) {
+                                    data.repost_count += 1;
+                                }
+                            }
+                            // Only a verified receipt whose zap request
+                            // references this note AND pays its author or split counts.
+                            9735 if seen_zaps.insert(event.id) => {
+                                let allowed = allowed_by_id
+                                    .get(&target_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                if let Some(zap) = verified_zap_for_recipients(
+                                    &event,
+                                    Some(&target_id),
+                                    allowed,
+                                ) {
+                                    data.zap_total_msat += zap.amount_msats;
+                                }
+                            }
+                            _ => {}
                         }
+                    }
                 }
             }
             Err(e) => {
@@ -120,17 +137,28 @@ pub async fn fetch_engagement(
 }
 
 fn extract_e_tag_event_id(event: &Event) -> Option<EventId> {
+    // Per NIP-25, reactions (`kind:7`) place the reacted-to event in the LAST `e` tag.
+    let e_tag = SingleLetterTag::from_char('e').unwrap();
+    let cap_e_tag = SingleLetterTag::from_char('E').unwrap();
+    if event.kind == Kind::Reaction {
+        for tag in event.tags.iter().rev() {
+            if (tag.single_letter_tag() == Some(e_tag)
+                || tag.single_letter_tag() == Some(cap_e_tag))
+                && let Some(content) = tag.content()
+                && let Ok(id) = EventId::from_hex(content)
+            {
+                return Some(id);
+            }
+        }
+        return None;
+    }
     for tag in event.tags.iter() {
-        if tag.single_letter_tag() == Some(SingleLetterTag::from_char('e').unwrap())
+        if (tag.single_letter_tag() == Some(e_tag) || tag.single_letter_tag() == Some(cap_e_tag))
             && let Some(content) = tag.content()
-                && let Ok(id) = EventId::from_hex(content) {
-                    return Some(id);
-                }
-        if tag.single_letter_tag() == Some(SingleLetterTag::from_char('E').unwrap())
-            && let Some(content) = tag.content()
-                && let Ok(id) = EventId::from_hex(content) {
-                    return Some(id);
-                }
+            && let Ok(id) = EventId::from_hex(content)
+        {
+            return Some(id);
+        }
     }
     None
 }

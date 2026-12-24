@@ -80,16 +80,34 @@ async fn sync_all_shows_inner() -> Result<(), String> {
     }
 }
 
+fn normalized_rss_show_key(feed_url: &str) -> String {
+    format!("rss:{}", super::identity::normalize_feed_url(feed_url))
+}
+
+fn show_key_matches_feed(existing_key: &str, feed_url: &str) -> bool {
+    let norm = normalized_rss_show_key(feed_url);
+    if existing_key == norm {
+        return true;
+    }
+    existing_key
+        .strip_prefix("rss:")
+        .is_some_and(|raw| normalized_rss_show_key(raw) == norm)
+}
+
 async fn sync_show(
     sub: &PodcastSubscription,
     feed: &crate::services::podcast_rss::RssPodcast,
 ) -> Result<(), String> {
-    let show_key = format!("rss:{}", feed.feed_url);
+    let show_key = normalized_rss_show_key(&feed.feed_url);
+    let sub_url_opt = sub.feed_url.as_deref();
     let existing = super::db::get_shows()
         .await
         .unwrap_or_default()
         .into_iter()
-        .find(|(entry, _)| entry.show_key == show_key)
+        .find(|(entry, _)| {
+            show_key_matches_feed(&entry.show_key, &feed.feed_url)
+                || sub_url_opt.is_some_and(|u| show_key_matches_feed(&entry.show_key, u))
+        })
         .map(|(entry, _)| entry);
     // Auto-download is purely a per-show decision (show-page toggle);
     // there is no global default to inherit.
@@ -168,12 +186,12 @@ pub async fn toggle_show_auto_download(
     image: Option<&str>,
     enable: bool,
 ) -> Result<bool, String> {
-    let show_key = format!("rss:{feed_url}");
+    let show_key = normalized_rss_show_key(feed_url);
     let (existing_entry, existing_sub) = super::db::get_shows()
         .await
         .unwrap_or_default()
         .into_iter()
-        .find(|(entry, _)| entry.show_key == show_key)
+        .find(|(entry, _)| show_key_matches_feed(&entry.show_key, feed_url))
         .unwrap_or((ShowCacheEntry {
             show_key: show_key.clone(),
             title: title.map(String::from),
@@ -185,6 +203,7 @@ pub async fn toggle_show_auto_download(
         }, None));
     // Preserve an existing subscription blob (sync writes it); otherwise
     // look the show up in the subscription list so mirrors keep working.
+    let norm_feed = super::identity::normalize_feed_url(feed_url);
     let sub_json = match existing_sub {
         Some(json) => Some(json),
         None => {
@@ -192,12 +211,17 @@ pub async fn toggle_show_auto_download(
                 .read()
                 .subscriptions
                 .iter()
-                .find(|s| s.feed_url.as_deref() == Some(feed_url))
+                .find(|s| {
+                    s.feed_url
+                        .as_deref()
+                        .is_some_and(|u| super::identity::normalize_feed_url(u) == norm_feed)
+                })
                 .cloned();
             sub.and_then(|s| serde_json::to_string(&s).ok())
         }
     };
     let entry = ShowCacheEntry {
+        show_key: show_key.clone(),
         auto_download: enable,
         ..existing_entry
     };
@@ -228,12 +252,11 @@ pub async fn toggle_show_auto_download(
 
 /// Current auto-download flag for a show (show-page button state).
 pub async fn show_auto_download_enabled(feed_url: &str) -> bool {
-    let show_key = format!("rss:{feed_url}");
     super::db::get_shows()
         .await
         .unwrap_or_default()
         .into_iter()
-        .any(|(entry, _)| entry.show_key == show_key && entry.auto_download)
+        .any(|(entry, _)| show_key_matches_feed(&entry.show_key, feed_url) && entry.auto_download)
 }
 
 /// Write-through cache for browsed/played tracks (nostr podcasts, music).

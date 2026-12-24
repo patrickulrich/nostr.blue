@@ -14,8 +14,9 @@ use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
 use crate::stores::profiles::{get_cached_profile_tracked, prefetch_profiles};
 use crate::stores::subscription_manager;
 use crate::stores::topic_store::{
-    build_topic_thread_tree, fetch_post_by_id, fetch_post_replies, fetch_topic_metadata,
-    fetch_topic_pins, fetch_votes_batch, parse_topic_post, TopicPost, VoteCounts,
+    build_topic_thread_tree, build_topic_thread_tree_for_root, fetch_post_by_id,
+    fetch_post_replies, fetch_topic_metadata, fetch_topic_pins, fetch_votes_batch,
+    parse_topic_post, TopicPost, VoteCounts,
 };
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
@@ -196,13 +197,53 @@ pub fn TopicPostDetail(topic: String, post_id: String) -> Element {
         });
     }));
 
-    let replies_list = flat_replies.read().clone();
+    let all_replies = flat_replies.read().clone();
+    let muted_posts_snap = cached_muted_posts.read().clone();
+    let blocked_users_snap = cached_blocked_users.read().clone();
+    let muted_words_snap = cached_muted_words.read().clone();
+    let my_pubkey_for_filter = auth_store::get_pubkey().unwrap_or_default();
+    let replies_list: Vec<TopicPost> = all_replies
+        .iter()
+        .filter(|reply| {
+            if let Some(ref muted_set) = muted_posts_snap
+                && nostr_client::is_post_muted_cached(&reply.id, muted_set).unwrap_or(false)
+            {
+                return false;
+            }
+            if let Some(ref blocked_set) = blocked_users_snap
+                && nostr_client::is_user_blocked_cached(&reply.pubkey, blocked_set).unwrap_or(false)
+            {
+                return false;
+            }
+            if let Some(ref words_set) = muted_words_snap
+                && reply.pubkey != my_pubkey_for_filter
+            {
+                let hashtags: Vec<String> = reply
+                    .event
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.kind() == "t")
+                    .filter_map(|tag| tag.content().map(|s| s.to_string()))
+                    .collect();
+                if crate::utils::content_filter::contains_muted_word(
+                    &reply.content,
+                    &hashtags,
+                    words_set,
+                ) {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
     let reply_count = replies_list.len();
     let mode = *display_mode.read();
 
     // Build lookup map (`short_id -> TopicPost`) & reverse backlinks map (`short_id -> Vec<quoting short_ids>`)
     let mut by_short_id: HashMap<String, TopicPost> = HashMap::new();
     let mut pair_list: Vec<(String, String)> = Vec::new();
+    let main_post_id_opt = post.read().as_ref().map(|op| op.id.clone());
     if let Some(ref op) = *post.read() {
         by_short_id.insert(short_post_id(&op.id), op.clone());
         pair_list.push((op.id.clone(), op.content.clone()));
@@ -213,7 +254,11 @@ pub fn TopicPostDetail(topic: String, post_id: String) -> Element {
     }
     let backlinks = build_backlinks_map(&pair_list);
     let thread_tree = if mode == ThreadDisplayMode::Threaded {
-        build_topic_thread_tree(replies_list.clone())
+        if let Some(ref root_id) = main_post_id_opt {
+            build_topic_thread_tree_for_root(root_id, all_replies.clone())
+        } else {
+            build_topic_thread_tree(all_replies.clone())
+        }
     } else {
         Vec::new()
     };

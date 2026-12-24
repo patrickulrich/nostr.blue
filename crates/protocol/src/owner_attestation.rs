@@ -33,17 +33,29 @@ impl AttestationConditions {
             return Ok(parsed);
         }
         for part in trimmed.split('&') {
+            if part.is_empty() {
+                return Err("Empty NIP-OA condition segment".to_string());
+            }
             if let Some(k) = part.strip_prefix("kind=") {
+                if parsed.kind.is_some() {
+                    return Err("Duplicate kind condition in NIP-OA attestation".to_string());
+                }
                 let kind_val = k
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid kind predicate: {part}"))?;
                 parsed.kind = Some(kind_val);
             } else if let Some(after) = part.strip_prefix("created_at>") {
+                if parsed.created_at_after.is_some() {
+                    return Err("Duplicate created_at> condition in NIP-OA attestation".to_string());
+                }
                 let ts = after
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid created_at> predicate: {part}"))?;
                 parsed.created_at_after = Some(ts);
             } else if let Some(before) = part.strip_prefix("created_at<") {
+                if parsed.created_at_before.is_some() {
+                    return Err("Duplicate created_at< condition in NIP-OA attestation".to_string());
+                }
                 let ts = before
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid created_at< predicate: {part}"))?;
@@ -144,24 +156,40 @@ pub fn sign_owner_attestation(
 }
 
 impl OwnerAttestation {
+    /// Return a canonically normalized copy (lowercase 64-hex owner pubkey, trimmed
+    /// conditions, lowercase 128-hex signature).
+    pub fn normalized(&self) -> Result<Self, String> {
+        let owner_pk = PublicKey::parse(self.owner_pubkey_hex.trim())
+            .map_err(|e| format!("Invalid owner pubkey: {e}"))?;
+        let conditions = self.conditions.trim().to_string();
+        let _ = AttestationConditions::parse(&conditions)?;
+        let signature_hex = self.signature_hex.trim().to_ascii_lowercase();
+        if signature_hex.len() != 128 || !signature_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid BIP-340 signature hex length".to_string());
+        }
+        Ok(Self {
+            owner_pubkey_hex: owner_pk.to_hex(),
+            conditions,
+            signature_hex,
+        })
+    }
+
     /// Cryptographically verify this credential against `agent_pubkey_hex` using BIP-340 Schnorr.
     pub fn verify(&self, agent_pubkey_hex: &str) -> Result<(), String> {
         let agent_pk = PublicKey::parse(agent_pubkey_hex)
             .map_err(|e| format!("Invalid agent pubkey: {e}"))?;
-        let owner_pk = PublicKey::parse(&self.owner_pubkey_hex)
-            .map_err(|e| format!("Invalid owner pubkey: {e}"))?;
-        let _ = AttestationConditions::parse(&self.conditions)?;
+        let norm = self.normalized()?;
 
-        let xonly_bytes = hex::decode(owner_pk.to_hex())
+        let xonly_bytes = hex::decode(&norm.owner_pubkey_hex)
             .map_err(|_| "Invalid owner pubkey hex".to_string())?;
         let xonly = XOnlyPublicKey::from_slice(&xonly_bytes)
             .map_err(|e| format!("Invalid x-only pubkey: {e}"))?;
-        let sig_bytes = hex::decode(self.signature_hex.trim())
+        let sig_bytes = hex::decode(&norm.signature_hex)
             .map_err(|_| "Invalid signature hex".to_string())?;
         let sig = SchnorrSignature::from_slice(&sig_bytes)
             .map_err(|e| format!("Invalid BIP-340 signature: {e}"))?;
 
-        let digest = owner_attestation_digest(&agent_pk.to_hex(), &self.conditions);
+        let digest = owner_attestation_digest(&agent_pk.to_hex(), &norm.conditions);
         let secp = Secp256k1::verification_only();
         secp.verify_schnorr(&sig, &digest, &xonly)
             .map_err(|_| "Owner attestation Schnorr signature verification failed".to_string())
@@ -174,14 +202,17 @@ impl OwnerAttestation {
             .unwrap_or(false)
     }
 
-    /// Encode as the standard NIP-OA `["auth", owner_hex, conditions, sig_hex]` Nostr tag.
+    /// Encode as the canonical NIP-OA `["auth", owner_hex_lower, trimmed_conditions, sig_hex_lower]` Nostr tag.
     pub fn to_auth_tag(&self) -> Tag {
+        let owner_hex = PublicKey::parse(self.owner_pubkey_hex.trim())
+            .map(|pk| pk.to_hex())
+            .unwrap_or_else(|_| self.owner_pubkey_hex.trim().to_ascii_lowercase());
         Tag::custom(
             "auth",
             vec![
-                self.owner_pubkey_hex.to_ascii_lowercase(),
-                self.conditions.clone(),
-                self.signature_hex.to_ascii_lowercase(),
+                owner_hex,
+                self.conditions.trim().to_string(),
+                self.signature_hex.trim().to_ascii_lowercase(),
             ],
         )
     }
@@ -194,7 +225,11 @@ impl OwnerAttestation {
         let owner_pubkey_hex = slice[1].trim().to_ascii_lowercase();
         let conditions = slice[2].trim().to_string();
         let signature_hex = slice[3].trim().to_ascii_lowercase();
-        if owner_pubkey_hex.len() != 64 || signature_hex.len() != 128 {
+        if owner_pubkey_hex.len() != 64
+            || !owner_pubkey_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || signature_hex.len() != 128
+            || !signature_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         Some(Self {
@@ -204,16 +239,17 @@ impl OwnerAttestation {
         })
     }
 
-    /// Parse either a JSON object or JSON tag array `["auth", owner, conditions, sig]`.
+    /// Parse either a JSON object or JSON tag array `["auth", owner, conditions, sig]`,
+    /// returning a canonically normalized credential.
     pub fn parse_user_input(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
         if let Ok(att) = serde_json::from_str::<OwnerAttestation>(trimmed) {
-            return Ok(att);
+            return att.normalized();
         }
         if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
             && let Some(att) = Self::from_tag_slice(&arr)
         {
-            return Ok(att);
+            return att.normalized();
         }
         Err("Paste a valid NIP-OA JSON credential or [\"auth\", owner, conditions, sig] array".to_string())
     }

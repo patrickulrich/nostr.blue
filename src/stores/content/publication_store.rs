@@ -108,7 +108,7 @@ impl AutoUpdate {
 }
 
 /// Reference to a publication child section/sub-index (`a` or `e` tag).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SectionReference {
     /// Coordinate (`kind:pubkey:d`) or legacy 64-hex event ID.
     pub address: String,
@@ -225,11 +225,15 @@ impl PartialEq for PublicationTree {
 impl PublicationTree {
     pub fn new(root: PublicationIndex) -> Self {
         let mut nodes = HashMap::new();
+        // Filter out self-loops (`section_ref.address == root.a_tag`) so a malformed
+        // index cannot overwrite the root node and wipe the TOC.
         let root_children: Vec<String> = root
             .section_addresses
             .iter()
+            .filter(|s| s.address != root.a_tag)
             .map(|s| s.address.clone())
             .collect();
+        let is_root_leaf = root_children.is_empty();
         nodes.insert(
             root.a_tag.clone(),
             PublicationNode {
@@ -237,12 +241,15 @@ impl PublicationTree {
                 title: root.title.clone(),
                 parent: None,
                 children: root_children,
-                is_leaf: root.section_addresses.is_empty(),
+                is_leaf: is_root_leaf,
                 resolved: true,
                 depth: 0,
             },
         );
         for (idx, section_ref) in root.section_addresses.iter().enumerate() {
+            if section_ref.address == root.a_tag {
+                continue;
+            }
             let fallback_title = parse_coordinate_address(&section_ref.address)
                 .map(|(_, _, d)| format_d_tag_as_title(&d))
                 .unwrap_or_else(|| format!("Section {}", idx + 1));
@@ -515,8 +522,17 @@ pub static PUBLICATIONS_CACHE: std::sync::LazyLock<
     ))
 });
 
-/// Section cache (keyed by canonical `a_tag` OR pinned `event_id` hex).
+/// Section cache (keyed strictly by canonical `a_tag`, holding latest known revision).
 pub static SECTIONS_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<LruCache<String, PublicationSection>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(LruCache::new(
+        NonZeroUsize::new(SECTION_CACHE_SIZE).unwrap(),
+    ))
+});
+
+/// Isolated pinned-version section cache (keyed strictly by `event_id` hex).
+pub static SECTIONS_BY_ID_CACHE: std::sync::LazyLock<
     std::sync::Mutex<LruCache<String, PublicationSection>>,
 > = std::sync::LazyLock::new(|| {
     std::sync::Mutex::new(LruCache::new(
@@ -580,11 +596,67 @@ pub fn get_cached_section(key: &str) -> Option<PublicationSection> {
         .cloned()
 }
 
+pub fn get_cached_section_by_id(event_id: &str) -> Option<PublicationSection> {
+    SECTIONS_BY_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peek(&event_id.to_ascii_lowercase())
+        .cloned()
+}
+
+/// Verify that a Nostr event belongs to the referenced coordinate (`kind:pubkey:d`)
+/// or matches a legacy raw 64-hex event ID reference.
+fn event_matches_ref_address(ev: &NostrEvent, address: &str) -> bool {
+    if let Some((kind, pk, d)) = parse_coordinate_address(address) {
+        ev.kind.as_u16() == kind
+            && ev.pubkey == pk
+            && ev.tags.identifier().is_some_and(|ev_d| ev_d == d)
+    } else {
+        ev.id.to_hex().eq_ignore_ascii_case(address)
+    }
+}
+
+/// Verify that a parsed section belongs to the referenced coordinate or legacy event ID.
+pub fn section_matches_ref_address(sec: &PublicationSection, address: &str) -> bool {
+    event_matches_ref_address(&sec.event, address)
+}
+
+/// Look up a cached section respecting NKBIP-01 `auto_update` version-pinning rules.
+///
+/// For `AutoUpdate::No` with a pinned `event_id`, ONLY returns the exact pinned event
+/// from `SECTIONS_BY_ID_CACHE` (never silently serving a newer `a_tag` revision).
+pub fn get_cached_section_for_ref(
+    section_ref: &SectionReference,
+    auto_update: AutoUpdate,
+) -> Option<PublicationSection> {
+    match (auto_update, section_ref.event_id.as_deref()) {
+        (AutoUpdate::No, Some(pinned)) => get_cached_section_by_id(pinned)
+            .filter(|s| section_matches_ref_address(s, &section_ref.address)),
+        (AutoUpdate::Ask, Some(pinned)) => {
+            let mut sec = get_cached_section_by_id(pinned)
+                .filter(|s| section_matches_ref_address(s, &section_ref.address))?;
+            if let Some(latest) = get_cached_section(&section_ref.address)
+                && latest.event.id != sec.event.id
+                && latest.event.created_at > sec.event.created_at
+            {
+                sec.has_newer_version = true;
+                sec.newer_event_id = Some(latest.event.id.to_hex());
+            }
+            Some(sec)
+        }
+        _ => get_cached_section(&section_ref.address)
+            .or_else(|| get_cached_section_by_id(&section_ref.address)),
+    }
+}
+
 pub fn cache_section(section: PublicationSection) {
     crate::stores::event_cache::ingest_event(&section.event);
-    let mut cache = SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let ev_hex = section.event.id.to_hex();
-    cache.put(ev_hex, section.clone());
+    SECTIONS_BY_ID_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(ev_hex, section.clone());
+    let mut cache = SECTIONS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = cache.peek(&section.a_tag)
         && existing.event.created_at > section.event.created_at
     {
@@ -617,6 +689,10 @@ pub fn clear_cache() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     SECTIONS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    SECTIONS_BY_ID_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -1255,15 +1331,10 @@ pub async fn fetch_sections_batch(
         {
             relay_hints.push(h.clone());
         }
-        // Check cache (prefer pinned event_id when `AutoUpdate::No`).
-        let cached = match (auto_update, r.event_id.as_deref()) {
-            (AutoUpdate::No, Some(pinned)) => get_cached_section(pinned)
-                .or_else(|| get_cached_section(&r.address)),
-            _ => get_cached_section(&r.address),
-        };
+        // Check cache strictly honoring `auto_update` + pinned `event_id` isolation.
+        let cached = get_cached_section_for_ref(r, auto_update);
         if let Some(mut sec) = cached {
             sec.pinned_event_id = r.event_id.clone();
-            // For `Ask`, if we only have the pinned copy, still allow network check only if missing.
             resolved_map.insert(r.address.clone(), sec);
         } else {
             missing_refs.push(r.clone());
@@ -1293,10 +1364,24 @@ pub async fn fetch_sections_batch(
         }
 
         for r in &missing_refs {
-            let pinned_ev = r.event_id.as_deref().and_then(|id| by_event_id.get(id));
+            // Verify pinned event actually matches the referenced `(kind, pubkey, d)` coordinate
+            // so a forged/mismatched `event_id` cannot inject unrelated content under another coordinate.
+            let pinned_ev = r
+                .event_id
+                .as_deref()
+                .and_then(|id| by_event_id.get(&id.to_ascii_lowercase()))
+                .filter(|ev| event_matches_ref_address(ev, &r.address));
             let latest_ev = latest_by_coord
                 .get(&r.address)
-                .or_else(|| by_event_id.get(&r.address));
+                .or_else(|| by_event_id.get(&r.address.to_ascii_lowercase()))
+                .filter(|ev| event_matches_ref_address(ev, &r.address));
+
+            // Cache both latest and pinned separately when available.
+            if let Some(l) = latest_ev
+                && let Some(l_sec) = parse_publication_section(l)
+            {
+                cache_section(l_sec);
+            }
 
             let chosen = match auto_update {
                 AutoUpdate::No => pinned_ev.or(latest_ev),
@@ -1517,7 +1602,7 @@ pub async fn fetch_publication_root(naddr: &str) -> StdResult<PublicationTree, S
     let mut tree = PublicationTree::new(publication.clone());
     // Seed any already-cached sections synchronously for instant 0ms paint.
     for r in &publication.section_addresses {
-        if let Some(sec) = get_cached_section(&r.address) {
+        if let Some(sec) = get_cached_section_for_ref(r, publication.auto_update) {
             tree.resolve_section(sec);
         }
     }
@@ -1830,20 +1915,22 @@ pub async fn publish_publication_index_full(
     {
         tags.push(Tag::custom("summary", vec![s.trim().to_string()]));
     }
-    if let Some(ref img) = params.cover_image
-        && let Ok(url) = Url::parse(img.trim())
-    {
-        tags.push(Tag::custom("image", vec![url.to_string()]));
+    if let Some(ref img) = params.cover_image {
+        let trimmed = img.trim();
+        if nostrblue_protocol::validation::is_valid_http_url(trimmed) {
+            tags.push(Tag::custom("image", vec![trimmed.to_string()]));
+        }
     }
     if let Some(ref ver) = params.version
         && !ver.trim().is_empty()
     {
         tags.push(Tag::custom("version", vec![ver.trim().to_string()]));
     }
-    if let Some(ref src) = params.source_url
-        && let Ok(url) = Url::parse(src.trim())
-    {
-        tags.push(Tag::custom("s", vec![url.to_string()]));
+    if let Some(ref src) = params.source_url {
+        let trimmed = src.trim();
+        if nostrblue_protocol::validation::is_valid_http_url(trimmed) {
+            tags.push(Tag::custom("s", vec![trimmed.to_string()]));
+        }
     }
     if let Some(ref pub_on) = params.published_on
         && !pub_on.trim().is_empty()
@@ -1883,15 +1970,24 @@ pub async fn publish_publication_index_full(
         }
     }
     for section_ref in &params.section_addresses {
+        let is_legacy_event_id = !section_ref.address.contains(':')
+            && EventId::from_hex(&section_ref.address).is_ok();
         let mut tag_values = vec![section_ref.address.clone()];
         let relay = section_ref.relay_hint.as_deref().unwrap_or("");
-        if let Some(ref ev_id) = section_ref.event_id {
-            tag_values.push(relay.to_string());
-            tag_values.push(ev_id.clone());
-        } else if !relay.is_empty() {
-            tag_values.push(relay.to_string());
+        if is_legacy_event_id {
+            if !relay.is_empty() {
+                tag_values.push(relay.to_string());
+            }
+            tags.push(Tag::custom("e", tag_values));
+        } else {
+            if let Some(ref ev_id) = section_ref.event_id {
+                tag_values.push(relay.to_string());
+                tag_values.push(ev_id.clone());
+            } else if !relay.is_empty() {
+                tag_values.push(relay.to_string());
+            }
+            tags.push(Tag::custom("a", tag_values));
         }
-        tags.push(Tag::custom("a", tag_values));
     }
     if let Some(ref opts) = params.publish_options {
         tags.extend(opts.to_nostr_tags());
@@ -1906,12 +2002,7 @@ pub async fn publish_publication_index_full(
     let naddr = build_hinted_naddr(KIND_INDEX, event.pubkey, &d_tag, &write_relays)
         .ok_or("Failed to encode publication naddr")?;
 
-    if let Some(mut parsed) = parse_publication_index(&event) {
-        parsed.naddr = naddr.clone();
-        parsed.seen_on = write_relays;
-        cache_publication(parsed);
-    }
-
+    let published_event = event.clone();
     crate::stores::publish_queue::enqueue_and_await(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("publication".to_string()),
@@ -1919,6 +2010,12 @@ pub async fn publish_publication_index_full(
         HashMap::new(),
     )
     .await?;
+
+    if let Some(mut parsed) = parse_publication_index(&published_event) {
+        parsed.naddr = naddr.clone();
+        parsed.seen_on = write_relays;
+        cache_publication(parsed);
+    }
 
     Ok(naddr)
 }

@@ -40,16 +40,17 @@ pub fn store_held_attestation(
     account_pubkey_hex: &str,
     attestation: OwnerAttestation,
 ) -> Result<(), String> {
-    attestation.verify(account_pubkey_hex)?;
+    let normalized = attestation.normalized()?;
+    normalized.verify(account_pubkey_hex)?;
     let pk_norm = account_pubkey_hex.trim().to_ascii_lowercase();
-    if let Ok(json) = serde_json::to_string(&attestation) {
+    if let Ok(json) = serde_json::to_string(&normalized) {
         let _ = storage::set(&format!("{STORAGE_PREFIX}{pk_norm}"), &json);
     }
     *HELD_ATTESTATION_SYNC
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = Some((pk_norm, attestation.clone()));
+        .unwrap_or_else(|e| e.into_inner()) = Some((pk_norm, normalized.clone()));
     if dioxus::core::Runtime::try_current().is_some() {
-        *HELD_AGENT_ATTESTATION.write() = Some(attestation);
+        *HELD_AGENT_ATTESTATION.write() = Some(normalized);
     }
     Ok(())
 }
@@ -64,12 +65,16 @@ pub fn remove_held_attestation(account_pubkey_hex: &str) {
 /// Restore and cryptographically re-verify any saved credential for `account_pubkey_hex`.
 pub fn restore_held_attestation_for_account(account_pubkey_hex: &str) -> Option<OwnerAttestation> {
     let pk_norm = account_pubkey_hex.trim().to_ascii_lowercase();
+    clear_agent_attestation_state();
     let json: String = storage::get(&format!("{STORAGE_PREFIX}{pk_norm}")).ok()?;
-    let att: OwnerAttestation = serde_json::from_str(&json).ok()?;
-    if att.verify(&pk_norm).is_err() {
-        let _ = storage::delete(&format!("{STORAGE_PREFIX}{pk_norm}"));
-        return None;
-    }
+    let raw: OwnerAttestation = serde_json::from_str(&json).ok()?;
+    let att = match raw.normalized() {
+        Ok(n) if n.verify(&pk_norm).is_ok() => n,
+        _ => {
+            let _ = storage::delete(&format!("{STORAGE_PREFIX}{pk_norm}"));
+            return None;
+        }
+    };
     *HELD_ATTESTATION_SYNC
         .write()
         .unwrap_or_else(|e| e.into_inner()) = Some((pk_norm, att.clone()));
@@ -102,14 +107,23 @@ pub fn current_valid_auth_tag_for_signer(
     Some(att.to_auth_tag())
 }
 
-/// Convenience helper restoring the active account's credential if logged in.
+/// Convenience helper restoring the active account's credential if logged in
+/// (also re-syncing if the in-memory cache belongs to a previous account).
 pub fn ensure_restored_for_current_account() {
-    if let Some(pk) = auth_store::get_pubkey()
-        && HELD_ATTESTATION_SYNC
+    let Some(pk) = auth_store::get_pubkey() else {
+        clear_agent_attestation_state();
+        return;
+    };
+    let needs_restore = {
+        let guard = HELD_ATTESTATION_SYNC
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-    {
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some((bound_pk, _)) => !bound_pk.eq_ignore_ascii_case(&pk),
+            None => true,
+        }
+    };
+    if needs_restore {
         let _ = restore_held_attestation_for_account(&pk);
     }
 }

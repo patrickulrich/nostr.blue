@@ -286,7 +286,9 @@ pub fn parse_game_listing(event: &Event) -> Option<GameListing> {
     let mut banner = json_str(&["banner", "cover"]).and_then(|u| sanitize_https_url(&u));
     let mut play_url = json_str(&["website", "url", "play_url"]).and_then(|u| sanitize_https_url(&u));
     let mut nsite_address: Option<String> = None;
-    let mut developer_pubkey = event.pubkey.to_hex();
+    // Always attribute publisher/developer authoritatively to the event's cryptographic signer;
+    // never let an untrusted `p` tag spoof another developer's identity or score verification.
+    let developer_pubkey = event.pubkey.to_hex();
     let mut tags_vec: Vec<String> = Vec::new();
     let mut supported_kinds: Vec<u16> = Vec::new();
 
@@ -309,10 +311,11 @@ pub fn parse_game_listing(event: &Event) -> Option<GameListing> {
                 banner = sanitize_https_url(v);
             }
             "web" | "url" | "r" if play_url.is_none() => {
-                if let Some(u) = sanitize_https_url(v) {
-                    // Strip NIP-89 `<bech32>` template placeholders to base game URL.
-                    let clean = u.split("<bech32>").next().unwrap_or(&u).to_string();
-                    play_url = Some(clean);
+                // Strip NIP-89 `<bech32>` template placeholders BEFORE `Url::parse` so angle
+                // brackets are not percent-encoded into `%3Cbech32%3E` or rejected.
+                let stripped = v.split("<bech32>").next().unwrap_or(v);
+                if let Some(u) = sanitize_https_url(stripped) {
+                    play_url = Some(u);
                 }
             }
             "nsite" if nsite_address.is_none() && !v.is_empty() => {
@@ -325,11 +328,6 @@ pub fn parse_game_listing(event: &Event) -> Option<GameListing> {
                     && is_site_or_napplet_kind(target.kind)
                 {
                     nsite_address = Some(target.to_route_address());
-                }
-            }
-            "p" if s.get(3).is_some_and(|role| role.eq_ignore_ascii_case("developer")) => {
-                if let Ok(pk) = nostr::key::PublicKey::from_hex(v) {
-                    developer_pubkey = pk.to_hex();
                 }
             }
             "k" => {
@@ -459,10 +457,12 @@ pub fn parse_game_score(event: &Event, known_listings: &[GameListing]) -> Option
             "game_name" | "title" if game_name_tag.is_none() => game_name_tag = Some(v.to_string()),
             "a" if game_coord.is_none() => game_coord = Some(v.to_string()),
             "score" | "points" if score_val.is_none() => {
-                score_val = v
-                    .parse::<i64>()
-                    .ok()
-                    .or_else(|| v.parse::<f64>().ok().map(|f| f.round() as i64));
+                score_val = v.parse::<i64>().ok().or_else(|| {
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
+                        .map(|f| f.round() as i64)
+                });
             }
             "mode" | "difficulty" if mode.is_none() => mode = Some(v.to_string()),
             "level" | "stage" if level.is_none() => level = Some(v.to_string()),
@@ -510,18 +510,29 @@ pub fn parse_game_score(event: &Event, known_listings: &[GameListing]) -> Option
     let signer_hex = event.pubkey.to_hex();
 
     // Match against known game listings to resolve human name & developer verification.
-    let matched_listing = known_listings.iter().find(|l| {
-        game_coord.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&l.coordinate))
-            || l.d_tag.eq_ignore_ascii_case(&inferred_game_id)
-            || l.coordinate.eq_ignore_ascii_case(&inferred_game_id)
-            || l.name.eq_ignore_ascii_case(&inferred_game_id)
+    let exact_coord_listing = game_coord.as_deref().and_then(|c| {
+        known_listings
+            .iter()
+            .find(|l| c.eq_ignore_ascii_case(&l.coordinate))
+    });
+    let matched_listing = exact_coord_listing.or_else(|| {
+        known_listings.iter().find(|l| {
+            l.coordinate.eq_ignore_ascii_case(&inferred_game_id)
+                || l.d_tag.eq_ignore_ascii_case(&inferred_game_id)
+                || l.name.eq_ignore_ascii_case(&inferred_game_id)
+        })
     });
 
     // Verified developer check:
-    // A score is developer-verified if the event was signed by the listing's developer
-    // pubkey (typically tagging the player via `["p", player_pubkey]`).
-    let (player_pubkey, verified_developer, attesting_pubkey) = match matched_listing {
-        Some(listing) if listing.developer_pubkey.eq_ignore_ascii_case(&signer_hex) => {
+    // Require BOTH an exact coordinate reference (`a` tag or coordinate `inferred_game_id`)
+    // AND cryptographic authorship by the listing's own publisher (`listing.pubkey`),
+    // preventing slug/name-collision score spoofing across unrelated listings.
+    let (player_pubkey, verified_developer, attesting_pubkey) = match exact_coord_listing.or_else(|| {
+        known_listings
+            .iter()
+            .find(|l| l.coordinate.eq_ignore_ascii_case(&inferred_game_id))
+    }) {
+        Some(listing) if listing.pubkey.eq_ignore_ascii_case(&signer_hex) => {
             let player = tagged_player.unwrap_or_else(|| signer_hex.clone());
             (player, true, Some(signer_hex))
         }

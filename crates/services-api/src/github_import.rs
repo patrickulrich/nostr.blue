@@ -99,24 +99,27 @@ pub async fn fetch_github_repo(owner: &str, repo: &str) -> Result<GitHubRepo, St
         urlencoding::encode(owner),
         urlencoding::encode(repo),
     );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = nostrblue_platform::http::http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "nostr-blue"),
+        "GitHub repo import",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {}", e))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("Repository not found".to_string());
     }
     if !response.status().is_success() {
         return Err(format!("GitHub API error: {}", response.status()));
     }
-    response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 2 * 1024 * 1024)
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+    serde_json::from_str(&body).map_err(|e| format!("Failed to parse response: {}", e))
 }
 /// Parse a GitLab URL (`gitlab.com`) to extract the full project path (supports nested groups).
 pub fn parse_gitlab_url(url: &str) -> Option<String> {
@@ -179,13 +182,14 @@ pub fn parse_codeberg_url(url: &str) -> Option<(String, String)> {
 pub async fn fetch_gitlab_repo(project_path: &str) -> Result<GitHubRepo, String> {
     let encoded = urlencoding::encode(project_path);
     let url = format!("https://gitlab.com/api/v4/projects/{encoded}");
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?
-        .get(&url)
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+    let client = nostrblue_platform::http::http_client()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client.get(&url).header("User-Agent", "nostr-blue"),
+        "GitLab repo import",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {e}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("Repository not found on GitLab".to_string());
     }
@@ -228,9 +232,10 @@ pub async fn fetch_gitlab_repo(project_path: &str) -> Result<GitHubRepo, String>
         last_activity_at: String,
         namespace: GitLabNamespace,
     }
-    let proj: GitLabProject = response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 2 * 1024 * 1024)
         .await
+        .map_err(|e| format!("Failed to read GitLab response: {e}"))?;
+    let proj: GitLabProject = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse GitLab response: {e}"))?;
     let raw_avatar = proj
         .avatar_url
@@ -275,13 +280,14 @@ pub async fn fetch_codeberg_repo(owner: &str, repo: &str) -> Result<GitHubRepo, 
         urlencoding::encode(owner),
         urlencoding::encode(repo),
     );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {e}"))?
-        .get(&url)
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+    let client = nostrblue_platform::http::http_client()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client.get(&url).header("User-Agent", "nostr-blue"),
+        "Codeberg repo import",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {e}"))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err("Repository not found on Codeberg".to_string());
     }
@@ -320,9 +326,10 @@ pub async fn fetch_codeberg_repo(owner: &str, repo: &str) -> Result<GitHubRepo, 
         updated_at: String,
         owner: CodebergOwner,
     }
-    let cb: CodebergRepo = response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 2 * 1024 * 1024)
         .await
+        .map_err(|e| format!("Failed to read Codeberg response: {e}"))?;
+    let cb: CodebergRepo = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse Codeberg response: {e}"))?;
     Ok(GitHubRepo {
         name: cb.name,
@@ -403,21 +410,24 @@ pub async fn fetch_file_commits(
         urlencoding::encode(git_ref),
         limit,
     );
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept", "application/vnd.github.v3+json")
-        .header("User-Agent", "nostr-blue")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = nostrblue_platform::http::http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client
+            .get(&url)
+            .header("Accept", "application/vnd.github.v3+json")
+            .header("User-Agent", "nostr-blue"),
+        "GitHub file commits",
+    )
+    .await
+    .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("GitHub API error: {}", response.status()));
     }
-    response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 4 * 1024 * 1024)
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+    serde_json::from_str(&body).map_err(|e| format!("Failed to parse response: {}", e))
 }
 #[cfg(test)]
 mod tests {

@@ -108,6 +108,97 @@ fn tmp_path_for(rel: &str) -> PathBuf {
     super::resolver::media_dir().join(s)
 }
 
+fn validator_path_for(rel: &str) -> PathBuf {
+    let mut s = std::path::PathBuf::from(rel).into_os_string();
+    s.push(".tmp.meta");
+    super::resolver::media_dir().join(s)
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ResumeValidator {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl ResumeValidator {
+    fn if_range_value(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+            .or_else(|| self.last_modified.as_deref().filter(|v| !v.is_empty()))
+    }
+
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        let etag = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.starts_with("W/"))
+            .map(str::to_string);
+        let last_modified = headers
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        if etag.is_none() && last_modified.is_none() {
+            None
+        } else {
+            Some(Self {
+                etag,
+                last_modified,
+            })
+        }
+    }
+}
+
+/// Parse RFC 9110 `Content-Range: bytes <start>-<end>/<total_or_*>` and return `Some(start)`
+/// only when `<start> <= <end>` (and if total is numeric, `<end> < total`).
+fn parse_content_range_start(header: &str) -> Option<u64> {
+    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_str = total_part.trim();
+    if total_str != "*" {
+        let total: u64 = total_str.parse().ok()?;
+        if end >= total {
+            return None;
+        }
+    }
+    Some(start)
+}
+
+async fn read_resume_validator(path: &std::path::Path) -> Option<ResumeValidator> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn write_resume_validator(path: &std::path::Path, validator: &ResumeValidator) {
+    if let Ok(bytes) = serde_json::to_vec(validator) {
+        let _ = tokio::fs::write(path, bytes).await;
+    }
+}
+
+/// RAII guard for an active download transfer slot: guarantees `ACTIVE_COUNT` is
+/// decremented, the cancel registry entry is removed, and the worker is woken even
+/// if `run_download` returns early or unwinds on panic.
+struct ActiveDownloadGuard {
+    id: String,
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        cleanup_cancel(&self.id);
+        ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
+        wake_worker();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Boot + public API
 // ---------------------------------------------------------------------------
@@ -476,6 +567,7 @@ fn delete_now(id: &str) {
         if let Some(rel) = rel {
             let _ = tokio::fs::remove_file(absolute_media_path(&rel)).await;
             let _ = tokio::fs::remove_file(tmp_path_for(&rel)).await;
+            let _ = tokio::fs::remove_file(validator_path_for(&rel)).await;
         }
         refresh_storage_used().await;
         refresh_downloads_browse_cache();
@@ -526,23 +618,33 @@ async fn run_tick() {
         if active >= MAX_CONCURRENT {
             return;
         }
-        let next = {
-            let state = super::store::DOWNLOADS.read();
-            state
+        // Atomically claim the next Queued item AND register its cancel flag
+        // synchronously before spawning so the next loop iteration (or a concurrent
+        // pause()/delete()) can never spawn a duplicate task or miss cancellation.
+        let claimed: Option<(String, CancelFlag)> = {
+            let mut state = super::store::DOWNLOADS.write();
+            if let Some(item) = state
                 .items
-                .iter()
+                .iter_mut()
                 .find(|i| i.status == DownloadStatus::Queued)
-                .cloned()
+            {
+                let id = item.id.clone();
+                let flag = std::sync::Arc::new(AtomicU8::new(CANCEL_RUN));
+                with_cancel_registry(|registry| registry.insert(id.clone(), flag.clone()));
+                item.status = DownloadStatus::Downloading;
+                item.error = None;
+                Some((id, flag))
+            } else {
+                None
+            }
         };
-        let Some(item) = next else {
+        let Some((id, flag)) = claimed else {
             return;
         };
         ACTIVE_COUNT.fetch_add(1, Ordering::SeqCst);
-        let id = item.id.clone();
         spawn_engine("downloads-transfer", async move {
-            run_download(&id).await;
-            ACTIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
-            wake_worker();
+            let _slot_guard = ActiveDownloadGuard { id: id.clone() };
+            run_download(&id, flag).await;
         });
     }
 }
@@ -610,7 +712,7 @@ async fn truncate_and_reopen(
         .map_err(|e| format!("Failed to reopen temp file: {e}"))
 }
 
-async fn run_download(id: &str) {
+async fn run_download(id: &str, flag: CancelFlag) {
     let item = match super::store::get_item_from_store(id) {
         Some(item) => item,
         None => return,
@@ -619,27 +721,26 @@ async fn run_download(id: &str) {
         set_status(id, DownloadStatus::Failed, Some("No file path".into()));
         return;
     };
-    let flag = std::sync::Arc::new(AtomicU8::new(CANCEL_RUN));
-    with_cancel_registry(|registry| registry.insert(id.to_string(), flag.clone()));
-
-    // A racing pause() may have flipped the item to Paused between the
-    // worker pick and this point (before the cancel flag was registered).
-    // The store is the source of truth: only proceed while still Queued.
-    let still_queued = {
-        let state = super::store::DOWNLOADS.read();
-        state
-            .items
-            .iter()
-            .any(|i| i.id == id && i.status == DownloadStatus::Queued)
-    };
-    if !still_queued {
-        cleanup_cancel(id);
-        return;
-    }
-    set_status(id, DownloadStatus::Downloading, None);
 
     let final_path = absolute_media_path(&rel_path);
     let tmp_path = tmp_path_for(&rel_path);
+    let validator_path = validator_path_for(&rel_path);
+
+    let initial_cancel = flag.load(Ordering::SeqCst);
+    if initial_cancel != CANCEL_RUN {
+        match initial_cancel {
+            CANCEL_DELETE => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&validator_path).await;
+                delete_now(id);
+            }
+            _ => {
+                set_status(id, DownloadStatus::Paused, None);
+            }
+        }
+        return;
+    }
+
     if let Some(parent) = final_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -654,7 +755,6 @@ async fn run_download(id: &str) {
         Ok(file) => file,
         Err(e) => {
             finish_with_error(id, format!("Failed to open temp file: {e}"));
-            cleanup_cancel(id);
             return;
         }
     };
@@ -666,8 +766,8 @@ async fn run_download(id: &str) {
     {
         drop(file);
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&validator_path).await;
         finish_with_error(id, format!("Blocked unsafe download URL: {reason}"));
-        cleanup_cancel(id);
         return;
     }
     let max_bytes = if item.auto {
@@ -678,6 +778,7 @@ async fn run_download(id: &str) {
     if start_offset > max_bytes {
         drop(file);
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&validator_path).await;
         finish_with_error(
             id,
             format!(
@@ -685,44 +786,118 @@ async fn run_download(id: &str) {
                 max_bytes / (1024 * 1024)
             ),
         );
-        cleanup_cancel(id);
         return;
     }
 
-    // Request phase: honor a resume `Range` when a partial exists, with
-    // explicit 416 handling (retry once from byte 0 without the header) and
-    // range-ignoring 2xx handling (truncate, then stream the full body).
+    // Load persisted ETag/Last-Modified validator for conditional `If-Range` resume.
+    // Without a validator we cannot safely prove the remote object is unchanged, so
+    // discard any unvalidated partial and restart cleanly from byte 0.
+    let mut validator = if start_offset > 0 {
+        read_resume_validator(&validator_path).await
+    } else {
+        None
+    };
+    if start_offset > 0
+        && validator
+            .as_ref()
+            .and_then(ResumeValidator::if_range_value)
+            .is_none()
+    {
+        drop(file);
+        let _ = tokio::fs::remove_file(&validator_path).await;
+        file = match truncate_and_reopen(&tmp_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                finish_with_error(id, e);
+                return;
+            }
+        };
+        start_offset = 0;
+        validator = None;
+    }
+
+    // Request phase: honor a conditional `Range` + `If-Range` when a validated
+    // partial exists, verify `Content-Range` on 206, handle 416 (retry once from
+    // byte 0 without Range), and truncate on 2xx full-body responses.
     let mut retried_without_range = false;
     let (response, partial) = loop {
+        let cancel_now = flag.load(Ordering::SeqCst);
+        if cancel_now != CANCEL_RUN {
+            drop(file);
+            match cancel_now {
+                CANCEL_DELETE => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    let _ = tokio::fs::remove_file(&validator_path).await;
+                    delete_now(id);
+                }
+                _ => {
+                    set_status(id, DownloadStatus::Paused, None);
+                }
+            }
+            return;
+        }
         let client = match download_client() {
             Ok(c) => c,
             Err(e) => {
                 finish_with_error(id, format!("HTTP client error: {e}"));
-                cleanup_cancel(id);
                 return;
             }
         };
         let mut request = client.get(&item.remote_url);
         if start_offset > 0 {
             request = request.header("Range", format!("bytes={start_offset}-"));
+            if let Some(if_range) = validator.as_ref().and_then(ResumeValidator::if_range_value) {
+                request = request.header(reqwest::header::IF_RANGE, if_range);
+            }
         }
         let response = match request.send().await {
             Ok(response) => response,
             Err(e) => {
                 finish_with_error(id, format!("Network error: {e}"));
-                cleanup_cancel(id);
                 return;
             }
         };
         match classify_resume_response(response.status(), start_offset, retried_without_range) {
-            ResumeAction::Stream { partial } => break (response, partial),
+            ResumeAction::Stream { partial } => {
+                if partial {
+                    let cr_start = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_start);
+                    if cr_start != Some(start_offset) {
+                        if !retried_without_range {
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&validator_path).await;
+                            file = match truncate_and_reopen(&tmp_path).await {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    finish_with_error(id, e);
+                                    return;
+                                }
+                            };
+                            start_offset = 0;
+                            validator = None;
+                            retried_without_range = true;
+                            continue;
+                        }
+                        finish_with_error(
+                            id,
+                            "Server returned 206 Partial Content with invalid Content-Range"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+                break (response, partial);
+            }
             ResumeAction::DiscardPartialAndStream => {
                 drop(file);
+                let _ = tokio::fs::remove_file(&validator_path).await;
                 file = match truncate_and_reopen(&tmp_path).await {
                     Ok(f) => f,
                     Err(e) => {
                         finish_with_error(id, e);
-                        cleanup_cancel(id);
                         return;
                     }
                 };
@@ -731,24 +906,27 @@ async fn run_download(id: &str) {
             }
             ResumeAction::RetryWithoutRange => {
                 drop(file);
+                let _ = tokio::fs::remove_file(&validator_path).await;
                 file = match truncate_and_reopen(&tmp_path).await {
                     Ok(f) => f,
                     Err(e) => {
                         finish_with_error(id, e);
-                        cleanup_cancel(id);
                         return;
                     }
                 };
                 start_offset = 0;
+                validator = None;
                 retried_without_range = true;
             }
             ResumeAction::Fail(msg) => {
                 finish_with_error(id, msg);
-                cleanup_cancel(id);
                 return;
             }
         }
     };
+    if let Some(next_validator) = ResumeValidator::from_headers(response.headers()) {
+        write_resume_validator(&validator_path, &next_validator).await;
+    }
     let content_length_total: Option<Result<u64, ()>> = response
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
@@ -762,13 +940,14 @@ async fn run_download(id: &str) {
         Some(Err(())) => {
             drop(file);
             let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(&validator_path).await;
             finish_with_error(id, "Invalid Content-Length (size overflow)".to_string());
-            cleanup_cancel(id);
             return;
         }
         Some(Ok(total)) if total > max_bytes => {
             drop(file);
             let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(&validator_path).await;
             finish_with_error(
                 id,
                 format!(
@@ -776,7 +955,6 @@ async fn run_download(id: &str) {
                     max_bytes / (1024 * 1024)
                 ),
             );
-            cleanup_cancel(id);
             return;
         }
         Some(Ok(total)) => Some(total),
@@ -841,12 +1019,14 @@ async fn run_download(id: &str) {
     drop(file);
     if size_exceeded {
         let _ = tokio::fs::remove_file(&tmp_path).await;
+        let _ = tokio::fs::remove_file(&validator_path).await;
     }
 
     if let Some(mode) = cancelled {
         match mode {
             CANCEL_DELETE => {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&validator_path).await;
                 delete_now(id);
             }
             _ => {
@@ -857,7 +1037,6 @@ async fn run_download(id: &str) {
                 flush_item_to_db(id);
             }
         }
-        cleanup_cancel(id);
         return;
     }
     if let Some(err) = io_error {
@@ -867,16 +1046,16 @@ async fn run_download(id: &str) {
             stored.error = Some(err.clone());
         });
         flush_item_to_db(id);
-        cleanup_cancel(id);
         return;
     }
 
     if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
         finish_with_error(id, format!("Failed to finalize file: {e}"));
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        cleanup_cancel(id);
+        let _ = tokio::fs::remove_file(&validator_path).await;
         return;
     }
+    let _ = tokio::fs::remove_file(&validator_path).await;
     let completed_at = now_secs();
     let settings = super::store::DOWNLOADS.read().settings.clone();
     let cached_art = if settings.include_offline_artwork {
@@ -904,7 +1083,6 @@ async fn run_download(id: &str) {
     refresh_storage_used().await;
     refresh_downloads_browse_cache();
     run_cleanup_pass();
-    cleanup_cancel(id);
 }
 
 async fn cache_offline_artwork(track: &MusicTrack) -> Option<String> {

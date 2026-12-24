@@ -49,8 +49,9 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
         loading.set(true);
         spawn(async move {
             let n_clone = n.clone();
-            let (repo_res, releases_res) =
-                futures::join!(fetch_repository(&n), fetch_repo_releases(&n_clone));
+            // Serialize `fetch_repository` first so repo-specific relays are cached
+            // before querying releases.
+            let repo_res = fetch_repository(&n).await;
             if request_gen.current() != captured_gen {
                 return;
             }
@@ -62,6 +63,10 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                 Err(e) => {
                     repo_error.set(Some(format!("Failed to load repository: {e}")));
                 }
+            }
+            let releases_res = fetch_repo_releases(&n_clone).await;
+            if request_gen.current() != captured_gen {
+                return;
             }
             match releases_res {
                 Ok(fetched) => {

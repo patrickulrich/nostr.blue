@@ -558,19 +558,22 @@ async fn run_osv_audit(
     let payload = OsvBatchRequest { queries };
     let client = crate::platform::http::http_client()
         .map_err(|e| format!("HTTP client error: {e}"))?;
-    let resp = client
-        .post("https://api.osv.dev/v1/querybatch")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("OSV.dev request failed: {e}"))?;
+    let resp = crate::platform::http::send_with_timeout(
+        client
+            .post("https://api.osv.dev/v1/querybatch")
+            .json(&payload),
+        "OSV.dev querybatch",
+    )
+    .await
+    .map_err(|e| format!("OSV.dev request failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("OSV.dev API error: {}", resp.status()));
     }
-    let parsed: OsvBatchResponse = resp
-        .json()
+    let body = crate::platform::http::read_response_text_bounded(resp, 4 * 1024 * 1024)
         .await
-        .map_err(|e| format!("Failed to parse OSV.dev response: {e}"))?;
+        .map_err(|e| format!("Failed to read OSV.dev response: {e}"))?;
+    let parsed: OsvBatchResponse =
+        serde_json::from_str(&body).map_err(|e| format!("Failed to parse OSV.dev response: {e}"))?;
     let mut out: HashMap<String, Vec<OsvAdvisory>> = HashMap::new();
     for (dep, res) in batch.iter().zip(parsed.results) {
         if !res.vulns.is_empty() {

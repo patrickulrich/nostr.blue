@@ -382,14 +382,13 @@ pub async fn fetch_newest_members_list(
     kind: u16,
 ) -> std::result::Result<Option<NostrEvent>, String> {
     let filters = super::fetch::community_list_filters(community, kind);
-    let client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
-    let events = crate::stores::nostr_client::fetch_with_client(
-        &client,
-        crate::stores::nostr_client::FetchTarget::Auto(filters),
+    let relays = community.relays_for(Some(CommunityRelayMarker::Approvals));
+    let events = super::fetch::fetch_with_community_relays(
+        filters,
+        &relays,
         crate::stores::nostr_client::FetchProfile::Std,
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     let filtered: Vec<NostrEvent> = if kind == KIND_APPROVED_MEMBERS {
         events
             .into_iter()

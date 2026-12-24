@@ -234,12 +234,15 @@ fn is_notification_muted(
     false
 }
 
+/// Whether a notification represents a verified zap/tip (exempt from anti-spam / anonymous WoT gate).
+/// Unverified NIP-61 Nutzaps remain subject to WoT and anti-spam filtering.
 fn is_zap_notification(notif: &NotificationType) -> bool {
     let z = matches!(notif, NotificationType::Zap(_));
     #[cfg(feature = "scruple")]
     let z = z || matches!(notif, NotificationType::ScrupleTip(_));
     #[cfg(feature = "cashu")]
-    let z = z || matches!(notif, NotificationType::Nutzap(_));
+    let z = z
+        || matches!(notif, NotificationType::Nutzap(ev) if loader::extract_nutzap_amount(ev).is_some());
     z
 }
 
@@ -372,6 +375,16 @@ pub fn Notifications() -> Element {
 
         let task = spawn(async move {
             let initial_pubkey = auth_store::get_pubkey();
+            if let Some(pk) = initial_pubkey
+                .as_deref()
+                .and_then(|hex| PublicKey::from_hex(hex).ok())
+            {
+                // Prime our own LNURL `nostrPubkey` early so verified `kind 9735` zap receipts
+                // pass NIP-57 verification as soon as they render.
+                spawn(async move {
+                    crate::services::aggregation::prime_zap_recipient_pubkeys(&[pk]).await;
+                });
+            }
 
             // 1. Frame-0 local DB SWR hydration (instant paint before network stream)
             let cached = load_cached_notifications().await;
@@ -786,6 +799,16 @@ pub fn Notifications() -> Element {
         let mut spam_window = DuplicateSpamWindow::default();
 
         for notif in raw.iter() {
+            // Fail closed on unverified/forged `kind 9735` zap receipts across single cards,
+            // grouped cards, and activity summaries (reactively updates on `LNURL_PUBKEY_VERSION`).
+            if let NotificationType::Zap(ev) = notif {
+                let verified = my_pk.as_ref().is_some_and(|pk| {
+                    crate::services::aggregation::verified_zap_for_profile(ev, pk).is_some()
+                });
+                if !verified {
+                    continue;
+                }
+            }
             if is_notification_muted(
                 notif,
                 blocked.as_deref(),

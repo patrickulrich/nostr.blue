@@ -297,7 +297,10 @@ impl OptimisticList for BookmarkList {
 /// * `event_id` - The event ID to bookmark, or a `kind:pubkey:d` coordinate
 pub async fn bookmark_event(event_id: String) -> Result<(), String> {
     let event_id = parse_bookmark_reference(&event_id)?;
-    if is_bookmarked_peek(&event_id) && !is_privately_bookmarked_peek(&event_id) {
+    if is_bookmarked_peek(&event_id) {
+        if is_privately_bookmarked_peek(&event_id) {
+            return move_bookmark_visibility(event_id, false).await;
+        }
         return Ok(());
     }
     ListSync::apply(ListChange::Add(event_id)).await
@@ -312,12 +315,18 @@ pub async fn bookmark_event_private(event_id: String) -> Result<(), String> {
     if is_privately_bookmarked_peek(&reference) {
         return Ok(());
     }
+    // If already publicly bookmarked, atomically move the tag from public -> private
+    // so we never leave the tag cleartext on relays while claiming it is private.
+    if is_bookmarked_peek(&reference) {
+        return move_bookmark_visibility(reference, true).await;
+    }
     // Optimistically update local stores.
-    let was_bookmarked = is_bookmarked_peek(&reference);
-    if !was_bookmarked {
+    {
         let mut next = BOOKMARKED_EVENTS.resolve().data().peek().clone();
-        next.push(reference.clone());
-        set_bookmarks_list(next);
+        if !next.contains(&reference) {
+            next.push(reference.clone());
+            set_bookmarks_list(next);
+        }
     }
     BOOKMARKED_PRIVATE_SET
         .resolve()
@@ -334,15 +343,13 @@ pub async fn bookmark_event_private(event_id: String) -> Result<(), String> {
     {
         Ok(_) => Ok(()),
         Err(e) => {
-            // Roll back optimistic state on failure.
+            // Delta rollback: only revert this reference so concurrent mutations survive.
             BOOKMARKED_PRIVATE_SET
                 .resolve()
                 .remove_entry(reference.as_str());
-            if !was_bookmarked {
-                let mut prev = BOOKMARKED_EVENTS.resolve().data().peek().clone();
-                prev.retain(|r| r != &reference);
-                set_bookmarks_list(prev);
-            }
+            let mut cur = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+            cur.retain(|r| r != &reference);
+            set_bookmarks_list(cur);
             Err(e.to_string())
         }
     }
@@ -355,12 +362,14 @@ pub async fn bookmark_event_private(event_id: String) -> Result<(), String> {
 /// * `event_id` - The bookmarked event ID or `kind:pubkey:d` coordinate
 pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
     let reference = parse_bookmark_reference(&event_id)?;
-    let prev_list = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+    let was_bookmarked = is_bookmarked_peek(&reference);
     let was_private = is_privately_bookmarked_peek(&reference);
 
-    let mut next = prev_list.clone();
-    next.retain(|r| r != &reference);
-    set_bookmarks_list(next);
+    {
+        let mut next = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+        next.retain(|r| r != &reference);
+        set_bookmarks_list(next);
+    }
     if was_private {
         BOOKMARKED_PRIVATE_SET
             .resolve()
@@ -378,7 +387,14 @@ pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
     {
         Ok(_) => Ok(()),
         Err(e) => {
-            set_bookmarks_list(prev_list);
+            // Delta rollback: re-insert only this reference without clobbering concurrent changes.
+            if was_bookmarked {
+                let mut cur = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+                if !cur.contains(&reference) {
+                    cur.push(reference.clone());
+                    set_bookmarks_list(cur);
+                }
+            }
             if was_private {
                 BOOKMARKED_PRIVATE_SET
                     .resolve()
@@ -402,11 +418,12 @@ pub async fn move_bookmark_visibility(
     if was_bookmarked && was_private == to_private {
         return Ok(());
     }
-    let prev_list = BOOKMARKED_EVENTS.resolve().data().peek().clone();
     if !was_bookmarked {
-        let mut next = prev_list.clone();
-        next.push(reference.clone());
-        set_bookmarks_list(next);
+        let mut next = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+        if !next.contains(&reference) {
+            next.push(reference.clone());
+            set_bookmarks_list(next);
+        }
     }
     if to_private {
         BOOKMARKED_PRIVATE_SET
@@ -431,7 +448,12 @@ pub async fn move_bookmark_visibility(
     {
         Ok(_) => Ok(()),
         Err(e) => {
-            set_bookmarks_list(prev_list);
+            // Delta rollback: undo only this reference's change.
+            if !was_bookmarked {
+                let mut cur = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+                cur.retain(|r| r != &reference);
+                set_bookmarks_list(cur);
+            }
             if was_private {
                 BOOKMARKED_PRIVATE_SET
                     .resolve()
@@ -456,28 +478,26 @@ pub async fn cleanup_missing_bookmarks(refs: Vec<String>) -> Result<usize, Strin
     if valid_refs.is_empty() {
         return Ok(0);
     }
-    let prev_list = BOOKMARKED_EVENTS.resolve().data().peek().clone();
-    let prev_private: Vec<String> = BOOKMARKED_PRIVATE_SET
-        .resolve()
-        .snapshot_entries()
-        .into_keys()
-        .collect();
-    let removed_count = prev_list
+    let current_list = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+    let removed_refs: Vec<String> = current_list
         .iter()
         .filter(|r| valid_refs.contains(r.as_str()))
-        .count();
-    let next_list: Vec<String> = prev_list
-        .iter()
-        .filter(|r| !valid_refs.contains(r.as_str()))
         .cloned()
         .collect();
-    let next_private: Vec<String> = prev_private
+    let removed_private: Vec<String> = removed_refs
         .iter()
-        .filter(|r| !valid_refs.contains(r.as_str()))
+        .filter(|r| is_privately_bookmarked_peek(r))
         .cloned()
+        .collect();
+    let removed_count = removed_refs.len();
+    let next_list: Vec<String> = current_list
+        .into_iter()
+        .filter(|r| !valid_refs.contains(r.as_str()))
         .collect();
     set_bookmarks_list(next_list);
-    set_private_bookmarks_set(&next_private);
+    for r in &removed_private {
+        BOOKMARKED_PRIVATE_SET.resolve().remove_entry(r.as_str());
+    }
 
     let targets = valid_refs.clone();
     let mutation = ListMutation::remove_where(move |tag| {
@@ -494,8 +514,20 @@ pub async fn cleanup_missing_bookmarks(refs: Vec<String>) -> Result<usize, Strin
     {
         Ok(_) => Ok(removed_count),
         Err(e) => {
-            set_bookmarks_list(prev_list);
-            set_private_bookmarks_set(&prev_private);
+            // Delta rollback: restore only the removed items without overwriting concurrent changes.
+            if !removed_refs.is_empty() {
+                let mut cur = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+                let existing: HashSet<String> = cur.iter().cloned().collect();
+                for r in &removed_refs {
+                    if !existing.contains(r) {
+                        cur.push(r.clone());
+                    }
+                }
+                set_bookmarks_list(cur);
+            }
+            for r in removed_private {
+                BOOKMARKED_PRIVATE_SET.resolve().insert_entry(r, true);
+            }
             Err(e.to_string())
         }
     }
@@ -596,9 +628,26 @@ pub async fn fetch_events_for_references(
     if filters.is_empty() {
         return Ok((Vec::new(), refs.to_vec()));
     }
-    let fetched = nostr_client::fetch(filters, nostr_client::FetchProfile::Slow)
-        .await
-        .map_err(|e| format!("Failed to fetch bookmarked events: {}", e))?;
+    // Chunk filters to <= 10 per REQ so relays with strict per-REQ filter caps don't reject the batch.
+    const MAX_FILTERS_PER_REQ: usize = 10;
+    let mut fetched: Vec<Event> = Vec::new();
+    let mut last_err: Option<String> = None;
+    let mut any_ok = false;
+    for chunk in filters.chunks(MAX_FILTERS_PER_REQ) {
+        match nostr_client::fetch(chunk.to_vec(), nostr_client::FetchProfile::Slow).await {
+            Ok(events) => {
+                any_ok = true;
+                fetched.extend(events);
+            }
+            Err(e) => {
+                log::warn!("Bookmark batch fetch chunk failed: {}", e);
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+    if !any_ok && let Some(e) = last_err {
+        return Err(format!("Failed to fetch bookmarked events: {}", e));
+    }
 
     let mut by_id: std::collections::HashMap<String, Event> = std::collections::HashMap::new();
     let mut by_coord: std::collections::HashMap<String, Event> = std::collections::HashMap::new();

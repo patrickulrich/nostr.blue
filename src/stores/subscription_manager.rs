@@ -273,6 +273,7 @@ async fn targeted_subscribe(
 /// events land in the shared SDK database (and reach any dispatcher
 /// subscriber by id). The id is pre-generated; the returned guard closes the
 /// REQ on `shutdown`/drop.
+#[allow(dead_code)] // Public listener-less tracked subscription primitive; exercised by unit tests.
 pub async fn subscribe_tracked(
     client: Arc<Client>,
     filters: Vec<Filter>,

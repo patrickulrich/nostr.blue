@@ -20,7 +20,9 @@ pub const ATTESTATION_PENDING_TAG: [u8; 8] = [0x83, 0xdf, 0xe3, 0x0d, 0x2e, 0xf9
 
 const MAX_OPS: usize = 256;
 const MAX_MSG_LEN: usize = 4096;
-const MAX_DEPTH: usize = 64;
+const MAX_FORK_DEPTH: usize = 64;
+const MAX_BITCOIN_COMMITMENTS: usize = 8;
+const MAX_PENDING_CALENDARS: usize = 16;
 
 /// Parsed NIP-03 (`kind 1040`) event record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +55,8 @@ pub enum OtsError {
     LimitExceeded(&'static str),
     InvalidHeaderHex,
     MerkleRootMismatch,
+    BlockHashMismatch,
+    InvalidProofOfWork,
 }
 
 impl std::fmt::Display for OtsError {
@@ -67,6 +71,8 @@ impl std::fmt::Display for OtsError {
             Self::LimitExceeded(why) => write!(f, "OTS proof safety limit exceeded: {why}"),
             Self::InvalidHeaderHex => f.write_str("Invalid 80-byte Bitcoin block header hex"),
             Self::MerkleRootMismatch => f.write_str("Computed OTS root does not match Bitcoin block Merkle root"),
+            Self::BlockHashMismatch => f.write_str("Bitcoin block header hash does not match expected block hash"),
+            Self::InvalidProofOfWork => f.write_str("Bitcoin block header does not satisfy compact nBits PoW target"),
         }
     }
 }
@@ -142,19 +148,82 @@ pub fn evaluate_ots_proof(
     Ok(eval)
 }
 
-/// Verify an OTS Bitcoin commitment digest against a raw 80-byte Bitcoin block header hex string.
-/// Returns the block's `nTime` Unix timestamp (`u64`) on exact Merkle root match.
+/// Decode Bitcoin compact `nBits` into a 32-byte big-endian Proof-of-Work target.
+fn decode_nbits_target_be(nbits: u32) -> Option<[u8; 32]> {
+    let exponent = (nbits >> 24) as usize;
+    let mantissa = nbits & 0x00ff_ffff;
+    // Reject negative/zero targets and targets overflowing 256 bits.
+    if mantissa == 0 || (mantissa & 0x0080_0000) != 0 || exponent > 32 {
+        return None;
+    }
+    let mut target = [0u8; 32];
+    if exponent == 0 {
+        return None;
+    }
+    if exponent <= 3 {
+        let shifted = mantissa >> (8 * (3 - exponent));
+        if shifted == 0 {
+            return None;
+        }
+        let bytes = shifted.to_be_bytes();
+        target[29..32].copy_from_slice(&bytes[1..4]);
+    } else {
+        // Place the 3-byte mantissa at big-endian index `32 - exponent`.
+        let start = 32 - exponent;
+        if start + 3 > 32 {
+            return None;
+        }
+        target[start] = ((mantissa >> 16) & 0xff) as u8;
+        target[start + 1] = ((mantissa >> 8) & 0xff) as u8;
+        target[start + 2] = (mantissa & 0xff) as u8;
+    }
+    Some(target)
+}
+
+/// Verify an OTS Bitcoin commitment digest against a raw 80-byte Bitcoin block header hex string
+/// AND verify that `sha256d(header)` satisfies the header's compact `nBits` Proof-of-Work target
+/// and (when provided) matches `expected_block_hash_hex` (big-endian display hex).
+/// Returns the block's `nTime` Unix timestamp (`u64`) on exact verification.
 ///
 /// Note: Bitcoin block header bytes `[36..68]` are the Merkle root in internal little-endian byte order,
 /// which matches the byte order committed by OpenTimestamps Bitcoin block attestations.
-pub fn verify_bitcoin_header_commitment(
+pub fn verify_bitcoin_header_commitment_with_hash(
     header_hex: &str,
+    expected_block_hash_hex: Option<&str>,
     expected_merkle_root: &[u8; 32],
 ) -> Result<u64, OtsError> {
     let bytes = hex::decode(header_hex.trim()).map_err(|_| OtsError::InvalidHeaderHex)?;
     if bytes.len() != 80 {
         return Err(OtsError::InvalidHeaderHex);
     }
+
+    // Double SHA-256 block header hash (reversed to big-endian display order).
+    let first = sha256::Hash::hash(&bytes);
+    let mut hash_be = sha256::Hash::hash(&first.to_byte_array()).to_byte_array();
+    hash_be.reverse();
+
+    // Verify expected block hash if supplied by caller.
+    if let Some(expected_hash) = expected_block_hash_hex {
+        let trimmed = expected_hash.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(OtsError::BlockHashMismatch);
+        }
+        let expected_bytes = hex::decode(trimmed).map_err(|_| OtsError::BlockHashMismatch)?;
+        if expected_bytes.as_slice() != hash_be.as_slice() {
+            return Err(OtsError::BlockHashMismatch);
+        }
+    }
+
+    // Verify compact `nBits` Proof-of-Work (`hash_be <= target_be`).
+    let nbits_bytes: [u8; 4] = bytes[72..76]
+        .try_into()
+        .map_err(|_| OtsError::InvalidHeaderHex)?;
+    let nbits = u32::from_le_bytes(nbits_bytes);
+    let target_be = decode_nbits_target_be(nbits).ok_or(OtsError::InvalidProofOfWork)?;
+    if hash_be > target_be {
+        return Err(OtsError::InvalidProofOfWork);
+    }
+
     let merkle_root = &bytes[36..68];
     if merkle_root != expected_merkle_root {
         return Err(OtsError::MerkleRootMismatch);
@@ -165,106 +234,138 @@ pub fn verify_bitcoin_header_commitment(
     Ok(u32::from_le_bytes(time_bytes) as u64)
 }
 
+/// Verify an OTS Bitcoin commitment digest against a raw 80-byte Bitcoin block header hex string
+/// (checking `nBits` PoW and Merkle root match).
+pub fn verify_bitcoin_header_commitment(
+    header_hex: &str,
+    expected_merkle_root: &[u8; 32],
+) -> Result<u64, OtsError> {
+    verify_bitcoin_header_commitment_with_hash(header_hex, None, expected_merkle_root)
+}
+
 fn walk_timestamp(
     reader: &mut SliceReader<'_>,
-    msg: Vec<u8>,
+    mut msg: Vec<u8>,
     eval: &mut OtsProofEvaluation,
     op_count: &mut usize,
-    depth: usize,
+    fork_depth: usize,
 ) -> Result<(), OtsError> {
-    if depth > MAX_DEPTH {
+    if fork_depth > MAX_FORK_DEPTH {
         return Err(OtsError::LimitExceeded("max fork depth"));
     }
-    if msg.len() > MAX_MSG_LEN {
-        return Err(OtsError::LimitExceeded("max message length"));
-    }
-    let mut tag = reader.read_u8()?;
-    while tag == 0xff {
-        // Fork: read one branch recursively, then loop for the next sibling branch.
-        walk_timestamp(reader, msg.clone(), eval, op_count, depth + 1)?;
-        tag = reader.read_u8()?;
-    }
 
-    if tag == 0x00 {
-        // Attestation leaf
-        let att_tag = reader.read_exact(8)?;
-        let payload_len = reader.read_varuint()? as usize;
-        if payload_len > MAX_MSG_LEN {
-            return Err(OtsError::LimitExceeded("attestation payload too large"));
+    // Iterate linearly along chains of operations so legitimate deep Merkle proofs
+    // (>64 sequential ops) are never falsely rejected by `MAX_FORK_DEPTH`, while every
+    // fork, attestation leaf, and operation counts strictly against `MAX_OPS`.
+    loop {
+        if msg.len() > MAX_MSG_LEN {
+            return Err(OtsError::LimitExceeded("max message length"));
         }
-        let payload = reader.read_exact(payload_len)?;
-        let mut att_reader = SliceReader::new(payload);
-        if att_tag == ATTESTATION_BITCOIN_TAG {
-            let block_height = att_reader.read_varuint()?;
-            if msg.len() == 32 {
-                let mut root = [0u8; 32];
-                root.copy_from_slice(&msg);
-                eval.bitcoin_commitments.push((block_height, root));
+        let mut tag = reader.read_u8()?;
+        while tag == 0xff {
+            *op_count += 1;
+            if *op_count > MAX_OPS {
+                return Err(OtsError::LimitExceeded("max operation count"));
             }
-        } else if att_tag == ATTESTATION_PENDING_TAG {
-            let uri_len = att_reader.read_varuint()? as usize;
-            if uri_len <= MAX_MSG_LEN
-                && let Ok(uri_bytes) = att_reader.read_exact(uri_len)
-                && let Ok(uri) = std::str::from_utf8(uri_bytes)
-                && !eval.pending_calendars.iter().any(|u| u == uri)
-            {
-                eval.pending_calendars.push(uri.to_string());
-            }
+            // Fork: read one branch recursively (incrementing fork depth), then loop for next sibling.
+            walk_timestamp(reader, msg.clone(), eval, op_count, fork_depth + 1)?;
+            tag = reader.read_u8()?;
         }
-        return Ok(());
+
+        if tag == 0x00 {
+            *op_count += 1;
+            if *op_count > MAX_OPS {
+                return Err(OtsError::LimitExceeded("max operation count"));
+            }
+            // Attestation leaf
+            let att_tag = reader.read_exact(8)?;
+            let payload_len = reader.read_varuint()? as usize;
+            if payload_len > MAX_MSG_LEN {
+                return Err(OtsError::LimitExceeded("attestation payload too large"));
+            }
+            let payload = reader.read_exact(payload_len)?;
+            let mut att_reader = SliceReader::new(payload);
+            if att_tag == ATTESTATION_BITCOIN_TAG {
+                if eval.bitcoin_commitments.len() >= MAX_BITCOIN_COMMITMENTS {
+                    return Err(OtsError::LimitExceeded("max bitcoin commitments"));
+                }
+                let block_height = att_reader.read_varuint()?;
+                if msg.len() == 32 {
+                    let mut root = [0u8; 32];
+                    root.copy_from_slice(&msg);
+                    if !eval
+                        .bitcoin_commitments
+                        .iter()
+                        .any(|&(h, r)| h == block_height && r == root)
+                    {
+                        eval.bitcoin_commitments.push((block_height, root));
+                    }
+                }
+            } else if att_tag == ATTESTATION_PENDING_TAG {
+                let uri_len = att_reader.read_varuint()? as usize;
+                if uri_len <= MAX_MSG_LEN
+                    && let Ok(uri_bytes) = att_reader.read_exact(uri_len)
+                    && let Ok(uri) = std::str::from_utf8(uri_bytes)
+                    && crate::validation::is_valid_http_url(uri)
+                    && eval.pending_calendars.len() < MAX_PENDING_CALENDARS
+                    && !eval.pending_calendars.iter().any(|u| u == uri)
+                {
+                    eval.pending_calendars.push(uri.to_string());
+                }
+            }
+            return Ok(());
+        }
+
+        *op_count += 1;
+        if *op_count > MAX_OPS {
+            return Err(OtsError::LimitExceeded("max operation count"));
+        }
+
+        msg = match tag {
+            // Append
+            0xf0 => {
+                let arg = reader.read_varbytes()?;
+                if msg.len() + arg.len() > MAX_MSG_LEN {
+                    return Err(OtsError::LimitExceeded("append length"));
+                }
+                let mut out = msg;
+                out.extend_from_slice(arg);
+                out
+            }
+            // Prepend
+            0xf1 => {
+                let arg = reader.read_varbytes()?;
+                if msg.len() + arg.len() > MAX_MSG_LEN {
+                    return Err(OtsError::LimitExceeded("prepend length"));
+                }
+                let mut out = Vec::with_capacity(arg.len() + msg.len());
+                out.extend_from_slice(arg);
+                out.extend_from_slice(&msg);
+                out
+            }
+            // Reverse
+            0xf2 => {
+                let mut out = msg;
+                out.reverse();
+                out
+            }
+            // Hexlify
+            0xf3 => {
+                let encoded = hex::encode(&msg).into_bytes();
+                if encoded.len() > MAX_MSG_LEN {
+                    return Err(OtsError::LimitExceeded("hexlify length"));
+                }
+                encoded
+            }
+            // SHA-1
+            0x02 => sha1::Hash::hash(&msg).to_byte_array().to_vec(),
+            // RIPEMD-160
+            0x03 => ripemd160::Hash::hash(&msg).to_byte_array().to_vec(),
+            // SHA-256
+            0x08 => sha256::Hash::hash(&msg).to_byte_array().to_vec(),
+            other => return Err(OtsError::UnsupportedOpcode(other)),
+        };
     }
-
-    *op_count += 1;
-    if *op_count > MAX_OPS {
-        return Err(OtsError::LimitExceeded("max operation count"));
-    }
-
-    let next_msg = match tag {
-        // Append
-        0xf0 => {
-            let arg = reader.read_varbytes()?;
-            if msg.len() + arg.len() > MAX_MSG_LEN {
-                return Err(OtsError::LimitExceeded("append length"));
-            }
-            let mut out = msg;
-            out.extend_from_slice(arg);
-            out
-        }
-        // Prepend
-        0xf1 => {
-            let arg = reader.read_varbytes()?;
-            if msg.len() + arg.len() > MAX_MSG_LEN {
-                return Err(OtsError::LimitExceeded("prepend length"));
-            }
-            let mut out = Vec::with_capacity(arg.len() + msg.len());
-            out.extend_from_slice(arg);
-            out.extend_from_slice(&msg);
-            out
-        }
-        // Reverse
-        0xf2 => {
-            let mut out = msg;
-            out.reverse();
-            out
-        }
-        // Hexlify
-        0xf3 => {
-            let encoded = hex::encode(&msg).into_bytes();
-            if encoded.len() > MAX_MSG_LEN {
-                return Err(OtsError::LimitExceeded("hexlify length"));
-            }
-            encoded
-        }
-        // SHA-1
-        0x02 => sha1::Hash::hash(&msg).to_byte_array().to_vec(),
-        // RIPEMD-160
-        0x03 => ripemd160::Hash::hash(&msg).to_byte_array().to_vec(),
-        // SHA-256
-        0x08 => sha256::Hash::hash(&msg).to_byte_array().to_vec(),
-        other => return Err(OtsError::UnsupportedOpcode(other)),
-    };
-
-    walk_timestamp(reader, next_msg, eval, op_count, depth + 1)
 }
 
 struct SliceReader<'a> {
@@ -380,16 +481,65 @@ mod tests {
         );
         assert_eq!(eval.bitcoin_commitments, vec![(850_000, expected_root)]);
 
-        // Build 80-byte Bitcoin header embedding expected_root at [36..68] and timestamp at [68..72]
+        // Build 80-byte Bitcoin header embedding expected_root at [36..68], timestamp at [68..72],
+        // and regtest-difficulty compact nBits (`0x207fffff`) mined to a valid nonce.
         let mut header = [0u8; 80];
         header[36..68].copy_from_slice(&expected_root);
         let block_time: u32 = 1_720_000_000;
         header[68..72].copy_from_slice(&block_time.to_le_bytes());
+        let regtest_nbits: u32 = 0x207f_ffff;
+        header[72..76].copy_from_slice(&regtest_nbits.to_le_bytes());
+        let mut block_hash_hex = String::new();
+        for nonce in 0u32..1000 {
+            header[76..80].copy_from_slice(&nonce.to_le_bytes());
+            let mut h = sha256::Hash::hash(&sha256::Hash::hash(&header).to_byte_array()).to_byte_array();
+            h.reverse();
+            if h[0] < 0x7f {
+                block_hash_hex = hex::encode(h);
+                break;
+            }
+        }
         let header_hex = hex::encode(header);
 
-        let verified_time = verify_bitcoin_header_commitment(&header_hex, &expected_root)
-            .expect("header matches commitment");
+        let verified_time = verify_bitcoin_header_commitment_with_hash(
+            &header_hex,
+            Some(&block_hash_hex),
+            &expected_root,
+        )
+        .expect("header matches commitment, hash, and PoW");
         assert_eq!(verified_time, block_time as u64);
+
+        // Wrong expected block hash fails cleanly.
+        assert_eq!(
+            verify_bitcoin_header_commitment_with_hash(
+                &header_hex,
+                Some(&"0".repeat(64)),
+                &expected_root,
+            ),
+            Err(OtsError::BlockHashMismatch)
+        );
+
+        // Zero/invalid nBits fails PoW check.
+        let mut bad_pow = header;
+        bad_pow[72..76].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            verify_bitcoin_header_commitment(&hex::encode(bad_pow), &expected_root),
+            Err(OtsError::InvalidProofOfWork)
+        );
+
+        // Deep linear chain (> 64 ops) succeeds now that linear ops are separated from fork depth.
+        let mut deep_ops = Vec::new();
+        for _ in 0..80 {
+            deep_ops.push(0x08); // SHA-256
+        }
+        deep_ops.push(0x00);
+        deep_ops.extend_from_slice(&ATTESTATION_BITCOIN_TAG);
+        let mut deep_payload = Vec::new();
+        write_varuint(&mut deep_payload, 850_001);
+        write_varuint(&mut deep_ops, deep_payload.len() as u64);
+        deep_ops.extend_from_slice(&deep_payload);
+        let deep_ots = wrap_calendar_response_as_ots(&event_id, &deep_ops);
+        assert!(evaluate_ots_proof(&deep_ots, &event_id).is_ok());
 
         // Tampered digest fails cleanly
         let wrong_id = [0x99u8; 32];

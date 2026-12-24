@@ -3,7 +3,9 @@ use crate::stores::{auth_store, nostr_client, settings_store, subscription_manag
 use crate::utils::notification_nip78;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey, SingleLetterTag, SubscriptionId, EventId};
+#[cfg(test)]
+use nostr_sdk::prelude::SingleLetterTag;
+use nostr_sdk::prelude::{EventId, Filter, FromBech32, Kind, PublicKey, SubscriptionId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const NOTIFICATIONS_CHECKED_AT_KEY: &str = "notifications_checked_at";
@@ -60,11 +62,14 @@ const REALTIME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs
 const REALTIME_LOOKBACK_SECS: u64 = 7 * 86400;
 /// Own-note ids packed into one e/q-tag filter (64 hex chars each, so one
 /// REQ carries ~13 KiB of ids across its two filters).
+#[cfg(test)]
 const ETAG_QTAG_IDS_PER_FILTER: usize = 100;
 /// Hard cap on tracked e/q-tag subscriptions (own ids are capped at 500 by
 /// the lookup below — previously up to 20 untracked REQs, 50 ids at a time).
+#[cfg(test)]
 const ETAG_QTAG_MAX_SUBSCRIPTIONS: usize = 5;
 /// Per-filter result cap for the e/q-tag REQs (unchanged from before).
+#[cfg(test)]
 const ETAG_QTAG_FILTER_LIMIT: usize = 100;
 /// When true, the unread badge is derived from the SDK database via
 /// `nostr_client::observe` (initial catch-up of offline events + debounced
@@ -418,6 +423,8 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
                 return;
             };
             let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
+            // Check mute/block against the zap REQUEST sender (not the LNURL provider pubkey).
+            let zap_blocked_or_muted = is_event_blocked_or_muted(event, &sender_hex);
             let sats = z.amount_sats();
             let body = if sats > 0 {
                 format!("You received {sats} sats")
@@ -437,7 +444,7 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
                 Some("/notifications"),
                 false,
                 false,
-                blocked_or_muted,
+                zap_blocked_or_muted,
             );
         }
         Kind::Custom(k)
@@ -810,7 +817,7 @@ pub async fn start_realtime_subscription() {
             .since(nostr::types::time::Timestamp::from(since_secs));
         let make_query: crate::stores::nostr_client::observe::MakeQueryFilter = Arc::new(
             move || {
-                let checked = realtime_since(
+                let checked = unread_query_since(
                     crate::platform::timestamp::now_secs(),
                     get_checked_at(),
                 );
@@ -825,9 +832,10 @@ pub async fn start_realtime_subscription() {
         let on_events: Arc<dyn Fn(Vec<nostr::event::Event>) + Send + Sync> = Arc::new(
             move |events: Vec<nostr::event::Event>| {
                 let first_pass = !initialized_snapshot.swap(true, Ordering::SeqCst);
+                let checked_at = get_checked_at();
                 let mut count = 0usize;
                 for event in &events {
-                    if event.pubkey == my_pk_count {
+                    if !should_count_live_notification(event, &my_pk_count, checked_at) {
                         continue;
                     }
                     count += 1;
@@ -865,10 +873,6 @@ pub async fn start_realtime_subscription() {
                 if let Some(prev) = prev {
                     prev.shutdown().await;
                 }
-                let client_for_etag = client.clone();
-                spawn(async move {
-                    spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
-                });
             }
             Err(e) => {
                 log::error!("observe badge failed, falling back to live counter: {e}");
@@ -895,6 +899,47 @@ fn realtime_since(now_secs: u64, checked_at: i64) -> u64 {
     now_secs
         .saturating_sub(REALTIME_LOOKBACK_SECS)
         .max(checked_at.max(0) as u64)
+}
+
+/// Exclusive `since` (`checked_at + 1` when `checked_at > 0`) for DB unread queries so
+/// events whose `created_at == checked_at` are not perpetually re-counted as unread.
+fn unread_query_since(now_secs: u64, checked_at: i64) -> u64 {
+    let base = realtime_since(now_secs, checked_at);
+    if checked_at > 0 {
+        base.max((checked_at as u64).saturating_add(1))
+    } else {
+        base
+    }
+}
+
+/// Gate live unread badge counting & OS alert dispatch on:
+/// - timestamp strictly newer than `checked_at`
+/// - non-self authorship
+/// - strict NIP-57 verification for `Kind::ZapReceipt` (and mute/block by zap sender)
+/// - mute/block list filtering for all other kinds.
+fn should_count_live_notification(
+    event: &nostr::event::Event,
+    my_pk: &PublicKey,
+    checked_at: i64,
+) -> bool {
+    if (event.created_at.as_secs() as i64) <= checked_at {
+        return false;
+    }
+    if event.kind == Kind::ZapReceipt {
+        let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, my_pk) else {
+            return false;
+        };
+        if z.sender.as_ref() == Some(my_pk) {
+            return false;
+        }
+        let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
+        return !is_event_blocked_or_muted(event, &sender_hex);
+    }
+    if event.pubkey == *my_pk {
+        return false;
+    }
+    let author_hex = event.pubkey.to_hex();
+    !is_event_blocked_or_muted(event, &author_hex)
 }
 
 /// True while `generation` is still the live one and no stop was requested.
@@ -1049,17 +1094,13 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
             #[allow(clippy::arc_with_non_send_sync)]
             std::sync::Arc::new(std::sync::Mutex::new(Box::new(
                 move |event: &nostr::event::Event| {
-                    if event.pubkey == my_pubkey_clone {
-                        return;
-                    }
                     let checked_at = get_checked_at();
-                    let event_timestamp = event.created_at.as_secs() as i64;
-                    if event_timestamp > checked_at {
+                    if should_count_live_notification(event, &my_pubkey_clone, checked_at) {
                         log::debug!(
                             "New notification received: kind={}, from={}, created_at={}",
                             event.kind,
                             event.pubkey,
-                            event_timestamp
+                            event.created_at.as_secs()
                         );
                         increment_unread_count();
                         dispatch_os_alert_for_event(event);
@@ -1107,11 +1148,6 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         );
         *SUBSCRIPTION_ID.write() = Some(sub.sub_id().clone());
         *REALTIME_SUB.write() = Some((generation, sub));
-
-        let client_for_etag = client.clone();
-        spawn(async move {
-            spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
-        });
 
         // Stopped/superseded while the awaits above were in flight: the stop
         // could not see this arm yet — close it ourselves.
@@ -1166,6 +1202,7 @@ pub async fn stop_realtime_subscription() {
 /// Split own note ids into at most [`ETAG_QTAG_MAX_SUBSCRIPTIONS`] chunks of
 /// at least [`ETAG_QTAG_IDS_PER_FILTER`] ids each — more ids make for wider
 /// filters, never for more REQs.
+#[cfg(test)]
 fn etag_qtag_chunks(ids: &[EventId]) -> Vec<&[EventId]> {
     if ids.is_empty() {
         return Vec::new();
@@ -1181,6 +1218,7 @@ fn etag_qtag_chunks(ids: &[EventId]) -> Vec<&[EventId]> {
 /// to `ids` since `since`. Two filters, because NIP-01 ANDs the fields of a
 /// single filter — one filter with both tags would only match notes that
 /// are a reply AND a quote of the same set.
+#[cfg(test)]
 fn etag_qtag_filters(ids: &[EventId], since: nostr::types::time::Timestamp) -> Vec<Filter> {
     vec![
         Filter::new()
@@ -1197,85 +1235,6 @@ fn etag_qtag_filters(ids: &[EventId], since: nostr::types::time::Timestamp) -> V
             .since(since)
             .limit(ETAG_QTAG_FILTER_LIMIT),
     ]
-}
-
-/// Issue the e/q-tag helper subscriptions for replies to and quotes of
-/// `my_pubkey`'s recent notes, tracked under `generation`.
-///
-/// Consolidated: replies and quotes are OR'd as two filters of ONE REQ, and
-/// own ids are packed into at most [`ETAG_QTAG_MAX_SUBSCRIPTIONS`] tracked
-/// REQs that `stop`/the next re-arm close. Previously this issued up to 20
-/// untracked, auto-closing REQs (ids chunked by 50, one per tag kind) that
-/// nothing could unsubscribe.
-async fn spawn_etag_qtag_subscriptions(
-    client: std::sync::Arc<nostr_sdk::client::Client>,
-    my_pubkey: PublicKey,
-    generation: u64,
-) {
-    let my_event_ids: Vec<EventId> = {
-        let filter = Filter::new()
-            .author(my_pubkey)
-            .kinds(vec![Kind::TextNote, Kind::Custom(20), Kind::LongFormTextNote])
-            .limit(500);
-        match crate::stores::nostr_client::fetch_with_client(
-            &client,
-            crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
-            crate::stores::nostr_client::FetchProfile::Ui,
-        )
-        .await
-        {
-            Ok(events) => events.into_iter().map(|e| e.id).collect(),
-            Err(e) => {
-                log::warn!("Failed to fetch own event IDs for e-tag/q-tag subscriptions: {}", e);
-                return;
-            }
-        }
-    };
-
-    if my_event_ids.is_empty() {
-        return;
-    }
-    // Stopped/superseded while the lookup was in flight.
-    if !realtime_generation_is_live(generation) {
-        return;
-    }
-
-    let since = nostr::types::time::Timestamp::from(realtime_since(
-        crate::platform::timestamp::now_secs(),
-        get_checked_at(),
-    ));
-    let chunks = etag_qtag_chunks(&my_event_ids);
-    let mut issued = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        match subscription_manager::subscribe_tracked(
-            client.clone(),
-            etag_qtag_filters(chunk, since),
-            None,
-        )
-        .await
-        {
-            Ok(guard) => issued.push(guard),
-            Err(e) => log::debug!("Failed to subscribe for e-tag/q-tag events: {}", e),
-        }
-    }
-
-    // The stop/supersede may have landed during the REQs above, before the
-    // guards were published: close them again rather than leak them.
-    if !realtime_generation_is_live(generation) {
-        for guard in issued {
-            guard.shutdown().await;
-        }
-        return;
-    }
-
-    let count = issued.len();
-    ETAG_QTAG_SUBS
-        .write()
-        .extend(issued.into_iter().map(|guard| (generation, guard)));
-    log::info!(
-        "Started {count} e/q-tag subscription(s) for {} own events",
-        my_event_ids.len()
-    );
 }
 
 #[cfg(test)]

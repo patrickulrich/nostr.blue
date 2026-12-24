@@ -210,11 +210,11 @@ pub fn GameDetail(naddr: String) -> Element {
                     }
                 } else if let Some(ref game) = listing_opt {
                     {
-                        let dev_profile = profiles::get_cached_profile_tracked(&game.developer_pubkey);
+                        let dev_profile = profiles::get_cached_profile_tracked(&game.pubkey);
                         let dev_name = dev_profile
                             .as_ref()
                             .map(|p| p.get_display_name())
-                            .unwrap_or_else(|| format_npub_short(&game.developer_pubkey));
+                            .unwrap_or_else(|| format_npub_short(&game.pubkey));
                         let dev_pic = dev_profile.as_ref().and_then(|p| p.picture.clone());
                         let dev_lud16 = dev_profile.as_ref().and_then(|p| p.lud16.clone());
                         let dev_lud06 = dev_profile.as_ref().and_then(|p| p.lud06.clone());
@@ -257,12 +257,12 @@ pub fn GameDetail(naddr: String) -> Element {
                                                 }
                                             }
                                             AuthorHeader {
-                                                pubkey: game.developer_pubkey.clone(),
+                                                pubkey: game.pubkey.clone(),
                                                 name: dev_name.clone(),
                                                 picture: dev_pic.clone(),
                                                 avatar_class: "w-7 h-7 rounded-full".to_string(),
                                                 subtitle: Some(rsx! {
-                                                    span { class: "text-[11px] text-muted-foreground", "Developer" }
+                                                    span { class: "text-[11px] text-muted-foreground", "Publisher" }
                                                 }),
                                             }
                                             if let Some(ref about) = game.about {

@@ -260,11 +260,14 @@ pub fn Search(q: String) -> Element {
             if spam { "all" } else { "wot" }
         );
 
-        // Instant cache render (tab switches don't refetch-block).
+        // Instant cache render (tab switches don't refetch-block); clear stale tab/query results on miss.
         if let Some(cached) = search_results_cache::get_cached(&q, &cache_bucket) {
             results.set(cached.content);
             profile_results.set(cached.profiles);
             loading.set(false);
+        } else {
+            results.set(Vec::new());
+            profile_results.set(Vec::new());
         }
 
         if let Some(task) = search_task.write().take() {
@@ -321,6 +324,8 @@ pub fn Search(q: String) -> Element {
             include_spam: spam,
         };
         let task = spawn(async move {
+            let mut first_batch = true;
+            let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
             let outcome = search_content_streaming_with_options(
                 &q,
                 limit,
@@ -331,7 +336,16 @@ pub fn Search(q: String) -> Element {
                     if batch_guard.is_stale(batch_guard_token) {
                         return;
                     }
-                    batch_results.write().extend(batch);
+                    let mut target = batch_results.write();
+                    if first_batch {
+                        target.clear();
+                        first_batch = false;
+                    }
+                    for item in batch {
+                        if seen_ids.insert(item.event.id) {
+                            target.push(item);
+                        }
+                    }
                 },
             )
             .await;

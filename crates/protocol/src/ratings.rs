@@ -189,12 +189,12 @@ pub fn parse_entity_rating(event: &Event) -> Option<EntityRatingRecord> {
             }
         });
     let prefix = format!("{}:", mark.as_str());
-    let target_key = if !d_tag.is_empty() {
-        d_tag.strip_prefix(&prefix).unwrap_or(&d_tag).to_string()
-    } else if let Some(c) = coord_ref {
+    let target_key = if let Some(c) = coord_ref {
         c
+    } else if let Some(e) = event_ref {
+        e
     } else {
-        event_ref.unwrap_or_default()
+        d_tag.strip_prefix(&prefix).unwrap_or(&d_tag).to_string()
     };
 
     let stars = resolve_stars(s_raw, rating_raw);
@@ -212,6 +212,34 @@ pub fn parse_entity_rating(event: &Event) -> Option<EntityRatingRecord> {
         content,
         has_comment,
     })
+}
+
+/// Deduplicate ratings for a single queried target strictly per `(author_pubkey, queried_target)`
+/// keeping newest `(created_at, Reverse(event_id))`.
+///
+/// Prevents vote-stuffing via multiple arbitrary `d` tags targeting the same `a`/`e` entity.
+pub fn deduplicate_ratings_for_target(
+    records: Vec<EntityRatingRecord>,
+    queried_target: &str,
+) -> Vec<EntityRatingRecord> {
+    let target_norm = queried_target.trim().to_ascii_lowercase();
+    let mut by_author: HashMap<(String, String), EntityRatingRecord> = HashMap::new();
+    for rec in records {
+        let key = (rec.pubkey.to_ascii_lowercase(), target_norm.clone());
+        by_author
+            .entry(key)
+            .and_modify(|cur| {
+                if (rec.created_at, std::cmp::Reverse(&rec.event_id))
+                    > (cur.created_at, std::cmp::Reverse(&cur.event_id))
+                {
+                    *cur = rec.clone();
+                }
+            })
+            .or_insert(rec);
+    }
+    let mut out: Vec<EntityRatingRecord> = by_author.into_values().collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+    out
 }
 
 /// Deduplicate ratings per `(author_pubkey, target_key)` keeping newest `(created_at, Reverse(event_id))`.
@@ -328,5 +356,39 @@ mod tests {
         assert_eq!(agg.star_count, 2);
         assert_eq!(agg.average_stars, Some(4.5));
         assert_eq!(agg.histogram, [0, 0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn deduplicate_ratings_for_target_prevents_multi_d_tag_vote_stuffing() {
+        let recs = deduplicate_ratings_for_target(
+            vec![
+                EntityRatingRecord {
+                    event_id: "a1".into(),
+                    pubkey: "alice".into(),
+                    created_at: 100,
+                    d_tag: "stuff-1".into(),
+                    mark: RatingMark::Recipes,
+                    target_key: "stuff-1".into(),
+                    stars: Some(5.0),
+                    content: "first".into(),
+                    has_comment: true,
+                },
+                EntityRatingRecord {
+                    event_id: "a2".into(),
+                    pubkey: "ALICE".into(),
+                    created_at: 200,
+                    d_tag: "stuff-2".into(),
+                    mark: RatingMark::Recipes,
+                    target_key: "stuff-2".into(),
+                    stars: Some(1.0),
+                    content: "second".into(),
+                    has_comment: true,
+                },
+            ],
+            "30023:abc:sourdough",
+        );
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].event_id, "a2");
+        assert_eq!(recs[0].stars, Some(1.0));
     }
 }

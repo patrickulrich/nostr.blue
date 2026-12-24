@@ -195,7 +195,9 @@ pub fn CodeBounties() -> Element {
 
     let bounties_snapshot = bounties.read();
     let total_count = bounties_snapshot.len();
-    let total_sats: u64 = bounties_snapshot.iter().map(|l| l.bounty.amount_sats).sum();
+    let total_sats: u64 = bounties_snapshot
+        .iter()
+        .fold(0u64, |acc, l| acc.saturating_add(l.bounty.amount_sats));
     let pending_count = bounties_snapshot
         .iter()
         .filter(|l| l.bounty.status == BountyStatus::Pending)

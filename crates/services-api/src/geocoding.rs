@@ -167,18 +167,17 @@ pub async fn geocode(query: &str) -> Result<Option<GeoLocation>, String> {
 async fn query_photon(query: &str) -> Result<Option<GeoLocation>, String> {
     let encoded = urlencoding::encode(query);
     let url = format!("{}?q={}&limit=1", PHOTON_API_URL, encoded);
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(client.get(&url), "Photon geocode")
         .await
         .map_err(|e| format!("Failed to fetch geocode: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("Geocode API error: {}", response.status()));
     }
-    let photon: PhotonResponse = response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 1024 * 1024)
         .await
+        .map_err(|e| format!("Failed to read geocode response: {}", e))?;
+    let photon: PhotonResponse = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse geocode response: {}", e))?;
     Ok(photon.features.first().and_then(feature_to_location))
 }
@@ -211,6 +210,9 @@ fn feature_to_location(feature: &PhotonFeature) -> Option<GeoLocation> {
         }
     let lat = *coords.get(1)?;
     let lon = *coords.first()?;
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
     let display_name = if name_parts.is_empty() {
         format!("{:.4}, {:.4}", lat, lon)
     } else {
@@ -320,26 +322,36 @@ pub async fn geocode_suggestions(query: &str, limit: u8) -> Result<Vec<GeoLocati
         "{}?format=json&q={}&limit={}&addressdetails=1&email=contact@nostr.blue",
         NOMINATIM_API_URL, encoded, limit
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("User-Agent", "nostr.blue/0.8 (https://nostr.blue)")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch suggestions: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client
+            .get(&url)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("User-Agent", "nostr.blue/0.8 (https://nostr.blue)"),
+        "Nominatim suggestions",
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch suggestions: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("Geocode API error: {}", response.status()));
     }
-    let results: Vec<NominatimResult> = response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 2 * 1024 * 1024)
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+    let results: Vec<NominatimResult> =
+        serde_json::from_str(&body).map_err(|e| format!("Failed to parse response: {}", e))?;
     let locations: Vec<GeoLocation> = results
         .into_iter()
         .filter_map(|r| {
             let lat = r.lat.parse::<f64>().ok()?;
             let lon = r.lon.parse::<f64>().ok()?;
+            if !lat.is_finite()
+                || !lon.is_finite()
+                || !(-90.0..=90.0).contains(&lat)
+                || !(-180.0..=180.0).contains(&lon)
+            {
+                return None;
+            }
             let (city, state, country, country_code) = match &r.address {
                 Some(addr) => (
                     addr.city
@@ -386,7 +398,10 @@ pub fn geohash_to_coords(geohash: &str) -> Option<(f64, f64)> {
     let mut lon_range = (-180.0, 180.0);
     let mut is_lon = true;
     for c in geohash.chars() {
-        let idx = BASE32.iter().position(|&b| b == c as u8)?;
+        if !c.is_ascii() {
+            return None;
+        }
+        let idx = BASE32.iter().position(|&b| b == c.to_ascii_lowercase() as u8)?;
         for bit in (0..5).rev() {
             let mid = if is_lon {
                 let m = (lon_range.0 + lon_range.1) / 2.0;
@@ -415,18 +430,27 @@ pub fn geohash_to_coords(geohash: &str) -> Option<(f64, f64)> {
 }
 
 pub async fn reverse_geocode_city(lat: f64, lon: f64) -> Result<Option<GeoLocation>, String> {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return Err("Invalid coordinates for reverse geocode".to_string());
+    }
     let url = format!(
         "https://nominatim.openstreetmap.org/reverse?format=json&lat={}&lon={}&zoom=10&addressdetails=1&email=contact@nostr.blue",
         lat, lon
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("User-Agent", "nostr.blue/0.8 (https://nostr.blue)")
-        .send()
-        .await
-        .map_err(|e| format!("Reverse geocode failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = nostrblue_platform::http::send_with_timeout(
+        client
+            .get(&url)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("User-Agent", "nostr.blue/0.8 (https://nostr.blue)"),
+        "Nominatim reverse geocode",
+    )
+    .await
+    .map_err(|e| format!("Reverse geocode failed: {}", e))?;
 
     if !response.status().is_success() {
         return Err(format!("Reverse geocode API error: {}", response.status()));
@@ -438,9 +462,10 @@ pub async fn reverse_geocode_city(lat: f64, lon: f64) -> Result<Option<GeoLocati
         address: Option<NominatimAddress>,
     }
 
-    let result: ReverseResponse = response
-        .json()
+    let body = nostrblue_platform::http::read_response_text_bounded(response, 1024 * 1024)
         .await
+        .map_err(|e| format!("Failed to read reverse geocode: {}", e))?;
+    let result: ReverseResponse = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse reverse geocode: {}", e))?;
 
     let addr = match result.address {

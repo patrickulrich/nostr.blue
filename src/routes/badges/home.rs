@@ -72,6 +72,7 @@ pub fn BadgesHome() -> Element {
 
     // Tab data
     let mut showcase_rows = use_signal(Vec::<ShowcaseRow>::new);
+    let mut unloaded_showcase_entries = use_signal(Vec::<ProfileBadgeEntry>::new);
     let mut pending_awards = use_signal(Vec::<(BadgeAward, Option<BadgeDefinition>)>::new);
     let mut discover_badges = use_signal(Vec::<BadgeDefinition>::new);
     let mut discover_has_more = use_signal(|| false);
@@ -206,18 +207,21 @@ pub fn BadgesHome() -> Element {
                                 if tab_guard.is_stale(stamp) {
                                     return;
                                 }
-                                let rows: Vec<ShowcaseRow> = entries
-                                    .into_iter()
-                                    .filter_map(|entry| {
-                                        let badge = defs.get(&entry.definition_coordinate)?.clone();
-                                        Some(ShowcaseRow {
+                                let mut rows: Vec<ShowcaseRow> = Vec::new();
+                                let mut unloaded: Vec<ProfileBadgeEntry> = Vec::new();
+                                for entry in entries {
+                                    if let Some(badge) = defs.get(&entry.definition_coordinate) {
+                                        rows.push(ShowcaseRow {
                                             entry,
-                                            badge,
+                                            badge: badge.clone(),
                                             visible: true,
-                                        })
-                                    })
-                                    .collect();
+                                        });
+                                    } else {
+                                        unloaded.push(entry);
+                                    }
+                                }
                                 showcase_rows.set(rows);
+                                unloaded_showcase_entries.set(unloaded);
                             }
                             Err(e) => {
                                 if !tab_guard.is_stale(stamp) {
@@ -227,6 +231,7 @@ pub fn BadgesHome() -> Element {
                         }
                     } else {
                         showcase_rows.set(Vec::new());
+                        unloaded_showcase_entries.set(Vec::new());
                     }
                 }
                 BadgesTab::Pending => {
@@ -357,11 +362,12 @@ pub fn BadgesHome() -> Element {
         let prev = rows.clone();
         rows.swap(idx, target as usize);
         showcase_rows.set(rows.clone());
-        let ordered_entries: Vec<ProfileBadgeEntry> = rows
+        let mut ordered_entries: Vec<ProfileBadgeEntry> = rows
             .iter()
             .filter(|r| r.visible)
             .map(|r| r.entry.clone())
             .collect();
+        ordered_entries.extend(unloaded_showcase_entries.peek().iter().cloned());
         reordering.set(true);
         let toast_api = toast;
         spawn(async move {

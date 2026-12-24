@@ -137,16 +137,19 @@ impl NotificationDisplayItem {
         }
     }
 
-    /// True if this item represents a zap/nutzap (exempt from outside-network collapsing).
+    /// True if this item represents a verified zap (exempt from outside-network collapsing).
+    /// Unverified NIP-61 Nutzaps remain subject to WoT collapsing.
     pub fn is_zap_item(&self) -> bool {
         match self {
             Self::Single(NotificationType::Zap(_)) => true,
             #[cfg(feature = "scruple")]
             Self::Single(NotificationType::ScrupleTip(_)) => true,
             #[cfg(feature = "cashu")]
-            Self::Single(NotificationType::Nutzap(_)) => true,
-            Self::UnifiedSet(m) => !m.zaps.is_empty(),
-            Self::ProfileZapSet(_) => true,
+            Self::Single(NotificationType::Nutzap(ev)) => {
+                super::loader::extract_nutzap_amount(ev).is_some()
+            }
+            Self::UnifiedSet(m) => m.total_zap_sats > 0,
+            Self::ProfileZapSet(p) => p.total_zap_sats > 0,
             _ => false,
         }
     }
@@ -272,6 +275,13 @@ pub fn group_notifications(
                 }
             }
             NotificationType::Zap(ev) => {
+                // Fail closed: exclude unverified/forged `kind 9735` zap receipts from both single and grouped sets.
+                let Some(pk) = my_pubkey else {
+                    continue;
+                };
+                if crate::services::aggregation::verified_zap_for_profile(ev, pk).is_none() {
+                    continue;
+                }
                 let (_, is_private) = extract_zap_actor_and_private(ev);
                 if is_private {
                     output.push(NotificationDisplayItem::Single(item.clone()));
@@ -349,7 +359,9 @@ pub fn group_notifications(
                         }
                     }
                     NotificationType::Zap(ev) => {
-                        let sats = extract_zap_amount(ev, my_pubkey).unwrap_or(0);
+                        let Some(sats) = extract_zap_amount(ev, my_pubkey) else {
+                            continue;
+                        };
                         total_zap_sats = total_zap_sats.saturating_add(sats);
                         let (sender, _) = extract_zap_actor_and_private(ev);
                         if sender.is_empty() || seen_zap.insert(sender.clone()) {
@@ -476,7 +488,9 @@ pub fn group_notifications(
             for entry in chunk {
                 match entry {
                     NotificationType::Zap(ev) => {
-                        let sats = extract_zap_amount(ev, my_pubkey).unwrap_or(0);
+                        let Some(sats) = extract_zap_amount(ev, my_pubkey) else {
+                            continue;
+                        };
                         total_zap_sats = total_zap_sats.saturating_add(sats);
                         let (sender, _) = extract_zap_actor_and_private(ev);
                         actors.push(ActorSummary {
