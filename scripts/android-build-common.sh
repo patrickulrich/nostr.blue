@@ -113,6 +113,35 @@ copy_overlay_dir() {
     done < <(find "$src_dir" -mindepth 1 -print0)
 }
 
+patch_kotlin_app_id_imports() {
+    local kotlin_dir="$1"
+    local app_id="$2"
+    python3 - "$kotlin_dir" "$app_id" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+kotlin_dir = Path(sys.argv[1])
+app_id = sys.argv[2]
+for kt_file in sorted(kotlin_dir.rglob("*.kt")):
+    content = kt_file.read_text(encoding="utf-8")
+    updated = re.sub(
+        r'^import com\.nostr\.blue(?:\.foss)?\.R$',
+        f'import {app_id}.R',
+        content,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r'^typealias BuildConfig = com\.nostr\.blue(?:\.foss)?\.BuildConfig$',
+        f'typealias BuildConfig = {app_id}.BuildConfig',
+        updated,
+        flags=re.MULTILINE,
+    )
+    if updated != content:
+        kt_file.write_text(updated, encoding="utf-8")
+PY
+}
+
 version_field() {
     local field="$1"
     awk -v field="$field" '
@@ -825,6 +854,7 @@ if [ -d "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" ]; then
         "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" \
         "$kotlin_out"
 fi
+patch_kotlin_app_id_imports "$kotlin_out" "$APP_ID"
 
 build_dx_android
 
@@ -1031,6 +1061,7 @@ if [ -d "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" ]; then
         "$ANDROID_FLAVOR_KOTLIN_SRC/dev/dioxus/main" \
         "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main"
 fi
+patch_kotlin_app_id_imports "$DX_ANDROID/app/src/main/kotlin/dev/dioxus/main" "$APP_ID"
 echo "Copied native Android Kotlin sources (base + flavor '$ANDROID_FLAVOR')"
 
 echo ""
