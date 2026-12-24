@@ -29,8 +29,6 @@ pub struct EditHistoryEntry {
     pub content: String,
     pub timestamp: u64,
     pub event_id: String,
-    #[expect(dead_code)]
-    pub author: PublicKey,
 }
 
 struct EditCacheInner {
@@ -136,7 +134,6 @@ fn append_to_history(key: &str, event: &NostrEvent) {
         content: event.content.clone(),
         timestamp: event.created_at.as_secs(),
         event_id: event.id.to_hex(),
-        author: event.pubkey,
     };
     let mut history = EDIT_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     if !history.contains_key(key) && history.len() >= MAX_CACHED_EDITS {

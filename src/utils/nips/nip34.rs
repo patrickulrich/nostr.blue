@@ -159,15 +159,6 @@ impl IssueStatus {
             Self::Draft => "Draft",
         }
     }
-    /// CSS class for styling
-    pub fn css_class(&self) -> &'static str {
-        match self {
-            Self::Open => "status-open",
-            Self::Applied => "status-applied",
-            Self::Closed => "status-closed",
-            Self::Draft => "status-draft",
-        }
-    }
     /// Tailwind background color class for status indicators
     pub fn bg_class(&self) -> &'static str {
         match self {
@@ -527,22 +518,9 @@ impl Repository {
         !self.clone.is_empty() && self.clone.iter().all(|u| is_unusable_clone_url(u))
     }
 
-    /// True when every listed clone URL uses `htree://` (Hashtree).
-    pub fn has_only_hashtree_clones(&self) -> bool {
-        !self.clone.is_empty() && self.clone.iter().all(|u| is_hashtree_clone_url(u))
-    }
-
     /// Get display name (name or id)
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
-    }
-    /// Get primary clone URL
-    pub fn primary_clone_url(&self) -> Option<&str> {
-        self.clone.first().map(|s| s.as_str())
-    }
-    /// Get primary web URL
-    pub fn primary_web_url(&self) -> Option<&str> {
-        self.web.first().map(|s| s.as_str())
     }
     /// All forge/clone candidate URLs (`source` first, then `clone`, then `web`).
     pub fn upstream_candidate_urls(&self) -> Vec<&str> {
@@ -557,24 +535,6 @@ impl Repository {
             out.push(w.as_str());
         }
         out
-    }
-    /// Check if this repo links to GitHub (via `source`, `clone`, or `web`).
-    pub fn is_github(&self) -> bool {
-        self.upstream_candidate_urls()
-            .iter()
-            .any(|url| url.contains("github.com"))
-    }
-    /// Check if this repo links to GitLab.
-    pub fn is_gitlab(&self) -> bool {
-        self.upstream_candidate_urls()
-            .iter()
-            .any(|url| url.contains("gitlab.com"))
-    }
-    /// Check if this repo links to Codeberg.
-    pub fn is_codeberg(&self) -> bool {
-        self.upstream_candidate_urls()
-            .iter()
-            .any(|url| url.contains("codeberg.org"))
     }
     /// Format author identity as short bech32 `npub1...` (never raw hex).
     pub fn pubkey_display(&self) -> String {
@@ -1695,13 +1655,6 @@ impl ReviewState {
             Self::Approved => "approved",
             Self::ChangesRequested => "changes_requested",
             Self::Commented => "commented",
-        }
-    }
-    pub fn css_class(&self) -> &'static str {
-        match self {
-            Self::Approved => "text-emerald-600 dark:text-emerald-400",
-            Self::ChangesRequested => "text-destructive",
-            Self::Commented => "text-muted-foreground",
         }
     }
 }

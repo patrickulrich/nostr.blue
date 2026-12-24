@@ -303,7 +303,6 @@ async fn fetch_enriched_contacts_from_relay_impl(
                 contacts: contacts.clone(),
                 cached_at: universal_time::Instant::now(),
                 last_refresh_spawned: existing_refresh,
-                generation: current_gen,
             });
         }
         // Follow-set change detection: bumps CONTACTS_VERSION only when the
@@ -567,7 +566,6 @@ pub fn warm_contacts_cache(pubkey: &str, contact_pubkeys: Vec<String>) {
         contacts: enriched,
         cached_at: universal_time::Instant::now(),
         last_refresh_spawned: None,
-        generation: get_cache_generation(),
     });
     log::info!("Pre-populated CONTACTS_CACHE with {} contacts from SDK DB", count);
 }

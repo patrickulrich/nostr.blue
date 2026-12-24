@@ -178,7 +178,6 @@ pub async fn execute_retry() -> Result<String, String> {
                 order: *order,
                 buyer_invoice,
                 fiat_amount_override,
-                pow: 0,
             })
             .await?;
             Ok(res.order_id)

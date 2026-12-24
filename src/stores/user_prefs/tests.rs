@@ -211,26 +211,6 @@ fn merge_trades_unions_by_order_id() {
     assert_eq!(b.updated_at, 300);
 }
 
-// ─── Merge helpers ──────────────────────────────────────────────────────
-
-#[test]
-fn notifications_checked_at_takes_max() {
-    let local = UserPrefsBlob {
-        notifications_checked_at: 100,
-        ..Default::default()
-    };
-    let remote = UserPrefsBlob {
-        notifications_checked_at: 200,
-        ..Default::default()
-    };
-    let merged = UserPrefsBlob::merge(&local, &remote);
-    assert_eq!(merged.notifications_checked_at, 200);
-
-    // Reverse order: local is newer.
-    let merged = UserPrefsBlob::merge(&remote, &local);
-    assert_eq!(merged.notifications_checked_at, 200);
-}
-
 // ─── d-tag constants ────────────────────────────────────────────────────
 
 #[test]

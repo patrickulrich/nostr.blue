@@ -113,31 +113,6 @@ pub async fn fetch_repo_releases(naddr: &str) -> Result<Vec<Release>, String> {
     Ok(releases)
 }
 
-/// Publish a new NIP-82 addressable release (`Kind::ReleaseArtifactSet` = 30063)
-/// using plain URL assets.
-pub async fn publish_release(
-    repository: &Coordinate,
-    tag_name: &str,
-    title: Option<&str>,
-    description: &str,
-    assets: &[&str],
-    prerelease: bool,
-) -> Result<EventId, String> {
-    let inputs: Vec<ReleaseAssetInput> = assets
-        .iter()
-        .map(|u| u.trim())
-        .filter(|u| !u.is_empty())
-        .map(|u| ReleaseAssetInput {
-            url: u.to_string(),
-            sha256: None,
-            mime: None,
-            size: None,
-            filename: u.rsplit('/').next().map(str::to_string),
-        })
-        .collect();
-    publish_release_with_assets(repository, tag_name, title, description, &inputs, prerelease).await
-}
-
 /// Publish a NIP-82 addressable release (`30063`) alongside structured NIP-82
 /// asset events (`3063`) when SHA-256 / size / MIME metadata is present (e.g. Blossom uploads).
 pub async fn publish_release_with_assets(

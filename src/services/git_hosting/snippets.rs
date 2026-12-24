@@ -68,28 +68,6 @@ pub async fn fetch_recent_snippets(limit: usize) -> Result<Vec<DisplaySnippet>, 
         .collect())
 }
 
-/// Fetch snippets by language
-pub async fn fetch_snippets_by_language(
-    language: &str,
-    limit: usize,
-) -> Result<Vec<DisplaySnippet>, String> {
-    let filter = Filter::new()
-        .kind(Kind::CodeSnippet)
-        .custom_tag(
-            SingleLetterTag::from_char('l').unwrap(),
-            language.to_ascii_lowercase(),
-        )
-        .limit(limit);
-    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Discovery)
-        .await
-        .map_err(|e| format!("Failed to fetch snippets: {e}"))?;
-    cache_snippet_events(&events);
-    Ok(events
-        .iter()
-        .filter_map(DisplaySnippet::from_event)
-        .collect())
-}
-
 /// Search snippets by text via NIP-50 search relays
 pub async fn search_snippets(
     query: Option<&str>,
@@ -107,34 +85,6 @@ pub async fn search_snippets(
         .iter()
         .filter_map(DisplaySnippet::from_event)
         .collect())
-}
-
-/// Publish a new code snippet (NIP-C0 Kind 1337)
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_snippet(
-    code: &str,
-    language: Option<&str>,
-    name: Option<&str>,
-    extension: Option<&str>,
-    description: Option<&str>,
-    runtime: Option<&str>,
-    license: Option<&str>,
-    dependencies: &[&str],
-    repo_url: Option<&str>,
-) -> Result<EventId, String> {
-    publish_snippet_with_tags(
-        code,
-        language,
-        name,
-        extension,
-        description,
-        runtime,
-        license,
-        dependencies,
-        repo_url,
-        &[],
-    )
-    .await
 }
 
 /// Publish a new code snippet (NIP-C0 Kind 1337) with extra Nostr options tags

@@ -573,43 +573,6 @@ pub fn clear_caches() {
     crate::stores::shop_database::clear_persisted_cart();
 }
 
-/// Shop statistics
-#[allow(dead_code)]
-pub struct ShopStats {
-    pub total_products: usize,
-    pub digital_products: usize,
-    pub physical_products: usize,
-    pub categories: Vec<String>,
-    pub merchants: usize,
-}
-
-/// Calculate statistics from cached products
-#[allow(dead_code)]
-pub fn get_shop_stats() -> ShopStats {
-    let cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut digital_count = 0;
-    let mut physical_count = 0;
-    let mut categories = HashSet::new();
-    let mut merchants = HashSet::new();
-    for (_, product) in cache.iter() {
-        match product.format {
-            ProductFormat::Digital => digital_count += 1,
-            ProductFormat::Physical => physical_count += 1,
-        }
-        for cat in &product.categories {
-            categories.insert(cat.clone());
-        }
-        merchants.insert(product.pubkey.clone());
-    }
-    ShopStats {
-        total_products: cache.len(),
-        digital_products: digital_count,
-        physical_products: physical_count,
-        categories: categories.into_iter().collect(),
-        merchants: merchants.len(),
-    }
-}
-
 /// Form data for creating a new product
 #[derive(Clone, Debug, Default)]
 pub struct ProductFormData {

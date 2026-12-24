@@ -699,20 +699,11 @@ pub fn send_dm(body: String) -> Message {
 ///
 /// - `ReadOnly` → `npub:read` (category 1)
 /// - `ReadWrite` → bare `npub` (category 2, the daemon's default)
-/// - `ReadWriteExplicit` → `npub:read-write` (explicit category 2; the
-///   `:write` alias is accepted by the daemon as equivalent — see
-///   `admin_add_solver.rs:34-37` — but we don't expose it as a separate
-///   variant because there's no behavioral difference)
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolverPermission {
     ReadOnly,
     ReadWrite,
-    /// C3: explicit `:read-write` suffix. Same daemon behavior as
-    /// `ReadWrite` (bare npub), but the explicit suffix documents intent
-    /// and matches Mobile's `SolverPermission.ReadWrite` UI parity.
-    #[expect(dead_code)]
-    ReadWriteExplicit,
 }
 
 /// Build an `AdminAddSolver` message to register a new dispute solver.
@@ -724,7 +715,6 @@ pub enum SolverPermission {
 pub fn admin_add_solver(solver_npub: String, permission: SolverPermission) -> Message {
     let text = match permission {
         SolverPermission::ReadWrite => solver_npub,
-        SolverPermission::ReadWriteExplicit => format!("{solver_npub}:read-write"),
         SolverPermission::ReadOnly => format!("{solver_npub}:read"),
     };
     Message::new_dispute(

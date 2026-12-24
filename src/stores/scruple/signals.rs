@@ -156,13 +156,6 @@ pub fn trim_tip_config_cache(max_entries: usize) {
     }
 }
 
-/// Look up a cached `kind:10022` tip config with O(1) reactive tracking for `pubkey_hex`.
-#[allow(dead_code)]
-pub fn get_tracked_tip_config(pubkey_hex: &str) -> Option<ScrupleTipConfig> {
-    let norm = pubkey_hex.trim().to_ascii_lowercase();
-    SCRUPLE_TIP_CONFIG_CACHE.resolve().get_tracked(&norm)
-}
-
 /// Untracked read of a cached `kind:10022` tip config.
 pub fn peek_tip_config(pubkey_hex: &str) -> Option<ScrupleTipConfig> {
     let norm = pubkey_hex.trim().to_ascii_lowercase();

@@ -13,7 +13,7 @@
 //! stories, Close Friends leaks, non-images, and broken URLs never reach the UI,
 //! while pagination cursors always advance from the pre-filtered raw page tail.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -678,18 +678,6 @@ pub fn local_tz_offset_secs() -> i32 {
     {
         chrono::Local::now().offset().local_minus_utc()
     }
-}
-
-/// Deduplicate & merge a map of photos cleanly if needed in tests.
-#[allow(dead_code)]
-pub fn dedupe_posts(posts: Vec<Arc<PhotoPost>>) -> Vec<Arc<PhotoPost>> {
-    let mut by_id: HashMap<String, Arc<PhotoPost>> = HashMap::new();
-    for p in posts {
-        by_id.entry(p.id.clone()).or_insert(p);
-    }
-    let mut out: Vec<Arc<PhotoPost>> = by_id.into_values().collect();
-    out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
-    out
 }
 
 #[cfg(test)]

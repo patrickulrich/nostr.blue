@@ -128,7 +128,7 @@ fn mark_history_read(history: &ChatHistory) {
         ChatHistory::Dispute(Some(dispute_id)) => {
             chat_read_state::mark_read(dispute_id, chat_read_state::DISPUTE);
         }
-        ChatHistory::Dispute(None) | ChatHistory::NotSaved => {}
+        ChatHistory::Dispute(None) => {}
     }
 }
 

@@ -252,27 +252,6 @@ pub fn build_pool_leg_filters(
         .collect()
 }
 
-/// Build volume-separated kind-leg filters for a custom feed given resolved
-/// sources, pagination cursor `until`, and per-leg `limit`.
-pub fn build_leg_filters(
-    def: &FeedDefinition,
-    resolved: &ResolvedFeedSources,
-    until: Option<u64>,
-    limit: usize,
-) -> Vec<Filter> {
-    let include_authors = !resolved.authors.is_empty() && !resolved.has_global_source;
-    let now_secs = crate::platform::timestamp::now_secs();
-    build_pool_leg_filters(
-        def,
-        resolved,
-        include_authors,
-        def.is_open_broadcast(),
-        now_secs,
-        until,
-        limit,
-    )
-}
-
 /// Fetch one page of a [`FeedDefinition`]: DB-first + parallel multi-source
 /// union across volume-separated kind legs + open-feed broadcast spam gate +
 /// filtered NIP-18 repost hydration (with multi-reposter bundling) +

@@ -151,17 +151,6 @@ fn slugify_discussion_id(subject: Option<&str>) -> String {
     }
 }
 
-/// Publish a new repository discussion as NIP-23 Kind 30023 scoped to `repository`.
-pub async fn publish_discussion(
-    repository: &Coordinate,
-    subject: Option<&str>,
-    content: &str,
-    category: Option<&str>,
-    labels: &[&str],
-) -> Result<EventId, String> {
-    publish_discussion_with_tags(repository, subject, content, category, labels, &[]).await
-}
-
 /// Publish a new repository discussion (Kind 30023) with extra Nostr options tags
 pub async fn publish_discussion_with_tags(
     repository: &Coordinate,
@@ -261,17 +250,6 @@ pub async fn fetch_discussion_comments(discussion_id: EventId) -> Result<Vec<Git
         .collect();
     comments.sort_by_key(|c| c.created_at);
     Ok(comments)
-}
-
-/// Publish discussion by naddr string
-pub async fn publish_discussion_by_naddr(
-    naddr: &str,
-    subject: Option<&str>,
-    content: &str,
-    category: Option<&str>,
-    labels: &[&str],
-) -> Result<String, String> {
-    publish_discussion_by_naddr_with_tags(naddr, subject, content, category, labels, &[]).await
 }
 
 /// Publish discussion by naddr string with extra Nostr options tags

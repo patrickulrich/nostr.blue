@@ -341,12 +341,6 @@ pub fn funds_mnemonic_word_count() -> Option<usize> {
     load_funds_mnemonic().map(|m| m.split_whitespace().count())
 }
 
-/// Returns `true` when the active account holds a 24-word post-quantum Funds Recovery Phrase.
-#[allow(dead_code)]
-pub fn is_post_quantum_funds_mnemonic() -> bool {
-    funds_mnemonic_word_count() == Some(24)
-}
-
 /// Target schema version (`FUNDS_SCHEMA_V3` for 24-word phrases, `FUNDS_SCHEMA_V2` for 12-word).
 pub fn schema_version_for_phrase(words: &str) -> u32 {
     if is_24_word_phrase(words) {

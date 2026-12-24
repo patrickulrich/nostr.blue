@@ -64,7 +64,7 @@ pub use use_global_interaction::{
 };
 pub use use_infinite_scroll::{use_infinite_scroll_gated, use_infinite_scroll_with_generation};
 #[allow(unused_imports)]
-pub use use_lists::{delete_list, use_user_lists, UserList};
+pub use use_lists::{use_user_lists, UserList};
 pub use payto_targets::use_payto_targets;
 pub use use_long_press::{use_long_press, DEFAULT_LONG_PRESS_MS};
 pub use use_mute_block_cache::use_mute_block_cache;
@@ -100,8 +100,7 @@ pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 pub use use_passage_actions::{use_passage_actions, PassageActions};
 #[allow(unused_imports)]
 pub use use_windowed_list::{
-    compute_chat_tail_window, use_windowed_list, use_windowed_list_anchored,
-    use_windowed_list_scoped, use_windowed_list_split, WindowConfig, WindowSlice,
-    WindowedListHandle,
+    compute_chat_tail_window, use_windowed_list_scoped, use_windowed_list_split, WindowConfig,
+    WindowSlice, WindowedListHandle,
 };
 

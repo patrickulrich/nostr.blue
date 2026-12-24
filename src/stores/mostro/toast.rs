@@ -12,8 +12,6 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MostroToastKind {
     Info,
-    #[expect(dead_code)]
-    Success,
     Warning,
     Error,
 }
@@ -82,7 +80,6 @@ pub fn emit_toasts(toasts: &[MostroToast]) {
         }
         match t.kind {
             MostroToastKind::Info => api.info(t.title.clone(), opts),
-            MostroToastKind::Success => api.success(t.title.clone(), opts),
             MostroToastKind::Warning => api.warning(t.title.clone(), opts),
             MostroToastKind::Error => api.error(t.title.clone(), opts),
         }

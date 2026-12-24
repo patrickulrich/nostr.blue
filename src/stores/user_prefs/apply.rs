@@ -36,8 +36,6 @@ fn apply_mutex() -> &'static Mutex<()> {
 pub enum BlobSource {
     /// localStorage cache bootstrap (instant UI, may be stale).
     Cache,
-    /// nostr-sdk local database query (no network).
-    LocalDb,
     /// Relay fetch result (authoritative for replaceable events).
     Relay,
     /// Live subscription delivery (cross-device realtime sync).
@@ -49,7 +47,6 @@ pub enum BlobSource {
 pub struct ApplyGuard {
     _guard: tokio::sync::MutexGuard<'static, ()>,
     event_id: EventId,
-    source: BlobSource,
 }
 
 /// Check whether this event should be applied, and acquire the mutex if so.
@@ -72,7 +69,7 @@ pub async fn check_and_lock(
         return None;
     }
     // Layer 2: phantom-decrypt prevention (our own published event
-    // echoing back via the subscription). For Cache/LocalDb/Relay sources
+    // echoing back via the subscription). For Cache/Relay sources
     // this check is irrelevant; only LiveSubscription sees our own echo.
     if source == BlobSource::LiveSubscription
         && let Some(ref published_id) = *last_published.peek()
@@ -87,20 +84,7 @@ pub async fn check_and_lock(
     Some(ApplyGuard {
         _guard: guard,
         event_id,
-        source,
     })
-}
-
-impl ApplyGuard {
-    /// The event id being applied.
-    pub fn event_id(&self) -> EventId {
-        self.event_id
-    }
-
-    /// The source of this blob.
-    pub fn source(&self) -> &BlobSource {
-        &self.source
-    }
 }
 
 /// Mark a blob as successfully applied — update the last-applied event-id

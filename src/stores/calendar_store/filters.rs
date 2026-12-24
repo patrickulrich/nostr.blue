@@ -16,19 +16,6 @@ pub enum TimeFilter {
 }
 
 impl TimeFilter {
-    pub fn label(&self) -> &'static str {
-        match self {
-            TimeFilter::All => "All",
-            TimeFilter::Today => "Today",
-            TimeFilter::Tomorrow => "Tomorrow",
-            TimeFilter::ThisWeekend => "This Weekend",
-            TimeFilter::ThisWeek => "This Week",
-            TimeFilter::ThisMonth => "This Month",
-            TimeFilter::Upcoming => "Upcoming",
-            TimeFilter::Past => "Past",
-        }
-    }
-
     pub fn as_query(&self) -> &'static str {
         match self {
             TimeFilter::All => "all",
@@ -67,14 +54,6 @@ pub enum LocationFilter {
 }
 
 impl LocationFilter {
-    pub fn label(&self) -> &'static str {
-        match self {
-            LocationFilter::All => "All",
-            LocationFilter::InPerson => "In-Person",
-            LocationFilter::Online => "Online",
-        }
-    }
-
     pub fn as_query(&self) -> &'static str {
         match self {
             LocationFilter::All => "all",
@@ -102,16 +81,6 @@ pub enum EventTypeFilter {
     Meetings,
 }
 
-impl EventTypeFilter {
-    pub fn label(&self) -> &'static str {
-        match self {
-            EventTypeFilter::All => "All Events",
-            EventTypeFilter::Calendar => "Calendar Events",
-            EventTypeFilter::Meetings => "Meetings",
-        }
-    }
-}
-
 /// Sort order for `/events` discovery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventSortOrder {
@@ -123,15 +92,6 @@ pub enum EventSortOrder {
 }
 
 impl EventSortOrder {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Soonest => "Soonest",
-            Self::Popular => "Most RSVPs",
-            Self::FriendsGoing => "Friends Going",
-            Self::Newest => "Recently Added",
-        }
-    }
-
     pub fn as_query(&self) -> &'static str {
         match self {
             Self::Soonest => "soonest",
@@ -219,11 +179,6 @@ pub fn event_matches_search_term(event: &UnifiedEvent, term_lower: &str) -> bool
         host_name,
     );
     words.iter().all(|w| haystack.contains(w))
-}
-
-/// Filter unified events using viewer-local time bounds.
-pub fn filter_events(events: &[UnifiedEvent], filters: &EventFilterState) -> Vec<UnifiedEvent> {
-    filter_events_with_nip50(events, filters, false)
 }
 
 /// Filter unified events with option to skip client-side text search when
@@ -431,71 +386,11 @@ pub fn all_events_filter(limit: usize, until: Option<u64>) -> Filter {
     filter
 }
 
-/// Build filter for calendar events (date and time-based).
-pub fn calendar_events_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kinds([
-            Kind::Custom(KIND_DATE_CALENDAR_EVENT),
-            Kind::Custom(KIND_TIME_CALENDAR_EVENT),
-        ])
-        .limit(limit)
-}
-
-/// Build filter for calendar events since a timestamp.
-pub fn calendar_events_filter_since(since: u64, limit: usize) -> Filter {
-    Filter::new()
-        .kinds([
-            Kind::Custom(KIND_DATE_CALENDAR_EVENT),
-            Kind::Custom(KIND_TIME_CALENDAR_EVENT),
-        ])
-        .since(Timestamp::from(since))
-        .limit(limit)
-}
-
-/// Build filter for meetings (spaces and rooms).
-pub fn meetings_filter(limit: usize) -> Filter {
-    Filter::new()
-        .kinds([
-            Kind::Custom(KIND_MEETING_SPACE),
-            Kind::Custom(KIND_MEETING_ROOM),
-        ])
-        .limit(limit)
-}
-
-/// Build filter for calendar events until a timestamp (for pagination).
-pub fn calendar_events_filter_until(until: u64, limit: usize) -> Filter {
-    Filter::new()
-        .kinds([
-            Kind::Custom(KIND_DATE_CALENDAR_EVENT),
-            Kind::Custom(KIND_TIME_CALENDAR_EVENT),
-        ])
-        .until(Timestamp::from(until))
-        .limit(limit)
-}
-
-/// Build filter for meetings until a timestamp (for pagination).
-pub fn meetings_filter_until(until: u64, limit: usize) -> Filter {
-    Filter::new()
-        .kinds([
-            Kind::Custom(KIND_MEETING_SPACE),
-            Kind::Custom(KIND_MEETING_ROOM),
-        ])
-        .until(Timestamp::from(until))
-        .limit(limit)
-}
-
 /// Build filter for RSVPs to a specific event.
 pub fn rsvps_filter(event_coordinate: &str) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_CALENDAR_RSVP))
         .custom_tag(SingleLetterTag::from_char('a').unwrap(), event_coordinate)
-}
-
-/// Build filter for user's RSVPs.
-pub fn my_rsvps_filter(pubkey: PublicKey) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_CALENDAR_RSVP))
-        .author(pubkey)
 }
 
 /// Build filter for availability templates by author.
@@ -510,14 +405,6 @@ pub fn availability_blocks_filter(pubkey: PublicKey) -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_AVAILABILITY_BLOCK))
         .author(pubkey)
-}
-
-/// Build filter for specific event by coordinate.
-pub fn event_by_coordinate_filter(pubkey: PublicKey, kind: u16, identifier: &str) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(kind))
-        .author(pubkey)
-        .identifier(identifier)
 }
 
 /// Build filter for calendars by author.

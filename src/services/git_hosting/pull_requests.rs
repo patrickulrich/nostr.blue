@@ -108,15 +108,6 @@ pub async fn fetch_repo_prs(naddr: &str) -> Result<Vec<PullRequest>, String> {
     fetch_repository_prs_with_relays(&coord, 100, &relays).await
 }
 
-/// Fetch pull requests (1617 + 1618) for a repository coordinate
-pub async fn fetch_repository_prs(
-    coordinate: &Coordinate,
-    limit: usize,
-) -> Result<Vec<PullRequest>, String> {
-    let relays = repo_relays_for_coordinate(coordinate);
-    fetch_repository_prs_with_relays(coordinate, limit, &relays).await
-}
-
 async fn fetch_repository_prs_with_relays(
     coordinate: &Coordinate,
     limit: usize,
@@ -160,14 +151,6 @@ pub async fn fetch_prs_assigned_to(
         .iter()
         .filter_map(|e| get_cached_pr(&e.id.to_hex()).or_else(|| PullRequest::from_event(e)))
         .collect())
-}
-
-/// Fetches PRs mentioning the given pubkey.
-pub async fn fetch_prs_mentioning(
-    pubkey: &PublicKey,
-    limit: usize,
-) -> Result<Vec<PullRequest>, String> {
-    fetch_prs_assigned_to(pubkey, limit).await
 }
 
 /// Search PRs (1617 + 1618) by text via NIP-50 search relays
@@ -222,63 +205,6 @@ fn parse_linked_issue_ids(closes_issues: &[&str]) -> Result<Vec<EventId>, String
         return Err(format!("Invalid issue IDs: {}", invalid_ids.join(", ")));
     }
     Ok(parsed_issue_ids)
-}
-
-/// Publish a new NIP-34 Git Patch (Kind 1617)
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_patch(
-    repository: &Coordinate,
-    content: &str,
-    commit: Option<&str>,
-    parent_commit: Option<&str>,
-    is_cover_letter: bool,
-    labels: &[&str],
-    closes_issues: &[&str],
-    branch_name: Option<&str>,
-) -> Result<EventId, String> {
-    let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
-    let mut builder = EventBuilder::new(Kind::GitPatch, content)
-        .tag(Tag::coordinate(repository.clone(), None))
-        .tag(Tag::public_key(repository.public_key));
-
-    let coord_key = format!(
-        "{}:{}:{}",
-        repository.kind.as_u16(),
-        repository.public_key.to_hex(),
-        repository.identifier
-    );
-    if let Some(repo) = get_cached_repo(&coord_key)
-        && let Some(ref euc) = repo.euc
-    {
-        builder = builder.tag(Tag::custom("r", [euc.clone()]));
-    }
-    if let Some(hash) = commit.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.tag(Tag::custom("commit", [hash]));
-    }
-    if let Some(hash) = parent_commit.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.tag(Tag::custom("parent-commit", [hash]));
-    }
-    if is_cover_letter {
-        builder = builder.tag(Tag::hashtag("cover-letter"));
-    }
-    for label in labels {
-        let cleaned = label.trim().to_ascii_lowercase();
-        if !cleaned.is_empty() {
-            builder = builder.tag(Tag::hashtag(cleaned));
-        }
-    }
-    // Standard NIP-34/NIP-10 index-3 marker: ["e", id, "", "closes"]
-    for eid in &parsed_issue_ids {
-        builder = builder.tag(Tag::custom(
-            "e",
-            [eid.to_hex(), String::new(), "closes".to_string()],
-        ));
-    }
-    if let Some(name) = branch_name.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.tag(Tag::custom("branch-name", [name]));
-    }
-    builder = builder.tag(Tag::custom("alt", ["Git patch submission"]));
-    publish_pr_builder(repository, builder).await
 }
 
 async fn publish_pr_builder(
@@ -348,65 +274,6 @@ pub async fn publish_patch_with_tags(
         .tag(Tag::custom("alt", ["Git patch submission"]))
         .tags(extra_tags.iter().cloned());
 
-    publish_pr_builder(repository, builder).await
-}
-
-/// Publish a NIP-34 Branch-Based Pull Request (Kind 1618).
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_pull_request(
-    repository: &Coordinate,
-    subject: &str,
-    content: &str,
-    current_commit: &str,
-    clone_urls: &[&str],
-    branch_name: Option<&str>,
-    merge_base: Option<&str>,
-    labels: &[&str],
-    closes_issues: &[&str],
-) -> Result<EventId, String> {
-    let commit_hex = normalize_sha1(current_commit)?;
-    let merge_base_hex = match merge_base.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(h) => Some(normalize_sha1(h)?),
-        None => None,
-    };
-    let parsed_clones: Vec<String> = clone_urls
-        .iter()
-        .filter_map(|u| url::Url::parse(u.trim()).ok().map(|parsed| parsed.to_string()))
-        .collect();
-    if parsed_clones.is_empty() {
-        return Err("At least one valid clone URL is required for a branch Pull Request".into());
-    }
-    let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
-
-    let mut builder = EventBuilder::new(Kind::GitPullRequest, content)
-        .tag(Tag::coordinate(repository.clone(), None))
-        .tag(Tag::public_key(repository.public_key))
-        .tag(Tag::custom("c", [commit_hex]))
-        .tag(Tag::custom("clone", parsed_clones));
-
-    let subj = subject.trim();
-    if !subj.is_empty() {
-        builder = builder.tag(Tag::custom("subject", [subj]));
-    }
-    if let Some(branch) = branch_name.map(str::trim).filter(|b| !b.is_empty()) {
-        builder = builder.tag(Tag::custom("branch-name", [branch]));
-    }
-    if let Some(mb) = merge_base_hex {
-        builder = builder.tag(Tag::custom("merge-base", [mb]));
-    }
-    for label in labels {
-        let l = label.trim().to_ascii_lowercase();
-        if !l.is_empty() {
-            builder = builder.tag(Tag::hashtag(l));
-        }
-    }
-    for eid in &parsed_issue_ids {
-        builder = builder.tag(Tag::custom(
-            "e",
-            [eid.to_hex(), String::new(), "closes".to_string()],
-        ));
-    }
-    builder = builder.tag(Tag::custom("alt", [format!("Pull request: {subj}")]));
     publish_pr_builder(repository, builder).await
 }
 
@@ -640,32 +507,6 @@ pub async fn fetch_pr_comments(pr_id: EventId) -> Result<Vec<GitComment>, String
     Ok(comments)
 }
 
-/// Publish patch/PR by naddr string
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_patch_by_naddr(
-    naddr: &str,
-    content: &str,
-    commit: Option<&str>,
-    parent_commit: Option<&str>,
-    is_cover_letter: bool,
-    labels: &[&str],
-    closes_issues: &[&str],
-    branch_name: Option<&str>,
-) -> Result<String, String> {
-    publish_patch_by_naddr_with_tags(
-        naddr,
-        content,
-        commit,
-        parent_commit,
-        is_cover_letter,
-        labels,
-        closes_issues,
-        branch_name,
-        &[],
-    )
-    .await
-}
-
 /// Publish patch/PR by naddr string with extra Nostr options tags
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_patch_by_naddr_with_tags(
@@ -694,34 +535,6 @@ pub async fn publish_patch_by_naddr_with_tags(
     )
     .await?;
     Ok(result.to_hex())
-}
-
-/// Publish branch-based PR (Kind 1618) by naddr string
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_pull_request_by_naddr(
-    naddr: &str,
-    subject: &str,
-    content: &str,
-    current_commit: &str,
-    clone_urls: &[&str],
-    branch_name: Option<&str>,
-    merge_base: Option<&str>,
-    labels: &[&str],
-    closes_issues: &[&str],
-) -> Result<String, String> {
-    publish_pull_request_by_naddr_with_tags(
-        naddr,
-        subject,
-        content,
-        current_commit,
-        clone_urls,
-        branch_name,
-        merge_base,
-        labels,
-        closes_issues,
-        &[],
-    )
-    .await
 }
 
 /// Publish branch-based PR (Kind 1618) by naddr string with extra Nostr options tags
@@ -808,17 +621,6 @@ pub struct LineComment {
     pub side: Option<String>,
 }
 
-/// Publish a line-level comment on a PR (supporting both added/context `"new"` and deleted `"old"` lines).
-pub async fn publish_line_comment(
-    pr_id: EventId,
-    pr_author: PublicKey,
-    content: &str,
-    file_path: &str,
-    line_number: usize,
-) -> Result<EventId, String> {
-    publish_line_comment_with_side(pr_id, pr_author, content, file_path, line_number, None).await
-}
-
 /// Publish a line-level comment with explicit diff side (`"old"` / `"new"`).
 pub async fn publish_line_comment_with_side(
     pr_id: EventId,
@@ -901,18 +703,6 @@ pub async fn fetch_line_comments(pr_id: EventId) -> Result<Vec<LineComment>, Str
     }
     comments.sort_by_key(|c| c.created_at);
     Ok(comments)
-}
-
-/// Publish a line-level comment on a PR by event ID and author hex strings
-pub async fn publish_line_comment_by_id(
-    event_ref: &str,
-    author_hex: &str,
-    content: &str,
-    file_path: &str,
-    line_number: usize,
-) -> Result<String, String> {
-    publish_line_comment_by_id_with_side(event_ref, author_hex, content, file_path, line_number, None)
-        .await
 }
 
 /// Publish a line-level comment with explicit diff side (`"old"` / `"new"`) by event ID string.

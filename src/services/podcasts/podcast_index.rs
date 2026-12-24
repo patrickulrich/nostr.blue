@@ -20,8 +20,6 @@ use std::time::Duration;
 /// and recent slices cuts repeat proxy traffic by 85–90%.
 const PI_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const PI_CATEGORIES_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-#[allow(dead_code)]
-const PI_SOUNDBITES_TTL: Duration = Duration::from_secs(10 * 60);
 const PI_LIVE_TTL: Duration = Duration::from_secs(2 * 60);
 const PI_FEED_EPISODES_TTL: Duration = Duration::from_secs(5 * 60);
 const PI_MAX_MAP_CACHE_ENTRIES: usize = 256;
@@ -34,9 +32,6 @@ type EpisodesByFeedCache = Mutex<Option<HashMap<u64, (Instant, usize, Vec<Episod
 static V4V_CHART_CACHE: Mutex<Option<(Instant, V4VMusicChart)>> = Mutex::new(None);
 static CATEGORIES_CACHE: Mutex<Option<(Instant, Vec<Category>)>> = Mutex::new(None);
 static LIVE_EPISODES_CACHE: Mutex<Option<(Instant, u32, Vec<Episode>)>> = Mutex::new(None);
-#[allow(dead_code)]
-static RECENT_SOUNDBITES_CACHE: Mutex<Option<(Instant, u32, Vec<RecentSoundbite>)>> =
-    Mutex::new(None);
 static PODCAST_BY_ID_CACHE: Mutex<Option<HashMap<u64, (Instant, PodcastFeed)>>> =
     Mutex::new(None);
 static PODCAST_BY_GUID_CACHE: Mutex<Option<HashMap<String, (Instant, PodcastFeed)>>> =
@@ -44,8 +39,6 @@ static PODCAST_BY_GUID_CACHE: Mutex<Option<HashMap<String, (Instant, PodcastFeed
 static TRENDING_CACHE: FeedListCache = Mutex::new(None);
 static NEW_VALUE_FEEDS_CACHE: FeedListCache = Mutex::new(None);
 static PODCASTS_BY_MEDIUM_CACHE: FeedListCache = Mutex::new(None);
-#[allow(dead_code)]
-static PODCASTS_BY_TAG_CACHE: FeedListCache = Mutex::new(None);
 static EPISODE_BY_ID_CACHE: Mutex<Option<HashMap<u64, (Instant, Episode)>>> = Mutex::new(None);
 static EPISODE_BY_GUID_CACHE: EpisodeByGuidCache = Mutex::new(None);
 static EPISODES_BY_FEED_CACHE: EpisodesByFeedCache = Mutex::new(None);
@@ -255,30 +248,6 @@ pub struct SocialInteractInfo {
     pub account_url: Option<String>,
     #[serde(default)]
     pub priority: Option<u32>,
-}
-/// Recent soundbite item from `/recent/soundbites`
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
-pub struct RecentSoundbite {
-    #[serde(default)]
-    pub enclosure_url: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub start_time: f64,
-    #[serde(default)]
-    pub duration: f64,
-    #[serde(default)]
-    pub episode_id: u64,
-    #[serde(default)]
-    pub episode_title: String,
-    #[serde(default)]
-    pub feed_title: String,
-    #[serde(default)]
-    pub feed_url: String,
-    #[serde(default)]
-    pub feed_id: u64,
 }
 /// Podcast feed from Podcast Index
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -539,26 +508,6 @@ pub async fn search_podcasts_with_options(
     }
     Ok(data.data.feeds)
 }
-/// Search episodes mentioning a person (host, guest, creator) via `/search/byperson`
-#[allow(dead_code)]
-pub async fn search_by_person(
-    query: &str,
-    max: Option<u32>,
-    fulltext: bool,
-) -> Result<Vec<Episode>, String> {
-    let max = max.unwrap_or(20);
-    let mut url = format!(
-        "{}/search/byperson?q={}&max={}",
-        API_BASE,
-        urlencoding::encode(query),
-        max,
-    );
-    if fulltext {
-        url.push_str("&fulltext");
-    }
-    let data: ApiResponse<EpisodesData> = authenticated_get(&url).await?;
-    Ok(data.data.items)
-}
 /// Get trending podcasts (TTL-cached 15 min)
 pub async fn get_trending(
     max: Option<u32>,
@@ -661,71 +610,6 @@ pub async fn get_new_value_feeds(
         map.insert(cache_key, (Instant::now(), data.data.feeds.clone()));
     }
     Ok(data.data.feeds)
-}
-/// Get podcasts carrying a specific Podcasting 2.0 tag (e.g. `podcast-value`, `podcast-valueTimeSplit`).
-#[allow(dead_code)]
-pub async fn get_podcasts_by_tag(
-    tag: &str,
-    max: Option<u32>,
-) -> Result<Vec<PodcastFeed>, String> {
-    let max = max.unwrap_or(20);
-    let cache_key = format!("{}:{}", tag, max);
-    {
-        let cache = PODCASTS_BY_TAG_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, feeds)) = cache.as_ref().and_then(|m| m.get(&cache_key))
-            && at.elapsed() < PI_CACHE_TTL
-        {
-            return Ok(feeds.clone());
-        }
-    }
-    let url = format!(
-        "{}/podcasts/bytag?{}&max={}",
-        API_BASE,
-        urlencoding::encode(tag),
-        max
-    );
-    let data: ApiResponse<TrendingData> = authenticated_get(&url).await?;
-    for feed in &data.data.feeds {
-        cache_feed_entry(feed);
-    }
-    {
-        let mut cache = PODCASTS_BY_TAG_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let map = cache.get_or_insert_with(HashMap::new);
-        prune_map_cache(map, PI_CACHE_TTL);
-        map.insert(cache_key, (Instant::now(), data.data.feeds.clone()));
-    }
-    Ok(data.data.feeds)
-}
-/// Get recent soundbite preview clips across Podcast Index (TTL-cached 10 min).
-#[allow(dead_code)]
-pub async fn get_recent_soundbites(max: Option<u32>) -> Result<Vec<RecentSoundbite>, String> {
-    let max = max.unwrap_or(20);
-    {
-        let cache = RECENT_SOUNDBITES_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, cached_max, items)) = cache.as_ref()
-            && at.elapsed() < PI_SOUNDBITES_TTL
-            && *cached_max >= max
-        {
-            return Ok(items.iter().take(max as usize).cloned().collect());
-        }
-    }
-    #[derive(Deserialize)]
-    struct RecentSoundbitesData {
-        #[serde(default)]
-        items: Vec<RecentSoundbite>,
-    }
-    let url = format!("{}/recent/soundbites?max={}", API_BASE, max);
-    let data: ApiResponse<RecentSoundbitesData> = authenticated_get(&url).await?;
-    *RECENT_SOUNDBITES_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), max, data.data.items.clone()));
-    Ok(data.data.items)
 }
 /// Get random episodes for discovery serendipity (`/episodes/random`).
 #[allow(dead_code)]
@@ -928,26 +812,6 @@ pub async fn get_episodes_by_feed_ids(
     }
     all.sort_by_key(|a| std::cmp::Reverse(a.date_published));
     Ok(all)
-}
-/// Get episodes by `podcast:guid` (`/episodes/bypodcastguid`).
-#[allow(dead_code)]
-pub async fn get_episodes_by_podcast_guid(
-    guid: &str,
-    max: Option<u32>,
-    since: Option<u64>,
-) -> Result<Vec<Episode>, String> {
-    let max = max.unwrap_or(30);
-    let mut url = format!(
-        "{}/episodes/bypodcastguid?guid={}&max={}&fulltext",
-        API_BASE,
-        urlencoding::encode(guid),
-        max
-    );
-    if let Some(s) = since {
-        url.push_str(&format!("&since={}", s));
-    }
-    let data: ApiResponse<EpisodesData> = authenticated_get(&url).await?;
-    Ok(data.data.items)
 }
 /// Get podcast by Podcast Index ID
 pub async fn get_podcast_by_id(feed_id: u64) -> Result<PodcastFeed, String> {

@@ -18,7 +18,7 @@ use crate::utils::nip84::{
 };
 use dioxus::prelude::*;
 use lru::LruCache;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 
 type StdResult<T, E> = std::result::Result<T, E>;
@@ -29,13 +29,6 @@ const SURAH_CACHE_SIZE: usize = 114;
 pub struct CachedSurah {
     pub arabic: SurahData,
     pub translation: Option<SurahData>,
-    pub fetched_at: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct SurahHighlightStats {
-    pub ayah_counts: HashMap<u32, usize>,
-    pub total: usize,
 }
 
 pub static SURAH_LIST: GlobalSignal<Vec<SurahRef>> = GlobalSignal::new(Vec::new);
@@ -136,20 +129,8 @@ pub fn cache_surah(surah: u32, translation: &str, cached: CachedSurah) {
     SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).put(key, cached);
 }
 
-pub fn get_all_cached_surahs() -> Vec<CachedSurah> {
-    SURAH_CACHE
-        .lock().unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(_, c)| c.clone())
-        .collect()
-}
-
 pub fn cached_surah_count() -> usize {
     SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
-}
-
-pub fn clear_surah_cache() {
-    SURAH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 pub async fn initialize() -> StdResult<(), String> {
@@ -237,7 +218,6 @@ pub async fn load_surah(
                 let cached = CachedSurah {
                     arabic,
                     translation: translation_data,
-                    fetched_at: crate::platform::timestamp::now_secs(),
                 };
                 cache_surah(surah, translation, cached.clone());
                 return Ok(cached);
@@ -258,7 +238,6 @@ pub async fn load_surah(
     let cached = CachedSurah {
         arabic,
         translation: translation_data,
-        fetched_at: crate::platform::timestamp::now_secs(),
     };
     cache_surah(surah, translation, cached.clone());
     Ok(cached)
@@ -319,27 +298,6 @@ pub async fn create_rich_highlight(
         CURRENT_SURAH_HIGHLIGHTS.write().insert(0, parsed);
     }
     Ok(event)
-}
-
-pub async fn create_highlight(
-    ayah_text: &str,
-    reference: &str,
-    surah: u32,
-    ayah: u32,
-    comment: Option<&str>,
-) -> StdResult<nostr_sdk::prelude::EventId, String> {
-    let ev = create_rich_highlight(
-        ayah_text,
-        reference,
-        surah,
-        &[ayah],
-        comment,
-        HighlightColor::Emerald,
-        Vec::new(),
-        false,
-    )
-    .await?;
-    Ok(ev.id)
 }
 
 pub async fn fetch_user_highlights(
@@ -440,28 +398,12 @@ pub fn get_user_ayah_highlight_style(
         .map(|h| (h.color.unwrap_or(HighlightColor::Emerald), false))
 }
 
-pub fn is_ayah_highlighted(surah: u32, ayah: u32) -> bool {
-    get_user_ayah_highlight_style(surah, ayah, ayah).is_some()
-}
-
 pub fn get_ayah_highlight_count(surah: u32, ayah_in_surah: u32) -> usize {
     let highlights = CURRENT_SURAH_HIGHLIGHTS.read();
     highlights
         .iter()
         .filter(|h| highlight_covers_ayah(h, surah, ayah_in_surah))
         .count()
-}
-
-pub fn get_user_highlight_for_ayah(surah: u32, ayah: u32) -> Option<QuranHighlight> {
-    let quran_url = get_nostr_blue_quran_url(surah, ayah);
-    let user_highlights = USER_HIGHLIGHTS.read();
-    user_highlights
-        .iter()
-        .find(|h| {
-            highlight_covers_ayah(h, surah, ayah)
-                || h.source.as_url().map(|u| u == quran_url).unwrap_or(false)
-        })
-        .cloned()
 }
 
 pub fn get_highlights_for_ayah(surah: u32, ayah_in_surah: u32) -> Vec<QuranHighlight> {

@@ -268,17 +268,10 @@ pub fn parse_event_ref(input: &str) -> Option<EventRef> {
     None
 }
 
-/// An event located through the facade, with best-effort provenance.
+/// An event located through the facade.
 #[derive(Clone, Debug)]
 pub struct LocatedEvent {
     pub event: Event,
-    /// Relays known to have served the event. Currently best-effort (empty
-    /// until the underlying fetch ladder grows provenance plumbing).
-    #[expect(dead_code)]
-    pub seen_on: Vec<String>,
-    /// `"ladder"` (store-first multi-phase id lookup) or `"coordinate"`.
-    #[expect(dead_code)]
-    pub source: &'static str,
 }
 
 /// Locate a single event by any NIP-19 reference (`hex`/`note1`/`nevent1`/
@@ -308,11 +301,7 @@ pub async fn fetch_event_by_id(
                     let opts = FetchProfile::validation_opts(std::slice::from_ref(&filter));
                     filter.match_event(ev, opts)
                 })
-                .map(|event| LocatedEvent {
-                    event,
-                    seen_on: Vec::new(),
-                    source: "ladder",
-                }))
+                .map(|event| LocatedEvent { event }))
         }
         Some(EventRef::Coordinate {
             kind,
@@ -349,11 +338,7 @@ pub async fn fetch_event_by_id(
                         true
                     }
             });
-            Ok(event.map(|event| LocatedEvent {
-                event,
-                seen_on: Vec::new(),
-                source: "coordinate",
-            }))
+            Ok(event.map(|event| LocatedEvent { event }))
         }
         None => Ok(None),
     }

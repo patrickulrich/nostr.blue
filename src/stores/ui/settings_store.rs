@@ -1447,15 +1447,6 @@ pub async fn update_notification_sync(enabled: bool) {
     .await;
 }
 
-/// Update payment method preference and save to Nostr
-#[allow(dead_code)]
-pub async fn update_payment_method_preference(preference: String) {
-    update_and_publish("the payment method preference", |settings| {
-        settings.payment_method_preference = preference;
-    })
-    .await;
-}
-
 /// Save the full multi-rail `PaymentPreferences` struct and keep legacy fields
 /// synchronized for backward compatibility across older clients/zaps.
 pub async fn update_payment_preferences(mut prefs: PaymentPreferences) {
@@ -1675,30 +1666,6 @@ pub async fn update_mempool_endpoint(endpoint: String) {
 /// Reset mempool endpoint to default
 pub async fn reset_mempool_endpoint() {
     update_mempool_endpoint(default_mempool_endpoint()).await;
-}
-/// Update Cashu wallet auto-load setting and save to Nostr
-#[cfg(feature = "cashu")]
-#[allow(dead_code)]
-pub async fn update_cashu_wallet_auto_load(enabled: bool) {
-    SETTINGS.resolve().cashu_wallet_auto_load().set(enabled);
-    let settings = SETTINGS.peek().clone();
-    if let Err(e) = save_settings(&settings).await {
-        log::warn!(
-            "Failed to persist Cashu wallet auto-load setting to Nostr: {}",
-            e
-        );
-        cache_settings(&settings);
-    }
-}
-
-#[allow(dead_code)]
-pub async fn update_show_sensitive_content(enabled: bool) {
-    let policy = if enabled {
-        SensitiveContentPolicy::Show
-    } else {
-        SensitiveContentPolicy::Blur
-    };
-    update_sensitive_content_policy(policy).await;
 }
 
 /// Update 3-state NIP-36 sensitive content policy (`Blur`, `Show`, `Hide`)

@@ -556,7 +556,6 @@ fn do_take(
             order: order_clone,
             buyer_invoice: buyer_invoice.filter(|s| !s.trim().is_empty()),
             fiat_amount_override,
-            pow: 0,
         };
         match mostro::take_order(req).await {
             Ok(result) => {

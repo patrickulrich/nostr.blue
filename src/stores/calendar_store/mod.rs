@@ -82,13 +82,6 @@ pub static AVAILABILITY_TEMPLATE_REGISTRY: GlobalEntityStore<String, Availabilit
 /// O(1) reactive Kind-31927 availability blocks registry (keyed by coordinate).
 pub static AVAILABILITY_BLOCK_REGISTRY: GlobalEntityStore<String, AvailabilityBlock> =
     Global::new(|| EntityMap::new(256));
-/// Events indexed by local `YYYY-MM-DD` date key (including all multi-day spans).
-pub static EVENTS_BY_DATE: GlobalSignal<BTreeMap<String, Vec<String>>> =
-    GlobalSignal::new(BTreeMap::new);
-/// Whether the calendar store has been initialized.
-pub static CALENDAR_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// All unique hashtags observed across cached events.
-pub static ALL_EVENT_HASHTAGS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
 
 fn bump_data_version() {
     if dioxus_core::Runtime::try_current().is_some() {
@@ -119,12 +112,6 @@ pub fn get_cached_event_by_naddr(naddr: &str) -> Option<CalendarEvent> {
         .find(|event| event.naddr == naddr)
 }
 
-/// Get a live activity event reactively (O(1) per-key subscription).
-pub fn get_live_event_tracked(coordinate: &str) -> Option<LiveActivityEvent> {
-    dioxus_core::Runtime::try_current()?;
-    LIVE_EVENT_REGISTRY.resolve().get_tracked(coordinate)
-}
-
 /// Get a live activity event by naddr (untracked).
 pub fn get_cached_live_event_by_naddr(naddr: &str) -> Option<LiveActivityEvent> {
     dioxus_core::Runtime::try_current()?;
@@ -135,31 +122,7 @@ pub fn get_cached_live_event_by_naddr(naddr: &str) -> Option<LiveActivityEvent> 
         .find(|e| e.naddr() == naddr)
 }
 
-fn remove_coord_from_dates(by_date: &mut BTreeMap<String, Vec<String>>, dates: &[String], coord: &str) {
-    for d in dates {
-        if let Some(vec) = by_date.get_mut(d) {
-            vec.retain(|c| c != coord);
-            if vec.is_empty() {
-                by_date.remove(d);
-            }
-        }
-    }
-}
-
-fn add_coord_to_dates(by_date: &mut BTreeMap<String, Vec<String>>, dates: &[String], coord: &str) {
-    for d in dates {
-        if d.is_empty() {
-            continue;
-        }
-        let entry = by_date.entry(d.clone()).or_default();
-        if !entry.iter().any(|c| c == coord) {
-            entry.push(coord.to_string());
-        }
-    }
-}
-
-/// Cache a single calendar event (newest `created_at` wins; indexes all
-/// multi-day dates in `EVENTS_BY_DATE`).
+/// Cache a single calendar event (newest `created_at` wins).
 pub fn cache_event(event: CalendarEvent) {
     if dioxus_core::Runtime::try_current().is_none() {
         return;
@@ -172,51 +135,18 @@ pub fn cache_event(event: CalendarEvent) {
     {
         return;
     }
-    let old_dates = existing
-        .as_ref()
-        .map(calendar_time::event_local_day_range)
-        .unwrap_or_default();
-    let new_dates = calendar_time::event_local_day_range(&event);
-    let hashtags_to_add = event.hashtags.clone();
     let coord = event.coordinate.clone();
-
-    reg.insert_entry(coord.clone(), event);
-    {
-        let mut hashtags = ALL_EVENT_HASHTAGS.write();
-        for tag in hashtags_to_add {
-            hashtags.insert(tag);
-        }
-    }
-    {
-        let mut by_date = EVENTS_BY_DATE.write();
-        if !old_dates.is_empty() && old_dates != new_dates {
-            remove_coord_from_dates(&mut by_date, &old_dates, &coord);
-        }
-        add_coord_to_dates(&mut by_date, &new_dates, &coord);
-    }
+    reg.insert_entry(coord, event);
     bump_data_version();
 }
 
-/// Remove a deleted event coordinate from all in-memory registries and date buckets.
+/// Remove a deleted event coordinate from all in-memory registries.
 pub fn remove_cached_event(coordinate: &str) {
     if dioxus_core::Runtime::try_current().is_none() {
         return;
     }
-    let removed_cal = CALENDAR_EVENT_REGISTRY.resolve().remove_entry(coordinate);
-    let removed_live = LIVE_EVENT_REGISTRY.resolve().remove_entry(coordinate);
-    if let Some(ev) = removed_cal {
-        let dates = calendar_time::event_local_day_range(&ev);
-        let mut by_date = EVENTS_BY_DATE.write();
-        remove_coord_from_dates(&mut by_date, &dates, coordinate);
-    } else {
-        // Fallback sweep in case date range changed or bucket had stale entry.
-        let mut by_date = EVENTS_BY_DATE.write();
-        by_date.retain(|_, coords| {
-            coords.retain(|c| c != coordinate);
-            !coords.is_empty()
-        });
-    }
-    let _ = removed_live;
+    let _ = CALENDAR_EVENT_REGISTRY.resolve().remove_entry(coordinate);
+    let _ = LIVE_EVENT_REGISTRY.resolve().remove_entry(coordinate);
     bump_data_version();
 }
 
@@ -226,8 +156,6 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
         return;
     }
     let reg = CALENDAR_EVENT_REGISTRY.resolve();
-    let mut hashtags = ALL_EVENT_HASHTAGS.write();
-    let mut by_date = EVENTS_BY_DATE.write();
     let mut changed = false;
     for event in events {
         if let Ok(cal_event) = parse_calendar_event(event) {
@@ -238,23 +166,10 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
             {
                 continue;
             }
-            for tag in &cal_event.hashtags {
-                hashtags.insert(tag.clone());
-            }
-            let new_dates = calendar_time::event_local_day_range(&cal_event);
-            if let Some(old_ev) = existing.as_ref() {
-                let old_dates = calendar_time::event_local_day_range(old_ev);
-                if old_dates != new_dates {
-                    remove_coord_from_dates(&mut by_date, &old_dates, &cal_event.coordinate);
-                }
-            }
-            add_coord_to_dates(&mut by_date, &new_dates, &cal_event.coordinate);
             reg.insert_entry(cal_event.coordinate.clone(), cal_event);
             changed = true;
         }
     }
-    drop(by_date);
-    drop(hashtags);
     if changed {
         bump_data_version();
     }
@@ -266,7 +181,6 @@ pub fn cache_live_events(events: &[NostrEvent]) {
         return;
     }
     let reg = LIVE_EVENT_REGISTRY.resolve();
-    let mut hashtags = ALL_EVENT_HASHTAGS.write();
     let mut changed = false;
     for event in events {
         let kind = event.kind.as_u16();
@@ -280,9 +194,6 @@ pub fn cache_live_events(events: &[NostrEvent]) {
             _ => None,
         };
         if let Some(activity) = activity {
-            for tag in activity.hashtags() {
-                hashtags.insert(tag.clone());
-            }
             let coord = activity.coordinate().to_string();
             let new_created_at = match &activity {
                 LiveActivityEvent::Meeting(m) => m.created_at,
@@ -301,7 +212,6 @@ pub fn cache_live_events(events: &[NostrEvent]) {
             }
         }
     }
-    drop(hashtags);
     if changed {
         bump_data_version();
     }
@@ -379,39 +289,6 @@ pub fn get_all_events_combined() -> Vec<UnifiedEvent> {
     all
 }
 
-/// Get events covering a specific local date (`YYYY-MM-DD`).
-pub fn get_events_for_date(date: &str) -> Vec<CalendarEvent> {
-    let by_date = EVENTS_BY_DATE.read();
-    let reg = CALENDAR_EVENT_REGISTRY.resolve();
-    by_date
-        .get(date)
-        .map(|coords| {
-            coords
-                .iter()
-                .filter_map(|coord| reg.peek_entry(coord.as_str()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Get unique events covering a local date range `[start_date, end_date]`.
-pub fn get_events_in_range(start_date: &str, end_date: &str) -> Vec<CalendarEvent> {
-    let by_date = EVENTS_BY_DATE.read();
-    let reg = CALENDAR_EVENT_REGISTRY.resolve();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for (_, coords) in by_date.range(start_date.to_string()..=end_date.to_string()) {
-        for coord in coords {
-            if seen.insert(coord.clone())
-                && let Some(ev) = reg.peek_entry(coord.as_str())
-            {
-                out.push(ev);
-            }
-        }
-    }
-    out
-}
-
 /// Unified event type for display (calendar events + live activities).
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
@@ -483,18 +360,6 @@ impl UnifiedEvent {
             UnifiedEvent::Live(_) => self.start_timestamp() + DEFAULT_LIVE_DURATION_SECS,
         })
     }
-    pub fn start_tzid(&self) -> Option<&str> {
-        match self {
-            UnifiedEvent::Calendar(e) => e.start_tzid.as_deref(),
-            UnifiedEvent::Live(_) => None,
-        }
-    }
-    pub fn end_tzid(&self) -> Option<&str> {
-        match self {
-            UnifiedEvent::Calendar(e) => e.end_tzid.as_deref(),
-            UnifiedEvent::Live(_) => None,
-        }
-    }
     pub fn is_cancelled(&self) -> bool {
         match self {
             UnifiedEvent::Calendar(e) => e.is_cancelled(),
@@ -562,13 +427,6 @@ impl UnifiedEvent {
         match self {
             UnifiedEvent::Calendar(_) => false,
             UnifiedEvent::Live(e) => e.is_live(),
-        }
-    }
-    /// Get the live activity status (for NIP-53 events).
-    pub fn live_status(&self) -> Option<crate::utils::nip53::LiveStatus> {
-        match self {
-            UnifiedEvent::Calendar(_) => None,
-            UnifiedEvent::Live(e) => Some(e.status()),
         }
     }
     /// Get the first location (if any).
@@ -742,14 +600,6 @@ pub fn get_rsvps(event_coordinate: &str) -> Vec<CalendarRsvp> {
         .unwrap_or_default()
 }
 
-/// Reactive O(1) Accepted RSVP count for an event coordinate.
-pub fn get_rsvp_count_tracked(event_coordinate: &str) -> usize {
-    get_rsvps_tracked(event_coordinate)
-        .iter()
-        .filter(|r| r.status == RsvpStatus::Accepted)
-        .count()
-}
-
 /// Untracked Accepted RSVP count for an event coordinate.
 pub fn get_rsvp_count(event_coordinate: &str) -> usize {
     get_rsvps(event_coordinate)
@@ -894,38 +744,6 @@ pub fn get_cached_availability_template(coordinate: &str) -> Option<Availability
     AVAILABILITY_TEMPLATE_REGISTRY
         .resolve()
         .peek_entry(coordinate)
-}
-
-/// Get cached availability block (untracked).
-pub fn get_cached_availability_block(coordinate: &str) -> Option<AvailabilityBlock> {
-    dioxus_core::Runtime::try_current()?;
-    AVAILABILITY_BLOCK_REGISTRY
-        .resolve()
-        .peek_entry(coordinate)
-}
-
-/// Get all cached availability templates.
-pub fn get_all_cached_templates() -> Vec<AvailabilityTemplate> {
-    if dioxus_core::Runtime::try_current().is_none() {
-        return Vec::new();
-    }
-    AVAILABILITY_TEMPLATE_REGISTRY
-        .resolve()
-        .snapshot_entries()
-        .into_values()
-        .collect()
-}
-
-/// Get all cached availability blocks.
-pub fn get_all_cached_blocks() -> Vec<AvailabilityBlock> {
-    if dioxus_core::Runtime::try_current().is_none() {
-        return Vec::new();
-    }
-    AVAILABILITY_BLOCK_REGISTRY
-        .resolve()
-        .snapshot_entries()
-        .into_values()
-        .collect()
 }
 
 /// Summary of friends/follows going to an upcoming event coordinate.
@@ -1148,44 +966,7 @@ pub fn clear_caches() {
         EXTERNAL_ICS_EVENTS_REGISTRY.resolve().clear_entries();
         AVAILABILITY_TEMPLATE_REGISTRY.resolve().clear_entries();
         AVAILABILITY_BLOCK_REGISTRY.resolve().clear_entries();
-        EVENTS_BY_DATE.write().clear();
-        ALL_EVENT_HASHTAGS.write().clear();
-        *CALENDAR_INITIALIZED.write() = false;
         *CALENDAR_DATA_VERSION.write() = 0;
-    }
-}
-
-/// Calendar statistics.
-pub struct CalendarStats {
-    pub total_events: usize,
-    pub calendar_events: usize,
-    pub live_activities: usize,
-    pub upcoming_events: usize,
-    pub unique_hashtags: usize,
-}
-
-/// Get calendar statistics.
-pub fn get_calendar_stats() -> CalendarStats {
-    let now_secs = crate::platform::timestamp::now_secs();
-    let cal_events = get_all_cached_events();
-    let calendar_events = cal_events.len();
-    let cal_upcoming = cal_events
-        .iter()
-        .filter(|e| !e.is_cancelled() && e.start_timestamp() >= now_secs)
-        .count();
-    let live_events = get_all_live_events();
-    let live_activities = live_events.len();
-    let live_upcoming = live_events
-        .iter()
-        .filter(|e| e.start_timestamp() >= now_secs)
-        .count();
-    let hashtags = ALL_EVENT_HASHTAGS.read();
-    CalendarStats {
-        total_events: calendar_events + live_activities,
-        calendar_events,
-        live_activities,
-        upcoming_events: cal_upcoming + live_upcoming,
-        unique_hashtags: hashtags.len(),
     }
 }
 
@@ -1257,15 +1038,8 @@ mod tests {
         UnifiedEvent::Calendar(parse_calendar_event(&ev).unwrap())
     }
 
-    fn date_bucket_contains(date: &str, coord: &str) -> bool {
-        EVENTS_BY_DATE
-            .read()
-            .get(date)
-            .is_some_and(|coords| coords.iter().any(|c| c == coord))
-    }
-
     #[test]
-    fn c2_older_version_does_not_overwrite_newer_or_move_date_bucket() {
+    fn c2_older_version_does_not_overwrite_newer() {
         with_runtime(|| {
             let keys1 = Keys::generate();
             let newer1 = parse_calendar_event(&make_date_event(
@@ -1292,8 +1066,6 @@ mod tests {
             let stored1 = get_cached_event(&coord1).unwrap();
             assert_eq!(stored1.title, "Newer");
             assert_eq!(stored1.created_at, 200);
-            assert!(date_bucket_contains("2099-05-02", &coord1));
-            assert!(!date_bucket_contains("2099-05-01", &coord1));
 
             let keys2 = Keys::generate();
             let newer2 = make_date_event(&keys2, "c2-batch", "Newer", "2099-06-02", 200);
@@ -1305,8 +1077,6 @@ mod tests {
             let stored2 = get_cached_event(&coord2).unwrap();
             assert_eq!(stored2.title, "Newer");
             assert_eq!(stored2.created_at, 200);
-            assert!(date_bucket_contains("2099-06-02", &coord2));
-            assert!(!date_bucket_contains("2099-06-01", &coord2));
         });
     }
 
@@ -1337,13 +1107,11 @@ mod tests {
 
             let stored1 = get_cached_event(&coord1).unwrap();
             assert_eq!(stored1.title, "First");
-            assert!(date_bucket_contains("2099-07-01", &coord1));
-            assert!(!date_bucket_contains("2099-07-02", &coord1));
         });
     }
 
     #[test]
-    fn c4_newer_version_moves_date_bucket_and_indexes_multiday() {
+    fn c4_remove_cached_event_evicts_entry() {
         with_runtime(|| {
             let keys1 = Keys::generate();
             let old1 = parse_calendar_event(&make_multiday_date_event(
@@ -1357,14 +1125,9 @@ mod tests {
             .unwrap();
             let coord1 = old1.coordinate.clone();
             cache_event(old1);
-            assert!(date_bucket_contains("2099-09-01", &coord1));
-            assert!(date_bucket_contains("2099-09-02", &coord1));
-            assert!(date_bucket_contains("2099-09-03", &coord1));
-            assert!(!date_bucket_contains("2099-09-04", &coord1));
+            assert!(get_cached_event(&coord1).is_some());
 
             remove_cached_event(&coord1);
-            assert!(!date_bucket_contains("2099-09-01", &coord1));
-            assert!(!date_bucket_contains("2099-09-02", &coord1));
             assert!(get_cached_event(&coord1).is_none());
         });
     }

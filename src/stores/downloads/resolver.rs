@@ -37,19 +37,6 @@ pub fn find_completed_item_for_track(track: &MusicTrack) -> Option<DownloadItem>
     None
 }
 
-/// Absolute path of a completed download for `id`, if the file exists.
-#[cfg(feature = "native")]
-#[allow(dead_code)]
-pub fn local_path_for(id: &str) -> Option<PathBuf> {
-    let item = super::store::get_item_from_store(id)?;
-    if item.status != DownloadStatus::Completed {
-        return None;
-    }
-    let rel = item.file_path.as_ref()?;
-    let path = media_dir().join(rel);
-    path.is_file().then_some(path)
-}
-
 #[cfg(feature = "native")]
 fn local_url_for_path(path: &std::path::Path) -> Option<String> {
     if !path.is_file() {

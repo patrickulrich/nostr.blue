@@ -37,18 +37,6 @@ pub enum RecipientPaymentOutcome {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
-pub enum PaymentOutcome {
-    FullSuccess,
-    PartialSuccess {
-        success_count: usize,
-        attempted_count: usize,
-        failed_recipients: Vec<String>,
-    },
-    NoAttempts,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct BoostContext {
     pub podcast_name: Option<String>,
@@ -384,18 +372,6 @@ pub async fn pay_recipient_via_nwc_verified(
     }
 }
 
-#[allow(dead_code)]
-pub async fn pay_recipient_via_nwc(
-    split: &RecipientSplit,
-    total_sats: u64,
-    ctx: &BoostContext,
-) -> Result<(), String> {
-    match pay_recipient_via_nwc_verified(split, total_sats, ctx).await {
-        RecipientPaymentOutcome::Paid => Ok(()),
-        RecipientPaymentOutcome::Uncertain(msg) | RecipientPaymentOutcome::Failed(msg) => Err(msg),
-    }
-}
-
 /// Publish a public NIP-73 Kind-1 boostagram note when the user opts in after
 /// a confirmed V4V boost.
 pub async fn publish_nip73_boostagram(
@@ -464,55 +440,6 @@ pub async fn publish_nip73_boostagram(
     Ok(ev.id.to_hex())
 }
 
-
-#[allow(dead_code)]
-pub async fn execute_v4v_boost(
-    value_block: &ValueBlock,
-    total_sats: u64,
-    ctx: &BoostContext,
-) -> Result<PaymentOutcome, String> {
-    if value_block.recipients.is_empty() {
-        return Err("No recipients configured".to_string());
-    }
-    let splits = calculate_splits(value_block, total_sats);
-    if splits.is_empty() {
-        return Err("No valid splits calculated".to_string());
-    }
-    let mut success_count = 0;
-    let mut attempted_count = 0;
-    let mut failed_recipients = Vec::new();
-    for split in &splits {
-        if split.amount_sats == 0 {
-            continue;
-        }
-        attempted_count += 1;
-        match pay_recipient_via_nwc(split, total_sats, ctx).await {
-            Ok(()) => success_count += 1,
-            Err(e) => {
-                log::error!(
-                    "V4V payment failed for {} ({}): {}",
-                    split.recipient.address,
-                    split.recipient.recipient_type,
-                    e
-                );
-                failed_recipients.push(split.recipient.address.clone());
-            }
-        }
-    }
-    if attempted_count == 0 {
-        Ok(PaymentOutcome::NoAttempts)
-    } else if success_count == 0 {
-        Err("All payment attempts failed".to_string())
-    } else if success_count < attempted_count {
-        Ok(PaymentOutcome::PartialSuccess {
-            success_count,
-            attempted_count,
-            failed_recipients,
-        })
-    } else {
-        Ok(PaymentOutcome::FullSuccess)
-    }
-}
 
 #[cfg(test)]
 mod tests {

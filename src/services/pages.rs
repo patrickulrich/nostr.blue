@@ -21,7 +21,6 @@ use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::*;
 
 pub struct PublishResult {
-    pub event_id: EventId,
     pub path_count: usize,
 }
 
@@ -176,11 +175,10 @@ pub async fn publish_pages_manifest(
 
     let builder = EventBuilder::new(Kind::from(KIND_NSITE_NAMED), "").tags(tags);
     let repo_relays = repo_relays_for_naddr(repo_naddr);
-    let event = publish_code_event(builder, &repo_relays, QueueEventType::Nsite).await?;
+    let _event = publish_code_event(builder, &repo_relays, QueueEventType::Nsite).await?;
     let _ = blossom_store::publish_user_servers().await;
 
     Ok(PublishResult {
-        event_id: event.id,
         path_count: path_hashes.len(),
     })
 }
@@ -208,22 +206,6 @@ pub async fn fetch_pages_manifest(
         .map(|e| parse_manifest(&e));
 
     Ok(manifest)
-}
-
-pub async fn fetch_root_manifest(pubkey: &str) -> Result<Option<SiteManifest>, String> {
-    let pk = PublicKey::from_hex(pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = Filter::new()
-        .kind(Kind::from(KIND_NSITE_ROOT))
-        .author(pk);
-
-    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
-        .await
-        .map_err(|e| format!("Failed to fetch root manifest: {}", e))?;
-
-    Ok(events
-        .into_iter()
-        .max_by_key(|e| e.created_at)
-        .map(|e| parse_manifest(&e)))
 }
 
 pub async fn fetch_all_user_pages(pubkey: &str) -> Result<Vec<SiteManifest>, String> {

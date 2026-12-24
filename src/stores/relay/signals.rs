@@ -10,8 +10,6 @@ pub use nostr_sdk::relay::RelayStatus;
 pub enum RelaySource {
     Default,
     UserNip65,
-    #[expect(dead_code)]
-    UserNip17,
     Manual,
 }
 

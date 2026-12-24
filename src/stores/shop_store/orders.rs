@@ -825,30 +825,7 @@ fn validate_payment_proof(payment_method: &str, payment_proof: &str) -> Result<(
     Ok(())
 }
 
-/// Create and place a shop order
-///
-/// This creates an order and sends the initial order message to the merchant.
-/// Returns the order ID.
-#[allow(dead_code)]
-pub async fn create_shop_order(
-    items: Vec<CartItem>,
-    shipping_address: Option<String>,
-    shipping_option: Option<String>,
-    payment_method: &str,
-    payment_proof: &str,
-) -> Result<String> {
-    create_shop_order_with_proofs(
-        items,
-        shipping_address,
-        shipping_option,
-        payment_method,
-        payment_proof,
-        HashMap::new(),
-    )
-    .await
-}
-
-/// Like [`create_shop_order`], with one payment proof per merchant.
+/// Create and place a shop order with one payment proof per merchant.
 ///
 /// A multi-merchant checkout pays each merchant separately; the proof
 /// (Lightning preimage) of one merchant's payment is a secret that must not

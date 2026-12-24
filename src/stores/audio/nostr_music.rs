@@ -235,13 +235,10 @@ pub fn clear_caches() {
     }
 }
 /// Filter for music feed source selection
-#[expect(dead_code)]
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum MusicFeedFilter {
     #[default]
     All,
-    Wavlake,
-    Nostr,
     Following,
 }
 /// Parse a Kind 36787 event into a NostrTrack

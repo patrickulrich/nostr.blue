@@ -44,11 +44,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct RelayHealthEntry {
-    #[expect(dead_code)]
-    pub url: String,
     pub connected: bool,
-    #[expect(dead_code)]
-    pub success_rate: f64,
     /// Consecutive polls in a failure state (`Disconnected` / `Terminated` /
     /// `Banned` / `Shutdown`, or sustained `Connecting`). Reset by any
     /// healthy poll; held (neither incremented nor reset) by a `Connecting`
@@ -64,8 +60,6 @@ pub struct RelayHealthEntry {
 #[derive(Clone, Debug, Default)]
 pub struct RelayHealthState {
     pub relays: HashMap<String, RelayHealthEntry>,
-    #[expect(dead_code)]
-    pub last_poll_ms: u64,
 }
 
 pub static RELAY_HEALTH: GlobalSignal<RelayHealthState> = Signal::global(RelayHealthState::default);
@@ -149,24 +143,15 @@ pub(crate) fn next_failure_streak(
 pub async fn poll_relay_health(client: &Client) -> usize {
     let relays = client.relays().await;
     let mut connected = 0usize;
-    let mut new_state = RelayHealthState {
-        last_poll_ms: now_millis(),
-        ..Default::default()
-    };
+    let mut new_state = RelayHealthState::default();
 
     for (url, relay) in &relays {
         let url_str = url.to_string();
-        let stats = relay.stats();
         let status = relay.status();
         let is_connected = status.is_connected();
         if is_connected {
             connected += 1;
         }
-
-        let success_rate = {
-            let rate = stats.success_rate();
-            if rate.is_finite() { rate } else { 0.0 }
-        };
 
         let prev = RELAY_HEALTH
             .peek()
@@ -191,11 +176,9 @@ pub async fn poll_relay_health(client: &Client) -> usize {
         };
 
         new_state.relays.insert(
-            url_str.clone(),
+            url_str,
             RelayHealthEntry {
-                url: url_str,
                 connected: is_connected,
-                success_rate,
                 consecutive_failures,
                 consecutive_connecting_polls,
                 last_connected_at,

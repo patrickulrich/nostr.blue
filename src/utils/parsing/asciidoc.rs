@@ -1246,42 +1246,6 @@ pub fn render_content_auto_with_options_and_author(
     .html
 }
 
-/// Render AsciiDoc content to sanitized HTML without wikilinks.
-#[allow(dead_code)]
-pub fn render_asciidoc(content: &str) -> String {
-    render_document(
-        content,
-        &DocumentRenderOptions {
-            format: Some(ContentFormat::AsciiDoc),
-            enable_wikilinks: false,
-            enable_citations: false,
-            ..Default::default()
-        },
-    )
-    .article
-    .html
-}
-
-/// Render AsciiDoc with wikilink processing and optional preferred author context.
-#[allow(dead_code)]
-pub fn render_asciidoc_with_wikilinks_and_author(
-    content: &str,
-    author_npub: Option<&str>,
-) -> String {
-    render_document(
-        content,
-        &DocumentRenderOptions {
-            format: Some(ContentFormat::AsciiDoc),
-            enable_wikilinks: true,
-            preferred_author_npub: author_npub,
-            enable_citations: false,
-            ..Default::default()
-        },
-    )
-    .article
-    .html
-}
-
 /// Extract plain text from content with automatic format detection (for previews).
 pub fn content_to_plain_text(content: &str) -> String {
     match detect_content_format(content) {
@@ -1372,18 +1336,6 @@ pub fn render_content_styled(content: &str) -> String {
     wrap_with_prose_styles(&html)
 }
 
-/// Result of rendering content with citations (legacy wrapper preserved for callers).
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
-pub struct RenderedContentWithCitations {
-    pub html: String,
-    pub citation_identifiers: Vec<String>,
-    pub citations: Vec<CitationReference>,
-    pub has_citations: bool,
-    pub footnotes_html: String,
-    pub endnotes_html: String,
-}
-
 /// Check if content contains citation markup.
 pub fn content_has_citations(content: &str) -> bool {
     has_citations(content)
@@ -1395,34 +1347,6 @@ pub fn extract_citation_identifiers(content: &str) -> Vec<String> {
         .into_iter()
         .map(|c| c.identifier)
         .collect()
-}
-
-/// Render content with automatic format detection and citation support.
-#[allow(dead_code)]
-pub fn render_content_with_citations_and_author(
-    content: &str,
-    resolved_citations: &HashMap<String, ResolvedCitation>,
-    enable_wikilinks: bool,
-    author_npub: Option<&str>,
-) -> RenderedContentWithCitations {
-    let doc = render_document(
-        content,
-        &DocumentRenderOptions {
-            enable_wikilinks,
-            enable_citations: true,
-            resolved_citations: Some(resolved_citations),
-            preferred_author_npub: author_npub,
-            ..Default::default()
-        },
-    );
-    RenderedContentWithCitations {
-        html: doc.article.html,
-        citation_identifiers: doc.citation_identifiers,
-        citations: doc.citations,
-        has_citations: doc.has_citations,
-        footnotes_html: doc.footnotes_html,
-        endnotes_html: doc.endnotes_html,
-    }
 }
 
 #[cfg(test)]

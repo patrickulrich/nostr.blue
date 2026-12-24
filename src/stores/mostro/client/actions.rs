@@ -931,33 +931,4 @@ pub fn payment_failed_code_guidance(code: &str) -> Option<&'static str> {
     }
 }
 
-/// Config-resolved form of [`apply_mostro_action_from`]: the expected daemon
-/// is read from the persisted node config ([`configured_daemon_pubkey`]).
-///
-/// Fails closed — `(None, [])`, `trade` untouched — when no daemon is
-/// configured, so a caller that cannot supply the key explicitly is never
-/// left applying actions from anyone. Prefer the explicit `*_from` form
-/// where the daemon key is already in scope.
-#[allow(clippy::type_complexity, dead_code)]
-pub fn apply_mostro_action(
-    trade: &mut super::super::trade_store::Trade,
-    action: mostro_core::prelude::Action,
-    payload: &Option<mostro_core::prelude::Payload>,
-    sender: PublicKey,
-    my_pk_hex: &str,
-) -> (
-    Option<super::super::trade_store::TradeStatus>,
-    Vec<super::super::toast::MostroToast>,
-) {
-    let Some(expected_daemon) = configured_daemon_pubkey() else {
-        log::warn!(
-            "mostro: no daemon configured; refusing action {:?} on trade {}",
-            action,
-            trade.order_id
-        );
-        return (None, Vec::new());
-    };
-    apply_mostro_action_from(trade, action, payload, sender, &expected_daemon, my_pk_hex)
-}
-
 

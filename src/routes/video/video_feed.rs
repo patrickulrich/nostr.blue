@@ -33,16 +33,6 @@ pub enum FeedType {
     Global,
 }
 
-impl FeedType {
-    #[allow(dead_code)]
-    pub fn label(&self) -> &'static str {
-        match self {
-            FeedType::Following => "Following",
-            FeedType::Global => "Discover",
-        }
-    }
-}
-
 /// Active discovery source on `/videos`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoHubSource {

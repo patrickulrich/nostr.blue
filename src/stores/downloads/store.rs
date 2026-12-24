@@ -75,36 +75,23 @@ fn load_settings_into_store() {
     DOWNLOADS.write().settings = settings;
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "native")]
 pub fn save_settings(settings: DownloadSettings) {
     if let Err(e) = crate::platform::storage::set(SETTINGS_KEY, &settings) {
         log::warn!("Failed to persist download settings: {}", e);
     }
     DOWNLOADS.write().settings = settings;
-    #[cfg(feature = "native")]
-    {
-        super::manager::wake_worker();
-        super::manager::run_cleanup_pass();
-    }
+    super::manager::wake_worker();
+    super::manager::run_cleanup_pass();
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "native")]
 pub fn update_settings(mut apply: impl FnMut(&mut DownloadSettings)) {
     let mut state = DOWNLOADS.write();
     apply(&mut state.settings);
     let settings = state.settings.clone();
     drop(state);
     save_settings(settings);
-}
-
-/// Replace or insert an item in the reactive store.
-#[allow(dead_code)]
-pub fn upsert_item_in_store(item: DownloadItem) {
-    let mut state = DOWNLOADS.write();
-    match state.items.iter().position(|i| i.id == item.id) {
-        Some(idx) => state.items[idx] = item,
-        None => state.items.push(item),
-    }
 }
 
 pub fn remove_item_from_store(id: &str) {

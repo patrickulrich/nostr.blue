@@ -32,9 +32,6 @@ pub struct NewFeedItems {
 pub enum LiveSubscriptionFilter {
     /// Pool-auto subscription on connected READ relays.
     Global(Filter),
-    /// Pool-auto multi-filter union subscription (OR'd filters in one REQ).
-    #[allow(dead_code)]
-    Multi(Vec<Filter>),
     /// Reactive outbox subscription routed via `plan_and_connect_outbox_relays`
     /// and per-relay EOSE cursors (`sub_assembler`).
     Following { base: Filter, authors: Vec<PublicKey> },
@@ -342,16 +339,6 @@ pub fn use_new_feed_items_for_list<T: 'static, K: Eq + Hash + 'static>(
                         LiveSubscriptionFilter::Global(base) => {
                             let sub_filter = base.since(Timestamp::from(stamp)).limit(0);
                             subscription_manager::SubTarget::Auto(sub_filter)
-                        }
-                        LiveSubscriptionFilter::Multi(bases) => {
-                            let filters: Vec<Filter> = bases
-                                .into_iter()
-                                .map(|f| f.since(Timestamp::from(stamp)).limit(0))
-                                .collect();
-                            if filters.is_empty() {
-                                return;
-                            }
-                            subscription_manager::SubTarget::AutoMulti(filters)
                         }
                         LiveSubscriptionFilter::Following { base, authors } => {
                             if authors.is_empty() {

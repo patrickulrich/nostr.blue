@@ -90,25 +90,6 @@ pub async fn publish_bounty(
     Ok(event.id)
 }
 
-/// Update bounty status (publish a new Kind 9806 referencing the root bounty).
-pub async fn update_bounty_status(
-    bounty_event_id: EventId,
-    issue_event_id: EventId,
-    new_status: &str,
-    amount_sats: u64,
-    repository: Option<&Coordinate>,
-) -> Result<EventId, String> {
-    update_bounty_status_with_claimer(
-        bounty_event_id,
-        issue_event_id,
-        new_status,
-        amount_sats,
-        None,
-        repository,
-    )
-    .await
-}
-
 async fn update_bounty_status_with_claimer(
     root_bounty_id: EventId,
     issue_event_id: EventId,
@@ -350,12 +331,4 @@ pub async fn release_bounty(
         repository,
     )
     .await
-}
-
-/// Fetch bounties for an issue by event ID string (convenience wrapper)
-pub async fn fetch_bounties_for_issue_by_id(issue_ref: &str) -> Result<Vec<Bounty>, String> {
-    use crate::utils::nip34::decode_event_id;
-    let event_id =
-        decode_event_id(issue_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
-    fetch_bounties_for_issue(&event_id.to_hex()).await
 }

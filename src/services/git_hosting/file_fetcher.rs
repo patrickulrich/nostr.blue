@@ -13,7 +13,6 @@ pub struct TreeEntry {
     pub name: String,
     pub path: String,
     pub entry_type: EntryType,
-    pub size: Option<u64>,
 }
 
 /// Type of tree entry
@@ -21,7 +20,6 @@ pub struct TreeEntry {
 pub enum EntryType {
     File,
     Directory,
-    Symlink,
     Submodule,
 }
 
@@ -35,7 +33,6 @@ struct GitHubTreeEntry {
     path: String,
     #[serde(rename = "type")]
     entry_type: String,
-    size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -685,7 +682,6 @@ async fn fetch_github_tree(
                     "commit" => EntryType::Submodule,
                     _ => EntryType::File,
                 },
-                size: e.size,
             })
         })
         .collect();
@@ -793,7 +789,6 @@ async fn fetch_gitlab_tree(
                 "tree" => EntryType::Directory,
                 _ => EntryType::File,
             },
-            size: None,
         })
         .collect();
     mapped.sort_by(|a, b| {
@@ -889,7 +884,6 @@ async fn fetch_codeberg_tree(
         path: String,
         #[serde(rename = "type")]
         entry_type: String,
-        size: Option<u64>,
     }
     let entries: Vec<CodebergEntry> = response
         .json()
@@ -905,7 +899,6 @@ async fn fetch_codeberg_tree(
                 "submodule" => EntryType::Submodule,
                 _ => EntryType::File,
             },
-            size: e.size,
         })
         .collect();
     mapped.sort_by(|a, b| {

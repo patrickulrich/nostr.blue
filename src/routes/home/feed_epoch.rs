@@ -337,13 +337,14 @@ pub(super) fn merge_and_cap_ordered(
 
 /// Union of the disk-cache paint and the rendered feed — desc-sorted,
 /// deduped by visible event id (rendered wins), capped to the live feed cap.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn merge_and_cap(cached: Vec<FeedItem>, rendered: Vec<FeedItem>) -> Vec<FeedItem> {
     merge_and_cap_with(cached, rendered, crate::feeds::list::DEFAULT_FEED_CAP)
 }
 
 /// [`merge_and_cap`] with an explicit cap, so tests can exercise the
 /// trim without building a thousand signed events.
+#[cfg(test)]
 pub(super) fn merge_and_cap_with(
     cached: Vec<FeedItem>,
     rendered: Vec<FeedItem>,

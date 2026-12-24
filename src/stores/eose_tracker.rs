@@ -11,16 +11,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 const SINCE_BUFFER_SECS: u64 = 120;
 const MAX_EOSE_RELAYS: usize = 512;
-const MAX_SCOPE_ENTRIES: usize = 256;
 
 #[derive(Default)]
 struct EoseTrackerInner {
     /// Global per-relay last-activity timestamp (used for zombie-socket
     /// detection in `revive_stale_pool` and legacy `get_min_since`).
     eose_map: HashMap<String, u64>,
-    /// Per-scope (e.g. feed view or subscription id) per-relay EOSE map so one
-    /// short-lived or sparse scope cannot poison another scope's `since`.
-    scope_map: HashMap<String, HashMap<String, u64>>,
 }
 
 impl EoseTrackerInner {
@@ -75,21 +71,6 @@ impl EoseTracker {
         {
             let mut guard = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.touch_relay(&relay_str, now, true);
-            let scope = sub_id.as_str().to_string();
-            let scope_entry = guard.scope_map.entry(scope).or_default();
-            scope_entry
-                .entry(relay_str)
-                .and_modify(|ts| {
-                    if now > *ts {
-                        *ts = now;
-                    }
-                })
-                .or_insert(now);
-            if guard.scope_map.len() > MAX_SCOPE_ENTRIES
-                && let Some(evict) = guard.scope_map.keys().next().cloned()
-            {
-                guard.scope_map.remove(&evict);
-            }
         }
         crate::stores::subscription_coordinator::record_subscription_eose(
             sub_id,
@@ -142,56 +123,5 @@ impl EoseTracker {
     pub fn get_last_activity(relay_url: &str) -> Option<u64> {
         let map = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.eose_map.get(relay_url).copied()
-    }
-
-    /// Record an EOSE timestamp for an explicit logical scope (e.g. a feed tab
-    /// or subscription ID) and relay URL.
-    #[allow(dead_code)]
-    pub fn record_scope_eose(scope: &str, relay_url: &str, ts: u64) {
-        let mut guard = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.scope_map.entry(scope.to_string()).or_default();
-        entry
-            .entry(relay_url.to_string())
-            .and_modify(|cur| {
-                if ts > *cur {
-                    *cur = ts;
-                }
-            })
-            .or_insert(ts);
-    }
-
-    /// Per-scope, per-relay buffered `since` timestamp (`ts - SINCE_BUFFER_SECS`).
-    #[allow(dead_code)]
-    pub fn get_scope_since(scope: &str, relay_url: &str) -> Option<u64> {
-        let guard = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .scope_map
-            .get(scope)
-            .and_then(|m| m.get(relay_url))
-            .map(|ts| ts.saturating_sub(SINCE_BUFFER_SECS))
-    }
-
-    /// Minimum buffered `since` across all relays that reached EOSE for `scope`.
-    #[allow(dead_code)]
-    pub fn get_scope_min_since(scope: &str) -> Option<u64> {
-        let guard = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .scope_map
-            .get(scope)
-            .and_then(|m| m.values().min())
-            .map(|ts| ts.saturating_sub(SINCE_BUFFER_SECS))
-    }
-
-    /// Drop tracked EOSE timestamps for a single scope.
-    #[allow(dead_code)]
-    pub fn clear_scope(scope: &str) {
-        let mut guard = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.scope_map.remove(scope);
-    }
-
-    /// Clear all per-scope EOSE timestamps (session boundary).
-    pub fn clear_all_scopes() {
-        let mut guard = EOSE_TRACKER.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.scope_map.clear();
     }
 }

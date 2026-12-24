@@ -60,18 +60,6 @@ pub fn cache_directory(directory: Directory) {
     cache.put(directory.coordinate.clone(), directory);
 }
 
-pub fn cache_directories(directories: &[Directory]) {
-    let mut cache = DIRECTORIES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    for dir in directories {
-        if let Some(existing) = cache.peek(&dir.coordinate)
-            && existing.created_at > dir.created_at
-        {
-            continue;
-        }
-        cache.put(dir.coordinate.clone(), dir.clone());
-    }
-}
-
 pub fn clear_cache() {
     DIRECTORIES_CACHE
         .lock()
@@ -173,40 +161,6 @@ async fn fetch_directory_events_with_kb(
     let mut seen = HashSet::new();
     combined.retain(|e| seen.insert(e.id));
     Ok(combined)
-}
-
-/// Fetch a single kind `30045` directory by `(pubkey, d_tag)` with optional relay hints.
-pub async fn fetch_directory_by_coordinate(
-    pubkey: PublicKey,
-    d_tag: &str,
-    relay_hints: &[String],
-) -> StdResult<Option<Directory>, String> {
-    let coord = format!("{}:{}:{}", KIND_DIRECTORY, pubkey.to_hex(), d_tag);
-    if let Some(cached) = get_cached_directory(&coord) {
-        return Ok(Some(cached));
-    }
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_DIRECTORY))
-        .author(pubkey)
-        .identifier(d_tag);
-    let events = fetch_directory_events_with_kb(filter, relay_hints).await?;
-    let Some(latest) = events.iter().max_by_key(|e| e.created_at) else {
-        return Ok(None);
-    };
-    let mut dir = parse_directory(latest)?;
-    try_decrypt_directory_entries(&mut dir).await;
-    cache_directory(dir.clone());
-    Ok(Some(dir))
-}
-
-/// Fetch a kind `30045` directory by NIP-19 `naddr`.
-pub async fn fetch_directory_by_naddr(naddr: &str) -> StdResult<Option<Directory>, String> {
-    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
-    if parsed.kind != KIND_DIRECTORY {
-        return Err(format!("Expected kind 30045 directory, got {}", parsed.kind));
-    }
-    let pk = PublicKey::from_hex(&parsed.pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    fetch_directory_by_coordinate(pk, &parsed.identifier, &parsed.relay_hints).await
 }
 
 /// Fetch all kind `30045` directories authored by `pubkey_hex` (deduped by newest per `d` tag).

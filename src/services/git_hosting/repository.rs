@@ -212,37 +212,6 @@ fn build_repo_event_builder(
     builder
 }
 
-/// Publish a new repository announcement
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_repository(
-    id: &str,
-    name: Option<&str>,
-    description: Option<&str>,
-    clone_urls: &[&str],
-    web_urls: &[&str],
-    relays: &[&str],
-    maintainers: &[PublicKey],
-    topics: &[&str],
-) -> Result<EventId, String> {
-    let topic_tags: Vec<Tag> = topics
-        .iter()
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .map(Tag::hashtag)
-        .collect();
-    publish_repository_with_extras(
-        id,
-        name,
-        description,
-        clone_urls,
-        web_urls,
-        relays,
-        maintainers,
-        &topic_tags,
-    )
-    .await
-}
-
 /// Publish a repository announcement with additional custom tags (zap splits, milestones, etc.)
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_repository_with_extras(

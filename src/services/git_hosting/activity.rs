@@ -11,7 +11,6 @@ use crate::platform::timestamp::now_secs;
 use crate::services::git_hosting::relay_routing::{
     dedup_addressable_events, fetch_code_events_with_db_merge,
 };
-use crate::stores::auth_store;
 use crate::stores::nostr_client::FetchProfile;
 use crate::utils::nip34::{PullRequest, Repository, REVIEW_LABEL_NAMESPACE};
 
@@ -192,27 +191,6 @@ impl Activity {
     }
 }
 
-/// Fetch recent activity for a user
-pub async fn fetch_user_activity(
-    pubkey: &PublicKey,
-    limit: usize,
-) -> Result<Vec<Activity>, String> {
-    let fetch_limit = (limit * 3).max(limit + 15);
-    let filter = Filter::new()
-        .kinds(activity_kinds())
-        .author(*pubkey)
-        .limit(fetch_limit);
-
-    let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Slow)
-        .await
-        .map_err(|e| format!("Failed to fetch activity: {e}"))?;
-
-    let mut activities: Vec<Activity> = events.iter().filter_map(Activity::from_event).collect();
-    activities.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    activities.truncate(limit);
-    Ok(activities)
-}
-
 /// Weekly contribution data for heatmap
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContributionWeek {
@@ -267,14 +245,6 @@ pub async fn fetch_contribution_graph(pubkey: &PublicKey) -> Result<Vec<Contribu
     }
 
     Ok(weeks)
-}
-
-/// Fetch activity for the current authenticated user
-pub async fn fetch_my_activity(limit: usize) -> Result<Vec<Activity>, String> {
-    let pubkey_hex = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey =
-        PublicKey::from_hex(&pubkey_hex).map_err(|e| format!("Invalid public key: {e}"))?;
-    fetch_user_activity(&pubkey, limit).await
 }
 
 /// A developer's contribution summary for ranking

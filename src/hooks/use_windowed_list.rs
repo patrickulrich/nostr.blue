@@ -97,7 +97,7 @@ impl WindowSlice {
 }
 
 /// Pure sliding-window calculation assuming uniform `cfg.estimated_item_height_px`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn compute_scroll_window(
     total_items: usize,
     scroll_y_px: f64,
@@ -338,7 +338,7 @@ fn shift_measured_heights_lru_on_prepend(
 
 /// Shift cached per-index measured heights forward after `prepended` items are
 /// inserted at index 0, pruning entries beyond `new_total`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn shift_measured_heights_on_prepend(
     heights: &mut HashMap<usize, f64>,
     prepended: usize,
@@ -625,25 +625,6 @@ const NATIVE_SCROLL_OBSERVER_JS: &str = r#"
   });
 })();
 "#;
-
-/// Reactive sliding-window hook bound to window scroll position across Web,
-/// Desktop, and Android WebView, using per-index measured card heights once mounted.
-#[allow(dead_code)]
-pub fn use_windowed_list(total_items: usize, cfg: WindowConfig) -> WindowSlice {
-    use_windowed_list_scoped(total_items, None, None, cfg)
-}
-
-/// Like [`use_windowed_list`], and additionally preserves the user's scroll
-/// anchor via [`adjust_start_on_prepend`] whenever new items are prepended at
-/// index 0 while the user is scrolled past the top of the feed.
-#[allow(dead_code)]
-pub fn use_windowed_list_anchored(
-    total_items: usize,
-    head_item_key: Option<String>,
-    cfg: WindowConfig,
-) -> WindowSlice {
-    use_windowed_list_scoped(total_items, head_item_key, None, cfg)
-}
 
 /// Split reactive handle returned by [`use_windowed_list_split`].
 ///

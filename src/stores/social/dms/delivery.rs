@@ -403,7 +403,6 @@ pub(super) async fn deliver_nip17_rumor(
     );
     Ok(PublishResult {
         event_id: first_event_id,
-        queue_id: None,
         queued: true,
         successful_relays: unique_relays,
         failed_relays: vec![],
@@ -815,7 +814,6 @@ pub async fn send_dm_with_temporary_keys(
     log::info!("Temporary-key DM enqueued to inbox relays: {}", receiver_event_id);
     Ok(PublishResult {
         event_id: receiver_event_id,
-        queue_id: None,
         queued: true,
         successful_relays: vec![],
         failed_relays: vec![],

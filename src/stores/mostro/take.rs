@@ -33,8 +33,6 @@ pub struct TakeRequest {
     pub order: P2POrder,
     pub buyer_invoice: Option<String>,
     pub fiat_amount_override: Option<f64>,
-    #[expect(dead_code)]
-    pub pow: u8,
 }
 
 /// Result of a successful take.
@@ -42,10 +40,6 @@ pub struct TakeRequest {
 pub struct TakeResult {
     /// Stable identifier of the trade record we created.
     pub order_id: String,
-    /// The derived trade key (hex pubkey) — exposed so the UI can
-    /// display the trade's identity if useful.
-    #[expect(dead_code)]
-    pub trade_pubkey: String,
     /// The on-wire `Message` we sent, for debug logging.
     pub sent_action: Action,
 }
@@ -371,7 +365,6 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
 
     Ok(TakeResult {
         order_id: stable_id,
-        trade_pubkey,
         sent_action,
     })
 }
@@ -519,7 +512,6 @@ mod tests {
             order,
             buyer_invoice: None,
             fiat_amount_override: None,
-            pow: 0,
         };
         assert_eq!(req.order.order_type, OrderType::Sell);
         assert!(req.buyer_invoice.is_none());

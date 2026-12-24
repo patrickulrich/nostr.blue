@@ -1,6 +1,6 @@
 use super::commands::{NdbEvent, NdbRequest, NoteData, ProfileData};
 use crate::stores::ndb::get_ndb;
-use nostrdb::{NoteKey, Transaction};
+use nostrdb::Transaction;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
@@ -128,15 +128,6 @@ fn bridge_ingestion_wakes() {
     // Sender dropped: the database is gone.
 }
 
-pub fn stop_ndb_worker() {
-    if let Some(tx) = CMD_CHANNEL.get() {
-        let _ = tx.send(NdbRequest::Shutdown);
-        if let Some(wake) = WORKER_WAKE_TX.get() {
-            let _ = wake.send(WorkerWake::Request);
-        }
-    }
-}
-
 pub fn send_request(req: NdbRequest) -> Result<(), String> {
     let tx = CMD_CHANNEL.get().ok_or("NdbWorker not running")?;
     tx.send(req).map_err(|e| format!("NdbWorker send failed: {}", e))?;
@@ -227,18 +218,6 @@ fn handle_request(
     subscriptions: &mut HashMap<String, nostrdb::Subscription>,
 ) -> Flow {
     match req {
-        NdbRequest::Shutdown => return Flow::Shutdown,
-        NdbRequest::QueryNoteKeys {
-            filter_jsons,
-            limit,
-            reply,
-        } => {
-            let filters = parse_filters(&filter_jsons);
-            let _ = reply.send(query_note_keys_sync(&filters, limit));
-        }
-        NdbRequest::GetNoteData { key, reply } => {
-            let _ = reply.send(get_note_data_by_key_sync(key));
-        }
         NdbRequest::GetNoteDataById { id, reply } => {
             let _ = reply.send(get_note_data_by_id_sync(&id));
         }
@@ -263,30 +242,6 @@ fn handle_request(
         }
     }
     Flow::Continue
-}
-
-fn query_note_keys_sync(
-    filters: &[nostrdb::Filter],
-    limit: i32,
-) -> Result<Vec<(NoteKey, u64)>, String> {
-    let ndb = get_ndb().ok_or("NDB not initialized")?;
-    let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
-    let results = ndb
-        .query(&txn, filters, limit)
-        .map_err(|e| format!("Query: {}", e))?;
-    Ok(results
-        .into_iter()
-        .map(|r| (r.note_key, r.note.created_at()))
-        .collect())
-}
-
-fn get_note_data_by_key_sync(key: NoteKey) -> Result<NoteData, String> {
-    let ndb = get_ndb().ok_or("NDB not initialized")?;
-    let txn = Transaction::new(ndb).map_err(|e| format!("Transaction: {}", e))?;
-    let note = ndb
-        .get_note_by_key(&txn, key)
-        .map_err(|e| format!("Get note: {}", e))?;
-    Ok(note_to_note_data(&note))
 }
 
 fn get_note_data_by_id_sync(id: &[u8; 32]) -> Result<Option<NoteData>, String> {
@@ -409,15 +364,13 @@ mod tests {
         (wake_tx, wake_rx, cmd_tx, cmd_rx)
     }
 
-    /// Records the keys of the `Unsubscribe` requests it handles. `Shutdown`
-    /// maps to `Flow::Shutdown` exactly as `handle_request` does.
+    /// Records the keys of the `Unsubscribe` requests it handles.
     fn recorder(handled: &mut Vec<String>) -> impl FnMut(NdbRequest) -> Flow + '_ {
         move |req| match req {
             NdbRequest::Unsubscribe { key } => {
                 handled.push(key);
                 Flow::Continue
             }
-            NdbRequest::Shutdown => Flow::Shutdown,
             _ => Flow::Continue,
         }
     }
@@ -465,20 +418,6 @@ mod tests {
         let (flow, poll) = wait_one_turn(&wake_rx, &cmd_rx, Duration::from_millis(20), recorder(&mut handled));
         assert_eq!((flow, poll), (Flow::Continue, false));
         assert!(handled.is_empty());
-    }
-
-    /// `Shutdown` ends the drain at once; requests behind it are not run.
-    #[test]
-    fn shutdown_ends_the_drain() {
-        let (wake_tx, wake_rx, cmd_tx, cmd_rx) = channels();
-        cmd_tx.send(unsubscribe("before")).unwrap();
-        cmd_tx.send(NdbRequest::Shutdown).unwrap();
-        cmd_tx.send(unsubscribe("after")).unwrap();
-        wake_tx.send(WorkerWake::Request).unwrap();
-        let mut handled = Vec::new();
-        let (flow, poll) = wait_one_turn(&wake_rx, &cmd_rx, Duration::from_secs(60), recorder(&mut handled));
-        assert_eq!((flow, poll), (Flow::Shutdown, false));
-        assert_eq!(handled, vec!["before".to_string()]);
     }
 
     /// A request arriving without a poke is still picked up — on the

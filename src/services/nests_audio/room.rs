@@ -1,5 +1,5 @@
 use crate::services::nests_audio::reconnect::{self, NestConfig};
-use crate::services::nests_audio::{AudioCapabilities, AudioDeviceInfo, ConnectionState};
+use crate::services::nests_audio::{AudioCapabilities, AudioDeviceInfo};
 use crate::stores::social::nest_room_store::NestRoomStateStoreExt;
 use dioxus::prelude::ReadableExt;
 
@@ -109,14 +109,6 @@ pub async fn leave_room(publisher_id: &str) -> Result<(), String> {
     result
 }
 
-pub async fn get_connection_state(publisher_id: &str) -> ConnectionState {
-    crate::services::nests_audio::js_get_connection_state(publisher_id).await
-}
-
-pub async fn get_participant_tracks(publisher_id: &str) -> Vec<String> {
-    crate::services::nests_audio::js_get_participant_tracks(publisher_id).await
-}
-
 /// Read the local mic peak level (0.0–1.0). Used by Phase 1.5's energy-gated
 /// speaking ring (100ms poll). On desktop, reads from the encoding thread's
 /// shared AtomicU32; on web, calls `moq-nest.js`'s `getMicLevel`.
@@ -162,11 +154,6 @@ pub async fn set_input_device(
     device_id: Option<&str>,
 ) -> Result<(), String> {
     crate::services::nests_audio::js_set_input_device(publisher_id, device_id).await
-}
-
-/// Read the last decoded audio frame timestamp (epoch ms) for a single remote speaker.
-pub async fn get_last_frame_ms(publisher_id: &str, participant_pubkey: &str) -> f64 {
-    crate::services::nests_audio::js_get_last_frame_ms(publisher_id, participant_pubkey).await
 }
 
 /// Read all remote speakers' last decoded audio frame timestamps (epoch ms).

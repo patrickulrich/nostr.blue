@@ -179,13 +179,8 @@ pub struct SendScrupleTipRequest {
 
 /// Outcome of sending a `kind:9322` Scruple Tip.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct SendScrupleTipResult {
-    pub event_id: String,
     pub amount_grains: u64,
-    pub fee_grains: u64,
-    pub fed_id: String,
-    pub scash_token: String,
 }
 
 /// Resolve delivery relays for a recipient: their `kind:10022` `relay` tags, falling back
@@ -343,7 +338,7 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
     })?;
     let builder = EventBuilder::new(Kind::Custom(KIND_SCRUPLE_TIP), req.comment).tags(tags);
 
-    let event = if let Some(keys) = ephemeral_keys {
+    let _event = if let Some(keys) = ephemeral_keys {
         let signed = builder
             .finalize(&keys)
             .map_err(|e| format!("Failed to sign anonymous tip event: {e}"))?;
@@ -365,11 +360,7 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
     };
 
     Ok(SendScrupleTipResult {
-        event_id: event.id.to_hex(),
         amount_grains: send_res.amount_grains,
-        fee_grains: send_res.fee_grains,
-        fed_id: send_res.fed_id_hex,
-        scash_token: send_res.token,
     })
 }
 

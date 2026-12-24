@@ -232,9 +232,6 @@ pub enum ChatHistory {
     /// With the solver of a dispute, by the dispute id — known once a
     /// solver is assigned.
     Dispute(Option<String>),
-    /// Kept only for as long as the page is open.
-    #[allow(dead_code)]
-    NotSaved,
 }
 
 impl ChatHistory {
@@ -243,7 +240,6 @@ impl ChatHistory {
         match self {
             Self::Trade(order_id) => Some(order_id.clone()),
             Self::Dispute(dispute_id) => dispute_id.clone(),
-            Self::NotSaved => None,
         }
     }
 
@@ -256,7 +252,7 @@ impl ChatHistory {
                 .into_iter()
                 .map(DisputeChatMsg::into_chat_msg)
                 .collect(),
-            Self::Dispute(None) | Self::NotSaved => Vec::new(),
+            Self::Dispute(None) => Vec::new(),
         }
     }
 
@@ -269,7 +265,7 @@ impl ChatHistory {
                     messages.iter().cloned().map(DisputeChatMsg::from).collect();
                 save_dispute_chat_messages(dispute_id, &kept);
             }
-            Self::Dispute(None) | Self::NotSaved => {}
+            Self::Dispute(None) => {}
         }
     }
 }
@@ -279,8 +275,7 @@ mod history_tests {
     use super::*;
 
     /// A trade's history is read at once and kept by its order id; a dispute's
-    /// is not there until a solver is assigned; the solver's own copy of a
-    /// chat is not kept at all.
+    /// is not there until a solver is assigned.
     #[test]
     fn a_history_is_read_and_kept_by_its_key() {
         let trade = ChatHistory::Trade("order-1".to_string());
@@ -288,10 +283,6 @@ mod history_tests {
         let dispute = ChatHistory::Dispute(None);
         assert_eq!(dispute.key(), None);
         assert!(dispute.load().is_empty());
-        let unsaved = ChatHistory::NotSaved;
-        assert_eq!(unsaved.key(), None);
-        assert!(unsaved.load().is_empty());
-        unsaved.save(&[]);
     }
 }
 

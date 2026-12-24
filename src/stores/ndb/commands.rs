@@ -1,15 +1,4 @@
-use nostrdb::NoteKey;
-
 pub enum NdbRequest {
-    QueryNoteKeys {
-        filter_jsons: Vec<String>,
-        limit: i32,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<(NoteKey, u64)>, String>>,
-    },
-    GetNoteData {
-        key: NoteKey,
-        reply: tokio::sync::oneshot::Sender<Result<NoteData, String>>,
-    },
     GetNoteDataById {
         id: [u8; 32],
         reply: tokio::sync::oneshot::Sender<Result<Option<NoteData>, String>>,
@@ -26,7 +15,6 @@ pub enum NdbRequest {
     Unsubscribe {
         key: String,
     },
-    Shutdown,
 }
 
 #[derive(Clone, Debug)]

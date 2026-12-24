@@ -300,17 +300,6 @@ pub fn build_notification_at(
     })
 }
 
-/// Build a structured [`MostroNotification`] for the given action (wall-clock fallback).
-#[allow(dead_code)]
-pub fn build_notification(
-    action: mostro_core::prelude::Action,
-    trade: &Trade,
-    payload: Option<&mostro_core::prelude::Payload>,
-) -> Option<super::notification_store::MostroNotification> {
-    build_notification_at(action, trade, payload, None)
-}
-
-
 /// Convert a PascalCase / Debug enum name to kebab-case.
 fn to_kebab_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);

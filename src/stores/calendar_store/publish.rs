@@ -252,38 +252,6 @@ fn apply_event_extras(
     builder
 }
 
-/// Publish a date-based calendar event (kind 31922).
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_date_event(
-    title: &str,
-    start_date: &str,
-    end_date: Option<&str>,
-    summary: Option<&str>,
-    content: Option<&str>,
-    image: Option<&str>,
-    locations: &[String],
-    point: Option<nostrblue_protocol::places::Point>,
-    hashtags: &[String],
-    participants: &[(String, String)],
-    existing_d_tag: Option<&str>,
-) -> StdResult<String, String> {
-    publish_date_event_with_extras(
-        title,
-        start_date,
-        end_date,
-        summary,
-        content,
-        image,
-        locations,
-        point,
-        hashtags,
-        participants,
-        existing_d_tag,
-        &CalendarEventExtras::default(),
-    )
-    .await
-}
-
 /// Publish a date-based calendar event (kind 31922) with full optional NIP-52
 /// ecosystem tags, NIP-31 `alt`, and optional NIP-29 group relay targeting.
 #[allow(clippy::too_many_arguments)]
@@ -379,40 +347,6 @@ pub async fn publish_date_event_with_extras(
         cache_event(parsed);
     }
     Ok(encode_naddr(KIND_DATE_CALENDAR_EVENT, &pubkey, &d_tag))
-}
-
-/// Publish a time-based calendar event (kind 31923).
-#[allow(clippy::too_many_arguments)]
-pub async fn publish_time_event(
-    title: &str,
-    start_timestamp: u64,
-    end_timestamp: Option<u64>,
-    summary: Option<&str>,
-    content: Option<&str>,
-    image: Option<&str>,
-    locations: &[String],
-    point: Option<nostrblue_protocol::places::Point>,
-    hashtags: &[String],
-    participants: &[(String, String)],
-    timezone: Option<&str>,
-    existing_d_tag: Option<&str>,
-) -> StdResult<String, String> {
-    publish_time_event_with_extras(
-        title,
-        start_timestamp,
-        end_timestamp,
-        summary,
-        content,
-        image,
-        locations,
-        point,
-        hashtags,
-        participants,
-        timezone,
-        existing_d_tag,
-        &CalendarEventExtras::default(),
-    )
-    .await
 }
 
 /// Publish a time-based calendar event (kind 31923) with full optional tags &
@@ -524,26 +458,6 @@ async fn publish_for_destination(
     } else {
         enqueue_event_builder(builder).await
     }
-}
-
-/// Publish a calendar event RSVP (convenience wrapper).
-pub async fn publish_rsvp(
-    event_coordinate: &str,
-    event_author: &str,
-    status: RsvpStatus,
-    note: &str,
-) -> StdResult<String, String> {
-    let cached_event_id = get_cached_event(event_coordinate).map(|e| e.event_id);
-    publish_rsvp_with_options(
-        event_coordinate,
-        event_author,
-        cached_event_id.as_deref(),
-        None,
-        status,
-        None,
-        note,
-    )
-    .await
 }
 
 /// Publish a NIP-52 Kind-31925 RSVP with `e`-tag revision pinning, optional
@@ -889,15 +803,6 @@ pub async fn send_booking_request_dm(
     Ok(res.event_id)
 }
 
-/// Publish or update a Kind-31924 calendar collection.
-pub async fn publish_calendar(
-    title: &str,
-    description: &str,
-    event_coordinates: &[String],
-) -> StdResult<String, String> {
-    publish_calendar_full(title, description, None, event_coordinates, None).await
-}
-
 /// Publish or update a Kind-31924 calendar collection with optional banner
 /// image and existing `d_tag` (for editing).
 pub async fn publish_calendar_full(
@@ -986,11 +891,7 @@ pub async fn update_calendar_membership(
 
 /// Permanently delete a calendar event, live activity, or calendar collection
 /// by publishing a NIP-09 deletion request (`a` + optional `e` + `k` tag) and
-/// removing it from all local registries & `EVENTS_BY_DATE`.
-pub async fn delete_calendar_event(coordinate: &str) -> StdResult<String, String> {
-    delete_calendar_event_with_reason(coordinate, None, "").await
-}
-
+/// removing it from all local registries.
 pub async fn delete_calendar_event_with_reason(
     coordinate: &str,
     event_id_hex: Option<&str>,

@@ -158,12 +158,6 @@ pub fn compute_catalog_facets(products: &[Product]) -> CatalogFacets {
     }
 }
 
-/// Filter products based on filter state.
-#[allow(dead_code)]
-pub fn filter_products(products: &[Product], filters: &ShopFilterState) -> Vec<Product> {
-    filter_products_with_wot::<fn(&str) -> bool>(products, filters, None)
-}
-
 /// Filter products with an optional Web of Trust predicate (`is_trusted_pubkey`).
 pub fn filter_products_with_wot<F>(
     products: &[Product],
@@ -310,11 +304,6 @@ pub struct ProductFamilyGroup {
 impl ProductFamilyGroup {
     pub fn variant_count(&self) -> usize {
         self.variants.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn has_multiple_variants(&self) -> bool {
-        self.variants.len() > 1
     }
 
     pub fn has_price_range(&self) -> bool {
@@ -470,34 +459,15 @@ pub fn find_family_variants(target: &Product, catalog: &[Product]) -> Vec<Produc
 }
 
 /// Sort options for products.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProductSortBy {
     #[default]
     FreshDiverse,
     TrustedSellers,
     Newest,
-    Oldest,
     PriceLow,
     PriceHigh,
     Rating,
-    Title,
-}
-
-impl ProductSortBy {
-    #[allow(dead_code)]
-    pub fn label(&self) -> &'static str {
-        match self {
-            ProductSortBy::FreshDiverse => "Fresh & Diverse",
-            ProductSortBy::TrustedSellers => "Trusted Sellers (WoT)",
-            ProductSortBy::Newest => "Newest First",
-            ProductSortBy::Oldest => "Oldest First",
-            ProductSortBy::PriceLow => "Price: Low to High",
-            ProductSortBy::PriceHigh => "Price: High to Low",
-            ProductSortBy::Rating => "Highest Rated",
-            ProductSortBy::Title => "Alphabetical",
-        }
-    }
 }
 
 /// Sort products.
@@ -511,7 +481,6 @@ pub fn sort_products(products: &mut Vec<Product>, sort_by: ProductSortBy) {
         ProductSortBy::Newest | ProductSortBy::TrustedSellers => {
             products.sort_by_key(|b| std::cmp::Reverse(b.created_at));
         }
-        ProductSortBy::Oldest => products.sort_by_key(|a| a.created_at),
         ProductSortBy::PriceLow => products.sort_by(|a, b| {
             let a_sats = a.price.to_sats().unwrap_or(u64::MAX);
             let b_sats = b.price.to_sats().unwrap_or(u64::MAX);
@@ -527,9 +496,6 @@ pub fn sort_products(products: &mut Vec<Product>, sort_by: ProductSortBy) {
                 let rating = get_product_average_rating(&p.coordinate).unwrap_or(0.0);
                 std::cmp::Reverse(rating.to_bits())
             });
-        }
-        ProductSortBy::Title => {
-            products.sort_by_cached_key(|p| p.title.to_lowercase());
         }
     }
 }

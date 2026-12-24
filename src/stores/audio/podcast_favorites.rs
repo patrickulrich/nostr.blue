@@ -328,14 +328,6 @@ pub fn is_favorite_feed(medium: Pc20Medium, feed_guid: &str) -> bool {
     PC20_FAVORITES.read().doc.contains_feed(medium, feed_guid)
 }
 
-#[allow(dead_code)]
-pub fn is_favorite_publisher(publisher_guid: &str) -> bool {
-    PC20_FAVORITES
-        .read()
-        .doc
-        .contains_publisher(publisher_guid)
-}
-
 pub fn favorite_feed_guids(medium: Pc20Medium) -> Vec<String> {
     PC20_FAVORITES.read().doc.feed_guids(medium)
 }
@@ -381,43 +373,6 @@ pub async fn toggle_feed(medium: Pc20Medium, feed_guid: &str) -> Result<bool, St
         add_feed(medium, feed_guid).await?;
         Ok(true)
     }
-}
-
-#[allow(dead_code)]
-pub async fn toggle_publisher(publisher_guid: &str) -> Result<bool, String> {
-    let guid = publisher_guid.trim().to_string();
-    if guid.is_empty() {
-        return Err("Missing publisher GUID".to_string());
-    }
-    let currently = is_favorite_publisher(&guid);
-    let item = Pc20FavoriteItem::Publisher {
-        publisher_guid: guid,
-    };
-    mutate_and_publish(false, move |doc| {
-        if currently {
-            let removed = doc.remove(&item);
-            let intentionally = if removed { vec![item] } else { Vec::new() };
-            (removed, intentionally)
-        } else {
-            (doc.insert(item), Vec::new())
-        }
-    })
-    .await?;
-    Ok(!currently)
-}
-
-#[allow(dead_code)]
-pub async fn set_visibility(visibility: Pc20Visibility) -> Result<(), String> {
-    mutate_and_publish(false, move |doc| {
-        if doc.visibility == visibility {
-            (false, Vec::new())
-        } else {
-            doc.visibility = visibility;
-            (true, Vec::new())
-        }
-    })
-    .await?;
-    Ok(())
 }
 
 /// Reset account-scoped kind 10333 favorites state (logout).

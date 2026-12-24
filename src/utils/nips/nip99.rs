@@ -362,11 +362,6 @@ impl ProductPrice {
             _ => base,
         }
     }
-    /// Check if this is a subscription product
-    #[allow(dead_code)]
-    pub fn is_subscription(&self) -> bool {
-        self.frequency.is_some()
-    }
     /// Check if this price is denominated in Scruple (`XSL` or `grains`).
     pub fn is_scruple(&self) -> bool {
         self.currency.eq_ignore_ascii_case("xsl")

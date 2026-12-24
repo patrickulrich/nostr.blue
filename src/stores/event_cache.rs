@@ -208,30 +208,6 @@ pub fn drain_ingested_events_budgeted(max_events: usize, max_ms: u64) -> (usize,
     }
 }
 
-/// Drain all queued events into the reactive entity stores and coverage
-/// provenance map. Must be called on the Dioxus runtime thread.
-#[allow(dead_code)]
-pub fn drain_ingested_events() -> usize {
-    let mut drained: Vec<(Event, Option<String>)> = {
-        let mut cq = CONTROL_INGEST_QUEUE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cq.drain(..).collect()
-    };
-    {
-        let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        drained.extend(q.drain(..));
-    }
-    let count = drained.len();
-    for (event, relay_url) in &drained {
-        if let Some(url) = relay_url {
-            crate::stores::relay::coverage::ingest_event_provenance(event, url);
-        }
-        ingest_event(event);
-    }
-    count
-}
-
 fn record_deletion_tombstone(target_id: EventId, deleter: PublicKey) {
     let deleted_store = DELETED_EVENTS.resolve();
     let mut deleters = deleted_store.peek_entry(&target_id).unwrap_or_default();

@@ -202,12 +202,6 @@ pub fn mark_all_read_for_daemon(daemon_pk: Option<&str>) {
     publish_debounced();
 }
 
-/// Mark all notifications as read.
-#[allow(dead_code)]
-pub fn mark_all_read() {
-    mark_all_read_for_daemon(None);
-}
-
 /// Clear notifications matching `daemon_pk` (or all daemons when `None`).
 pub fn clear_all_for_daemon(daemon_pk: Option<&str>) {
     let mut list = NOTIFICATIONS.write();
@@ -227,13 +221,6 @@ pub fn clear_all_for_daemon(daemon_pk: Option<&str>) {
     drop(list);
     let _ = write_cache(&snapshot);
     publish_debounced();
-}
-
-/// Clear all notifications (user action). Also publishes an empty record
-/// to relays so the state syncs across devices.
-#[allow(dead_code)]
-pub fn clear_all() {
-    clear_all_for_daemon(None);
 }
 
 /// Wipe local state. Used on logout.

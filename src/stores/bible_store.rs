@@ -21,8 +21,6 @@ use nostr_sdk::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 type StdResult<T, E> = std::result::Result<T, E>;
-/// Re-export KIND_HIGHLIGHT from nip84 for backwards compatibility
-pub const KIND_HIGHLIGHT: u16 = nip84::KIND_HIGHLIGHT;
 /// Cache sizes
 const CHAPTER_CACHE_SIZE: usize = 100;
 /// Default translation
@@ -32,7 +30,6 @@ pub const DEFAULT_TRANSLATION: &str = "BSB";
 pub struct CachedChapter {
     pub response: ChapterResponse,
     pub api_url: String,
-    pub fetched_at: u64,
 }
 /// Highlight counts per verse for a chapter
 #[derive(Clone, Debug, Default)]
@@ -186,32 +183,15 @@ pub fn cache_chapter(translation: &str, book: &str, chapter: u32, response: Chap
     let cached = CachedChapter {
         response,
         api_url,
-        fetched_at: crate::platform::timestamp::now_secs(),
     };
     CHAPTER_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .put(key, cached);
 }
-/// Get all cached chapters (for search)
-pub fn get_all_cached_chapters() -> Vec<CachedChapter> {
-    CHAPTER_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(_, c)| c.clone())
-        .collect()
-}
 /// Get count of cached chapters without cloning
 pub fn cached_chapter_count() -> usize {
     CHAPTER_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
-}
-/// Clear chapter cache
-pub fn clear_chapter_cache() {
-    CHAPTER_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
 }
 /// Initialize the Bible store - fetch translations and default books
 /// Only marks as initialized after ALL setup completes successfully
@@ -366,31 +346,6 @@ pub async fn create_rich_highlight(
     Ok(event)
 }
 
-/// Create a highlight event for verse(s) (backwards-compatible wrapper).
-pub async fn create_highlight(
-    verse_text: &str,
-    reference: &str,
-    translation: &str,
-    book: &str,
-    chapter: u32,
-    comment: Option<&str>,
-) -> StdResult<EventId, String> {
-    let verses = nip84::parse_verses_from_context(reference);
-    let ev = create_rich_highlight(
-        verse_text,
-        reference,
-        translation,
-        book,
-        chapter,
-        &verses,
-        comment,
-        HighlightColor::Gold,
-        Vec::new(),
-        false,
-    )
-    .await?;
-    Ok(ev.id)
-}
 /// Fetch user's Bible highlights
 /// Uses centralized nip84 module and filters for Bible-specific highlights.
 pub async fn fetch_user_highlights(pubkey: &PublicKey) -> StdResult<Vec<BibleHighlight>, String> {
@@ -515,18 +470,6 @@ pub fn get_user_verse_highlight_style(
         .map(|h| (h.color.unwrap_or(HighlightColor::Gold), false))
 }
 
-/// Check if a verse is highlighted by the current user (public or private)
-pub fn is_verse_highlighted(translation: &str, book: &str, chapter: u32, verse: u32) -> bool {
-    get_user_verse_highlight_style(translation, book, chapter, verse).is_some()
-}
-/// Get highlight count for a verse from all users
-pub fn get_verse_highlight_count(verse: u32) -> usize {
-    let highlights = CURRENT_CHAPTER_HIGHLIGHTS.read();
-    highlights
-        .iter()
-        .filter(|h| highlight_covers_verse(h, verse))
-        .count()
-}
 /// Get highlight stats for the current chapter
 pub fn get_chapter_highlight_stats() -> ChapterHighlightStats {
     let highlights = CURRENT_CHAPTER_HIGHLIGHTS.read();
@@ -548,23 +491,6 @@ pub fn get_chapter_highlight_stats() -> ChapterHighlightStats {
         }
     }
     stats
-}
-/// Get user's highlight for a specific verse (if any)
-pub fn get_user_highlight_for_verse(
-    translation: &str,
-    book: &str,
-    chapter: u32,
-    verse: u32,
-) -> Option<BibleHighlight> {
-    let bible_url = get_nostr_blue_bible_url(translation, book, chapter);
-    let user_highlights = USER_HIGHLIGHTS.read();
-    user_highlights
-        .iter()
-        .find(|h| {
-            highlight_matches_chapter(h, book, chapter, &bible_url)
-                && highlight_covers_verse(h, verse)
-        })
-        .cloned()
 }
 /// Get all public highlights for a specific verse (from all users)
 pub fn get_highlights_for_verse(verse: u32) -> Vec<BibleHighlight> {
@@ -689,10 +615,6 @@ pub async fn search_all_verses(
 
     results
 }
-/// Get translation by ID
-pub fn get_translation(id: &str) -> Option<Translation> {
-    TRANSLATIONS.read().iter().find(|t| t.id == id).cloned()
-}
 /// Toggle a translation as favorite (persisted to local storage)
 pub fn toggle_favorite(id: &str) {
     let mut favs = FAVORITE_TRANSLATIONS.write();
@@ -744,14 +666,6 @@ pub async fn remove_offline_translation(id: &str) -> StdResult<(), String> {
     DOWNLOADED_TRANSLATIONS.write().retain(|d| d != id);
     Ok(())
 }
-/// Get book by ID for current translation
-pub fn get_book(book_id: &str) -> Option<Book> {
-    CURRENT_BOOKS
-        .read()
-        .iter()
-        .find(|b| b.id == book_id)
-        .cloned()
-}
 /// Split books into Old Testament, New Testament, and Apocrypha
 pub struct TestamentBooks {
     pub old_testament: Vec<Book>,
@@ -785,10 +699,6 @@ pub fn split_books_by_testament(books: &[Book]) -> TestamentBooks {
         new_testament,
         apocrypha,
     }
-}
-/// Format chapter navigation URL (relative path for internal routing)
-pub fn format_bible_url(translation: &str, book: &str, chapter: u32) -> String {
-    format!("/faith/bible/{}/{}/{}", translation, book, chapter)
 }
 /// Legacy canonical nostr.blue Bible URL (still queried alongside NIP-73 `i` tags
 /// for backwards compatibility with previously published highlights).

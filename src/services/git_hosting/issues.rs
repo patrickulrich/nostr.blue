@@ -82,15 +82,6 @@ pub async fn fetch_repo_issues(naddr: &str) -> Result<Vec<Issue>, String> {
     fetch_repository_issues_with_relays(&coord, 100, &relays).await
 }
 
-/// Fetch issues for a repository coordinate
-pub async fn fetch_repository_issues(
-    coordinate: &Coordinate,
-    limit: usize,
-) -> Result<Vec<Issue>, String> {
-    let relays = repo_relays_for_coordinate(coordinate);
-    fetch_repository_issues_with_relays(coordinate, limit, &relays).await
-}
-
 async fn fetch_repository_issues_with_relays(
     coordinate: &Coordinate,
     limit: usize,
@@ -152,14 +143,6 @@ pub async fn fetch_issues_assigned_to(
         .iter()
         .filter_map(|e| get_cached_issue(&e.id.to_hex()).or_else(|| Issue::from_event(e)))
         .collect())
-}
-
-/// Fetches issues mentioning the given pubkey.
-pub async fn fetch_issues_mentioning(
-    pubkey: &PublicKey,
-    limit: usize,
-) -> Result<Vec<Issue>, String> {
-    fetch_issues_assigned_to(pubkey, limit).await
 }
 
 /// Search issues by text (NIP-50 search relays + status hydration)
@@ -390,17 +373,6 @@ pub async fn fetch_issue_comments(issue_id: EventId) -> Result<Vec<GitComment>, 
         .collect();
     comments.sort_by_key(|c| c.created_at);
     Ok(comments)
-}
-
-/// Publish issue by naddr string
-pub async fn publish_issue_by_naddr(
-    naddr: &str,
-    subject: Option<&str>,
-    content: &str,
-    labels: &[&str],
-    assignees: &[&str],
-) -> Result<String, String> {
-    publish_issue_by_naddr_with_tags(naddr, subject, content, labels, assignees, &[]).await
 }
 
 /// Publish issue by naddr string with additional Nostr options tags

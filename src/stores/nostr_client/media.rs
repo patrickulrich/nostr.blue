@@ -232,31 +232,6 @@ pub async fn publish_picture_moment(
     Ok(result)
 }
 
-/// Publish a picture post (Kind 20) with relay feedback and optional Nostr metadata
-/// (NIP-36 CW, NIP-70 protected, NIP-57 zap splits, NIP-27 mentions, NIP-30 emojis).
-/// NIP-68: https://github.com/nostr-protocol/nips/blob/master/68.md
-#[allow(dead_code)]
-pub async fn publish_picture_with_options(
-    title: String,
-    caption: String,
-    image_urls: Vec<String>,
-    hashtags: Vec<String>,
-    location: String,
-    options: super::publish_options::PublishOptions,
-) -> std::result::Result<PublishResult, String> {
-    publish_picture_moment(PicturePublishParams {
-        title: (!title.trim().is_empty()).then_some(title),
-        caption,
-        image_urls,
-        hashtags,
-        location: (!location.trim().is_empty()).then_some(location),
-        geohash: None,
-        tagged_pubkeys: Vec::new(),
-        options,
-    })
-    .await
-}
-
 /// Publish a NIP-22 comment (`kind 1111`) on a non-kind-1 event (such as a NIP-68
 /// picture `kind 20` or another comment in its thread). Uses `nostr::nips::nip22::CommentBuilder`
 /// so uppercase `E`/`K`/`P` always point to `root_event` and lowercase `e`/`k`/`p`
@@ -289,26 +264,6 @@ pub async fn publish_nip22_comment_tracked(
     .await
     .map_err(|e| format!("Failed to sign comment: {e}"))?;
     Ok(PublishResult::queued_with_event(queue_id, event))
-}
-
-/// Publish a story (see public/docs/stories.md): a kind 20 picture or kind 22 short video
-/// that carries the story labels, a NIP-40 expiration 24 hours out, and
-/// the text stickers as `story-text` tags (their hashtags also travel as
-/// `t` tags, so stories surface in hashtag searches like any other post).
-///
-/// `is_video` is the uploader's knowledge of the file — Blossom URLs carry
-/// no extension, so the kind cannot always be derived from the URL. `dim`
-/// is the media's pixel size as the composer measured it; it is written
-/// when the upload registry does not already know it.
-#[allow(dead_code)]
-pub async fn publish_story_tracked(
-    caption: String,
-    media_url: String,
-    is_video: bool,
-    dim: Option<(u32, u32)>,
-    overlays: Vec<crate::utils::stories::StoryText>,
-) -> std::result::Result<PublishResult, String> {
-    publish_story_with_options(caption, media_url, is_video, dim, overlays, None, None).await
 }
 
 /// Publish a public story with optional NIP-36 content warning and custom alt text.

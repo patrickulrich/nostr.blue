@@ -201,30 +201,6 @@ pub async fn publish_custom_nip_with_event(
     log::info!("Custom NIP queued: {}", result.event_id);
     Ok((result, event))
 }
-/// Publish a custom NIP as a kind 30817 addressable event with relay tracking
-#[allow(dead_code)]
-pub async fn publish_custom_nip_tracked(
-    title: String,
-    content: String,
-    identifier: String,
-    related_kinds: Vec<u32>,
-) -> std::result::Result<PublishResult, String> {
-    publish_custom_nip_with_event(title, content, identifier, related_kinds, None)
-        .await
-        .map(|(result, _)| result)
-}
-/// Publish a custom NIP as a kind 30817 addressable event
-#[allow(dead_code)]
-pub async fn publish_custom_nip(
-    title: String,
-    content: String,
-    identifier: String,
-    related_kinds: Vec<u32>,
-) -> std::result::Result<String, String> {
-    publish_custom_nip_with_event(title, content, identifier, related_kinds, None)
-        .await
-        .map(|(result, _)| result.event_id)
-}
 /// Generate an naddr for a custom NIP event
 pub fn generate_custom_nip_naddr(
     pubkey: &PublicKey,

@@ -429,22 +429,6 @@ pub async fn pay_invoice_verified(invoice: String) -> NwcPayOutcome {
     }
 }
 
-/// Pay a lightning invoice
-#[allow(dead_code)]
-pub async fn pay_invoice(invoice: String) -> std::result::Result<PayInvoiceResponse, String> {
-    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
-    let request = PayInvoiceRequest::new(&invoice);
-    match client.pay_invoice(request).await {
-        Ok(response) => {
-            spawn_balance_refresh();
-            Ok(response)
-        }
-        Err(e) => {
-            let error_msg = format_nwc_error(e);
-            Err(error_msg)
-        }
-    }
-}
 /// Pay a keysend payment via NWC using a pre-generated 32-byte preimage and
 /// SHA-256 payment hash so ambiguous timeouts/errors can be verified via
 /// `lookup_invoice(None, Some(payment_hash))` before declaring failure.
@@ -521,29 +505,6 @@ pub async fn pay_keysend_verified(
     }
 }
 
-/// Pay a keysend payment to a Lightning node
-#[allow(dead_code)]
-pub async fn pay_keysend(
-    pubkey: String,
-    amount_msats: u64,
-    tlv_records: Vec<KeysendTLVRecord>,
-) -> std::result::Result<PayKeysendResponse, String> {
-    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
-    let request = PayKeysendRequest {
-        id: None,
-        amount: amount_msats,
-        pubkey,
-        preimage: None,
-        tlv_records,
-    };
-    match client.pay_keysend(request).await {
-        Ok(response) => {
-            spawn_balance_refresh();
-            Ok(response)
-        }
-        Err(e) => Err(format_nwc_error(e)),
-    }
-}
 /// Format NWC errors into user-friendly messages
 fn format_nwc_error(error: nwc::error::Error) -> String {
     format!("{}", error)

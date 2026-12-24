@@ -101,17 +101,6 @@ pub fn remove_from_cart(naddr: &str) {
     recalculate_cart_total();
 }
 
-/// Remove all items belonging to a specific merchant (used after single-merchant checkout).
-#[allow(dead_code)]
-pub fn remove_merchant_items_from_cart(merchant_pubkey: &str) {
-    let mut items = CART_ITEMS.write();
-    items.retain(|item| !item.product.pubkey.eq_ignore_ascii_case(merchant_pubkey));
-    let snapshot = items.clone();
-    drop(items);
-    save_persisted_cart(&snapshot);
-    recalculate_cart_total();
-}
-
 /// Set shipping option for a cart item.
 pub fn set_cart_item_shipping(naddr: &str, shipping_naddr: Option<String>) {
     let mut items = CART_ITEMS.write();

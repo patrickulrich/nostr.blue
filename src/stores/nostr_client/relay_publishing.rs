@@ -44,14 +44,6 @@ fn parse_relay_urls(relay_urls: &[String]) -> Result<Vec<nostr::types::url::Rela
 /// When `all_relays` is true, emits `VanishTarget::AllRelays` (`["relay", "ALL_RELAYS"]`)
 /// per NIP-62 so every relay receiving the event treats it as a global vanish
 /// request rather than a subset. Also records the vanish event in the local DB.
-#[allow(dead_code)]
-pub async fn publish_vanish_request_to_relays(
-    relay_urls: Vec<String>,
-    reason: String,
-) -> std::result::Result<PublishResult, String> {
-    publish_vanish_request_scoped(relay_urls, false, reason).await
-}
-
 pub async fn publish_vanish_request_scoped(
     relay_urls: Vec<String>,
     all_relays: bool,
@@ -142,7 +134,6 @@ pub async fn publish_vanish_request_scoped(
     );
     Ok(PublishResult {
         event_id,
-        queue_id: None,
         queued: false,
         successful_relays,
         failed_relays,
@@ -262,7 +253,6 @@ pub async fn send_presigned_event_confirmed(
 
     Ok(PublishResult {
         event_id,
-        queue_id: None,
         queued: false,
         successful_relays,
         failed_relays,

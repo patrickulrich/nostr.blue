@@ -553,7 +553,7 @@ mod tests {
             transaction_id: None,
             state_set_at: None,
         };
-        assert_eq!(compute_fee_from_keysets(&[proof.clone()], &[]), None);
+        assert_eq!(compute_fee_from_keysets(std::slice::from_ref(&proof), &[]), None);
 
         let ks_zero = cdk::nuts::KeySetInfo {
             id: "00deadbeef000001".parse().unwrap(),
@@ -562,7 +562,10 @@ mod tests {
             input_fee_ppk: 0,
             final_expiry: None,
         };
-        assert_eq!(compute_fee_from_keysets(&[proof.clone()], &[ks_zero]), Some(0));
+        assert_eq!(
+            compute_fee_from_keysets(std::slice::from_ref(&proof), &[ks_zero]),
+            Some(0)
+        );
 
         let ks_fee = cdk::nuts::KeySetInfo {
             id: "00deadbeef000001".parse().unwrap(),

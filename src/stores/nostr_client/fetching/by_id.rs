@@ -4,53 +4,6 @@ use crate::stores::relay;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 
-/// Fetch events from local nostrdb first (instant), then refresh from relays in background.
-/// Only available on native builds. Follows the channel bridge pattern.
-#[cfg(feature = "native")]
-#[allow(dead_code)]
-pub async fn fetch_events_ndb_first(
-    filter: Filter,
-    timeout: std::time::Duration,
-) -> std::result::Result<Vec<nostr::event::Event>, String> {
-    let ndb_jsons =
-        crate::stores::ndb::queries::sdk_filters_to_ndb_jsons(std::slice::from_ref(&filter));
-    match crate::stores::ndb::queries::query_note_keys(ndb_jsons, 1000).await {
-        Ok(note_keys) if !note_keys.is_empty() => {
-            let mut events = Vec::new();
-            for (key, _) in note_keys {
-                match crate::stores::ndb::queries::get_note_data(key).await {
-                    Ok(note_data) => {
-                        if let Ok(event) =
-                            crate::stores::ndb::queries::note_data_to_event(&note_data)
-                            && !crate::stores::ndb::policy_db::is_event_suppressed_by_policy(&event)
-                            {
-                                events.push(event);
-                            }
-                    }
-                    Err(e) => log::warn!("Failed to get note data: {}", e),
-                }
-            }
-            if !events.is_empty() {
-                log::info!("Loaded {} events from nostrdb", events.len());
-                if let Some(client) = get_client() {
-                    let filter_clone = filter.clone();
-                    dioxus::prelude::spawn(async move {
-                        let _ = client
-                            .fetch_events(filter_clone)
-                            .timeout(timeout)
-                            .await;
-                    });
-                }
-                return Ok(events);
-            }
-        }
-        Ok(_) => {}
-        Err(e) => log::warn!("nostrdb query failed: {}, falling back to relays", e),
-    }
-
-    fetch_events_from_connected_relays(filter, timeout).await
-}
-
 /// Targeted event fetch with hybrid broadcast+targeted strategy.
 ///
 /// 1. Bridge cache check (instant, native only — bridges nostrdb async ingestion gap)

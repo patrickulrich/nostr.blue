@@ -111,7 +111,7 @@ pub use discovery::{
 
 #[allow(unused_imports)]
 pub use client::{
-    active_trade_filter, apply_mostro_action, backfill_active_trades,
+    active_trade_filter, backfill_active_trades,
     ensure_node_relays_connected, fetch_and_apply_daemon_info, resolve_effective_pow,
     resolve_effective_pow_for_action, send_mostro_message, start_background_trade_monitor,
     unwrap_mostro_response, validate_pow_ceiling,
@@ -135,8 +135,8 @@ pub use nip78::{
 };
 #[allow(unused_imports)]
 pub use notification_store::{
-    clear_all as clear_notifications, init_from_cache as init_notifications_from_cache,
-    mark_all_read as mark_all_notifications_read, mark_read as mark_notification_read,
+    init_from_cache as init_notifications_from_cache,
+    mark_read as mark_notification_read,
     push as push_notification, refresh_from_relays as refresh_notifications,
     reset as reset_notifications, MostroNotification,
     NOTIFICATIONS, NOTIFICATIONS_D_TAG,

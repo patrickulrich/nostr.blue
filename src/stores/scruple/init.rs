@@ -9,7 +9,7 @@ use nostrblue_scruple::bridge::{
     deposit_l1_to_ecash, withdraw_ecash_to_l1, BridgeDepositResult, BridgeWithdrawResult,
 };
 use nostrblue_scruple::ecash::{
-    EcashNote, MeltSubmission, RecoverySummary, RestoreSummary, ScrupleEcashEngine, SendResult,
+    EcashNote, RecoverySummary, RestoreSummary, ScrupleEcashEngine, SendResult,
 };
 use nostrblue_scruple::onchain::{L1FeeEstimate, OnChainSendResult, ScrupleOnChainEngine};
 use nostrblue_scruple::{
@@ -580,28 +580,6 @@ pub async fn set_federation_cors_proxy(
     Ok(())
 }
 
-/// Update the per-federation soft balance cap (in `grains`).
-#[allow(dead_code)]
-pub async fn set_soft_balance_cap(fed_id_hex: &str, cap_grains: u64) -> Result<(), String> {
-    let _op = acquire_operation("Updating balance cap…").await;
-    let fed_id = parse_fed_id_hex(fed_id_hex)?;
-    let mut guard = SCRUPLE_ENGINES.lock().await;
-    let pair = guard
-        .as_mut()
-        .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
-    pair.ecash
-        .set_soft_balance_cap(&fed_id, cap_grains)
-        .await
-        .map_err(|e| record_scruple_error(&e))?;
-    sync_signals_from_engines(pair);
-    drop(guard);
-
-    update_scruple_prefs(move |prefs| {
-        prefs.soft_balance_cap_grains = Some(cap_grains);
-    });
-    Ok(())
-}
-
 /// Update the configured `scruple-electrum` HTTP JSON-RPC endpoint URL and re-sync L1.
 pub async fn set_electrum_url(url: &str) -> Result<(), String> {
     let _op = acquire_operation("Updating Electrum endpoint…").await;
@@ -793,30 +771,6 @@ pub async fn receive_ecash_token(raw_token: &str) -> Result<EcashNote, String> {
         .map_err(|e| record_scruple_error(&e))?;
     sync_signals_from_engines(pair);
     Ok(note)
-}
-
-/// Melt SIP-0002 eCash directly to any Bech32m Scruple L1 address.
-#[allow(dead_code)]
-pub async fn melt_ecash_to_l1(
-    fed_id_hex: Option<&str>,
-    target_address: &str,
-    amount_grains: u64,
-    speed: MeltSpeed,
-) -> Result<MeltSubmission, String> {
-    let _op = acquire_operation("Proving STARK & melting eCash to L1…").await;
-    clear_error_banners();
-    let mut guard = SCRUPLE_ENGINES.lock().await;
-    let pair = guard
-        .as_mut()
-        .ok_or_else(|| "Scruple wallet is not initialized".to_string())?;
-    let fed_id = resolve_target_fed_id(pair, fed_id_hex)?;
-    let res = pair
-        .ecash
-        .melt_to_l1(&fed_id, target_address, amount_grains, speed)
-        .await
-        .map_err(|e| record_scruple_error(&e))?;
-    sync_signals_from_engines(pair);
-    Ok(res)
 }
 
 /// Request an L1 -> eCash mint quote (for depositing from an external L1 wallet).

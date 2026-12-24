@@ -10,7 +10,6 @@
 
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::relay;
-use dioxus::prelude::ReadableExt;
 use nostr::event::Event as NostrEvent;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Event, ToBech32};
@@ -26,40 +25,9 @@ pub const KIND_EMBEDDING: u16 = 1987;
 /// Minimum cosine similarity threshold for showing a related item.
 const MIN_RELATED_SIMILARITY: f32 = 0.25;
 
-/// Content type for embeddings
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub enum EmbeddingContentType {
-    #[default]
-    Text,
-    Image,
-    Audio,
-    Video,
-}
-
-impl EmbeddingContentType {
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_lowercase().as_str() {
-            "image" => Self::Image,
-            "audio" => Self::Audio,
-            "video" => Self::Video,
-            _ => Self::Text,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Video => "video",
-        }
-    }
-}
-
 /// Parsed NKBIP-02 Kind 1987 embedding event.
 #[derive(Clone, Debug)]
 pub struct EmbeddingEvent {
-    pub event: NostrEvent,
     pub event_id: String,
     /// Hex ID of the embedded source event (`e` tag).
     pub source_event_id: String,
@@ -67,20 +35,14 @@ pub struct EmbeddingEvent {
     pub model: String,
     /// Optional model download link (`model` tag [2]).
     pub model_download: Option<String>,
-    /// Content modality (`type` tag).
-    pub content_type: EmbeddingContentType,
     /// Embedding float vector.
     pub vector: Vec<f32>,
     /// Vector dimensions (`dims` tag or `vector.len()`).
     pub dimensions: usize,
-    /// Whether vector is unit-normalized (`norm` tag).
-    pub normalized: bool,
     /// Optional text snippet (`source` tag).
     pub source_text: Option<String>,
     /// Optional model verification hash (`hash` tag).
     pub model_hash: Option<String>,
-    /// Optional hash algorithm (`hash_type` tag).
-    pub hash_type: Option<String>,
 }
 
 impl PartialEq for EmbeddingEvent {
@@ -188,13 +150,10 @@ pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {
     let mut source_event_id: Option<String> = None;
     let mut model: Option<String> = None;
     let mut model_download: Option<String> = None;
-    let mut content_type = EmbeddingContentType::default();
     let mut vector: Vec<f32> = Vec::new();
     let mut dimensions: Option<usize> = None;
-    let mut normalized = false;
     let mut source_text: Option<String> = None;
     let mut model_hash: Option<String> = None;
-    let mut hash_type: Option<String> = None;
 
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
@@ -215,11 +174,6 @@ pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
             }
-            Some("type") => {
-                if let Some(t) = slice.get(1) {
-                    content_type = EmbeddingContentType::from_str(t);
-                }
-            }
             Some("vector") => {
                 if let Some(v) = slice.get(1) {
                     let trimmed = v.trim().trim_start_matches('[').trim_end_matches(']');
@@ -233,20 +187,11 @@ pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {
             Some("dims") => {
                 dimensions = slice.get(1).and_then(|s| s.trim().parse().ok());
             }
-            Some("norm") => {
-                if let Some(n) = slice.get(1) {
-                    let l = n.trim().to_ascii_lowercase();
-                    normalized = l == "true" || l == "1" || l == "yes";
-                }
-            }
             Some("source") => {
                 source_text = slice.get(1).map(|s| s.to_string());
             }
             Some("hash") => {
                 model_hash = slice.get(1).map(|s| s.to_string());
-            }
-            Some("hash_type") => {
-                hash_type = slice.get(1).map(|s| s.to_string());
             }
             _ => {}
         }
@@ -259,18 +204,14 @@ pub fn parse_embedding_event(event: &NostrEvent) -> Option<EmbeddingEvent> {
     }
     let dimensions = dimensions.filter(|&d| d > 0).unwrap_or(vector.len());
     Some(EmbeddingEvent {
-        event: event.clone(),
         event_id: event.id.to_hex(),
         source_event_id,
         model,
         model_download,
-        content_type,
         vector,
         dimensions,
-        normalized,
         source_text,
         model_hash,
-        hash_type,
     })
 }
 
@@ -282,14 +223,6 @@ pub fn embeddings_filter(source_event_id: &str) -> Option<Filter> {
             .kind(Kind::Custom(KIND_EMBEDDING))
             .event(event_id),
     )
-}
-
-/// Build filter for embeddings published by a specific author.
-pub fn embeddings_by_author_filter(pubkey: PublicKey, limit: usize) -> Filter {
-    Filter::new()
-        .kind(Kind::Custom(KIND_EMBEDDING))
-        .author(pubkey)
-        .limit(limit)
 }
 
 /// Build filter for recent Kind 1987 embeddings.
@@ -347,21 +280,6 @@ pub async fn fetch_embeddings_for_event(
     let embeddings: Vec<EmbeddingEvent> = events.iter().filter_map(parse_embedding_event).collect();
     if !embeddings.is_empty() {
         cache_embeddings(source_event_id, embeddings.clone());
-    }
-    Ok(embeddings)
-}
-
-/// Fetch embeddings published by an author.
-pub async fn fetch_embeddings_by_author(
-    pubkey_hex: &str,
-    limit: usize,
-) -> StdResult<Vec<EmbeddingEvent>, String> {
-    let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
-
-    let events = fetch_embedding_events_with_kb(embeddings_by_author_filter(pubkey, limit)).await?;
-    let embeddings: Vec<EmbeddingEvent> = events.iter().filter_map(parse_embedding_event).collect();
-    for emb in &embeddings {
-        add_embedding_to_cache(emb.clone());
     }
     Ok(embeddings)
 }
@@ -581,75 +499,6 @@ pub fn euclidean_distance(a: &[f32], b: &[f32]) -> f32 {
         .sqrt()
 }
 
-/// Find most similar embeddings to a query vector within identical dimensions.
-pub fn find_similar(
-    query: &[f32],
-    embeddings: &[EmbeddingEvent],
-    limit: usize,
-) -> Vec<(EmbeddingEvent, f32)> {
-    let mut scored: Vec<(EmbeddingEvent, f32)> = embeddings
-        .iter()
-        .filter(|e| e.vector.len() == query.len())
-        .map(|e| (e.clone(), cosine_similarity(query, &e.vector)))
-        .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-    scored
-}
-
-/// Publish a NKBIP-02 vector embedding (`kind 1987`).
-pub async fn publish_embedding(
-    source_event_id: &str,
-    model: &str,
-    model_download: Option<&str>,
-    content_type: EmbeddingContentType,
-    vector: &[f32],
-    normalized: bool,
-    source_text: Option<&str>,
-) -> StdResult<String, String> {
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let source_id = EventId::from_hex(source_event_id)
-        .map_err(|e| format!("Invalid source event ID: {e}"))?;
-    let vector_str = vector
-        .iter()
-        .map(|f| f.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut tags: Vec<Tag> = vec![
-        Tag::event(source_id),
-        Tag::custom("type", vec![content_type.as_str().to_string()]),
-        Tag::custom("vector", vec![vector_str]),
-        Tag::custom("dims", vec![vector.len().to_string()]),
-    ];
-    let mut model_values = vec![model.to_string()];
-    if let Some(download) = model_download {
-        model_values.push(download.to_string());
-    }
-    tags.push(Tag::custom("model", model_values));
-    if normalized {
-        tags.push(Tag::custom("norm", vec!["true".to_string()]));
-    }
-    if let Some(text) = source_text {
-        tags.push(Tag::custom("source", vec![text.to_string()]));
-    }
-    tags.extend(crate::utils::nkbip06::generate_mime_tags(KIND_EMBEDDING));
-
-    let builder = EventBuilder::new(Kind::Custom(KIND_EMBEDDING), "").tags(tags);
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("embedding".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {e}"))?;
-    if let Some(parsed) = parse_embedding_event(&event) {
-        add_embedding_to_cache(parsed);
-    }
-    Ok(event.id.to_hex())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,7 +522,6 @@ mod tests {
         assert_eq!(parsed.model, "nomic-embed-text-v1.5");
         assert_eq!(parsed.vector, vec![0.5, -0.25, 1.0]);
         assert_eq!(parsed.dimensions, 3);
-        assert!(parsed.normalized);
     }
 
     #[test]
@@ -697,29 +545,5 @@ mod tests {
         let b = vec![3.0, 4.0];
         let distance = euclidean_distance(&a, &b);
         assert!((distance - 5.0).abs() < 0.0001);
-    }
-
-    #[test]
-    fn test_content_type_from_str() {
-        assert_eq!(
-            EmbeddingContentType::from_str("text"),
-            EmbeddingContentType::Text
-        );
-        assert_eq!(
-            EmbeddingContentType::from_str("image"),
-            EmbeddingContentType::Image
-        );
-        assert_eq!(
-            EmbeddingContentType::from_str("audio"),
-            EmbeddingContentType::Audio
-        );
-        assert_eq!(
-            EmbeddingContentType::from_str("video"),
-            EmbeddingContentType::Video
-        );
-        assert_eq!(
-            EmbeddingContentType::from_str("unknown"),
-            EmbeddingContentType::Text
-        );
     }
 }

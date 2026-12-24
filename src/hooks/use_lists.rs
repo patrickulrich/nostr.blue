@@ -229,8 +229,3 @@ async fn fetch_user_lists(pubkey_str: &str) -> Result<Vec<UserList>, String> {
     log::info!("Fetched {} lists", lists.len());
     Ok(lists)
 }
-/// Delete a list by publishing a spec-compliant NIP-09 deletion event (`a`, `e`, and `k` tags)
-#[allow(dead_code)]
-pub async fn delete_list(event: &Event) -> Result<(), String> {
-    crate::stores::social::lists_store::delete_list_event(event).await
-}

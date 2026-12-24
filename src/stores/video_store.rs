@@ -80,18 +80,6 @@ impl VertsSessionSource {
             Self::SingleVideo { .. } => "Short".to_string(),
         }
     }
-
-    #[allow(dead_code)]
-    pub fn is_contextual(&self) -> bool {
-        matches!(
-            self,
-            Self::Author { .. }
-                | Self::HubShelf { .. }
-                | Self::Hashtag { .. }
-                | Self::VideoList { .. }
-                | Self::SingleVideo { .. }
-        )
-    }
 }
 
 /// 0ms playlist handoff seeded by `/videos` Shorts strip, `/profile` Verts tab,
@@ -221,15 +209,6 @@ pub fn ensure_broken_videos_hydrated() {
             }
         }
     }
-}
-
-/// Reactive check for whether a video key is currently marked broken.
-#[allow(dead_code)]
-pub fn is_video_broken_tracked(key: &str) -> bool {
-    let Some(marked_at) = BROKEN_VIDEO_REGISTRY.resolve().get_tracked(&key.to_string()) else {
-        return false;
-    };
-    now_secs().saturating_sub(marked_at) <= BROKEN_VIDEO_TTL_SECS
 }
 
 /// Non-reactive check for whether a video event is marked broken (safe inside feed loaders).

@@ -180,47 +180,6 @@ pub async fn query_cached_events_from_db(limit: usize) -> Vec<UnifiedEvent> {
     parse_and_cache_unified_events(&raw)
 }
 
-/// Fetch calendar events (`31922`/`31923`).
-pub async fn fetch_calendar_events(limit: usize) -> StdResult<Vec<CalendarEvent>, String> {
-    let filter = calendar_events_filter(limit);
-    let result = nostr_client::fetch(filter, FetchProfile::Discovery)
-        .await
-        .map_err(|e| e.to_string());
-    match result {
-        Ok(events) => {
-            cache_calendar_events(&events);
-            Ok(events
-                .iter()
-                .filter_map(|e| parse_calendar_event(e).ok())
-                .collect())
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Fetch meetings (spaces `30312` and rooms `30313`).
-pub async fn fetch_meetings(limit: usize) -> StdResult<Vec<LiveActivityEvent>, String> {
-    let filter = meetings_filter(limit);
-    let events = nostr_client::fetch(filter, FetchProfile::Discovery)
-        .await
-        .map_err(|e| e.to_string())?;
-    cache_live_events(&events);
-    Ok(events
-        .iter()
-        .filter_map(|e| match e.kind.as_u16() {
-            KIND_MEETING_ROOM => parse_meeting_room_event(e).ok().map(LiveActivityEvent::Meeting),
-            KIND_MEETING_SPACE => parse_meeting_space(e).ok().map(LiveActivityEvent::Space),
-            _ => None,
-        })
-        .collect())
-}
-
-/// Fetch all events (calendar + meetings) in a single multi-kind REQ.
-pub async fn fetch_all_events(limit: usize) -> StdResult<Vec<UnifiedEvent>, String> {
-    let (events, _) = fetch_all_events_paginated(limit, None).await?;
-    Ok(events)
-}
-
 /// Fetch all events (calendar + meetings) with cursor pagination using the
 /// default [`EventRelaySource::AutoWithCommunity`].
 pub async fn fetch_all_events_paginated(
@@ -1071,23 +1030,6 @@ const MAX_SEARCH_LIMIT: usize = 500;
 /// Maximum query length to prevent abuse.
 const MAX_QUERY_LEN: usize = 256;
 
-/// Search calendar events (`31922`/`31923`) using NIP-50 search relays +
-/// multi-field local fallback.
-pub async fn search_calendar_events(
-    query: &str,
-    limit: usize,
-) -> StdResult<Vec<UnifiedEvent>, String> {
-    search_events_with_kinds(
-        query,
-        limit,
-        &[
-            Kind::Custom(KIND_DATE_CALENDAR_EVENT),
-            Kind::Custom(KIND_TIME_CALENDAR_EVENT),
-        ],
-    )
-    .await
-}
-
 /// Search all events (calendar + meetings) using connected NIP-50 / Brainstorm
 /// search relays (`services::search::search_relays`), merged with multi-field
 /// local fallback across cached events.
@@ -1171,27 +1113,6 @@ async fn search_events_with_kinds(
     Ok(results)
 }
 
-/// Fetch user's RSVPs (`kind 31925`).
-pub async fn fetch_my_rsvps(pubkey: &str) -> StdResult<Vec<CalendarRsvp>, String> {
-    let pk = PublicKey::from_hex(pubkey)
-        .or_else(|_| PublicKey::from_bech32(pubkey))
-        .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = my_rsvps_filter(pk);
-    let events = nostr_client::fetch(filter, FetchProfile::Std)
-        .await
-        .map_err(|e| e.to_string())?;
-    let rsvps = dedupe_rsvps_by_coordinate(
-        events
-            .iter()
-            .filter_map(|e| parse_calendar_rsvp(e).ok())
-            .collect(),
-    );
-    for rsvp in &rsvps {
-        cache_my_rsvp(rsvp.clone());
-    }
-    Ok(rsvps)
-}
-
 /// Fetch a single calendar event by its `kind:pubkey:d` coordinate string (cache-first).
 pub async fn fetch_event_by_coordinate(coordinate: &str) -> StdResult<Option<CalendarEvent>, String> {
     if let Some(ev) = get_cached_event(coordinate) {
@@ -1202,24 +1123,6 @@ pub async fn fetch_event_by_coordinate(coordinate: &str) -> StdResult<Option<Cal
         UnifiedEvent::Calendar(c) if c.coordinate == coordinate => Some(c),
         _ => None,
     }))
-}
-
-/// Fetch specific calendar event by `naddr` (honors relay hints via
-/// `nostr_client::fetch_event_by_id`).
-pub async fn fetch_event_by_naddr(naddr: &str) -> StdResult<Option<CalendarEvent>, String> {
-    if let Some(cached) = get_cached_event_by_naddr(naddr) {
-        return Ok(Some(cached));
-    }
-    let located = nostr_client::fetch_event_by_id(naddr, FetchProfile::Ui)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(loc) = located
-        && let Ok(cal_event) = parse_calendar_event(&loc.event)
-    {
-        cache_event(cal_event.clone());
-        return Ok(Some(cal_event));
-    }
-    Ok(None)
 }
 
 /// Fetch unified event (calendar or meeting) by `naddr` (honors relay hints +
@@ -1261,24 +1164,6 @@ pub async fn fetch_unified_event_by_naddr(naddr: &str) -> StdResult<Option<Unifi
         }
     }
     Ok(None)
-}
-
-/// Initialize calendar store.
-pub async fn init_calendar_store() -> StdResult<(), String> {
-    if *CALENDAR_INITIALIZED.read() {
-        return Ok(());
-    }
-    *CALENDAR_INITIALIZED.write() = true;
-    if let Err(e) = fetch_all_events(200).await {
-        *CALENDAR_INITIALIZED.write() = false;
-        return Err(e);
-    }
-    if let Some(pubkey) = crate::stores::auth_store::get_pubkey()
-        && let Err(e) = fetch_my_rsvps(&pubkey).await
-    {
-        log::warn!("Failed to fetch user RSVPs: {}", e);
-    }
-    Ok(())
 }
 
 /// Fetch availability templates for a user (kind 31926).

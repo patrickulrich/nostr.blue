@@ -98,8 +98,7 @@ pub use contacts::{
 };
 pub use custom_nips::{
     fetch_custom_nip_by_naddr, fetch_custom_nips, fetch_live_spec_event_by_naddr,
-    generate_custom_nip_naddr, publish_custom_nip, publish_custom_nip_tracked,
-    publish_custom_nip_with_event, search_custom_nips, KIND_CUSTOM_NIP,
+    generate_custom_nip_naddr, publish_custom_nip_with_event, search_custom_nips, KIND_CUSTOM_NIP,
 };
 pub use edits::{publish_edit, EditPublishResult};
 pub use error::Error;
@@ -125,10 +124,8 @@ pub use fetching::{
     sync_filter_with_relays_deduped, DedupedSyncReport, RelayPageResult,
 };
 pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
-#[cfg(feature = "native")]
-pub use fetching::fetch_events_ndb_first;
 pub use media::{
-    publish_nip22_comment_tracked, publish_picture_moment, publish_picture_with_options,
+    publish_nip22_comment_tracked, publish_picture_moment,
     publish_story_with_options, publish_video_with_options, publish_voice_message_reply,
     publish_voice_message_reply_tracked, publish_voice_message_with_options, PicturePublishParams,
 };
@@ -170,7 +167,6 @@ pub use signals::{
 pub(crate) use signals::mute_list_hydration_ready;
 pub use streaming::{
     stream_events_batched, stream_events_from,
-    stream_events_from_connected_relays_batched,
     stream_events_immediate, stream_events_immediate_with_origin,
     stream_profile_events_from_relays,
     stream_video_events_from_connected_relays_batched,

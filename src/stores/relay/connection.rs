@@ -714,15 +714,6 @@ pub async fn fetch_events_from_relays(
     })
     .map_err(|e| format!("Failed to fetch from specific relays: {}", e))
 }
-/// Ensure the video relay is connected
-/// Delegates to specialty::ensure_video_relay
-///
-/// # Arguments
-/// * `client` - The Nostr client instance
-#[allow(dead_code)]
-pub async fn ensure_video_relay_connected(client: &Client) {
-    super::specialty::ensure_video_relay(client).await;
-}
 /// Ensure chess relays are in the pool and connecting.
 ///
 /// Non-blocking: adds relays to pool (idempotent) and initiates connections.

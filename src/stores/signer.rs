@@ -436,11 +436,6 @@ pub fn clear_signer() {
 pub fn get_signer() -> Option<SignerType> {
     CURRENT_SIGNER.read().clone()
 }
-/// Check if a signer is currently set
-#[allow(dead_code)]
-pub fn has_signer() -> bool {
-    CURRENT_SIGNER.read().is_some()
-}
 
 #[cfg(test)]
 mod tests {

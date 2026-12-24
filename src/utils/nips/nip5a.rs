@@ -8,7 +8,6 @@ use nostr_sdk::prelude::*;
 pub const KIND_NSITE_ROOT: u16 = 15128;
 pub const KIND_NSITE_NAMED: u16 = 35128;
 pub const MAX_DTAG_LEN: usize = 13;
-pub const MIN_DTAG_LEN: usize = 1;
 
 pub const DEFAULT_GATEWAY: &str = "https://nsite.lol";
 
@@ -39,13 +38,6 @@ pub struct SiteManifest {
 impl SiteManifest {
     pub fn path_count(&self) -> usize {
         self.paths.len()
-    }
-
-    pub fn has_entry_file(&self) -> bool {
-        self.paths.iter().any(|(p, _)| {
-            let normalized = p.trim_start_matches('/').to_lowercase();
-            normalized == "index.html" || normalized == "404.html" || normalized == "index.md"
-        })
     }
 
     pub fn site_url(&self, gateway: &str) -> String {
@@ -360,73 +352,6 @@ pub fn is_static_file(path: &str) -> bool {
     }
     let ext = normalized.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     STATIC_EXTENSIONS.contains(&ext.as_str())
-}
-
-pub fn has_pages_entry_file(files: &[crate::services::git_types::FileEntry]) -> bool {
-    if files.is_empty() {
-        return false;
-    }
-    files.iter().any(|f| {
-        let p = f
-            .path
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .trim()
-            .to_lowercase();
-        if p.is_empty() || p.contains('/') {
-            return false;
-        }
-        p == "index.html" || p == "404.html" || p == "index.md"
-    })
-}
-
-pub const PAGES_README_BEGIN: &str = "<!-- pages:begin -->";
-pub const PAGES_README_END: &str = "<!-- pages:end -->";
-
-pub fn build_pages_readme_block(site_url: &str, d_tag: &str) -> String {
-    format!(
-        "\n\n{begin}\n## Static Pages\n\n**Live site** (`{d_tag}`): {url}\n\nPublished on relays per [NIP-5A](https://github.com/nostr-protocol/nips/blob/master/5A.md).\n{end}\n",
-        begin = PAGES_README_BEGIN,
-        end = PAGES_README_END,
-        d_tag = d_tag,
-        url = site_url,
-    )
-}
-
-pub fn upsert_pages_readme_section(readme: &str, site_url: &str, d_tag: &str) -> String {
-    let block = build_pages_readme_block(site_url, d_tag).trim().to_string();
-    let re = regex::Regex::new(r"<!-- pages:begin -->[\s\S]*?<!-- pages:end -->").unwrap();
-    if re.is_match(readme) {
-        re.replace(readme, block.as_str()).to_string()
-    } else {
-        let cur = readme.trim_end().to_string();
-        if cur.is_empty() {
-            block
-        } else {
-            format!("{}\n\n{}", cur, block)
-        }
-    }
-}
-
-pub fn validate_pages_readme_block(readme: &str, site_url: &str) -> Result<(), String> {
-    let trimmed = readme.trim();
-    if trimmed.is_empty() {
-        return Err("README is empty. Add a Pages block or enable auto-update on push.".to_string());
-    }
-    if !readme.contains("pages:begin") {
-        return Err("Add the fenced Pages block (<!-- pages:begin --> ... <!-- pages:end -->) or enable auto-update.".to_string());
-    }
-    let re = regex::Regex::new(r"<!-- pages:begin -->[\s\S]*?<!-- pages:end -->").unwrap();
-    let m = re.find(readme);
-    if m.is_none() {
-        return Err("Found begin marker but block is incomplete (missing <!-- pages:end -->).".to_string());
-    }
-    let block = m.unwrap().as_str();
-    let url_no_slash = site_url.trim_end_matches('/');
-    if !block.contains(site_url) && !block.contains(url_no_slash) {
-        return Err(format!("The Pages README block must include the live URL:\n{}", site_url));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

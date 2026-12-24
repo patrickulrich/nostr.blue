@@ -27,14 +27,6 @@ pub enum ViewerEventRef {
     EventId(String),
     /// `naddr1…` bech32 coordinate or raw `kind:pubkey:d-tag`.
     Naddr(String),
-    /// Explicit coordinate tuple with optional relay hints.
-    #[allow(dead_code)]
-    Coordinate {
-        kind: u16,
-        pubkey: PublicKey,
-        identifier: String,
-        relay_hints: Vec<String>,
-    },
 }
 
 impl ViewerEventRef {
@@ -42,7 +34,7 @@ impl ViewerEventRef {
     pub fn event_id(&self) -> Option<EventId> {
         match self {
             ViewerEventRef::EventId(raw) => parse_event_id(raw).map(|p| p.event_id),
-            _ => None,
+            ViewerEventRef::Naddr(_) => None,
         }
     }
 
@@ -50,15 +42,6 @@ impl ViewerEventRef {
     /// replaceable/addressable event.
     pub fn coordinate(&self) -> Option<(CoordinateKey, Vec<String>)> {
         match self {
-            ViewerEventRef::Coordinate {
-                kind,
-                pubkey,
-                identifier,
-                relay_hints,
-            } => Some((
-                CoordinateKey::new(*kind, *pubkey, identifier.clone()),
-                relay_hints.clone(),
-            )),
             ViewerEventRef::Naddr(raw) => parse_coordinate_ref(raw),
             ViewerEventRef::EventId(_) => None,
         }
@@ -181,7 +164,7 @@ pub fn use_viewer_event(
                                 None
                             }
                         }
-                        ViewerEventRef::Naddr(_) | ViewerEventRef::Coordinate { .. } => {
+                        ViewerEventRef::Naddr(_) => {
                             if let Some((ck, _)) = target_owned.coordinate() {
                                 let k = Kind::from(ck.kind);
                                 let filter = if k.is_replaceable() {
@@ -285,7 +268,7 @@ pub fn use_viewer_event(
                             other => other,
                         }
                     }
-                    ViewerEventRef::Naddr(_) | ViewerEventRef::Coordinate { .. } => {
+                    ViewerEventRef::Naddr(_) => {
                         match target_owned.coordinate() {
                             Some((ck, hints)) => {
                                 nostr_client::fetch_event_by_coordinate_with_relays(

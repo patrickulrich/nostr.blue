@@ -17,7 +17,7 @@ pub mod worker;
 
 #[cfg(feature = "native")]
 #[allow(unused_imports)]
-pub use worker::{start_ndb_worker, stop_ndb_worker, take_event_receiver};
+pub use worker::{start_ndb_worker, take_event_receiver};
 
 use nostr_ndb::NdbDatabase;
 use std::sync::OnceLock;

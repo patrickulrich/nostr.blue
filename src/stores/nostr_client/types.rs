@@ -6,28 +6,24 @@
 #[derive(Clone, Debug)]
 pub struct PublishResult {
     pub event_id: String,
-    #[allow(dead_code)]
-    pub queue_id: Option<String>,
     pub queued: bool,
     pub successful_relays: Vec<String>,
     pub failed_relays: Vec<(String, String)>,
     pub event: Option<nostr::event::Event>,
 }
 impl PublishResult {
-    pub fn queued(queue_id: String, event_id: String) -> Self {
+    pub fn queued(_queue_id: String, event_id: String) -> Self {
         Self {
             event_id,
-            queue_id: Some(queue_id),
             queued: true,
             successful_relays: vec![],
             failed_relays: vec![],
             event: None,
         }
     }
-    pub fn queued_with_event(queue_id: String, event: nostr::event::Event) -> Self {
+    pub fn queued_with_event(_queue_id: String, event: nostr::event::Event) -> Self {
         Self {
             event_id: event.id.to_hex(),
-            queue_id: Some(queue_id),
             queued: true,
             successful_relays: vec![],
             failed_relays: vec![],

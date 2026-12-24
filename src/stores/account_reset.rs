@@ -152,7 +152,6 @@ fn reset_account_signals() {
     // Session-scoped relay hints, interaction cache, event entity cache, and dynamically approved AUTH relays.
     relay::hint_index::clear_for_session();
     relay::nip11_info::clear_nip77_cache();
-    crate::stores::eose_tracker::EoseTracker::clear_all_scopes();
     crate::stores::subscription_coordinator::clear_coordinator_state();
     crate::stores::sub_assembler::clear_assembler_state();
     crate::hooks::use_global_interaction::clear_global_interactions();
@@ -487,14 +486,11 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/bookmarks.rs", "BOOKMARKED_EVENTS", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARKED_PRIVATE_SET", "stores/bookmarks.rs"),
     ("stores/bookmarks.rs", "BOOKMARKED_SET", "stores/bookmarks.rs"),
-    ("stores/calendar_store/mod.rs", "ALL_EVENT_HASHTAGS", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "AVAILABILITY_BLOCK_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "AVAILABILITY_TEMPLATE_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "CALENDAR_COLLECTION_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "CALENDAR_DATA_VERSION", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "CALENDAR_EVENT_REGISTRY", "stores/calendar_store/mod.rs"),
-    ("stores/calendar_store/mod.rs", "CALENDAR_INITIALIZED", "stores/calendar_store/mod.rs"),
-    ("stores/calendar_store/mod.rs", "EVENTS_BY_DATE", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "EVENT_RSVPS_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "EXTERNAL_ICS_EVENTS_REGISTRY", "stores/calendar_store/mod.rs"),
     ("stores/calendar_store/mod.rs", "LIVE_EVENT_REGISTRY", "stores/calendar_store/mod.rs"),

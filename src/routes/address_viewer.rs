@@ -486,20 +486,6 @@ pub fn AddressViewer(address: String) -> Element {
                 }
             }
         },
-        AddressState::FetchingEvent => rsx! {
-            div { class: "min-h-screen flex flex-col",
-                ViewerHeader { back_to: None, title: "Resolving".to_string() }
-                div { class: "flex-1 flex items-center justify-center p-4",
-                    div { class: "text-center space-y-3",
-                        div { class: "w-12 h-12 mx-auto rounded-full nb-orb-surface flex items-center justify-center text-primary",
-                            SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
-                        }
-                        h2 { class: "text-lg font-semibold", "Resolving content type..." }
-                        p { class: "text-muted-foreground text-xs font-mono break-all max-w-md", "{address}" }
-                    }
-                }
-            }
-        },
     }
 }
 
@@ -592,11 +578,9 @@ fn LongFormResolver(naddr: String) -> Element {
     }
 }
 
-#[expect(dead_code)]
 #[derive(Clone, PartialEq)]
 enum AddressState {
     Loading,
-    FetchingEvent,
     Error(String),
     Redirect(Box<Route>),
     Profile { pubkey_hex: String, relay_hints: Vec<String> },

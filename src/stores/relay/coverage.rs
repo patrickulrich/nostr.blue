@@ -188,7 +188,6 @@ impl UserRelayEntry {
         match purpose {
             RelayPurpose::Read => self.read.clone(),
             RelayPurpose::Write => self.write.clone(),
-            RelayPurpose::All => self.all_urls(),
         }
     }
 }
@@ -611,8 +610,6 @@ impl RelayCoverageMap {
 pub enum RelayPurpose {
     Read,
     Write,
-    #[expect(dead_code)]
-    All,
 }
 
 fn extract_relays_from_map(
@@ -626,7 +623,6 @@ fn extract_relays_from_map(
             RelayPurpose::Write => {
                 marker.is_none() || matches!(marker, Some(RelayMetadata::Write))
             }
-            RelayPurpose::All => true,
         })
         .map(|(url, _)| url.to_string())
         .collect()

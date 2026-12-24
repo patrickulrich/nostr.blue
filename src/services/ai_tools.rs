@@ -893,11 +893,6 @@ pub async fn execute_nostr_tool_with_state(
     mcp_client::format_bounded_tool_result(&raw, MAX_TOOL_OUTPUT_BYTES)
 }
 
-#[allow(dead_code)]
-pub async fn execute_nostr_tool(name: &str, arguments: &str) -> String {
-    execute_nostr_tool_with_state(name, arguments, &AiProviderState::default()).await
-}
-
 fn parse_pubkey(input: &str) -> Result<PublicKey, String> {
     let trimmed = input.trim();
     crate::utils::nips::nip19::parse_pubkey(trimmed)

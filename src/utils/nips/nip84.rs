@@ -961,27 +961,6 @@ pub async fn fetch_user_highlights(pubkey: &PublicKey) -> Result<Vec<Highlight>,
     Ok(highlights)
 }
 
-/// Fetch highlights for a specific URL (r tag)
-#[allow(dead_code)]
-pub async fn fetch_highlights_by_url(url: &str) -> Result<Vec<Highlight>, String> {
-    let client = nostr_client::get_client().ok_or("Nostr client not initialized")?;
-    nostr_client::ensure_relays_ready(&client).await;
-    let filter = Filter::new()
-        .kind(highlight_kind())
-        .reference(url)
-        .limit(100);
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Std,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch highlights: {}", e))?;
-    let mut highlights: Vec<Highlight> = events.iter().filter_map(parse_highlight).collect();
-    highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    Ok(highlights)
-}
-
 /// Fetch highlights matching any NIP-73 `i` tag OR any legacy `r` URL in one
 /// combined multi-filter relay REQ (enables cross-translation scripture discovery
 /// with full backwards compatibility for existing `r`-tag highlights).
@@ -1437,30 +1416,6 @@ pub async fn publish_highlight_quote_note(
     .await
     .map_err(|e| format!("Failed to publish quote note: {e}"))?;
     Ok(note.id)
-}
-
-/// Create and publish a highlight event (simple backwards-compatible entry point).
-#[allow(dead_code)]
-pub async fn create_highlight(
-    content: &str,
-    source: HighlightSource,
-    context: Option<&str>,
-    comment: Option<&str>,
-    hashtags: Vec<&str>,
-) -> Result<EventId, String> {
-    let event = create_rich_highlight(RichHighlightParams {
-        content,
-        source,
-        context,
-        comment,
-        hashtags: hashtags.into_iter().map(str::to_string).collect(),
-        external_ids: Vec::new(),
-        external_kind: None,
-        color: None,
-        alt: None,
-    })
-    .await?;
-    Ok(event.id)
 }
 
 /// Check if a highlight is a Bible highlight
