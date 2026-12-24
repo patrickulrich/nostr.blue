@@ -6,7 +6,6 @@ use super::signals::*;
 use super::types::*;
 use super::utils::mint_matches;
 use dioxus::prelude::*;
-use std::sync::atomic::Ordering;
 use crate::platform::timestamp::now_secs;
 /// Register proofs in the event map (called when adding new token events)
 pub fn register_proofs_in_event_map(event_id: &str, proofs: &[ProofData]) {
@@ -53,27 +52,6 @@ pub fn rebuild_proof_event_map() {
         PROOF_EVENT_MAP.read().len()
     );
 }
-/// Move proofs to Reserved state (before sending ecash via PreparedSend)
-pub fn move_proofs_to_reserved(proof_secrets: &[String], tx_id: u64) {
-    let store = WALLET_TOKENS.resolve();
-    let mut data = store.data();
-    let mut tokens = data.write();
-    let now = now_secs();
-    for token in tokens.iter_mut() {
-        for proof in &mut token.proofs {
-            if proof_secrets.contains(&proof.secret) {
-                proof.state = ProofState::Reserved;
-                proof.transaction_id = Some(tx_id);
-                proof.state_set_at = Some(now);
-            }
-        }
-    }
-    log::debug!(
-        "Marked {} proofs as Reserved for tx {}",
-        proof_secrets.len(),
-        tx_id
-    );
-}
 /// Move proofs to Spent state
 pub fn move_proofs_to_spent(proof_secrets: &[String]) {
     let store = WALLET_TOKENS.resolve();
@@ -106,45 +84,6 @@ pub fn revert_proofs_to_spendable(proof_secrets: &[String]) {
         }
     }
     log::debug!("Reverted {} proofs to Unspent", proof_secrets.len());
-}
-/// Get proofs by secret for a specific mint
-pub fn get_proofs_by_secrets(mint_url: &str, proof_secrets: &[String]) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.resolve();
-    let data = store.data();
-    let tokens = data.read();
-    tokens
-        .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url))
-        .flat_map(|t| &t.proofs)
-        .filter(|p| proof_secrets.contains(&p.secret))
-        .cloned()
-        .collect()
-}
-/// Get all spendable proofs for a mint (not pending, not spent)
-pub fn get_spendable_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.resolve();
-    let data = store.data();
-    let tokens = data.read();
-    tokens
-        .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url))
-        .flat_map(|t| &t.proofs)
-        .filter(|p| p.state.is_spendable())
-        .cloned()
-        .collect()
-}
-/// Get all pending proofs for a mint
-pub fn get_pending_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.resolve();
-    let data = store.data();
-    let tokens = data.read();
-    tokens
-        .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url))
-        .flat_map(|t| &t.proofs)
-        .filter(|p| p.state.is_pending())
-        .cloned()
-        .collect()
 }
 /// Get all proofs for a mint (regardless of state)
 pub fn get_all_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
@@ -195,16 +134,6 @@ pub fn remove_from_pending_at_mint(proof_secrets: &[String]) {
 pub fn is_proof_pending_at_mint(proof_secret: &str) -> bool {
     PENDING_BY_MINT_SECRETS.read().contains_key(proof_secret)
 }
-/// Get all proofs that are pending at the mint level
-pub fn get_proofs_pending_at_mint() -> Vec<String> {
-    PENDING_BY_MINT_SECRETS.read().keys().cloned().collect()
-}
-/// Clear all pending-at-mint state (called during wallet reset/reinit)
-pub fn clear_pending_at_mint() {
-    PENDING_BY_MINT_SECRETS.write().clear();
-    log::debug!("Cleared all pending-at-mint proofs");
-    super::signals::schedule_persist_pending_secrets();
-}
 /// Cleanup stale pending-at-mint entries (TTL-based garbage collection)
 ///
 /// CDK best practice: Lightning payments should complete within a reasonable time.
@@ -235,41 +164,6 @@ pub fn cleanup_old_pending_at_mint() {
         );
     }
 }
-/// Create a new active transaction and return its ID
-pub fn create_transaction(
-    tx_type: TransactionType,
-    amount: u64,
-    mint_url: &str,
-    proof_secrets: Vec<String>,
-    quote_id: Option<String>,
-    memo: Option<String>,
-) -> u64 {
-    let id = TRANSACTION_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let now = crate::platform::timestamp::now_secs();
-    let tx = ActiveTransaction {
-        id,
-        tx_type,
-        amount,
-        unit: "sat".to_string(),
-        mint_url: mint_url.to_string(),
-        status: TransactionStatus::Draft,
-        proof_secrets,
-        quote_id,
-        memo,
-        expires_at: None,
-        created_at: now,
-        updated_at: now,
-        history: vec![TransactionStatusUpdate {
-            status: TransactionStatus::Draft,
-            timestamp: now,
-            message: None,
-            fee_paid: None,
-        }],
-    };
-    ACTIVE_TRANSACTIONS.write().push(tx);
-    log::debug!("Created transaction {} with status Draft", id);
-    id
-}
 /// Update transaction status
 pub fn update_transaction_status(
     tx_id: u64,
@@ -291,14 +185,6 @@ pub fn update_transaction_status(
         log::debug!("Updated transaction {} status to {:?}", tx_id, tx.status);
     }
 }
-/// Get transaction by ID
-pub fn get_transaction(tx_id: u64) -> Option<ActiveTransaction> {
-    ACTIVE_TRANSACTIONS
-        .read()
-        .iter()
-        .find(|t| t.id == tx_id)
-        .cloned()
-}
 /// Get all pending transactions
 pub fn get_pending_transactions() -> Vec<ActiveTransaction> {
     ACTIVE_TRANSACTIONS
@@ -312,16 +198,6 @@ pub fn get_pending_transactions() -> Vec<ActiveTransaction> {
         })
         .cloned()
         .collect()
-}
-/// Remove completed/reverted transactions older than 1 hour (cleanup)
-pub fn cleanup_old_transactions() {
-    let one_hour_ago = crate::platform::timestamp::now_secs().saturating_sub(3600);
-    ACTIVE_TRANSACTIONS.write().retain(|tx| {
-        matches!(
-            tx.status,
-            TransactionStatus::Draft | TransactionStatus::Prepared | TransactionStatus::Pending
-        ) || tx.updated_at > one_hour_ago
-    });
 }
 /// Convert ProofData to CDK Proof
 pub fn proof_data_to_cdk_proof(data: &ProofData) -> Result<cdk::nuts::Proof, String> {
@@ -385,132 +261,4 @@ pub fn cdk_proof_to_proof_data(proof: &cdk::nuts::Proof) -> ProofData {
         transaction_id: None,
         state_set_at: None,
     }
-}
-/// Select proofs for a given amount, optimized for fees
-///
-/// This implements a simplified version of CDK's fee-aware proof selection:
-/// 1. Prioritize proofs from inactive keysets (to rotate them out)
-/// 2. Consider keyset fees when selecting proofs
-/// 3. Try to select exact amounts to avoid unnecessary swaps
-///
-/// Returns selected proofs and estimated fee.
-pub fn select_proofs_for_amount(
-    proofs: &[ProofData],
-    target_amount: u64,
-    include_fee: bool,
-    fee_ppk: u64,
-) -> Result<(Vec<ProofData>, u64), String> {
-    if proofs.is_empty() {
-        return Err("No proofs available".to_string());
-    }
-    let total_available: u64 = proofs
-        .iter()
-        .filter(|p| p.state.is_spendable())
-        .map(|p| p.amount)
-        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-        .ok_or("Total available balance overflow")?;
-    if total_available < target_amount {
-        return Err(format!(
-            "Insufficient funds: available={}, required={}",
-            total_available, target_amount,
-        ));
-    }
-    let mut sorted_proofs: Vec<ProofData> = proofs
-        .iter()
-        .filter(|p| p.state.is_spendable())
-        .cloned()
-        .collect();
-    sorted_proofs.sort_by_key(|b| std::cmp::Reverse(b.amount));
-    let mut selected = Vec::new();
-    let mut selected_amount: u64 = 0;
-    let estimate_fee = |num_proofs: usize| -> u64 {
-        if !include_fee || fee_ppk == 0 {
-            return 0;
-        }
-        let base = (num_proofs as u64).saturating_mul(fee_ppk);
-        base.saturating_add(999) / 1000
-    };
-    let single_fee = estimate_fee(1);
-    let single_needed = if include_fee {
-        target_amount.saturating_add(single_fee)
-    } else {
-        target_amount
-    };
-    for proof in &sorted_proofs {
-        if proof.amount == single_needed && selected.is_empty() {
-            selected.push(proof.clone());
-            return Ok((selected, single_fee));
-        }
-    }
-    for proof in &sorted_proofs {
-        let current_fee = estimate_fee(selected.len() + 1);
-        let amount_needed = if include_fee {
-            target_amount + current_fee
-        } else {
-            target_amount
-        };
-        if selected_amount >= amount_needed {
-            break;
-        }
-        selected.push(proof.clone());
-        selected_amount += proof.amount;
-    }
-    let final_fee = estimate_fee(selected.len());
-    let total_needed = if include_fee {
-        target_amount + final_fee
-    } else {
-        target_amount
-    };
-    if selected_amount < total_needed {
-        return Err(format!(
-            "Could not select enough proofs: selected={}, needed={}",
-            selected_amount, total_needed,
-        ));
-    }
-    Ok((selected, final_fee))
-}
-/// Select proofs with keyset preference (prefer inactive keysets)
-///
-/// Active keysets are ones currently in use by the mint.
-/// We prefer to spend proofs from inactive keysets first to consolidate.
-pub fn select_proofs_prefer_inactive(
-    proofs: &[ProofData],
-    target_amount: u64,
-    active_keyset_ids: &[String],
-) -> Result<Vec<ProofData>, String> {
-    let mut inactive_proofs: Vec<ProofData> = proofs
-        .iter()
-        .filter(|p| p.state.is_spendable() && !active_keyset_ids.contains(&p.id))
-        .cloned()
-        .collect();
-    let mut active_proofs: Vec<ProofData> = proofs
-        .iter()
-        .filter(|p| p.state.is_spendable() && active_keyset_ids.contains(&p.id))
-        .cloned()
-        .collect();
-    inactive_proofs.sort_by_key(|b| std::cmp::Reverse(b.amount));
-    active_proofs.sort_by_key(|b| std::cmp::Reverse(b.amount));
-    let mut selected = Vec::new();
-    let mut selected_amount: u64 = 0;
-    for proof in &inactive_proofs {
-        if selected_amount >= target_amount {
-            break;
-        }
-        selected.push(proof.clone());
-        selected_amount += proof.amount;
-    }
-    for proof in &active_proofs {
-        if selected_amount >= target_amount {
-            break;
-        }
-        selected.push(proof.clone());
-        selected_amount += proof.amount;
-    }
-    if selected_amount < target_amount {
-        return Err(format!(
-            "Insufficient funds: selected={}, required={}",
-            selected_amount, target_amount,
-        ));
-    }
-    Ok(selected)
 }

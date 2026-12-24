@@ -92,14 +92,10 @@ pub enum NutzapStatus {
 /// Result of sending a nutzap
 #[derive(Clone, Debug)]
 pub struct NutzapSendResult {
-    /// Event ID of the published kind:9321
-    pub event_id: String,
     /// Amount sent
     pub amount: u64,
     /// Fee paid
     pub fee: u64,
-    /// True if event was queued for retry (publish failed but tokens sent)
-    pub is_pending_retry: bool,
 }
 /// Result of redeeming a nutzap
 #[derive(Clone, Debug)]
@@ -589,10 +585,8 @@ pub async fn send_nutzap(
         log::warn!("Failed to sync wallet state after nutzap: {}", e);
     }
     Ok(NutzapSendResult {
-        event_id,
         amount,
         fee: fee_u64,
-        is_pending_retry: false,
     })
 }
 /// RAII guard that clears subscription flag on drop

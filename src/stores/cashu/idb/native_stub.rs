@@ -35,14 +35,6 @@ impl IndexedDbDatabase {
             "IndexedDB is only available on wasm32 targets".to_string(),
         ))
     }
-    pub async fn add_pending_event(
-        &self,
-        _event: &PendingNostrEvent,
-    ) -> Result<(), database::Error> {
-        Err(Self::make_error(
-            "IndexedDB is only available on wasm32 targets".to_string(),
-        ))
-    }
     pub async fn remove_pending_event(&self, _event_id: &str) -> Result<(), database::Error> {
         Err(Self::make_error(
             "IndexedDB is only available on wasm32 targets".to_string(),
@@ -51,14 +43,6 @@ impl IndexedDbDatabase {
     pub async fn get_all_pending_events(
         &self,
     ) -> Result<Vec<PendingNostrEvent>, database::Error> {
-        Err(Self::make_error(
-            "IndexedDB is only available on wasm32 targets".to_string(),
-        ))
-    }
-    pub async fn update_pending_event(
-        &self,
-        _event: &PendingNostrEvent,
-    ) -> Result<(), database::Error> {
         Err(Self::make_error(
             "IndexedDB is only available on wasm32 targets".to_string(),
         ))

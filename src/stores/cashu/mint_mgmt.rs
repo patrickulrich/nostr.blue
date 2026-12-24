@@ -29,8 +29,10 @@ use std::sync::OnceLock;
 /// Mints may reject requests with too many input proofs
 const BATCH_PROOF_SIZE: usize = 100;
 /// Exponential backoff delays for CDK persistence retry (milliseconds)
+#[cfg(feature = "web")]
 const PERSISTENCE_RETRY_DELAYS_MS: [u32; 3] = [1000, 2000, 4000];
 /// Maximum jitter to add to retry delays (prevents synchronized retries)
+#[cfg(feature = "web")]
 const PERSISTENCE_RETRY_JITTER_MS: u32 = 200;
 use super::signals::InFlightGuard;
 static WALLET_SNAPSHOT_PUBLISH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -89,7 +91,6 @@ async fn queue_mint_deletion_event_durably(builder: nostr::event::EventBuilder) 
 pub struct KeysetCollision {
     pub keyset_id: String,
     pub existing_mint: String,
-    pub new_mint: String,
 }
 /// Check if a new mint has any keysets that collide with existing mints
 ///
@@ -166,7 +167,6 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
                 collisions.push(KeysetCollision {
                     keyset_id,
                     existing_mint: existing_mint.clone(),
-                    new_mint: new_mint_url.to_string(),
                 });
             }
     }
@@ -198,14 +198,6 @@ fn extract_keyset_id_from_proof(proof: &ProofData) -> Option<String> {
         return Some(proof.id.clone());
     }
     None
-}
-/// Get total number of mints
-pub fn get_mint_count() -> usize {
-    WALLET_STATE
-        .read()
-        .as_ref()
-        .map(|w| w.mints.len())
-        .unwrap_or(0)
 }
 /// Get mints list
 pub fn get_mints() -> Vec<String> {
@@ -465,26 +457,6 @@ pub async fn restore_mint_counters(mint_url: &str) -> CashuResult<()> {
     }
     log::info!("Counter restore complete for mint {}", mint_url);
     Ok(())
-}
-/// Remove counter backup for a mint
-///
-/// Called when we're sure we don't need the backup anymore
-/// (e.g., mint successfully re-added and counters restored)
-pub fn remove_counter_backup(mint_url: &str) {
-    let mut backups = COUNTER_BACKUPS.write();
-    let len_before = backups.len();
-    backups.retain(|b| b.mint_url != mint_url);
-    if backups.len() < len_before {
-        log::debug!("Removed counter backup for mint {}", mint_url);
-    }
-}
-/// Get counter backup for a mint (if exists)
-pub fn get_counter_backup(mint_url: &str) -> Option<CounterBackup> {
-    COUNTER_BACKUPS
-        .read()
-        .iter()
-        .find(|b| b.mint_url == mint_url)
-        .cloned()
 }
 /// Add a mint with counter restoration and automatic proof recovery
 ///

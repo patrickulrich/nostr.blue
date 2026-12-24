@@ -91,17 +91,6 @@ pub fn remove_in_flight_melt_request(transaction_id: &str) {
     ACTIVE_OPERATIONS.write().remove(transaction_id);
     log::debug!("Removed in-flight melt request: {}", transaction_id);
 }
-/// Check if a transaction is currently active
-pub fn is_transaction_active(transaction_id: &Option<String>) -> bool {
-    transaction_id
-        .as_ref()
-        .map(|id| ACTIVE_OPERATIONS.read().contains(id))
-        .unwrap_or(false)
-}
-/// Check if a string transaction_id is currently active
-pub fn is_transaction_id_active(transaction_id: &str) -> bool {
-    ACTIVE_OPERATIONS.read().contains(transaction_id)
-}
 /// Add an in-flight send/swap request to tracking (also adds to ACTIVE_OPERATIONS)
 ///
 /// SAFETY: Must be called BEFORE the send/swap operation to ensure proofs are
@@ -447,15 +436,8 @@ pub static PENDING_PAYMENT_REQUESTS: std::sync::LazyLock<
 pub static COUNTER_BACKUPS: GlobalSignal<Vec<CounterBackup>> = Signal::global(Vec::new);
 /// NIP-78 d-tag identifier for Cashu wallet terms agreement
 pub const TERMS_D_TAG: &str = "nostr.blue/cashu/terms";
-/// Counter for generating unique transaction IDs
-pub static TRANSACTION_ID_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
 /// Maximum number of proofs to sync at once (NUT-07 state check)
 pub const MAX_SYNC_INPUT_SIZE: usize = 200;
-/// Maximum number of proofs to swap at once
-pub const MAX_SWAP_INPUT_SIZE: usize = 100;
-/// Maximum number of proofs to receive in a single batch
-pub const MAX_RECEIVE_BATCH_SIZE: usize = 100;
 /// RAII guard for in-flight send/swap tracking cleanup
 /// Follows CDK pattern: decrement on all exit paths (success, error, panic)
 pub struct InFlightGuard {

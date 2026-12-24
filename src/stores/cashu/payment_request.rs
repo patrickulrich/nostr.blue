@@ -806,10 +806,6 @@ pub fn cancel_payment_request(request_id: &str) {
         .remove(request_id);
     *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
 }
-/// Alias for API compatibility
-pub fn cancel_payment_request_wait(request_id: &str) {
-    cancel_payment_request(request_id);
-}
 
 #[cfg(test)]
 mod tests {

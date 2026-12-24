@@ -16,7 +16,9 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ContentMenuType {
     Article,
+    #[cfg(feature = "marketplace")]
     Product,
+    #[cfg(feature = "places")]
     Place,
     Wiki,
     Recipe,
@@ -28,7 +30,9 @@ impl ContentMenuType {
     pub fn display_name(&self) -> &'static str {
         match self {
             ContentMenuType::Article => "article",
+            #[cfg(feature = "marketplace")]
             ContentMenuType::Product => "product",
+            #[cfg(feature = "places")]
             ContentMenuType::Place => "place",
             ContentMenuType::Wiki => "wiki page",
             ContentMenuType::Recipe => "recipe",
@@ -40,7 +44,9 @@ impl ContentMenuType {
     pub fn to_pin_content_type(self) -> Option<PinContentType> {
         match self {
             ContentMenuType::Article => Some(PinContentType::Article),
+            #[cfg(feature = "marketplace")]
             ContentMenuType::Product => Some(PinContentType::Product),
+            #[cfg(feature = "places")]
             ContentMenuType::Place => Some(PinContentType::Location),
             ContentMenuType::Wiki => Some(PinContentType::Wiki),
             ContentMenuType::Recipe => Some(PinContentType::Recipe),

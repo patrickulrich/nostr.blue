@@ -360,21 +360,6 @@ impl IndexedDbDatabase {
         }
         Ok(results)
     }
-    /// Store a pending Nostr event
-    pub async fn add_pending_event(
-        &self,
-        event: &crate::stores::cashu::types::PendingNostrEvent,
-    ) -> Result<(), database::Error> {
-        let key = event.id.clone();
-        self.put_value(STORE_PENDING_EVENTS, &key, event).await
-    }
-    /// Get a pending event by ID
-    pub async fn get_pending_event(
-        &self,
-        event_id: &str,
-    ) -> Result<Option<crate::stores::cashu::types::PendingNostrEvent>, database::Error> {
-        self.get_value(STORE_PENDING_EVENTS, event_id).await
-    }
     /// Get all pending events
     pub async fn get_all_pending_events(
         &self,
@@ -384,14 +369,6 @@ impl IndexedDbDatabase {
     /// Remove a pending event
     pub async fn remove_pending_event(&self, event_id: &str) -> Result<(), database::Error> {
         self.delete_value(STORE_PENDING_EVENTS, event_id).await
-    }
-    /// Update a pending event (for retry count increments)
-    pub async fn update_pending_event(
-        &self,
-        event: &crate::stores::cashu::types::PendingNostrEvent,
-    ) -> Result<(), database::Error> {
-        let key = event.id.clone();
-        self.put_value(STORE_PENDING_EVENTS, &key, event).await
     }
     /// Save sync state for incremental Nostr event fetching
     pub async fn save_sync_state(

@@ -31,58 +31,6 @@ impl ProofState {
             ProofState::Pending | ProofState::Reserved | ProofState::PendingSpent
         )
     }
-    /// Returns true if the proof is spent
-    pub fn is_spent(&self) -> bool {
-        matches!(self, ProofState::Spent)
-    }
-}
-/// Send mode determines how the wallet handles proof selection
-///
-/// Follows CDK's SendKind pattern for offline/online operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SendMode {
-    /// Online mode with exact amount (default)
-    /// Wallet can swap proofs with mint to get exact amount
-    #[default]
-    OnlineExact,
-    /// Online mode with tolerance
-    /// Prefer exact, but allow overpaying up to tolerance
-    OnlineTolerance(u64),
-    /// Offline mode with exact amount
-    /// Must use locally available proofs that sum to exact amount
-    OfflineExact,
-    /// Offline mode with tolerance
-    /// Use locally available proofs, allow overpaying up to tolerance
-    OfflineTolerance(u64),
-}
-impl SendMode {
-    /// Check if this mode requires online connectivity
-    pub fn is_online(&self) -> bool {
-        matches!(self, Self::OnlineExact | Self::OnlineTolerance(_))
-    }
-    /// Check if this mode can work offline
-    pub fn is_offline(&self) -> bool {
-        matches!(self, Self::OfflineExact | Self::OfflineTolerance(_))
-    }
-    /// Get the tolerance amount (0 for exact modes)
-    pub fn tolerance(&self) -> u64 {
-        match self {
-            Self::OnlineTolerance(t) | Self::OfflineTolerance(t) => *t,
-            _ => 0,
-        }
-    }
-    /// Convert to CDK's SendKind
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_cdk_send_kind(&self) -> cdk::wallet::SendKind {
-        use cdk::wallet::SendKind;
-        use cdk::Amount;
-        match self {
-            Self::OnlineExact => SendKind::OnlineExact,
-            Self::OnlineTolerance(t) => SendKind::OnlineTolerance(Amount::from(*t)),
-            Self::OfflineExact => SendKind::OfflineExact,
-            Self::OfflineTolerance(t) => SendKind::OfflineTolerance(Amount::from(*t)),
-        }
-    }
 }
 /// Options for receive operations
 ///
@@ -92,96 +40,6 @@ pub struct ReceiveOptions {
     /// HTLC preimages for unlocking hash-locked tokens (NUT-14)
     /// Map of hash -> preimage (both as hex strings)
     pub preimages: Vec<String>,
-}
-impl ReceiveOptions {
-    /// Create options with HTLC preimages
-    pub fn with_preimages(preimages: Vec<String>) -> Self {
-        Self { preimages }
-    }
-    /// Add a preimage for HTLC unlocking
-    pub fn add_preimage(mut self, preimage: String) -> Self {
-        self.preimages.push(preimage);
-        self
-    }
-    /// Convert to CDK's ReceiveOptions
-    pub fn to_cdk_options(
-        &self,
-        p2pk_signing_keys: Vec<cdk::nuts::SecretKey>,
-    ) -> cdk::wallet::ReceiveOptions {
-        cdk::wallet::ReceiveOptions {
-            p2pk_signing_keys,
-            preimages: self.preimages.clone(),
-            ..Default::default()
-        }
-    }
-}
-/// Options for send operations
-///
-/// Follows CDK's SendOptions pattern for configuring send behavior.
-#[derive(Debug, Clone, Default)]
-pub struct SendOptions {
-    /// Send mode (online/offline, exact/tolerance)
-    pub mode: SendMode,
-    /// Include fee in the sent amount (recipient pays fee)
-    pub include_fee: bool,
-    /// P2PK recipient pubkey (locks tokens to this key)
-    pub p2pk_pubkey: Option<String>,
-    /// Optional memo for the token
-    pub memo: Option<String>,
-}
-impl SendOptions {
-    /// Create options for a simple send
-    pub fn simple() -> Self {
-        Self::default()
-    }
-    /// Create options for offline send
-    pub fn offline() -> Self {
-        Self {
-            mode: SendMode::OfflineExact,
-            ..Default::default()
-        }
-    }
-    /// Create options for offline send with tolerance
-    pub fn offline_with_tolerance(tolerance_sats: u64) -> Self {
-        Self {
-            mode: SendMode::OfflineTolerance(tolerance_sats),
-            ..Default::default()
-        }
-    }
-    /// Create options for P2PK send
-    pub fn p2pk(pubkey: String) -> Self {
-        Self {
-            p2pk_pubkey: Some(pubkey),
-            ..Default::default()
-        }
-    }
-    /// Set memo
-    pub fn with_memo(mut self, memo: String) -> Self {
-        self.memo = Some(memo);
-        self
-    }
-    /// Set include_fee flag
-    pub fn with_include_fee(mut self, include: bool) -> Self {
-        self.include_fee = include;
-        self
-    }
-    /// Convert to CDK's SendOptions
-    pub fn to_cdk_options(&self) -> cdk::wallet::SendOptions {
-        use cdk::nuts::PublicKey;
-        use cdk::nuts::SpendingConditions;
-        use cdk::wallet::SendOptions as CdkSendOptions;
-        let conditions = self.p2pk_pubkey.as_ref().and_then(|pk| {
-            PublicKey::from_hex(pk)
-                .ok()
-                .map(|key| SpendingConditions::new_p2pk(key, None))
-        });
-        CdkSendOptions {
-            conditions,
-            include_fee: self.include_fee,
-            send_kind: self.mode.to_cdk_send_kind(),
-            ..Default::default()
-        }
-    }
 }
 /// DLEQ proof data (preserves P2PK verification capability)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -324,18 +182,6 @@ pub enum WalletStatus {
     Ready,
     Error(String),
 }
-impl WalletStatus {
-    pub fn is_ready(&self) -> bool {
-        matches!(self, WalletStatus::Ready)
-    }
-    pub fn is_recovering(&self) -> bool {
-        matches!(self, WalletStatus::Recovering)
-    }
-    /// Returns true if wallet is usable (Ready or Recovering)
-    pub fn is_usable(&self) -> bool {
-        matches!(self, WalletStatus::Ready | WalletStatus::Recovering)
-    }
-}
 /// Transaction lifecycle status
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TransactionStatus {
@@ -373,16 +219,6 @@ pub enum TransactionType {
     Topup,
     /// Lightning send (melt)
     Transfer,
-}
-/// Transaction data entry for state accumulation
-/// Each transaction maintains a full history of state changes
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TransactionDataEntry {
-    pub status: TransactionStatus,
-    pub created_at: u64,
-    pub message: Option<String>,
-    pub amount: Option<u64>,
-    pub fee_paid: Option<u64>,
 }
 /// Status update entry for transaction history (legacy)
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -504,13 +340,6 @@ pub struct TransferResult {
     pub amount_received: u64,
     pub fees_paid: u64,
 }
-/// Revert result
-#[derive(Clone, Debug)]
-pub struct RevertResult {
-    pub amount_recovered: u64,
-    pub fee_paid: u64,
-    pub original_amount: u64,
-}
 /// Sync result
 #[derive(Clone, Debug, Default)]
 pub struct SyncResult {
@@ -572,49 +401,6 @@ pub struct MintRecommendation {
     /// Review/comment content
     pub content: String,
 }
-/// Payment request data for creating requests
-/// DEPRECATED: Use cdk::nuts::PaymentRequest instead
-#[deprecated(note = "Use cdk::nuts::PaymentRequest instead")]
-#[allow(deprecated)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PaymentRequestData {
-    /// Unique request ID
-    #[serde(rename = "i", skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Amount in sats (optional - allows any amount if not set)
-    #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
-    pub amount: Option<u64>,
-    /// Currency unit (e.g., "sat")
-    #[serde(rename = "u", skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-    /// Single use flag
-    #[serde(rename = "s", skip_serializing_if = "Option::is_none")]
-    pub single_use: Option<bool>,
-    /// Accepted mints
-    #[serde(rename = "m", skip_serializing_if = "Option::is_none")]
-    pub mints: Option<Vec<String>>,
-    /// Description
-    #[serde(rename = "d", skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Transport methods
-    #[serde(rename = "t", skip_serializing_if = "Vec::is_empty", default)]
-    pub transports: Vec<PaymentTransport>,
-}
-/// Payment transport (Nostr or HTTP)
-/// DEPRECATED: Use cdk::nuts::Transport instead
-#[deprecated(note = "Use cdk::nuts::Transport instead")]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PaymentTransport {
-    /// Transport type ("nostr" or "http")
-    #[serde(rename = "t")]
-    pub transport_type: String,
-    /// Target (nprofile for Nostr, URL for HTTP)
-    #[serde(rename = "a")]
-    pub target: String,
-    /// Tags (e.g., [["n", "17"]] for NIP-17)
-    #[serde(rename = "g", skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<Vec<String>>>,
-}
 /// Info needed to wait for a Nostr payment
 #[derive(Clone, Debug)]
 pub struct NostrPaymentWaitInfo {
@@ -645,63 +431,10 @@ pub enum PaymentRequestProgress {
     /// Error
     Error { message: String },
 }
-/// Payment request payload (what's sent via transport)
-/// DEPRECATED: Use cdk::nuts::PaymentRequestPayload instead
-#[deprecated(note = "Use cdk::nuts::PaymentRequestPayload instead")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PaymentRequestPayload {
-    /// Request ID
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Optional memo
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memo: Option<String>,
-    /// Mint URL
-    pub mint: String,
-    /// Currency unit
-    pub unit: String,
-    /// Proofs
-    pub proofs: Vec<ProofData>,
-}
 /// Store for wallet tokens with fine-grained reactivity
 #[derive(Clone, Debug, Default, Store)]
 pub struct WalletTokensStore {
     pub data: Vec<TokenData>,
-}
-impl WalletTokensStore {
-    /// Compute available (spendable) balance from unspent proofs
-    /// Following CDK pattern: balance is derived, never stored
-    /// Optimized: reuses single-pass balance_breakdown()
-    pub fn available_balance(&self) -> u64 {
-        self.balance_breakdown().0
-    }
-    /// Compute pending balance (proofs in transient states)
-    /// Optimized: reuses single-pass balance_breakdown()
-    pub fn pending_balance(&self) -> u64 {
-        self.balance_breakdown().1
-    }
-    /// Compute total balance (available + pending)
-    /// Optimized: reuses single-pass balance_breakdown()
-    pub fn total_balance(&self) -> u64 {
-        let (avail, pend) = self.balance_breakdown();
-        avail + pend
-    }
-    /// Get balance breakdown (available, pending) in single pass
-    /// This is the primary balance computation - other methods delegate to this
-    pub fn balance_breakdown(&self) -> (u64, u64) {
-        self.data.iter().flat_map(|token| &token.proofs).fold(
-            (0u64, 0u64),
-            |(avail, pend), proof| {
-                if proof.state.is_spendable() {
-                    (avail + proof.amount, pend)
-                } else if proof.state.is_pending() {
-                    (avail, pend + proof.amount)
-                } else {
-                    (avail, pend)
-                }
-            },
-        )
-    }
 }
 /// Store for wallet history with fine-grained reactivity
 #[derive(Clone, Debug, Default, Store)]
@@ -775,12 +508,6 @@ impl RecoveryResult {
     pub fn none() -> Self {
         Self::default()
     }
-    pub fn recovered(amount: u64) -> Self {
-        Self {
-            recovered_amount: amount,
-            message: Some(format!("Recovered {} sats", amount)),
-        }
-    }
 }
 /// Result type for melt recovery operations (CDK 0.14.2+)
 #[derive(Clone, Debug, Default)]
@@ -813,10 +540,6 @@ pub const RESERVED_PROOF_TIMEOUT_SECS: u64 = 600;
 pub const PENDING_SPENT_TIMEOUT_SECS: u64 = 1800;
 /// Maximum time for in-flight melt before checking quote status (5 minutes)
 pub const IN_FLIGHT_MELT_TIMEOUT_SECS: u64 = 300;
-/// Maximum number of counter healing attempts
-pub const MAX_COUNTER_HEAL_ATTEMPTS: u32 = 3;
-/// Counter increments for each healing attempt
-pub const COUNTER_HEAL_INCREMENTS: [u32; 3] = [10, 50, 100];
 /// In-flight melt request for crash recovery
 ///
 /// Persisted BEFORE the melt network call to ensure we can recover

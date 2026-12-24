@@ -140,31 +140,6 @@ async fn kv_save_json<T: serde::Serialize + ?Sized>(
 /// builds, stubs on `cashu_native` builds with the same semantics the old
 /// native `IndexedDbDatabase` stub had.
 impl SharedLocalstore {
-    #[allow(dead_code)]
-    pub async fn add_pending_event(
-        &self,
-        event: &crate::stores::cashu::types::PendingNostrEvent,
-    ) -> Result<(), cdk_database::Error> {
-        #[cfg(not(feature = "cashu_native"))]
-        {
-            crate::stores::indexeddb_database::IndexedDbDatabase::add_pending_event(
-                &self.concrete,
-                event,
-            )
-            .await
-        }
-        #[cfg(feature = "cashu_native")]
-        {
-            let mut events: Vec<crate::stores::cashu::types::PendingNostrEvent> =
-                kv_load_json(&self.concrete, KEY_PENDING_EVENTS)
-                    .await?
-                    .unwrap_or_default();
-            events.retain(|e| e.id != event.id);
-            events.push(event.clone());
-            kv_save_json(&self.concrete, KEY_PENDING_EVENTS, &events).await
-        }
-    }
-
     pub async fn remove_pending_event(&self, event_id: &str) -> Result<(), cdk_database::Error> {
         #[cfg(not(feature = "cashu_native"))]
         {

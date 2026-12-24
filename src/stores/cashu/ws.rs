@@ -10,10 +10,8 @@
 //!   tears it down (unsubscribe request, socket close, closure release)
 //!
 //! `dead_code` stays allowed module-wide: WebSocket support is web-only, so
-//! the native stubs leave the teardown chain unreferenced there, and
-//! `cashu/mod.rs` re-exports `mint_supports_websocket`, which has no caller.
+//! the native stubs leave the teardown chain unreferenced there.
 use crate::platform::http::http_client;
-use dioxus::prelude::ReadableExt;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "web")]
 use std::cell::RefCell;
@@ -21,6 +19,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 #[cfg(feature = "web")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(feature = "web"))]
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::mpsc;
 #[cfg(feature = "web")]
@@ -59,11 +58,6 @@ fn with_ws_connections<R>(f: impl FnOnce(&mut HashMap<String, WsConnectionState>
     }
 }
 
-/// Cache for mint NUT-17 WebSocket support: mint_url -> (timestamp_ms, supports_ws)
-/// TTL is 5 minutes (300,000 ms)
-static MINT_WS_SUPPORT_CACHE: LazyLock<Mutex<HashMap<String, (f64, bool)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-const MINT_WS_CACHE_TTL_MS: f64 = 300_000.0;
 #[cfg(feature = "web")]
 thread_local! {
     static WS_CLOSURES: RefCell<HashMap<String, WsClosures>> = RefCell::new(
@@ -601,44 +595,6 @@ fn mint_url_to_ws(mint_url: &str) -> Result<String, String> {
     }
     Ok(url)
 }
-/// Poll quote status via HTTP (fallback when WebSocket not available)
-pub async fn poll_quote_status(
-    mint_url: &str,
-    quote_id: &str,
-    is_mint_quote: bool,
-) -> Result<QuoteStatus, String> {
-    let endpoint = if is_mint_quote {
-        format!(
-            "{}/v1/mint/quote/bolt11/{}",
-            mint_url.trim_end_matches('/'),
-            quote_id
-        )
-    } else {
-        format!(
-            "{}/v1/melt/quote/bolt11/{}",
-            mint_url.trim_end_matches('/'),
-            quote_id
-        )
-    };
-    let response = crate::platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&endpoint)
-        .send()
-        .await
-        .map_err(|e| format!("HTTP request failed: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP error: {}", response.status()));
-    }
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
-    let state = json
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("UNKNOWN");
-    Ok(QuoteStatus::from(state))
-}
 /// Subscribe to proof state updates via WebSocket
 ///
 /// Subscribes to state changes for multiple proofs identified by their Y values
@@ -843,214 +799,6 @@ pub async fn poll_proof_states(
         });
     }
     Ok(notifications)
-}
-/// Subscribe to mint quote state updates
-///
-/// Convenience wrapper that creates a subscription for a mint quote
-/// and returns a [`WsSubscription`] handle for state updates.
-pub async fn subscribe_to_mint_quote(
-    mint_url: String,
-    quote_id: String,
-) -> Result<WsSubscription<QuoteStatus>, String> {
-    subscribe_to_quote(mint_url, quote_id, SubscriptionKind::Bolt11MintQuote).await
-}
-/// Subscribe to melt quote state updates
-///
-/// Convenience wrapper that creates a subscription for a melt quote
-/// and returns a [`WsSubscription`] handle for state updates.
-pub async fn subscribe_to_melt_quote(
-    mint_url: String,
-    quote_id: String,
-) -> Result<WsSubscription<QuoteStatus>, String> {
-    subscribe_to_quote(mint_url, quote_id, SubscriptionKind::Bolt11MeltQuote).await
-}
-/// Start watching a mint quote and call handler on state changes
-///
-/// This spawns a background task that monitors the quote via WebSocket
-/// (with HTTP polling fallback) and calls the handler when state changes.
-///
-/// The task owns the [`WsSubscription`]; every exit path drops it before
-/// user code runs, so the socket is released whether the quote was paid,
-/// expired, or the task was cancelled.
-pub fn watch_mint_quote<F>(mint_url: String, quote_id: String, on_paid: F)
-where
-    F: Fn(String) + 'static,
-{
-    use dioxus::prelude::spawn;
-    spawn(async move {
-        match subscribe_to_mint_quote(mint_url.clone(), quote_id.clone()).await {
-            Ok(mut sub) => {
-                log::info!("Watching mint quote {} via WebSocket", quote_id);
-                // Single exit: `paid` decides the callback, `sub` is dropped
-                // right after the loop on every path.
-                let paid = loop {
-                    let Some(status) = sub.recv().await else {
-                        break false;
-                    };
-                    log::debug!("Quote {} status: {:?}", quote_id, status);
-                    if matches!(status, QuoteStatus::Paid) {
-                        log::info!("Quote {} is paid!", quote_id);
-                        break true;
-                    }
-                    if matches!(status, QuoteStatus::Expired) {
-                        log::info!("Quote {} expired", quote_id);
-                        break false;
-                    }
-                };
-                drop(sub);
-                if paid {
-                    on_paid(quote_id.clone());
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    "WebSocket subscription failed for quote {}: {}, using polling",
-                    quote_id,
-                    e
-                );
-                for attempt in 0..60 {
-                    if attempt > 0 {
-                        crate::platform::timer::sleep_ms(10_000).await;
-                    }
-                    match poll_quote_status(&mint_url, &quote_id, true).await {
-                        Ok(status) => {
-                            if matches!(status, QuoteStatus::Paid) {
-                                log::info!("Quote {} is paid! (via polling)", quote_id);
-                                on_paid(quote_id.clone());
-                                break;
-                            }
-                            if matches!(status, QuoteStatus::Expired) {
-                                log::info!("Quote {} expired (via polling)", quote_id);
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            log::warn!("Failed to poll quote {}: {}", quote_id, e);
-                        }
-                    }
-                }
-            }
-        }
-    });
-}
-/// Start watching a melt quote and call handler on state changes
-///
-/// The task owns the [`WsSubscription`]; every exit path drops it before
-/// user code runs (see [`watch_mint_quote`]).
-pub fn watch_melt_quote<F>(mint_url: String, quote_id: String, on_completed: F)
-where
-    F: Fn(String, bool) + 'static,
-{
-    use dioxus::prelude::spawn;
-    spawn(async move {
-        match subscribe_to_melt_quote(mint_url.clone(), quote_id.clone()).await {
-            Ok(mut sub) => {
-                log::info!("Watching melt quote {} via WebSocket", quote_id);
-                // Single exit: `Some(paid)` decides the callback (a closed
-                // channel is `None` and reports nothing, as before), `sub`
-                // is dropped right after the loop on every path.
-                let outcome = loop {
-                    let Some(status) = sub.recv().await else {
-                        break None;
-                    };
-                    log::debug!("Melt quote {} status: {:?}", quote_id, status);
-                    match status {
-                        QuoteStatus::Paid => {
-                            log::info!("Melt quote {} paid!", quote_id);
-                            break Some(true);
-                        }
-                        QuoteStatus::Expired | QuoteStatus::Unknown(_) => {
-                            log::info!("Melt quote {} failed/expired", quote_id);
-                            break Some(false);
-                        }
-                        _ => {}
-                    }
-                };
-                drop(sub);
-                if let Some(paid) = outcome {
-                    on_completed(quote_id.clone(), paid);
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    "WebSocket subscription failed for melt quote {}: {}, using polling",
-                    quote_id,
-                    e
-                );
-                for _ in 0..6 {
-                    crate::platform::timer::sleep_ms(10_000).await;
-                    match poll_quote_status(&mint_url, &quote_id, false).await {
-                        Ok(status) => match status {
-                            QuoteStatus::Paid => {
-                                log::info!("Melt quote {} paid! (via polling)", quote_id);
-                                on_completed(quote_id.clone(), true);
-                                return;
-                            }
-                            QuoteStatus::Expired => {
-                                log::info!("Melt quote {} expired (via polling)", quote_id);
-                                on_completed(quote_id.clone(), false);
-                                return;
-                            }
-                            _ => {}
-                        },
-                        Err(e) => {
-                            log::warn!("Failed to poll melt quote {}: {}", quote_id, e);
-                        }
-                    }
-                }
-                log::warn!(
-                    "Polling timeout for melt quote {} without resolution",
-                    quote_id
-                );
-                on_completed(quote_id.clone(), false);
-            }
-        }
-    });
-}
-/// Check if a mint supports NUT-17 WebSocket subscriptions with caching
-///
-/// Checks the mint info's `nuts.nut17.supported` array. Results are cached
-/// for 5 minutes to reduce network requests.
-pub async fn mint_supports_websocket(mint_url: &str) -> bool {
-    let now = crate::platform::timestamp::now_millis() as f64;
-    {
-        let cache = MINT_WS_SUPPORT_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((timestamp, supports)) = cache.get(mint_url)
-            && now - timestamp < MINT_WS_CACHE_TTL_MS {
-                return *supports;
-            }
-    }
-    let supports = fetch_mint_ws_support(mint_url).await;
-    MINT_WS_SUPPORT_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(mint_url.to_string(), (now, supports));
-    supports
-}
-/// Internal function to fetch NUT-17 WebSocket support from mint info
-async fn fetch_mint_ws_support(mint_url: &str) -> bool {
-    use crate::stores::cashu_cdk_bridge::MULTI_WALLET;
-    let multi_wallet = match MULTI_WALLET.read().as_ref() {
-        Some(w) => w.clone(),
-        None => return false,
-    };
-    let mint_url_parsed: cdk::mint_url::MintUrl = match mint_url.parse() {
-        Ok(url) => url,
-        Err(_) => return false,
-    };
-    let wallet = match multi_wallet
-        .get_wallet(&mint_url_parsed, &cdk::nuts::CurrencyUnit::Sat)
-        .await
-    {
-        Ok(w) => w,
-        Err(_) => return false,
-    };
-    match wallet.fetch_mint_info().await {
-        Ok(Some(info)) => !info.nuts.nut17.supported.is_empty(),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

@@ -17,11 +17,6 @@ use std::sync::Arc;
 /// Global WalletRepository instance
 /// Replaces the previous WALLET_CACHE HashMap approach
 pub static MULTI_WALLET: GlobalSignal<Option<Arc<WalletRepository>>> = Signal::global(|| None);
-#[allow(unused_imports)]
-pub use super::cashu::mpp::{
-    calculate_mpp_split, create_mpp_melt_quotes, execute_mpp_melt, get_balances_per_mint,
-    mint_supports_mpp, MintBalance, MppMeltResult, MppQuoteContribution, MppQuoteInfo,
-};
 /// Balance breakdown for UI display
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WalletBalances {
@@ -167,22 +162,6 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     sync_wallet_state().await?;
     Ok(())
 }
-/// Remove a mint from the WalletRepository
-pub async fn remove_mint(mint_url: &str) -> Result<(), String> {
-    let repo = MULTI_WALLET
-        .read()
-        .as_ref()
-        .ok_or("WalletRepository not initialized")?
-        .clone();
-    let mint_url = mint_url
-        .parse()
-        .map_err(|e| format!("Invalid mint URL: {}", e))?;
-    repo.remove_wallet(mint_url, CurrencyUnit::Sat)
-        .await
-        .map_err(|e| format!("Failed to remove mint: {}", e))?;
-    sync_wallet_state().await?;
-    Ok(())
-}
 /// Get a wallet for a specific mint
 pub async fn get_wallet(mint_url: &str) -> Result<cdk::Wallet, String> {
     let repo = MULTI_WALLET
@@ -208,23 +187,6 @@ pub async fn has_mint(mint_url: &str) -> bool {
         Err(_) => return false,
     };
     repo.has_mint(&mint_url).await
-}
-/// Get total balance across all mints
-pub async fn get_total_balance() -> Result<u64, String> {
-    let repo = MULTI_WALLET
-        .read()
-        .as_ref()
-        .ok_or("WalletRepository not initialized")?
-        .clone();
-    let balances = repo
-        .total_balance()
-        .await
-        .map_err(|e| format!("Failed to get balance: {}", e))?;
-    let balance = balances
-        .get(&CurrencyUnit::Sat)
-        .copied()
-        .unwrap_or(cdk::Amount::ZERO);
-    Ok(u64::from(balance))
 }
 /// Sync CDK state to Dioxus signals
 ///
@@ -322,17 +284,6 @@ pub async fn sync_wallet_state() -> Result<(), String> {
     log::debug!("Synced wallet state: {} sats available", balance);
     Ok(())
 }
-/// Recompute wallet balances from cached WALLET_TOKENS
-///
-/// **IMPORTANT**: This function does NOT query CDK or mint state.
-/// It only recomputes balances from the in-memory WALLET_TOKENS cache.
-/// Call `sync_wallet_state()` first to ensure WALLET_TOKENS is fresh.
-///
-/// This is a lightweight, synchronous, no-network operation suitable for frequent calls.
-pub fn sync_balance_only() -> u64 {
-    super::cashu::signals::update_wallet_balances();
-    WALLET_BALANCES.read().available
-}
 /// Clear the WalletRepository and all related UI signals (for logout)
 pub fn clear_multi_wallet() {
     *MULTI_WALLET.write() = None;
@@ -345,14 +296,4 @@ pub fn clear_multi_wallet() {
 /// Check if WalletRepository is initialized
 pub fn is_initialized() -> bool {
     MULTI_WALLET.read().is_some()
-}
-/// Get all mint URLs from the wallet
-pub async fn get_mint_urls() -> Result<Vec<String>, String> {
-    let repo = MULTI_WALLET
-        .read()
-        .as_ref()
-        .ok_or("WalletRepository not initialized")?
-        .clone();
-    let wallets = repo.get_wallets().await;
-    Ok(wallets.iter().map(|w| w.mint_url.to_string()).collect())
 }

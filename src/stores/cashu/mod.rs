@@ -55,8 +55,8 @@ pub mod types;
 pub mod ws;
 #[allow(unused_imports)]
 pub use self::ws::{
-    mint_supports_websocket, poll_proof_states, subscribe_to_proof_states,
-    ProofState as MintProofState, ProofStateNotification,
+    poll_proof_states, subscribe_to_proof_states, ProofState as MintProofState,
+    ProofStateNotification,
 };
 #[allow(unused_imports)]
 pub use events::enqueue_cashu_event;
@@ -101,8 +101,8 @@ pub use payment_request::{
 };
 #[allow(unused_imports)]
 pub use proof_recovery::{
-    detect_stuck_proofs, find_pending_spent_proofs, find_reserved_proofs, get_recovery_stats,
-    recover_pending_spent_proofs, recover_reserved_proofs, run_full_recovery, ProofRecoveryResult,
+    detect_stuck_proofs, find_pending_spent_proofs, recover_pending_spent_proofs,
+    recover_reserved_proofs, run_full_recovery, ProofRecoveryResult,
 };
 #[allow(unused_imports)]
 pub use proofs::cdk_proof_to_proof_data;
@@ -120,7 +120,7 @@ pub use send::{estimate_send_fee, get_wallet_pubkey, send_tokens, send_tokens_p2
 pub use send::{extract_y_values_from_token, watch_sent_token_claims};
 pub use signals::*;
 #[allow(unused_imports)]
-pub use swap::{execute_swap, swap_refresh, SwapOptions, SwapResult};
+pub use swap::{swap_refresh, SwapOptions, SwapResult};
 pub use transfer::{estimate_transfer_fees, transfer_between_mints};
 pub use types::*;
 pub(crate) mod internal;

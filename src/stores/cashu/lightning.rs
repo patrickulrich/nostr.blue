@@ -633,7 +633,6 @@ fn get_proofs_and_events_for_mint(
 /// Fee breakdown from PreparedMelt for UI display
 #[derive(Clone, Debug)]
 pub struct MeltFeePreview {
-    pub amount: u64,
     pub swap_fee: u64,
     pub input_fee: u64,
     pub total_fee: u64,
@@ -673,7 +672,6 @@ pub async fn preview_melt_fees(
         amount, swap_fee, input_fee, total_fee
     );
     Ok(MeltFeePreview {
-        amount,
         swap_fee,
         input_fee,
         total_fee,

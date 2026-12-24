@@ -22,17 +22,13 @@ pub const RESERVED_TIMEOUT_SECS: u64 = RESERVED_PROOF_TIMEOUT_SECS;
 pub const PENDING_SPENT_TIMEOUT_DEFAULT: u64 = PENDING_SPENT_TIMEOUT_SECS;
 /// Short timeout for transactions (5 minutes) - for UI urgency display
 pub const TRANSACTION_TIMEOUT_SECS: u64 = IN_FLIGHT_MELT_TIMEOUT_SECS;
-/// Tracked proof state with timestamp
+/// Tracked proof state
 #[derive(Debug, Clone)]
 pub struct TrackedProofState {
     /// Proof secret (unique identifier)
     pub secret: String,
     /// Current state
     pub state: ProofState,
-    /// Timestamp when state was set (available for debugging/external use)
-    pub state_set_at: u64,
-    /// Associated transaction ID (if any, available for debugging/external use)
-    pub transaction_id: Option<u64>,
     /// Mint URL
     pub mint_url: String,
 }
@@ -54,8 +50,6 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
                     stuck_proofs.push(TrackedProofState {
                         secret: proof.secret.clone(),
                         state: proof.state,
-                        state_set_at: proof.state_set_at.unwrap_or(0),
-                        transaction_id: proof.transaction_id,
                         mint_url: token.mint.clone(),
                     });
                 }
@@ -63,21 +57,6 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
         }
     }
     stuck_proofs
-}
-/// Find proofs in Reserved state (available for debugging/external use)
-pub fn find_reserved_proofs() -> Vec<(String, ProofData)> {
-    let store = WALLET_TOKENS.resolve();
-    let data = store.data();
-    let tokens = data.read();
-    let mut reserved = Vec::new();
-    for token in tokens.iter() {
-        for proof in &token.proofs {
-            if matches!(proof.state, ProofState::Reserved) {
-                reserved.push((token.mint.clone(), proof.clone()));
-            }
-        }
-    }
-    reserved
 }
 /// Find proofs in PendingSpent state
 pub fn find_pending_spent_proofs() -> Vec<(String, ProofData)> {
@@ -417,25 +396,6 @@ pub async fn run_full_recovery() -> ProofRecoveryResult {
         spent_value: reserved_result.spent_value + pending_result.spent_value,
         errors: [reserved_result.errors, pending_result.errors].concat(),
     }
-}
-/// Get recovery stats without performing recovery (available for debugging/external use)
-pub fn get_recovery_stats() -> (usize, u64, usize, u64) {
-    let reserved = find_reserved_proofs();
-    let pending_spent = find_pending_spent_proofs();
-    let reserved_value: u64 = reserved
-        .iter()
-        .map(|(_, p)| p.amount)
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    let pending_value: u64 = pending_spent
-        .iter()
-        .map(|(_, p)| p.amount)
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    (
-        reserved.len(),
-        reserved_value,
-        pending_spent.len(),
-        pending_value,
-    )
 }
 /// Recalculate and update wallet balance
 pub(crate) fn recalculate_balance() {

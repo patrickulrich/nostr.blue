@@ -49,9 +49,7 @@ pub struct MppQuoteInfo {
 pub struct MppMeltResult {
     pub paid: bool,
     pub preimage: Option<String>,
-    pub total_amount_paid: u64,
     pub total_fee_paid: u64,
-    pub contributions: usize,
 }
 /// Get balance breakdown per mint
 pub async fn get_balances_per_mint() -> Result<Vec<MintBalance>, String> {
@@ -520,9 +518,7 @@ pub async fn execute_mpp_melt(
     Ok(MppMeltResult {
         paid: all_paid,
         preimage,
-        total_amount_paid: total_paid,
         total_fee_paid: total_fee,
-        contributions: melt_results.len(),
     })
 }
 /// Check if a mint supports MPP (NUT-15) with caching
